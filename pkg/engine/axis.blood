@@ -1,0 +1,146 @@
+/// The periods and the actors of a query, each numbered once over all its sites.
+namespace engine
+
+priv struct Axis {
+    /// One for each part.
+    frames: Vec<core.Frame>
+    buckets: Vec<core.Bucket>
+    /// For each part, where its own buckets are in `buckets`.
+    places: Vec<Vec<u32>>
+}
+
+priv fn new_axis(ask: Ask) -> Axis fails { core.Error } {
+    let a = Axis { frames: [], buckets: [], places: [] }
+    for p in ask.parts { a.frames.push(ask.plan.frame(p.zone, p.site.week_start, ask.now)?) }
+    // Days of different zones are the same day of the calendar. Hours are the same moment.
+    let hours = ask.plan.interval is .Hour
+    let seen = Map.new<str, u32>()
+    for f in a.frames {
+        for b in f.buckets {
+            let key = if hours { "${b.from}" } else { b.label.clone() }
+            let known = a.buckets.len().to_u32()
+            let at = seen.ensure(key, known)
+            let place = seen.values_view()[at].to_u64()
+            if place == a.buckets.len() { a.buckets.push(b.clone()) } else if b.partial { a.buckets[place].partial = true }
+        }
+    }
+    let order = [i for i in 0..a.buckets.len()]
+    order.sort_by { x, y => if hours || a.buckets[x].label == a.buckets[y].label { a.buckets[x].from.cmp(a.buckets[y].from) } else { a.buckets[x].label.cmp(a.buckets[y].label) } }
+    let rank: Vec<u32> = Vec.filled<u32>(order.len(), 0)
+    for i in 0..order.len() { rank[order[i]] = i.to_u32() }
+    for f in a.frames {
+        let place: Vec<u32> = []
+        for b in f.buckets {
+            let key = if hours { "${b.from}" } else { b.label.clone() }
+            place.push(rank[(seen.get(key) ?? 0).to_u64()])
+        }
+        a.places.push(place)
+    }
+    a.buckets = [a.buckets[i].clone() for i in order]
+    a
+}
+
+/// `buckets` of one part with where each goes, or the range to compare with as one bucket.
+priv struct Ruler { edges: Vec<i64>, places: Vec<u32> }
+
+priv fn ruler(a: Axis, part: u64) -> Ruler { Ruler { edges: core.edges(a.frames[part].buckets), places: a.places[part].clone() } }
+
+priv fn single_ruler(r: core.Range) -> Ruler { Ruler { edges: [r.from, r.to], places: [0] } }
+
+/// Puts the period of every selected row into `r.when`. The rows lie inside the ruler and ascend.
+priv fn read_when(mut r: Reader, ask: Ask, part: Part, ruler: Ruler) needs { Shelf } fails { core.Error } {
+    let b: u64 = 0
+    let last = ruler.places.len() - 1
+    while b < last && ruler.edges[b + 1] <= r.piece.first { b += 1 }
+    if b == last || r.piece.last < ruler.edges[b + 1] {
+        fill_codes(mut r.when, r.pick.len(), ruler.places[b])
+        return
+    }
+    load(mut r, ask, part, [C_TS])?
+    let l = lane_of(r, C_TS)
+    r.when.clear()
+    let end = if b == last { r.piece.rows } else { first_row(r.lanes[l].wide, ruler.edges[b + 1]) }
+    for row in r.pick {
+        while row.to_u64() >= end && b < last {
+            b += 1
+            end = if b == last { r.piece.rows } else { first_row(r.lanes[l].wide, ruler.edges[b + 1]) }
+        }
+        r.when.push(ruler.places[b])
+    }
+}
+
+/// Numbers actors over all parts. People are never the same in two datasets, so each part begins where
+/// the one before ended.
+priv struct Crowd {
+    actor: core.Actor
+    base: u64
+    /// One more than the largest number given out.
+    top: u64
+    sessions: Index
+    column: u32
+}
+
+priv fn new_crowd(actor: core.Actor) -> Crowd { Crowd { actor: actor.clone(), base: 0, top: 0, sessions: Index.new(), column: 0 } }
+
+priv const NO_COLUMN: u32 = std.u32.MAX
+
+/// Call it before the first piece of each part.
+priv fn enter(mut c: Crowd, part: Part) {
+    c.base = c.top
+    c.column = match c.actor {
+        .Person => C_AID,
+        .Device => C_DEVICE,
+        .Session => {
+            c.sessions = Index.new()
+            C_SESSION
+        }
+        .Group(kind) => match part.groups.find_index({ g => g == kind }) { .Some(i) => C_GROUP + i.to_u32(), .None => NO_COLUMN },
+    }
+}
+
+/// Puts the actor of every selected row into `r.who`, `NOBODY` where there is none.
+priv fn read_who(mut r: Reader, ask: Ask, part: Part, mut c: Crowd) needs { Shelf } fails { core.Error } {
+    if c.column == NO_COLUMN {
+        fill_codes(mut r.who, r.pick.len(), NOBODY)
+        return
+    }
+    load(mut r, ask, part, [c.column])?
+    let l = lane_of(r, c.column)
+    r.who.clear()
+    if c.actor is .Person {
+        let people = part.people.view_of()
+        c.top = c.base + part.people.len()
+        check_actors(c.top)?
+        for row in r.pick {
+            let aid = id_at(r.lanes[l], row.to_u64())
+            if aid == 0 { r.who.push(NOBODY); continue }
+            if aid >= people.len { fail unknown_id("person", aid) }
+            r.who.push((c.base + people[aid].to_u64()).to_u32())
+        }
+        return
+    }
+    let is_session = c.actor is .Session
+    for row in r.pick {
+        let id = id_at(r.lanes[l], row.to_u64())
+        if id == 0 { r.who.push(NOBODY); continue }
+        let who = c.base + if is_session { c.sessions.add(id) } else { id }
+        if who >= c.top {
+            c.top = who + 1
+            check_actors(c.top)?
+        }
+        r.who.push(who.to_u32())
+    }
+}
+
+priv fn check_actors(top: u64) fails { core.Error } {
+    if top >= NOBODY.to_u64() { fail core.Error.new(.TooExpensive, "more than ${NOBODY} actors", "ask for fewer sites or a shorter range") }
+}
+
+/// The parts that can answer a question about actors, and a note about those that cannot.
+priv fn with_actors(ask: Ask, what: str, mut notes: Vec<str>) -> Vec<bool> fails { core.Error } {
+    let blind = [p.site.slug.clone() for p in ask.parts if p.dataset.id_mode is .Views]
+    let text = "${std.text.join(blind, " ")} ${if blind.len() == 1 { "counts" } else { "count" }} views only and cannot tell visitors apart"
+    if blind.len() == ask.parts.len() { fail core.Error.bad("$text, so there is no answer about $what", "use kind web, or kind trend with measure events. Another id_mode in sites_write counts visitors from then on") }
+    if !blind.is_empty() { notes.push("$text. Left out here") }
+    [!(p.dataset.id_mode is .Views) for p in ask.parts]
+}

@@ -1,0 +1,196 @@
+/// What a query runs on: the datasets, what the store knows about their ids, and their events in blocks.
+namespace engine
+
+/// In `Part.people`: a deleted person. Their events are left out of every answer.
+pub const HIDDEN: u32 = std.u32.MAX
+
+/// Values the events do not carry: person and group properties and the raw ids of people and groups.
+pub struct Outside {
+    pub field: core.Field
+    /// The value of each id, as its place in `values` plus 1, or 0 for none. By `aid` for the field `user`,
+    /// by person for `person.NAME`, and by group id for `group.TYPE` and `group.TYPE.NAME`.
+    pub codes: Vec<u32>
+    pub values: Vec<core.Value>
+}
+
+/// One dataset of a query. Take the `Fresh` tables first and these lists after, so that every id in an
+/// event is known here.
+pub struct Part {
+    pub dataset: core.Dataset
+    pub site: core.Site
+    /// The plan's zone, or else the site's own.
+    pub zone: core.Zone
+    /// All segments of the dataset. The engine picks those it needs.
+    pub segments: Vec<Segment>
+    /// Event names by id. Id 0 is not used, here and below.
+    pub names: Vec<str>
+    /// Property names by id.
+    pub keys: Vec<str>
+    /// Group types by slot, from 0.
+    pub groups: Vec<str> = []
+    /// The person of each `aid`: any number below the length of this list, or `HIDDEN`.
+    pub people: Vec<u32>
+    /// People with events older than any that is still stored. They are never new.
+    pub old: Vec<u32> = []
+    /// For overlaps: what each person is called in the whole link group, or 0 when not linked.
+    pub members: Vec<u32> = []
+    /// One for each of `outside_fields`.
+    pub outside: Vec<Outside> = []
+}
+
+pub struct Ask {
+    pub now: i64
+    pub plan: core.Plan
+    /// In the order of the answer. At least one.
+    pub parts: Vec<Part>
+    /// What is not in a segment yet. May hold other datasets too.
+    pub fresh: Vec<Fresh>
+    /// About how many bytes the query may hold.
+    pub memory: u64 = 268_435_456
+    /// Random, because visitors choose the texts that are hashed with it.
+    pub seed: u64
+}
+
+/// The fields a plan reads from `Part.outside`, also through the goals of `site`.
+pub fn outside_fields(plan: core.Plan, site: core.Site) -> Vec<core.Field> fails { core.Error } {
+    let all = [f.field.clone() for f in plan.where]
+    if plan.by is .Some(f) { all.push(f.clone()) }
+    for step in site.steps(plan.events)? {
+        for m in step.any { for f in m.where { all.push(f.field.clone()) } }
+    }
+    let out: Vec<core.Field> = []
+    for f in all { if is_outside(f) && !out.contains(f) { out.push(f.clone()) } }
+    out
+}
+
+priv fn is_outside(f: core.Field) -> bool { f is .Person(_) | .Group(_) | .GroupProp { .. } | .Column(.User) }
+
+/// Rows that are read together: a segment, or a stretch of an unflushed table.
+@derive(Copy)
+priv struct Piece {
+    /// An index into the part's segments, or into `Ask.fresh`.
+    at: u64
+    stored: bool
+    from: u64
+    rows: u64
+    first: i64
+    last: i64
+}
+
+/// The pieces of one part that can hold events in `[from, to)`, in order of time.
+priv fn pieces(ask: Ask, part: Part, from: i64, to: i64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for i in 0..part.segments.len() {
+        let s = part.segments[i]
+        if s.last >= from && s.first < to { out.push(Piece { at: i, stored: true, from: 0, rows: s.rows, first: s.first, last: s.last }) }
+    }
+    out.sort_by { a, b => if a.first != b.first { a.first.cmp(b.first) } else { part.segments[a.at].id.cmp(part.segments[b.at].id) } }
+    for i in 0..ask.fresh.len() {
+        for run in ask.fresh[i].runs {
+            if run.dataset != part.dataset.id { continue }
+            let at = run.from
+            while at < run.to {
+                let end = std.num.min(run.to, at + SEGMENT_ROWS)
+                let piece = Piece { at: i, stored: false, from: at, rows: end - at, first: fresh_ts(ask.fresh[i], at), last: fresh_ts(ask.fresh[i], end - 1) }
+                if piece.last >= from && piece.first < to { out.push(piece) }
+                at = end
+            }
+        }
+    }
+    out
+}
+
+/// Holds the columns of one piece at a time, and which of its rows are selected.
+priv struct Reader {
+    codec: Codec
+    blob: std.bytes.Bytes
+    builders: Vec<Builder>
+    lanes: Vec<Lane>
+    /// The lane of each column plus 1, or 0 when it is not read yet.
+    slot: Vec<u32>
+    open: Vec<u32>
+    piece: Piece
+    /// Selected rows, ascending, and for each the events of the query it matches, as bits.
+    pick: Vec<u32>
+    mask: Vec<u32>
+    /// One value code for each selected row, from `look_up`.
+    codes: Vec<u32>
+    memo: Vec<u32>
+    /// For each selected row, once asked for: its period on the report's axis, and who it counts.
+    when: Vec<u32>
+    who: Vec<u32>
+    excluded: core.Excluded
+    seed: u64
+    memory: u64
+}
+
+priv fn new_reader(ask: Ask) -> Reader {
+    Reader {
+        codec: Codec.new(),
+        blob: std.bytes.Bytes.new(),
+        builders: [],
+        lanes: [],
+        slot: Vec.filled<u32>(COLUMN_LIMIT.to_u64(), 0),
+        open: [],
+        piece: Piece { at: 0, stored: true, from: 0, rows: 0, first: 0, last: 0 },
+        pick: [],
+        mask: [],
+        codes: [],
+        memo: [],
+        when: [],
+        who: [],
+        excluded: core.Excluded {},
+        seed: ask.seed,
+        memory: ask.memory,
+    }
+}
+
+priv fn open_piece(mut r: Reader, piece: Piece) needs { Shelf } fails { core.Error } {
+    Shelf.check()?
+    for c in r.open { r.slot[c.to_u64()] = 0 }
+    r.open.clear()
+    r.pick.clear()
+    r.mask.clear()
+    r.piece = piece
+}
+
+/// Reads those of `columns` that are not here yet. `lane_of` finds them.
+priv fn load(mut r: Reader, ask: Ask, part: Part, columns: Vec<u32>) needs { Shelf } fails { core.Error } {
+    let missing = [c for c in columns if r.slot[c.to_u64()] == 0]
+    if missing.is_empty() { return }
+    let base = r.open.len()
+    make_room(mut r.builders, mut r.lanes, base + missing.len(), r.seed)
+    if r.piece.stored {
+        for i in 0..missing.len() { fetch(part.segments[r.piece.at], missing[i], mut r.codec, mut r.blob, mut r.lanes[base + i])? }
+    } else {
+        read_fresh(ask.fresh[r.piece.at], r.piece.from, r.piece.from + r.piece.rows, missing, mut r.builders, mut r.lanes, base)
+    }
+    for i in 0..missing.len() {
+        r.slot[missing[i].to_u64()] = (base + i).to_u32() + 1
+        r.open.push(missing[i])
+    }
+}
+
+@inline
+priv fn lane_of(r: Reader, column: u32) -> u64 { r.slot[column.to_u64()].to_u64() - 1 }
+
+/// The ids of a lane, or 0 where the event has none. Ids are written as integers from 1.
+@inline
+priv fn id_at(lane: Lane, row: u64) -> u64 {
+    match lane.shape {
+        .Int => if lane.codes[row] == 0 { 0 } else { (lane.base + (lane.codes[row] - 1).to_i64()).to_u64() },
+        .Wide => if lane.there[row >> 6] >> (row & 63) & 1 == 0 { 0 } else { lane.wide[row].to_u64() },
+        .Empty | .Times | .Real | .Dict => 0,
+    }
+}
+
+priv fn too_big(memory: u64) -> core.Error {
+    core.Error.new(.TooExpensive, "this query needs more than ${memory / 1_048_576} MiB of memory", "ask for a shorter range or fewer sites, narrow it down with where, or leave by out")
+}
+
+/// `used` is what the kernel holds, without the columns of one block.
+priv fn spend(r: Reader, used: u64) fails { core.Error } { if used > r.memory { fail too_big(r.memory) } }
+
+priv fn unknown_id(what: str, id: u64) -> core.Error {
+    core.Error.new(.Corrupt, "an event has the $what id $id, which nobody knows", "read the ids after the events. If this stays, restore the database from a backup")
+}

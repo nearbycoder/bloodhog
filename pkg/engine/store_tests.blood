@@ -13,7 +13,7 @@ priv fn round_trip(lane: Lane, column: u32) -> Lane fails { Damage } {
 
 priv fn values(lane: Lane) -> Vec<core.Value> { [lane.value(i, true) for i in 0..lane.rows] }
 
-priv fn lane_of(xs: Vec<core.Value>) -> Lane {
+priv fn built_lane(xs: Vec<core.Value>) -> Lane {
     let b = Builder.new(7)
     let lane = Lane.new()
     for i in 0..xs.len() {
@@ -30,39 +30,39 @@ priv fn lane_of(xs: Vec<core.Value>) -> Lane {
 
 test "integers keep their sign and all 64 bits" {
     let near: Vec<core.Value> = [.Int(-5), .Null, .Int(0), .Int(-300), .Int(70_000)]
-    let lane = lane_of(near)
+    let lane = built_lane(near)
     assert lane.shape is .Int && values(round_trip(lane, C_AMOUNT)?) == near
     let far: Vec<core.Value> = [.Int(std.i64.MIN), .Int(std.i64.MAX), .Null, .Int(-1), .Int(0)]
-    let wide = lane_of(far)
+    let wide = built_lane(far)
     assert wide.shape is .Wide && values(round_trip(wide, C_AMOUNT)?) == far
     // The last distance that still fits a code of 32 bits, and the first that does not.
     let edge: Vec<core.Value> = [.Int(-10), .Int(4_294_967_283)]
-    assert lane_of(edge).shape is .Int && values(round_trip(lane_of(edge), C_AMOUNT)?) == edge
+    assert built_lane(edge).shape is .Int && values(round_trip(built_lane(edge), C_AMOUNT)?) == edge
     let past: Vec<core.Value> = [.Int(-10), .Int(4_294_967_284)]
-    assert lane_of(past).shape is .Wide && values(round_trip(lane_of(past), C_AMOUNT)?) == past
+    assert built_lane(past).shape is .Wide && values(round_trip(built_lane(past), C_AMOUNT)?) == past
 }
 
 test "every code width survives" {
     for top in [1u64, 255, 256, 65_535, 65_536, 16_777_215, 16_777_216] {
         let xs: Vec<core.Value> = [.Int(100), .Null, .Int(99 + top.to_i64())]
-        assert values(round_trip(lane_of(xs), C_AID)?) == xs
+        assert values(round_trip(built_lane(xs), C_AID)?) == xs
     }
 }
 
 test "numbers, text and nested values in one column come back as they were" {
     let xs: Vec<core.Value> = [.Num(1.25), .Null, .Int(3), .Num(-0.5)]
-    assert lane_of(xs).shape is .Real && values(round_trip(lane_of(xs), C_PROPS + 1)?) == xs
+    assert built_lane(xs).shape is .Real && values(round_trip(built_lane(xs), C_PROPS + 1)?) == xs
     let mixed: Vec<core.Value> = [.Str("3"), .Int(3), .Num(2.5), .Bool(false), .Null, .Json("[1,{\"a\":null}]"), .Str("")]
-    assert lane_of(mixed).shape is .Dict && values(round_trip(lane_of(mixed), C_PROPS + 1)?) == mixed
+    assert built_lane(mixed).shape is .Dict && values(round_trip(built_lane(mixed), C_PROPS + 1)?) == mixed
     // A float cannot hold this integer, so the column becomes text and keeps every digit.
     let exact: Vec<core.Value> = [.Int(9_007_199_254_740_993), .Num(0.5)]
-    assert lane_of(exact).shape is .Dict && values(round_trip(lane_of(exact), C_PROPS + 1)?) == exact
+    assert built_lane(exact).shape is .Dict && values(round_trip(built_lane(exact), C_PROPS + 1)?) == exact
 }
 
 test "a blob that was changed, cut, or put elsewhere is refused" {
     let c = Codec.new()
     let out = Lane.new()
-    c.encode(lane_of([.Str("a"), .Str("b"), .Str("a")]), C_PATH)
+    c.encode(built_lane([.Str("a"), .Str("b"), .Str("a")]), C_PATH)
     let blob = c.out.clone()
     for i in 0..blob.len() {
         let bad = blob.clone()

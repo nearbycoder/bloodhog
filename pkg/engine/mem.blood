@@ -301,8 +301,8 @@ pub fn Fresh.is_empty(f: Fresh) -> bool { f.order.is_empty() }
 
 priv fn fresh_ts(f: Fresh, at: u64) -> i64 { f.mem.ts[f.order[at].to_u64()] }
 
-/// Fills `lanes[i]` with column `columns[i]` for the rows `[from, to)` of the order.
-priv fn read_fresh(f: Fresh, from: u64, to: u64, columns: Vec<u32>, mut builders: Vec<Builder>, mut lanes: Vec<Lane>) {
+/// Fills `lanes[base + i]` with column `columns[i]` for the rows `[from, to)` of the order.
+priv fn read_fresh(f: Fresh, from: u64, to: u64, columns: Vec<u32>, mut builders: Vec<Builder>, mut lanes: Vec<Lane>, base: u64 = 0) {
     let slot: Vec<u32> = Vec.filled<u32>(COLUMN_LIMIT.to_u64(), 0)
     for i in 0..columns.len() { slot[columns[i].to_u64()] = i.to_u32() + 1 }
     for i in from..to {
@@ -320,12 +320,12 @@ priv fn read_fresh(f: Fresh, from: u64, to: u64, columns: Vec<u32>, mut builders
     }
     for i in 0..columns.len() {
         if columns[i] == C_TS {
-            lanes[i].reset(to - from)
-            lanes[i].shape = .Times
-            for k in from..to { lanes[i].wide.push(fresh_ts(f, k)) }
-            zero_codes(mut lanes[i].codes, to - from)
+            lanes[base + i].reset(to - from)
+            lanes[base + i].shape = .Times
+            for k in from..to { lanes[base + i].wide.push(fresh_ts(f, k)) }
+            zero_codes(mut lanes[base + i].codes, to - from)
         } else {
-            builders[i].finish(to - from, mut lanes[i])
+            builders[i].finish(to - from, mut lanes[base + i])
         }
     }
 }

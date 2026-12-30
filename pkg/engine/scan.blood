@@ -1,0 +1,280 @@
+/// Which events a query is about: time, name or goal, traffic, deleted people, payments sent twice, filters.
+namespace engine
+
+/// Events with one name that match a step only when they pass `tests`.
+priv struct Maybe { name: u64, bit: u32, tests: Vec<Test> }
+
+priv struct Scan {
+    from: i64
+    to: i64
+    /// Without steps every event matches, or every active one.
+    named: bool
+    active: bool
+    /// By name id: the steps every event of that name matches.
+    masks: Vec<u32>
+    maybe: Vec<Maybe>
+    tests: Vec<Test>
+    traffic: core.TrafficSet
+    /// Some person of the part is deleted.
+    hidden: bool
+    /// Whether to add to `Reader.excluded`.
+    tell: bool
+    /// Rows, as `row_key`, of payments that count under another row.
+    twice: Index
+    kinds: Vec<Kind>
+}
+
+/// What an event name means for a visit.
+@derive(Copy, Eq)
+priv enum Kind { Action, View, Passive }
+
+priv fn kinds_of(part: Part) -> Vec<Kind> {
+    [if core.is_view(n) { Kind.View } else if core.is_passive(n) { Kind.Passive } else { Kind.Action } for n in part.names]
+}
+
+/// Every event in `[from, to)` with the wanted traffic. The fields narrow it down.
+priv fn plain_scan(part: Part, from: i64, to: i64, traffic: core.TrafficSet) -> Scan {
+    Scan {
+        from,
+        to,
+        named: false,
+        active: false,
+        masks: [],
+        maybe: [],
+        tests: [],
+        traffic,
+        hidden: part.people.contains(HIDDEN),
+        tell: false,
+        twice: Index.new(),
+        kinds: kinds_of(part),
+    }
+}
+
+/// Selects only events that match one of `steps`. Step `i` is bit `i` of `Reader.mask`.
+priv fn add_steps(mut s: Scan, part: Part, steps: Vec<core.Step>, facts: Vec<core.Column>) fails { core.Error } {
+    if steps.is_empty() { return }
+    s.named = true
+    s.masks = Vec.filled<u32>(part.names.len(), 0)
+    for i in 0..steps.len() {
+        let bit = 1u32 << i.to_u32()
+        for m in steps[i].any {
+            for id in 1..part.names.len() {
+                if part.names[id] != m.event { continue }
+                if m.where.is_empty() {
+                    s.masks[id] = s.masks[id] | bit
+                } else {
+                    s.maybe.push(Maybe { name: id, bit, tests: [new_test(part, f, facts)? for f in m.where] })
+                }
+            }
+        }
+    }
+}
+
+priv fn add_filters(mut s: Scan, part: Part, filters: Vec<core.Filter>, facts: Vec<core.Column>) fails { core.Error } {
+    for f in filters { s.tests.push(new_test(part, f, facts)?) }
+}
+
+/// A number for one stored event that stays the same during a query.
+@inline
+priv fn row_key(p: Piece, row: u64) -> u64 { (p.at * 2 + if p.stored { 1 } else { 0 }) << 32 | (p.from + row) + 1 }
+
+/// The first row at or after `ts`.
+priv fn first_row(ts: Vec<i64>, at: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = ts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ts[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Opens `piece` and leaves the events `s` is about in `r.pick`.
+priv fn select(mut r: Reader, ask: Ask, part: Part, visits: Visits, s: Scan, piece: Piece) needs { Shelf } fails { core.Error } {
+    open_piece(mut r, piece)?
+    let lo: u64 = 0
+    let hi = piece.rows
+    if piece.first < s.from || piece.last >= s.to {
+        load(mut r, ask, part, [C_TS])?
+        let l = lane_of(r, C_TS)
+        lo = first_row(r.lanes[l].wide, s.from)
+        hi = first_row(r.lanes[l].wide, s.to)
+    }
+    if s.named {
+        pick_named(mut r, ask, part, s, lo, hi)?
+    } else if s.active {
+        pick_active(mut r, ask, part, s, lo, hi)?
+    } else {
+        for row in lo..hi { r.pick.push(row.to_u32()) }
+        fill_codes(mut r.mask, r.pick.len(), 1)
+    }
+    if s.hidden && !r.pick.is_empty() { drop_hidden(mut r, ask, part)? }
+    if !s.maybe.is_empty() && !r.pick.is_empty() { settle_maybe(mut r, ask, part, visits, s)? }
+    if r.pick.is_empty() { return }
+    keep_traffic(mut r, ask, part, s)?
+    if s.twice.len() > 0 { drop_twice(mut r, s) }
+    for t in s.tests { keep(mut r, ask, part, visits, t)? }
+}
+
+priv fn check_names(lane: Lane, known: u64) fails { core.Error } {
+    let last = if lane.shape is .Int { (lane.base + lane.top.to_i64() - 1).to_u64() } else { 0 }
+    if last >= known || lane.shape is .Wide { fail unknown_id("event name", last) }
+}
+
+priv fn pick_named(mut r: Reader, ask: Ask, part: Part, s: Scan, lo: u64, hi: u64) needs { Shelf } fails { core.Error } {
+    load(mut r, ask, part, [C_NAME])?
+    let l = lane_of(r, C_NAME)
+    if r.lanes[l].shape is .Empty { return }
+    check_names(r.lanes[l], part.names.len())?
+    // By code, so the loop over the rows adds nothing.
+    let masks: Vec<u32> = Vec.with_capacity<u32>(r.lanes[l].top + 1)
+    masks.push(0)
+    for code in 1..r.lanes[l].top + 1 { masks.push(s.masks[r.lanes[l].base.to_u64() + code - 1]) }
+    let open: Vec<bool> = Vec.filled<bool>(masks.len(), false)
+    let base = r.lanes[l].base.to_u64()
+    for m in s.maybe { if m.name >= base && m.name - base + 1 < open.len() { open[m.name - base + 1] = true } }
+    let codes = r.lanes[l].codes.view_of()
+    for row in lo..hi {
+        let code = codes[row].to_u64()
+        if masks[code] != 0 || open[code] {
+            r.pick.push(row.to_u32())
+            r.mask.push(masks[code])
+        }
+    }
+}
+
+/// Reads the conditions of goals and drops the events that match no step after all.
+priv fn settle_maybe(mut r: Reader, ask: Ask, part: Part, visits: Visits, s: Scan) needs { Shelf } fails { core.Error } {
+    let l = lane_of(r, C_NAME)
+    for m in s.maybe { add_maybe(mut r, ask, part, visits, m, l)? }
+    let kept: u64 = 0
+    for i in 0..r.pick.len() {
+        if r.mask[i] == 0 { continue }
+        r.pick[kept] = r.pick[i]
+        r.mask[kept] = r.mask[i]
+        kept += 1
+    }
+    r.pick.truncate(kept)
+    r.mask.truncate(kept)
+}
+
+/// Sets the bit of `m` on the picked events that pass its tests.
+priv fn add_maybe(mut r: Reader, ask: Ask, part: Part, visits: Visits, m: Maybe, l: u64) needs { Shelf } fails { core.Error } {
+    let some = [row for row in r.pick if id_at(r.lanes[l], row.to_u64()) == m.name]
+    if some.is_empty() { return }
+    let mask = std.mem.replace(mut r.mask, Vec.filled<u32>(some.len(), 1))
+    let pick = std.mem.replace(mut r.pick, some)
+    for t in m.tests { keep(mut r, ask, part, visits, t)? }
+    let at: u64 = 0
+    for row in r.pick {
+        while pick[at] != row { at += 1 }
+        mask[at] = mask[at] | m.bit
+    }
+    r.pick = move pick
+    r.mask = move mask
+}
+
+priv fn pick_active(mut r: Reader, ask: Ask, part: Part, s: Scan, lo: u64, hi: u64) needs { Shelf } fails { core.Error } {
+    load(mut r, ask, part, [C_NAME, C_SOURCE])?
+    let l = lane_of(r, C_NAME)
+    let from = lane_of(r, C_SOURCE)
+    if r.lanes[l].shape is .Empty { return }
+    check_names(r.lanes[l], part.names.len())?
+    let server = core.Source.Server.code().to_u64()
+    for row in lo..hi {
+        let id = id_at(r.lanes[l], row)
+        if id == 0 || s.kinds[id] is .Passive || id_at(r.lanes[from], row) == server { continue }
+        r.pick.push(row.to_u32())
+    }
+    fill_codes(mut r.mask, r.pick.len(), 1)
+}
+
+priv fn keep_traffic(mut r: Reader, ask: Ask, part: Part, s: Scan) needs { Shelf } fails { core.Error } {
+    if s.traffic is .All { return }
+    load(mut r, ask, part, [C_TRAFFIC])?
+    let l = lane_of(r, C_TRAFFIC)
+    // No code is normal traffic.
+    if r.lanes[l].shape is .Empty && s.traffic is .Normal { return }
+    let tell = s.tell && s.traffic is .Normal
+    let kept: u64 = 0
+    for i in 0..r.pick.len() {
+        let t = core.Traffic.from_code(id_at(r.lanes[l], r.pick[i].to_u64()).to_u8()) ?? .Normal
+        if !s.traffic.takes(t) {
+            if tell { match t { .Bot => r.excluded.bot += 1, .Internal => r.excluded.internal += 1, .Ci => r.excluded.ci += 1, .Normal => {} } }
+            continue
+        }
+        r.pick[kept] = r.pick[i]
+        r.mask[kept] = r.mask[i]
+        kept += 1
+    }
+    r.pick.truncate(kept)
+    r.mask.truncate(kept)
+}
+
+priv fn drop_hidden(mut r: Reader, ask: Ask, part: Part) needs { Shelf } fails { core.Error } {
+    load(mut r, ask, part, [C_AID])?
+    let l = lane_of(r, C_AID)
+    let kept: u64 = 0
+    for i in 0..r.pick.len() {
+        let aid = id_at(r.lanes[l], r.pick[i].to_u64())
+        if aid != 0 && person_of(part, aid)? == HIDDEN.to_u64() { continue }
+        r.pick[kept] = r.pick[i]
+        r.mask[kept] = r.mask[i]
+        kept += 1
+    }
+    r.pick.truncate(kept)
+    r.mask.truncate(kept)
+}
+
+priv fn drop_twice(mut r: Reader, s: Scan) {
+    let kept: u64 = 0
+    for i in 0..r.pick.len() {
+        if s.twice.find(row_key(r.piece, r.pick[i].to_u64())) is .Some(_) { continue }
+        r.pick[kept] = r.pick[i]
+        r.mask[kept] = r.mask[i]
+        kept += 1
+    }
+    r.pick.truncate(kept)
+    r.mask.truncate(kept)
+}
+
+@derive(Copy)
+priv struct Winner { key: u64, trusted: bool, ts: i64 }
+
+/// Finds payments that were sent more than once, over everything stored: one event counts for each name and
+/// transaction. A trusted one beats the others, then the earliest. Call it after `add_steps` and before
+/// `add_filters`, so that a filter cannot bring a second copy back.
+priv fn find_twice(mut r: Reader, ask: Ask, part: Part, mut s: Scan) needs { Shelf } fails { core.Error } {
+    let (from, to) = (s.from, s.to)
+    s.from = std.i64.MIN
+    s.to = std.i64.MAX
+    let texts = Words.new(ask.seed)
+    let best = Map.new<u64, Winner>()
+    let twice = Index.new()
+    for piece in pieces(ask, part, s.from, s.to) {
+        if piece.stored && !part.segments[piece.at].has(C_TXN) { continue }
+        select(mut r, ask, part, Visits.none(), s, piece)?
+        if r.pick.is_empty() { continue }
+        load(mut r, ask, part, [C_TXN, C_NAME, C_TRUSTED, C_TS])?
+        let txn = lane_of(r, C_TXN)
+        if r.lanes[txn].shape is .Empty { continue }
+        for row32 in r.pick {
+            let row = row32.to_u64()
+            let code = r.lanes[txn].codes[row]
+            if code == 0 { continue }
+            let of = id_at(r.lanes[lane_of(r, C_NAME)], row) << 32 | texts.add(r.lanes[txn].text(code.to_u64())).to_u64()
+            let new = Winner { key: row_key(piece, row), trusted: id_at(r.lanes[lane_of(r, C_TRUSTED)], row) == 1, ts: r.lanes[lane_of(r, C_TS)].wide[row] }
+            if (try best.get(of)) is .Ok(old) {
+                let wins = if new.trusted != old.trusted { new.trusted } else { new.ts < old.ts }
+                let _ = twice.add(if wins { old.key } else { new.key })
+                if wins { best.insert(of, new) }
+            } else {
+                best.insert(of, new)
+            }
+        }
+        spend(r, texts.size() + best.len() * 64 + twice.size())?
+    }
+    s.from = from
+    s.to = to
+    s.twice = move twice
+}

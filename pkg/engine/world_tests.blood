@@ -111,6 +111,11 @@ priv fn fill(mut r: std.rand.Rng, mut row: core.Row, k: u64, channel: str, sessi
     }
 }
 
+/// Events of one visit in the same millisecond have an order only while they are stored together.
+priv fn is_tied(w: World, i: u64) -> bool {
+    i > 0 && i < w.rows.len() && w.rows[i].event.ts == w.rows[i - 1].event.ts && w.rows[i].ids.session == w.rows[i - 1].ids.session
+}
+
 /// The same events in segments, merged segments and unflushed tables, in random proportions.
 priv struct Stored { blobs: Blobs, segments: Vec<Segment>, fresh: Vec<Fresh> }
 
@@ -123,7 +128,7 @@ priv fn store_world(w: World, seed: u64) -> Stored fails { core.Error } {
     let everything: Vec<u32> = [d for d in 1..w.parts + 1]
     for i in 0..w.rows.len() {
         mem.add(w.rows[i])
-        if r.below(w.rows.len() / 12 + 2) != 0 { continue }
+        if r.below(w.rows.len() / 12 + 2) != 0 || is_tied(w, i + 1) { continue }
         let full = std.mem.replace(mut mem, MemTable.new())
         for e in full.freeze().encode(mut next_id, mut writer) {
             out.blobs.put(e)
@@ -134,7 +139,12 @@ priv fn store_world(w: World, seed: u64) -> Stored fails { core.Error } {
     // One table that is being flushed and one that still grows.
     let older = MemTable.new()
     let newer = MemTable.new()
-    for run in 0..mem.rows() { if run % 2 == 0 { copy_row(mem, run, mut older) } else { copy_row(mem, run, mut newer) } }
+    let first = w.rows.len() - mem.rows()
+    let is_newer = false
+    for i in 0..mem.rows() {
+        if !is_tied(w, first + i) { is_newer = i % 2 == 1 }
+        if is_newer { copy_row(mem, i, mut newer) } else { copy_row(mem, i, mut older) }
+    }
     out.fresh.push(older.freeze())
     out.fresh.push(newer.snapshot(everything))
     out

@@ -1,0 +1,310 @@
+/// Where the value of a field comes from, and the filters and breakdowns that read it.
+namespace engine
+
+priv enum Look {
+    /// The same for every event of the part.
+    Same(core.Value)
+    /// A stored column with text or numbers.
+    Stored(u32)
+    /// A stored column with the code of an enum. No code means the first variant.
+    Enum { of: core.Column, column: u32 }
+    /// The event name.
+    Name
+    /// `Part.outside[at]`, by the id in `column`, or by that id's person.
+    Outside { at: u64, column: u32, person: bool }
+    /// A property without a column of its own.
+    Extra(str)
+    /// A fact of the visit the event belongs to.
+    Visit(u64)
+}
+
+/// `facts` lists the visit columns `Visits` holds.
+priv fn look_for(part: Part, field: core.Field, facts: Vec<core.Column>) -> Look fails { core.Error } {
+    match field {
+        .Column(c) => {
+            if c is .Site { return .Same(.Str(part.site.slug.clone())) }
+            if c is .Event { return .Name }
+            if c is .User { return outside_look(part, field, C_AID, false)? }
+            if c is .Source | .Trusted | .Traffic | .IdKind { return .Enum { of: c, column: stored_column(c) ?? 0 } }
+            if stored_column(c) is .Some(column) { return .Stored(column) }
+            if part.dataset.id_mode is .Views {
+                return match entry_column(c) { .Some(column) => .Stored(column), .None => .Same(.Null) }
+            }
+            let at = facts.find_index({ x => x == c })
+            let .Some(i) = at else { fail core.Error.new(.Internal, "no visits were read for ${c.name()}", "report this") }
+            .Visit(i)
+        }
+        .Prop(name) => {
+            let id = part.keys.find_index({ k => k == name }) ?? 0
+            if id == 0 || id >= (COLUMN_LIMIT - C_PROPS).to_u64() { return .Extra(name.clone()) }
+            .Stored(C_PROPS + id.to_u32())
+        }
+        .Person(_) => outside_look(part, field, C_AID, true)?,
+        .Group(kind) => group_look(part, field, kind)?,
+        .GroupProp { kind, name: _ } => group_look(part, field, kind)?,
+    }
+}
+
+priv fn group_look(part: Part, field: core.Field, kind: str) -> Look fails { core.Error } {
+    let slot = part.groups.find_index({ g => g == kind })
+    let .Some(i) = slot else { return .Same(.Null) }
+    outside_look(part, field, C_GROUP + i.to_u32(), false)?
+}
+
+priv fn outside_look(part: Part, field: core.Field, column: u32, person: bool) -> Look fails { core.Error } {
+    let at = part.outside.find_index({ o => o.field == field })
+    let .Some(i) = at else { fail core.Error.new(.Internal, "nobody read ${field.text()} for site ${part.site.slug}", "give one Outside for each of outside_fields") }
+    .Outside { at: i, column, person }
+}
+
+/// The columns a look reads.
+priv fn look_columns(look: Look) -> Vec<u32> {
+    match look {
+        .Same(_) => [],
+        .Stored(column) => [column],
+        .Enum { of: _, column } => [column],
+        .Name => [C_NAME],
+        .Outside { at: _, column, person: _ } => [column],
+        .Extra(_) => [C_PROPS],
+        .Visit(_) => [C_SESSION, C_AID, C_TS],
+    }
+}
+
+/// How to read `Reader.codes` after `look_up`.
+@derive(Copy)
+priv enum Found {
+    /// All rows have the value of code 0.
+    One
+    /// Every selected row has a code up to this one, and `look_value` says what it is.
+    Coded(u64)
+    /// Numbers with too many different values for codes. They are in this lane.
+    Raw(u64)
+}
+
+/// Integers spread wider than this are not worth a table of answers.
+priv const MAX_CODES: u64 = 262_144
+
+/// Finds the value of `look` for every selected row.
+priv fn look_up(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look) -> Found needs { Shelf } fails { core.Error } {
+    r.codes.clear()
+    if look is .Same(_) { return .One }
+    load(mut r, ask, part, look_columns(look))?
+    match look {
+        .Same(_) => .One,
+        .Stored(column) => {
+            let l = lane_of(r, column)
+            let shape = r.lanes[l].shape
+            if shape is .Empty { return .One }
+            if shape is .Wide | .Real | .Times || (shape is .Int && r.lanes[l].top > MAX_CODES) { return .Raw(l) }
+            copy_codes(mut r, l)
+        }
+        .Extra(_) => {
+            let l = lane_of(r, C_PROPS)
+            if r.lanes[l].shape is .Empty { return .One }
+            copy_codes(mut r, l)
+        }
+        .Enum { of: _, column } => {
+            let l = lane_of(r, column)
+            for row in r.pick { r.codes.push(id_at(r.lanes[l], row.to_u64()).to_u32()) }
+            .Coded(8)
+        }
+        .Name => {
+            let l = lane_of(r, C_NAME)
+            for row in r.pick { r.codes.push(id_at(r.lanes[l], row.to_u64()).to_u32()) }
+            .Coded(part.names.len())
+        }
+        .Outside { at, column, person } => {
+            let l = lane_of(r, column)
+            for row in r.pick {
+                let id = id_at(r.lanes[l], row.to_u64())
+                if id != 0 && person { id = person_of(part, id)? } else if id == 0 { r.codes.push(0); continue }
+                if id >= part.outside[at].codes.len() { fail unknown_id(part.outside[at].field.text(), id) }
+                r.codes.push(part.outside[at].codes[id])
+            }
+            .Coded(part.outside[at].values.len())
+        }
+        .Visit(at) => {
+            let of = visit_lanes(r)
+            for row in r.pick {
+                let v = visit_of(visits, part, r.lanes, of, row.to_u64())?
+                r.codes.push(if v is .Some(i) { visits.facts[at].codes[i] } else { 0 })
+            }
+            .Coded(visits.words.len())
+        }
+    }
+}
+
+priv fn copy_codes(mut r: Reader, l: u64) -> Found {
+    for row in r.pick { r.codes.push(r.lanes[l].codes[row.to_u64()]) }
+    .Coded(r.lanes[l].top)
+}
+
+/// The person behind an `aid`, or `HIDDEN`.
+@inline
+priv fn person_of(part: Part, aid: u64) -> u64 fails { core.Error } {
+    if aid >= part.people.len() { fail unknown_id("person", aid) }
+    part.people[aid].to_u64()
+}
+
+priv fn enum_value(of: core.Column, code: u64) -> core.Value {
+    let c = code.to_u8()
+    match of {
+        .Source => .Str(core.wire_name(core.Source.from_code(c) ?? .Other)),
+        .Traffic => .Str(core.wire_name(core.Traffic.from_code(c) ?? .Normal)),
+        .IdKind => .Str(core.wire_name(core.IdKind.from_code(c) ?? .None)),
+        .Trusted => .Bool(code == 1),
+        _ => .Null,
+    }
+}
+
+/// What `code` stands for. `Found.One` is code 0.
+priv fn look_value(r: Reader, part: Part, visits: Visits, look: Look, code: u64) -> core.Value fails { core.Error } {
+    match look {
+        .Same(v) => v.clone(),
+        .Enum { of, column: _ } => enum_value(of, code),
+        _ if code == 0 => .Null,
+        .Stored(column) => code_value(r.lanes[lane_of(r, column)], code, is_property(column)),
+        .Extra(name) => member(r.lanes[lane_of(r, C_PROPS)].text(code), name),
+        .Name => {
+            if code >= part.names.len() { fail unknown_id("event name", code) }
+            .Str(part.names[code].clone())
+        }
+        .Outside { at, .. } => part.outside[at].values[code - 1].clone(),
+        .Visit(_) => .Str(visits.words.text(code)),
+    }
+}
+
+priv fn code_value(lane: Lane, code: u64, json: bool) -> core.Value {
+    if lane.shape is .Int { .Int(lane.base + (code - 1).to_i64()) } else { text_value(lane.text(code), json) }
+}
+
+/// One member of a stored JSON object. The last one wins when a client sent a name twice.
+priv fn member(object: [u8], name: str) -> core.Value {
+    match try last_member(object, name) { .Ok(v) => v, .Err(_) => .Null }
+}
+
+priv fn last_member(object: [u8], name: str) -> core.Value fails { std.json.Bad } {
+    let c = std.json.Cursor.new(object)
+    let out: core.Value = .Null
+    while c.next_field()? is .Some(f) { if f.key_eq(name) { out = core.Value.from_cursor(f.value)? } }
+    out
+}
+
+priv struct Test { look: Look, filter: core.Filter, wants: Vec<Number> }
+
+/// A filter's value as `core.Filter` compares it with a number.
+@derive(Copy)
+priv struct Number { whole: Option<i64>, real: Option<f64> }
+
+priv fn new_test(part: Part, filter: core.Filter, facts: Vec<core.Column>) -> Test fails { core.Error } {
+    let wants: Vec<Number> = []
+    for v in filter.values {
+        let whole: Option<i64> = try std.num.parse_i64(v)
+        wants.push(Number { whole, real: if whole is .Some(n) { .Some(n.to_f64()) } else { core.Value.Str(v.clone()).number() } })
+    }
+    Test { look: look_for(part, filter.field, facts)?, filter: filter.clone(), wants }
+}
+
+priv fn compare_number(lane: Lane, row: u64, want: Number) -> Option<Ordering> {
+    if lane.int(row) is .Some(n) {
+        if want.whole is .Some(w) { return .Some(n.cmp(w)) }
+        let .Some(x) = want.real else { return .None }
+        return .Some(order_reals(n.to_f64(), x))
+    }
+    let .Some(x) = want.real else { return .None }
+    .Some(order_reals(lane.reals[row], x))
+}
+
+priv fn order_reals(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn has_number(lane: Lane, row: u64) -> bool { if lane.shape is .Real { !lane.reals[row].is_nan() } else { lane.int(row) is .Some(_) } }
+
+/// The same as `filter.accepts` on the number in `row`, without making a `Value`.
+priv fn accepts_number(t: Test, lane: Lane, row: u64) -> bool {
+    let there = has_number(lane, row)
+    match t.filter.how {
+        .Present => there,
+        .Absent => !there,
+        .Is => there && t.wants.any({ w => compare_number(lane, row, w) is .Some(.Equal) }),
+        .Not => !there || !t.wants.any({ w => compare_number(lane, row, w) is .Some(.Equal) }),
+        .Above => there && compare_number(lane, row, t.wants[0]) is .Some(.Greater),
+        .AtLeast => there && compare_number(lane, row, t.wants[0]) is .Some(.Greater) | .Some(.Equal),
+        .Below => there && compare_number(lane, row, t.wants[0]) is .Some(.Less),
+        .AtMost => there && compare_number(lane, row, t.wants[0]) is .Some(.Less) | .Some(.Equal),
+        .Has | .HasNot => t.filter.accepts(lane.value(row, false)),
+    }
+}
+
+/// Makes `xs` hold `code` `count` times.
+priv fn fill_codes(mut xs: Vec<u32>, count: u64, code: u32) {
+    xs.clear()
+    xs.reserve(count)
+    for _ in 0..count { xs.push(code) }
+}
+
+priv fn clear_memo(mut r: Reader, top: u64) {
+    fill_codes(mut r.memo, top + 1, 0)
+}
+
+/// Drops the selected rows that `t` does not accept.
+priv fn keep(mut r: Reader, ask: Ask, part: Part, visits: Visits, t: Test) needs { Shelf } fails { core.Error } {
+    if r.pick.is_empty() { return }
+    let kept: u64 = 0
+    match look_up(mut r, ask, part, visits, t.look)? {
+        .One => {
+            if t.filter.accepts(look_value(r, part, visits, t.look, 0)?) { return }
+        }
+        .Coded(top) => {
+            clear_memo(mut r, top)
+            for i in 0..r.pick.len() {
+                let code = r.codes[i].to_u64()
+                if code > top { fail unknown_id(t.filter.field.text(), code) }
+                if r.memo[code] == 0 { r.memo[code] = if t.filter.accepts(look_value(r, part, visits, t.look, code)?) { 2 } else { 1 } }
+                if r.memo[code] == 1 { continue }
+                r.pick[kept] = r.pick[i]
+                r.mask[kept] = r.mask[i]
+                kept += 1
+            }
+        }
+        .Raw(l) => {
+            for i in 0..r.pick.len() {
+                if !accepts_number(t, r.lanes[l], r.pick[i].to_u64()) { continue }
+                r.pick[kept] = r.pick[i]
+                r.mask[kept] = r.mask[i]
+                kept += 1
+            }
+        }
+    }
+    r.pick.truncate(kept)
+    r.mask.truncate(kept)
+}
+
+/// Puts the code of each selected row's value into `r.codes`: 0 when it has none, else its number in `words`.
+priv fn split(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look, mut words: Words) needs { Shelf } fails { core.Error } {
+    match look_up(mut r, ask, part, visits, look)? {
+        .One => {
+            let code = word_of(mut words, look_value(r, part, visits, look, 0)?)
+            fill_codes(mut r.codes, r.pick.len(), code)
+        }
+        .Coded(top) => {
+            clear_memo(mut r, top)
+            for i in 0..r.codes.len() {
+                let code = r.codes[i].to_u64()
+                if code > top { fail unknown_id("value", code) }
+                if r.memo[code] == 0 { r.memo[code] = word_of(mut words, look_value(r, part, visits, look, code)?) + 1 }
+                r.codes[i] = r.memo[code] - 1
+            }
+        }
+        .Raw(l) => {
+            r.codes.clear()
+            for row in r.pick { r.codes.push(word_of(mut words, r.lanes[l].value(row.to_u64(), true))) }
+        }
+    }
+}
+
+/// A value whose text is empty counts as none, as in `core.Value.text`.
+priv fn word_of(mut words: Words, v: core.Value) -> u32 {
+    if v is .Null { return 0 }
+    let text = v.text()
+    if text.is_empty() { 0 } else { words.add(text) }
+}

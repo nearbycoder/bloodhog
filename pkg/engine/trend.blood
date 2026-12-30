@@ -1,0 +1,462 @@
+/// A measure over time, for several events or for each value of a field.
+namespace engine
+
+/// Sums of one cell.
+@derive(Copy)
+priv struct Sum { n: u64, money: i64, real: f64, low: f64, high: f64, whole: bool }
+
+priv const NO_SUM: Sum = Sum { n: 0, money: 0, real: 0.0, low: 0.0, high: 0.0, whole: true }
+
+@derive(Copy)
+priv struct Sample { cell: u32, x: f64 }
+
+/// What was measured in one range. A cell is `series * periods + period`.
+priv struct Tally {
+    periods: u64
+    users: Uniq
+    /// Users of each series over the whole range.
+    whole: Uniq
+    counts: Vec<u64>
+    sums: Vec<Sum>
+    samples: Vec<Sample>
+}
+
+/// Which series there are. Shared by both ranges of a comparison.
+priv struct Names {
+    /// Values of `by`. 0 is an event without one.
+    words: Words
+    steps: u64
+    currencies: Vec<str>
+    /// With money: the series of a value, a step and a currency.
+    cash: Map<u64, u32>
+    keys: Vec<u64>
+}
+
+priv fn series_count(n: Names, money: bool) -> u64 { if money { n.keys.len() } else { (n.words.len() + 1) * n.steps } }
+
+priv fn cash_series(mut n: Names, code: u64, step: u64, currency: str) -> u64 {
+    let c = n.currencies.find_index({ x => x == currency }) ?? n.currencies.len()
+    if c == n.currencies.len() { n.currencies.push(currency.clone()) }
+    let key = code << 16 | step << 8 | c
+    let next = n.keys.len().to_u32()
+    let at = n.cash.ensure(key, next)
+    let s = n.cash.values_view()[at]
+    if s == next { n.keys.push(key) }
+    s.to_u64()
+}
+
+priv fn trend(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core.Trend needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let counts_actors = p.measure is .Users | .Sessions
+    let use = if counts_actors { with_actors(ask, p.measure.text(), mut notes)? } else { [true for _ in ask.parts] }
+    let money = p.measure is .Of { stat: _, target: .Amount }
+    let names = Names { words: Words.new(ask.seed), steps: std.num.max(p.events.len(), 1), currencies: [], cash: Map.new(), keys: [] }
+    let by_site = p.by is .Some(.Column(.Site))
+    for i in 0..ask.parts.len() {
+        if by_site && use[i] { let _ = names.words.add(ask.parts[i].site.slug) }
+    }
+    let now = tally(mut r, ask, axis, use, false, mut names, mut notes)?
+    let before: Option<Tally> = if p.compare is .None { .None } else { .Some(tally(mut r, ask, axis, use, true, mut names, mut notes)?) }
+    if money { for i in 0..ask.parts.len() { if use[i] && (by_site || i == 0) { fill_cash(mut names, if by_site { names.words.find(ask.parts[i].site.slug).to_u64() } else { 0 }, ask.parts[i].site.currency) } } }
+    finish_trend(ask, axis, names, now, before, money, by_site)
+}
+
+/// A site or an event that took no money still has a line.
+priv fn fill_cash(mut n: Names, code: u64, currency: str) {
+    for step in 0..n.steps {
+        if !n.keys.any({ k => k >> 16 == code && k >> 8 & 255 == step }) { let _ = cash_series(mut n, code, step, currency) }
+    }
+}
+
+priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool, mut names: Names, mut notes: Vec<str>) -> Tally needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let t = Tally { periods: if earlier { 1 } else { axis.buckets.len() }, users: Uniq.new(), whole: Uniq.new(), counts: [], sums: [], samples: [] }
+    let actor: core.Actor = if p.measure is .Sessions { .Session } else { p.actor.clone() }
+    let crowd = new_crowd(actor)
+    let silent = false
+    for i in 0..ask.parts.len() {
+        if !use[i] { continue }
+        let part = ask.parts[i]
+        let range = if earlier && axis.frames[i].before is .Some(b) { b } else { axis.frames[i].range }
+        let facts = plan_facts(p, part)?
+        let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
+        let s = plain_scan(part, range.from, range.to, p.traffic)
+        s.active = p.measure is .Users | .Sessions
+        s.tell = !earlier
+        add_steps(mut s, part, part.site.steps(p.events)?, facts)?
+        if p.measure is .Of { .. } || (s.named && p.measure is .Events) { find_twice(mut r, ask, part, mut s)? }
+        add_filters(mut s, part, p.where, facts)?
+        let by: Option<Look> = match p.by { .Some(f) => .Some(look_for(part, f, facts)?), .None => .None }
+        let value: Look = if p.measure is .Of { stat: _, target: .Prop(key) } { look_for(part, .Prop(key.clone()), facts)? } else { .Same(.Null) }
+        let periods = if earlier { single_ruler(range) } else { ruler(axis, i) }
+        enter(mut crowd, part)
+        for piece in pieces(ask, part, range.from, range.to) {
+            select(mut r, ask, part, visits, s, piece)?
+            if r.pick.is_empty() { continue }
+            read_when(mut r, ask, part, periods)?
+            match p.measure {
+                .Users | .Sessions => {
+                    read_who(mut r, ask, part, mut crowd)?
+                    split_by(mut r, ask, part, visits, by, mut names.words)?
+                    count_users(r, names.steps, mut t)?
+                }
+                .Events => {
+                    split_by(mut r, ask, part, visits, by, mut names.words)?
+                    count_events(r, names, mut t)?
+                }
+                .Of { stat, target } => {
+                    split_by(mut r, ask, part, visits, by, mut names.words)?
+                    if target is .Amount { add_money(mut r, ask, part, stat, mut names, mut t)? } else { add_numbers(mut r, ask, part, visits, value, stat, names, mut t)? }
+                }
+            }
+            spend(r, visits.size() + tally_size(t) + names.words.size() + crowd.sessions.size() + s.twice.size())?
+        }
+        if s.active && !s.named { silent = silent || !pieces(ask, part, range.from, range.to).is_empty() }
+    }
+    if !earlier && silent && t.whole.len() == 0 { notes.push("there are events, but none that makes somebody active: those of servers and passive ones do not. Name an event to count its users") }
+    t
+}
+
+/// The visit columns the plan needs in one part, also for the goals of the site.
+priv fn plan_facts(p: core.Plan, part: Part) -> Vec<core.Column> fails { core.Error } {
+    let fields = [f.field.clone() for f in p.where]
+    if p.by is .Some(f) { fields.push(f.clone()) }
+    for step in part.site.steps(p.events)? { for m in step.any { for f in m.where { fields.push(f.field.clone()) } } }
+    wanted_facts(fields)
+}
+
+priv fn split_by(mut r: Reader, ask: Ask, part: Part, visits: Visits, by: Option<Look>, mut words: Words) needs { Shelf } fails { core.Error } {
+    match by { .Some(look) => split(mut r, ask, part, visits, look, mut words)?, .None => fill_codes(mut r.codes, r.pick.len(), 0) }
+}
+
+priv fn tally_size(t: Tally) -> u64 { t.users.size() + t.whole.size() + t.counts.len() * 8 + t.sums.len() * 48 + t.samples.len() * 16 }
+
+priv const MAX_CELLS: u64 = 4_294_967_295
+
+priv fn count_users(r: Reader, steps: u64, mut t: Tally) fails { core.Error } {
+    let periods = t.periods
+    for i in 0..r.pick.len() {
+        let who = r.who[i]
+        if who == NOBODY { continue }
+        let first = r.codes[i].to_u64() * steps
+        let mask = r.mask[i]
+        while mask != 0 {
+            let series = first + mask.trailing_zeros().to_u64()
+            mask = mask & (mask - 1)
+            let _ = t.whole.add(series, who.to_u64())
+            if periods > 1 {
+                let cell = series * periods + r.when[i].to_u64()
+                if cell >= MAX_CELLS { fail too_big(r.memory) }
+                let _ = t.users.add(cell, who.to_u64())
+            }
+        }
+    }
+}
+
+priv fn count_events(r: Reader, names: Names, mut t: Tally) fails { core.Error } {
+    let cells = (names.words.len() + 1) * names.steps * t.periods
+    spend(r, cells * 8)?
+    grow_to(mut t.counts, cells, 0)
+    for i in 0..r.pick.len() {
+        let first = r.codes[i].to_u64() * names.steps
+        let mask = r.mask[i]
+        while mask != 0 {
+            t.counts[(first + mask.trailing_zeros().to_u64()) * t.periods + r.when[i].to_u64()] += 1
+            mask = mask & (mask - 1)
+        }
+    }
+}
+
+priv fn add_value(mut t: Tally, stat: core.Stat, cell: u64, x: f64, money: i64) {
+    if stat is .Percentile(_) {
+        t.samples.push(Sample { cell: cell.to_u32(), x })
+        return
+    }
+    if t.sums.len() <= cell { grow_to(mut t.sums, cell + 1, NO_SUM) }
+    let s = t.sums[cell]
+    t.sums[cell] = Sum {
+        n: s.n + 1,
+        money: s.money.saturating_add(money),
+        real: s.real + x,
+        low: if s.n == 0 || x < s.low { x } else { s.low },
+        high: if s.n == 0 || x > s.high { x } else { s.high },
+        whole: s.whole && is_whole(x),
+    }
+}
+
+priv fn add_money(mut r: Reader, ask: Ask, part: Part, stat: core.Stat, mut names: Names, mut t: Tally) needs { Shelf } fails { core.Error } {
+    load(mut r, ask, part, [C_AMOUNT, C_CURRENCY])?
+    let amount = lane_of(r, C_AMOUNT)
+    let currency = lane_of(r, C_CURRENCY)
+    if r.lanes[amount].shape is .Empty { return }
+    let texts = [if c == 0 { part.site.currency.clone() } else { std.text.from_utf8_lossy(r.lanes[currency].text(c)) } for c in 0..r.lanes[currency].entries() + 1]
+    for i in 0..r.pick.len() {
+        let row = r.pick[i].to_u64()
+        let .Some(x) = r.lanes[amount].int(row) else { continue }
+        let mask = r.mask[i]
+        while mask != 0 {
+            let series = cash_series(mut names, r.codes[i].to_u64(), mask.trailing_zeros().to_u64(), texts[r.lanes[currency].codes[row].to_u64()])
+            if names.currencies.len() > 255 { fail core.Error.new(.Corrupt, "more than 255 currencies", "restore the database from a backup") }
+            mask = mask & (mask - 1)
+            add_value(mut t, stat, series * t.periods + r.when[i].to_u64(), x.to_f64(), x)
+        }
+    }
+}
+
+priv fn add_numbers(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look, stat: core.Stat, names: Names, mut t: Tally) needs { Shelf } fails { core.Error } {
+    let keys = r.codes.clone()
+    let xs = numbers(mut r, ask, part, visits, look)?
+    let cells = (names.words.len() + 1) * names.steps * t.periods
+    if cells >= MAX_CELLS { fail too_big(r.memory) }
+    if !(stat is .Percentile(_)) { spend(r, cells * 48)? }
+    for i in 0..xs.len() {
+        if xs[i].is_nan() { continue }
+        let mask = r.mask[i]
+        while mask != 0 {
+            let series = keys[i].to_u64() * names.steps + mask.trailing_zeros().to_u64()
+            mask = mask & (mask - 1)
+            add_value(mut t, stat, series * t.periods + r.when[i].to_u64(), xs[i], 0)
+        }
+    }
+}
+
+/// The number each selected row has for `look`, NaN for none.
+priv fn numbers(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look) -> Vec<f64> needs { Shelf } fails { core.Error } {
+    let out: Vec<f64> = Vec.with_capacity<f64>(r.pick.len())
+    match look_up(mut r, ask, part, visits, look)? {
+        .One => for _ in r.pick { out.push(std.f64.NAN) },
+        .Raw(l) => for row in r.pick { out.push(if r.lanes[l].int(row.to_u64()) is .Some(n) { n.to_f64() } else if r.lanes[l].shape is .Real { r.lanes[l].reals[row.to_u64()] } else { std.f64.NAN }) },
+        .Coded(top) => {
+            let known: Vec<f64> = Vec.filled<f64>(top + 1, std.f64.NAN)
+            clear_memo(mut r, top)
+            for code32 in r.codes {
+                let code = code32.to_u64()
+                if r.memo[code] == 0 {
+                    r.memo[code] = 1
+                    known[code] = look_value(r, part, visits, look, code)?.number() ?? std.f64.NAN
+                }
+                out.push(known[code])
+            }
+        }
+    }
+    out
+}
+
+/// Where each series goes in the answer, best first.
+priv struct Places { slots: Vec<u32>, count: u64, keys: Vec<(core.Slice, u64, str)>, values: u64 }
+
+priv const NOWHERE: u32 = std.u32.MAX
+
+priv fn finish_trend(ask: Ask, axis: Axis, names: Names, now: Tally, before: Option<Tally>, money: bool, by_site: bool) -> core.Trend {
+    let p = ask.plan
+    let n = series_count(names, money)
+    let same: Vec<u32> = [i.to_u32() for i in 0..n]
+    let totals = cells_of(ask, names, now, same, n, false, money)
+    let split = p.by is .Some(_)
+    let at = rank_series(names, totals, split, by_site, money, p.measure is .Of { .. })
+    let points = cells_of(ask, names, now, at.slots, at.count, true, money)
+    let whole = cells_of(ask, names, now, at.slots, at.count, false, money)
+    let old: Vec<core.Cell> = match before { .Some(b) => cells_of(ask, names, b, at.slots, at.count, false, money), .None => [] }
+    let titles = [e.text() for e in p.events]
+    // Nothing taken is 0, while the average of nothing is unknown.
+    if p.measure is .Of { stat: .Sum, target: _ } {
+        zero_empty(mut points, at)
+        zero_empty(mut whole, at)
+        zero_empty(mut old, at)
+    }
+    let series: Vec<core.Series> = []
+    for i in 0..at.count {
+        series.push(core.Series {
+            name: if titles.is_empty() { "all events" } else { titles[at.keys[i].1].clone() },
+            key: at.keys[i].0.clone(),
+            points: points.slice(i * now.periods, (i + 1) * now.periods),
+            total: whole[i].clone(),
+            before: if old.is_empty() { .None } else { .Some(old[i].clone()) },
+        })
+    }
+    core.Trend { buckets: axis.buckets.clone(), series, values: at.values }
+}
+
+priv fn zero_empty(mut cells: Vec<core.Cell>, at: Places) {
+    let periods = if at.count == 0 { 1 } else { std.num.max(cells.len() / at.count, 1) }
+    for i in 0..cells.len() {
+        let currency = at.keys[i / periods].2.clone()
+        if cells[i] is .Empty { cells[i] = if currency.is_empty() { .Int(0) } else { .Cash(core.Money { minor: 0, currency }) } }
+    }
+}
+
+/// The value code, step and currency of a series.
+priv fn series_parts(names: Names, s: u64, money: bool) -> (u64, u64, u64) {
+    if money { (names.keys[s] >> 16, names.keys[s] >> 8 & 255, names.keys[s] & 255) } else { (s / names.steps, s % names.steps, 0) }
+}
+
+priv fn rank_series(names: Names, totals: Vec<core.Cell>, split: bool, by_site: bool, money: bool, measured: bool) -> Places {
+    let out = Places { slots: Vec.filled<u32>(totals.len(), NOWHERE), count: 0, keys: [], values: 0 }
+    let texts = [if c == 0 { "" } else { names.words.text(c) } for c in 0..names.words.len() + 1]
+    let list: Vec<u64> = []
+    for s in 0..totals.len() {
+        let (code, _, _) = series_parts(names, s, money)
+        // Without `by` the code is 0 for all. A site is listed even when nothing happened there.
+        if !split || (by_site && code != 0) || !(totals[s] is .Empty) && (measured || !(totals[s] is .Int(0))) { list.push(s) }
+    }
+    if split {
+        list.sort_by { a, b =>
+            let x = size_of(totals[a])
+            let y = size_of(totals[b])
+            if x != y { return order_reals(y, x) }
+            let k = series_parts(names, a, money)
+            let m = series_parts(names, b, money)
+            if k.0 != m.0 { texts[k.0].cmp(texts[m.0]) } else { a.cmp(b) }
+        }
+    }
+    let kept: Vec<u32> = Vec.filled<u32>(texts.len(), 0)
+    let rest = Map.new<u64, u32>()
+    for s in list {
+        let (code, step, currency) = series_parts(names, s, money)
+        if split && kept[code] == 0 {
+            out.values += 1
+            kept[code] = if out.values <= core.MAX_GROUPS { 1 } else { 2 }
+        }
+        if kept[code] == 2 { let _ = rest.ensure(step << 8 | currency, 0); continue }
+        out.slots[s] = out.keys.len().to_u32()
+        let key: core.Slice = if !split { .All } else if code == 0 { .Missing } else { .Is(texts[code].clone()) }
+        out.keys.push((key, step, if money { names.currencies[currency].clone() } else { "" }))
+    }
+    for i in 0..rest.len() {
+        let of = rest.keys()[i]
+        for s in 0..totals.len() {
+            let (code, step, currency) = series_parts(names, s, money)
+            // Values seen only in the earlier range belong to the others too.
+            if step << 8 | currency == of && kept[code] != 1 { out.slots[s] = out.keys.len().to_u32() }
+        }
+        out.keys.push((.Other, of >> 8, if money { names.currencies[of & 255].clone() } else { "" }))
+    }
+    out.count = out.keys.len()
+    out
+}
+
+priv fn size_of(c: core.Cell) -> f64 {
+    match c { .Int(n) => n.to_f64(), .Real(x) => x, .Cash(m) => m.minor.to_f64(), .Empty | .Text(_) | .Share(_) => 0.0 - std.f64.INFINITY }
+}
+
+/// The measure of every place, by period or over the whole range. Several series can share a place.
+priv fn cells_of(ask: Ask, names: Names, t: Tally, slots: Vec<u32>, places: u64, by_period: bool, money: bool) -> Vec<core.Cell> {
+    let periods = if by_period { t.periods } else { 1 }
+    // Where a stored cell goes: `place * periods + period`.
+    let size = places * periods
+    match ask.plan.measure {
+        .Users | .Sessions => {
+            let fine = by_period && t.periods > 1
+            [core.Cell.count(n) for n in place_users(if fine { t.users } else { t.whole }, slots, periods, size)]
+        }
+        .Events => {
+            let out: Vec<u64> = Vec.filled<u64>(size, 0)
+            for i in 0..t.counts.len() { if place_of(slots, t.periods, periods, i) is .Some(at) { out[at] += t.counts[i] } }
+            [core.Cell.count(n) for n in out]
+        }
+        .Of { stat, target: _ } => {
+            let codes: Vec<str> = Vec.filled<str>(places, "")
+            if money { for s in 0..slots.len() { if slots[s] != NOWHERE { codes[slots[s].to_u64()] = names.currencies[names.keys[s] & 255].clone() } } }
+            if stat is .Percentile(p) {
+                let whole: Vec<bool> = Vec.filled<bool>(size, true)
+                let xs = percentiles(t, slots, periods, size, p, mut whole)
+                return [stat_cell(xs[i], whole[i], money, codes[i / periods]) for i in 0..size]
+            }
+            let out: Vec<Sum> = Vec.filled<Sum>(size, NO_SUM)
+            for i in 0..t.sums.len() { if t.sums[i].n > 0 && place_of(slots, t.periods, periods, i) is .Some(at) { out[at] = join_sums(out[at], t.sums[i]) } }
+            [sum_cell(out[i], stat, money, codes[i / periods]) for i in 0..size]
+        }
+    }
+}
+
+@inline
+priv fn place_of(slots: Vec<u32>, stored: u64, periods: u64, cell: u64) -> Option<u64> {
+    let s = cell / stored
+    if s >= slots.len() || slots[s] == NOWHERE { return .None }
+    .Some(slots[s].to_u64() * periods + if periods == 1 { 0 } else { cell % stored })
+}
+
+/// Distinct actors for each place. A place with one series takes its count. Where several meet, actors
+/// are counted again, because one can be in more than one of them.
+priv fn place_users(u: Uniq, slots: Vec<u32>, periods: u64, size: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(size, 0)
+    let shared: Vec<u32> = Vec.filled<u32>(size / periods, 0)
+    for s in slots { if s != NOWHERE { shared[s.to_u64()] += 1 } }
+    let counts = u.counts(slots.len() * periods)
+    for i in 0..counts.len() {
+        if place_of(slots, periods, periods, i) is .Some(at) && shared[at / periods] == 1 { out[at] = counts[i] }
+    }
+    if shared.any({ n => n > 1 }) {
+        let rest = Uniq.new()
+        u.each { cell, who =>
+            if place_of(slots, periods, periods, cell) is .Some(at) && shared[at / periods] > 1 && rest.add(at, who) { out[at] += 1 }
+        }
+    }
+    out
+}
+
+priv fn join_sums(a: Sum, b: Sum) -> Sum {
+    if a.n == 0 { return b }
+    Sum { n: a.n + b.n, money: a.money.saturating_add(b.money), real: a.real + b.real, low: if b.low < a.low { b.low } else { a.low }, high: if b.high > a.high { b.high } else { a.high }, whole: a.whole && b.whole }
+}
+
+priv fn sum_cell(s: Sum, stat: core.Stat, money: bool, currency: str) -> core.Cell {
+    if s.n == 0 { return .Empty }
+    if stat is .Sum {
+        if money { return .Cash(core.Money { minor: s.money, currency: currency.clone() }) }
+        return stat_cell(s.real, s.whole, false, currency)
+    }
+    match stat {
+        .Min => stat_cell(s.low, s.whole, money, currency),
+        .Max => stat_cell(s.high, s.whole, money, currency),
+        _ => stat_cell(s.real / s.n.to_f64(), false, money, currency),
+    }
+}
+
+/// Money is rounded to whole minor units. Numbers that were all whole stay whole.
+priv fn stat_cell(x: f64, whole: bool, money: bool, currency: str) -> core.Cell {
+    if x.is_nan() { return .Empty }
+    if money { return .Cash(core.Money { minor: (x + 0.5).floor().to_i64(), currency: currency.clone() }) }
+    if whole && is_whole(x) { .Int(x.to_i64()) } else { .Real(x) }
+}
+
+/// Percentile `p` of each place, between the two nearest samples when it falls between them. NaN without samples.
+priv fn percentiles(t: Tally, slots: Vec<u32>, periods: u64, size: u64, p: u8, mut whole: Vec<bool>) -> Vec<f64> {
+    let ends: Vec<u64> = Vec.filled<u64>(size + 1, 0)
+    for s in t.samples { if place_of(slots, t.periods, periods, s.cell.to_u64()) is .Some(at) { ends[at + 1] += 1 } }
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let keys: Vec<u64> = Vec.filled<u64>(ends[size], 0)
+    let next = ends.clone()
+    for s in t.samples {
+        let .Some(at) = place_of(slots, t.periods, periods, s.cell.to_u64()) else { continue }
+        keys[next[at]] = sort_key(s.x)
+        next[at] += 1
+        if !is_whole(s.x) { whole[at] = false }
+    }
+    let out: Vec<f64> = []
+    for i in 0..size {
+        let some = keys.slice(ends[i], ends[i + 1])
+        some.sort()
+        out.push(percentile(some, p))
+    }
+    out
+}
+
+priv const SIGN: u64 = 1 << 63
+
+/// An integer that sorts like the float.
+priv fn sort_key(x: f64) -> u64 {
+    let bits = x.to_bits()
+    if bits & SIGN == 0 { bits | SIGN } else { bits ^ std.u64.MAX }
+}
+
+priv fn from_key(k: u64) -> f64 { std.f64.from_bits(if k & SIGN == 0 { k ^ std.u64.MAX } else { k ^ SIGN }) }
+
+priv fn percentile(sorted: Vec<u64>, p: u8) -> f64 {
+    if sorted.is_empty() { return std.f64.NAN }
+    let at = p.to_u64() * (sorted.len() - 1)
+    let low = from_key(sorted[at / 100])
+    if at % 100 == 0 { return low }
+    let high = from_key(sorted[at / 100 + 1])
+    low + (high - low) * (at % 100).to_f64() / 100.0
+}

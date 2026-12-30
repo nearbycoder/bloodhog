@@ -1,0 +1,176 @@
+namespace engine
+
+/// Values of one series and bucket, as the truth has them.
+priv fn true_measure(m: core.Measure, xs: Vec<f64>, actors: Vec<str>) -> Option<f64> {
+    match m {
+        .Users | .Sessions => {
+            let seen = Set.new<str>()
+            for a in actors { if !a.is_empty() { let _ = seen.insert(a.clone()) } }
+            .Some(seen.len().to_f64())
+        }
+        .Events => .Some(xs.len().to_f64()),
+        .Of { stat, target: _ } => {
+            let sum: f64 = 0.0
+            for x in xs { sum += x }
+            if stat is .Sum { return .Some(sum) }
+            if xs.is_empty() { return .None }
+            let sorted = xs.clone()
+            sorted.sort_by { a, b => order_reals(a, b) }
+            match stat {
+                .Avg => .Some(sum / xs.len().to_f64()),
+                .Min => .Some(sorted[0]),
+                .Max => .Some(sorted[sorted.len() - 1]),
+                .Percentile(p) => {
+                    let at = p.to_f64() / 100.0 * (sorted.len() - 1).to_f64()
+                    let low = at.floor()
+                    let k = low.to_u64()
+                    .Some(if k + 1 < sorted.len() { sorted[k] + (sorted[k + 1] - sorted[k]) * (at - low) } else { sorted[k] })
+                }
+                .Sum => .None,
+            }
+        }
+    }
+}
+
+priv fn cell_number(c: core.Cell) -> Option<f64> {
+    match c { .Int(n) => .Some(n.to_f64()), .Real(x) => .Some(x), .Cash(m) => .Some(m.minor.to_f64()), .Empty | .Text(_) | .Share(_) => .None }
+}
+
+/// Money is rounded to a cent.
+priv fn is_near(got: core.Cell, want: Option<f64>) -> bool {
+    let slack = if got is .Cash(_) { 0.500001 } else { 0.000001 }
+    match cell_number(got) {
+        .Some(x) => want is .Some(y) && (x - y).abs() <= slack + y.abs() * 0.000000001,
+        .None => want is .None,
+    }
+}
+
+/// One selected event of the truth, for one series.
+priv struct Point { step: u64, key: str, currency: str, bucket: str, x: f64, actor: str }
+
+priv fn true_points(t: Truth, c: Case, earlier: bool) -> Vec<Point> fails { core.Error } {
+    let p = t.ask.plan
+    let out: Vec<Point> = []
+    let actor: core.Actor = if p.measure is .Sessions { .Session } else { p.actor.clone() }
+    for i in 0..t.ask.parts.len() {
+        let people = p.measure is .Users | .Sessions
+        if people && t.ask.parts[i].dataset.id_mode is .Views { continue }
+        let frame = frame_for(t, i)?
+        let range = if earlier { frame.before ?? frame.range } else { frame.range }
+        for h in hits(t, c, i, range, people, p.measure is .Of { .. } || (p.measure is .Events && !p.events.is_empty()))? {
+            let e = c.world.rows[h.row].event
+            let key = match p.by { .Some(f) => true_value(t, c, h.row, f, range.from).text(), .None => "" }
+            let x: Option<f64> = match p.measure {
+                .Of { stat: _, target } => match target {
+                    .Amount => if e.amount is .Some(a) { .Some(a.to_f64()) } else { .None },
+                    .Prop(name) => e.prop(name).number(),
+                },
+                _ => .Some(1.0),
+            }
+            let .Some(y) = x else { continue }
+            let currency = if p.measure is .Of { stat: _, target: .Amount } { e.currency.clone() } else { "" }
+            let bucket = if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, h.ts)]) }
+            for s in h.steps { out.push(Point { step: s, key: key.clone(), currency: currency.clone(), bucket: bucket.clone(), x: y, actor: true_actor(t, c, h.row, actor) }) }
+        }
+    }
+    out
+}
+
+/// An empty `currency` or `bucket` takes all.
+priv fn measure_points(m: core.Measure, points: Vec<Point>, step: u64, key: str, currency: str, bucket: str) -> Option<f64> {
+    let some = [i for i in 0..points.len() if points[i].step == step && points[i].key == key && (currency.is_empty() || points[i].currency == currency) && (bucket.is_empty() || points[i].bucket == bucket)]
+    true_measure(m, [points[i].x for i in some], [points[i].actor.clone() for i in some])
+}
+
+priv fn series_step(p: core.Plan, s: core.Series) -> u64 { p.events.find_index({ e => e.text() == s.name }) ?? 0 }
+
+priv fn series_currency(s: core.Series) -> str { if s.total is .Cash(m) { m.currency.clone() } else { "" } }
+
+priv fn trend_problem(c: Case, q: core.Query, views: Vec<u64> = []) -> str {
+    try { check_trend(c, q, views)? } catch {
+        Wrong { what } => return what.clone(),
+        core.Error { message, fix, .. } => return "$q failed: $message. $fix",
+    }
+    ""
+}
+
+priv fn check_trend(c: Case, q: core.Query, views: Vec<u64>) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, q, views)?)
+    let got = ask_engine(c, t.ask)?
+    let .Trend(trend) = got.data else { fail Wrong { what: "not a trend" } }
+    let points = true_points(t, c, false)?
+    let old: Vec<Point> = if q.compare is .None { [] } else { true_points(t, c, true)? }
+    let split = q.by is .Some(_)
+    let m = t.ask.plan.measure
+    let listed = Set.new<str>()
+    for s in trend.series {
+        if !(!(s.key is .Other)) { fail Wrong { what: "$q: wrong shape" } }
+        let step = series_step(t.ask.plan, s)
+        let key = match s.key { .Is(x) => x.clone(), _ => "" }
+        if !(!split || key.is_empty() == (s.key is .Missing)) { fail Wrong { what: "$q: wrong shape" } }
+        let currency = series_currency(s)
+        if !(listed.insert("$step|$key|$currency")) { fail Wrong { what: "$q: series twice" } }
+        if s.points.len() != trend.buckets.len() { fail Wrong { what: "$q: wrong number of points" } }
+        for b in 0..trend.buckets.len() {
+            let want = measure_points(m, points, step, key, currency, period_key(t.ask.plan, trend.buckets[b]))
+            if !is_near(s.points[b], want) { fail Wrong { what: "$q ${s.name} ${s.key} ${trend.buckets[b].label}: got ${s.points[b]}, want $want" } }
+        }
+        let want = measure_points(m, points, step, key, currency, "")
+        if !is_near(s.total, want) { fail Wrong { what: "$q ${s.name} ${s.key} total: got ${s.total}, want $want" } }
+        if s.before is .Some(b) {
+            let past = measure_points(m, old, step, key, currency, "")
+            if !is_near(b, past) { fail Wrong { what: "$q ${s.name} ${s.key} before: got $b, want $past" } }
+        } else if !(q.compare is .None) {
+            fail Wrong { what: "$q: nothing to compare with" }
+        }
+    }
+    // Nothing is missing from the list.
+    for x in points {
+        if (m is .Users | .Sessions) && x.actor.is_empty() { continue }
+        if !(listed.contains("${x.step}|${x.key}|${x.currency}")) { fail Wrong { what: "$q: no series ${x.step}|${x.key}|${x.currency}" } }
+    }
+    for i in 1..trend.series.len() { if split { if !(!(size_of(trend.series[i - 1].total) < size_of(trend.series[i].total))) { fail Wrong { what: "$q: order" } } } }
+}
+
+priv const FILTERS: [str; 24] = ["country=DE|US", "props.ms>=300", "props.ms<41.5", "props.level<=-2", "props.mixed=7", "props.plan!=free", "props.rare=1", "page=/docs", "channel=Search", "person.tier=gold", "group.company=acme|bolt", "group.company.size>50", "release=*", "props.ms~5", "user!=u3", "source=server|web", "trusted=true", "event=click|play|purchase", "country!=*", "props.url!~1", "landing=/", "utm_source=news", "props.mixed=*", "exit!=/docs"]
+priv const SPLITS: [str; 20] = ["site", "country", "event", "props.plan", "props.level", "props.mixed", "props.ms", "props.rare", "page", "channel", "landing", "exit", "source", "traffic", "person.tier", "group.company", "group.company.size", "group.none", "id_kind", "referrer"]
+priv const MEASURES: [str; 13] = ["users", "events", "sessions", "sum:amount", "avg:amount", "p90:amount", "sum:props.ms", "avg:props.ms", "min:props.level", "max:props.mixed", "p50:props.ms", "p95:props.level", "sum:props.rare"]
+
+priv fn random_filters(mut r: std.rand.Rng) -> Vec<str> { [FILTERS[r.below(FILTERS.len())].clone() for _ in 0..std.num.min(r.below(4), 2)] }
+
+priv fn day_name(d: i64) -> str { std.time.format_date(std.time.civil_from_days(START / core.DAY_MS + d)) }
+
+priv fn random_dates(mut r: std.rand.Rng, days: i64) -> (str, str) {
+    if chance(mut r, 40) { return (pick(mut r, ["7d", "2w", "30d", "month", "24h"]), "now") }
+    let a = r.below(days.to_u64() - 3).to_i64()
+    let b = a + r.below((days - 3 - a).to_u64()).to_i64()
+    (day_name(a), day_name(b))
+}
+
+test "a trend equals the plain count for any measure, filter, split and interval" {
+    for seed in 1..5 {
+        let c = new_case(seed, 1500, 3, 45)?
+        let r = std.rand.seeded(seed + 100)
+        for _ in 0..60 {
+            let (from, to) = random_dates(mut r, 45)
+            let split = chance(mut r, 55)
+            let events: Vec<str> = match r.below(4) { 0 => [], 1 => ["purchase"], 2 => ["@mix"], _ => if split { ["@buy"] } else { ["@buy", "$$pageview", "@mix", "refund", "@mail"] } }
+            let interval: core.Interval = if from == "24h" && chance(mut r, 50) { .Hour } else { match r.below(5) { 0 => .Day, 1 => .Week, 2 => .Month, 3 => .Total, _ => .Auto } }
+            let problem = trend_problem(c, core.Query {
+                kind: .Trend,
+                events,
+                measure: pick(mut r, MEASURES),
+                actor: if chance(mut r, 60) { "person" } else { pick(mut r, ["session", "device", "group:company", "group:seat", "group:none"]) },
+                where: random_filters(mut r),
+                by: if split { .Some(pick(mut r, SPLITS)) } else { .None },
+                from,
+                to,
+                interval,
+                tz: if chance(mut r, 30) { .Some("Australia/Sydney") } else { .None },
+                compare: if chance(mut r, 30) { if chance(mut r, 50) { .Previous } else { .Year } } else { .None },
+                traffic: if chance(mut r, 80) { .Normal } else { .All },
+            })
+            std.test.assert_eq_str("seed $seed", problem, "")
+        }
+    }
+}

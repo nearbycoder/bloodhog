@@ -1,0 +1,263 @@
+/// The slow and plain reading of every rule, straight from the events. The tests of the kernels compare with it.
+namespace engine
+
+priv struct Case {
+    world: World
+    stored: Stored
+    now: i64
+}
+
+priv const TIERS: [str; 3] = ["", "gold", "tin"]
+priv const COMPANIES: [str; 6] = ["", "acme", "bolt", "core", "dune", "eden"]
+priv const ZONES: [str; 3] = ["America/New_York", "Europe/London", "Asia/Kolkata"]
+/// Aids 5 and 6 are somebody who asked to be deleted.
+priv const GONE: u32 = 5
+
+priv fn new_case(seed: u64, count: u64, parts: u32, days: i64) -> Case fails { core.Error } {
+    let world = random_world(seed, count, parts, days)
+    let stored = store_world(world, seed + 1)?
+    Case { world, stored, now: START + days * core.DAY_MS - 5 * core.HOUR_MS }
+}
+
+/// Every second id of the first 20 belongs to the person of the id before it.
+priv fn person_for(aid: u32) -> u32 { if aid == GONE || aid == GONE + 1 { HIDDEN } else if aid <= 20 { (aid + 1) / 2 * 2 - 1 } else { aid } }
+
+priv fn tier_of(person: u32) -> core.Value { if person % 3 == 0 { .Null } else { .Str(TIERS[(person % 3).to_u64()].clone()) } }
+
+priv fn test_site(i: u64) -> core.Site fails { core.Error } {
+    core.Site {
+        slug: "site-${i + 1}",
+        name: "",
+        zone: ZONES[i % 3].clone(),
+        week_start: if i % 2 == 0 { .Monday } else { .Sunday },
+        goals: [core.Goal.parse("buy=purchase|signup{props.plan=pro}")?, core.Goal.parse("mix=click{props.level>=0,country=DE|US}|play|click{person.tier=gold}")?, core.Goal.parse("mail=play{channel=Email}")?],
+    }
+}
+
+priv fn test_ask(c: Case, q: core.Query, views: Vec<u64> = []) -> Ask fails { core.Error } {
+    let plan = q.check(c.now)?
+    let parts: Vec<Part> = []
+    for i in 0..c.world.parts.to_u64() {
+        let site = test_site(i)?
+        let mode: core.IdMode = if views.contains(i) { .Views } else { .Consent }
+        let outside: Vec<Outside> = []
+        for f in outside_fields(plan, site)? { outside.push(outside_for(f)) }
+        parts.push(Part {
+            dataset: core.Dataset { id: i.to_u32() + 1, site: site.slug.clone(), env: .Prod, id_mode: mode },
+            zone: match plan.zone { .Some(z) => z.clone(), .None => core.Zone.named(site.zone)? },
+            site,
+            segments: [s.clone() for s in c.stored.segments if s.dataset == i.to_u32() + 1],
+            names: [NAMES[k].clone() for k in 0..NAMES.len()],
+            keys: [KEYS[k].clone() for k in 0..KEYS.len()],
+            groups: ["company", "team", "seat"],
+            people: [if a == 0 { 0 } else { person_for(a.to_u32()) } for a in 0..41],
+            outside,
+        })
+    }
+    Ask { now: c.now, plan, parts, fresh: c.stored.fresh.clone(), seed: 99 }
+}
+
+priv fn outside_for(f: core.Field) -> Outside {
+    match f {
+        .Person(_) => Outside { field: f.clone(), codes: [(p % 3).to_u32() for p in 0..41], values: [.Str("gold"), .Str("tin")] },
+        .Column(_) => Outside { field: f.clone(), codes: [a.to_u32() for a in 0..41], values: [.Str("u${a + 1}") for a in 0..40] },
+        .Group(_) => Outside { field: f.clone(), codes: [g.to_u32() for g in 0..6], values: [.Str(COMPANIES[g].clone()) for g in 1..6] },
+        _ => Outside { field: f.clone(), codes: [0, 1, 2, 2, 0, 1], values: [.Int(10), .Int(200)] },
+    }
+}
+
+/// One visit as the events tell it.
+priv struct TrueVisit { part: u64, session: u64, seen: core.Session, person: u32, rows: Vec<u64> }
+
+priv struct Truth {
+    ask: Ask
+    /// For each part its visits, in order of their start.
+    visits: Vec<TrueVisit>
+}
+
+priv fn takes_row(t: Ask, c: Case, i: u64) -> bool {
+    let x = c.world.rows[i]
+    let hidden = !(x.event.id_kind is .None) && person_for(x.ids.aid) == HIDDEN
+    t.plan.traffic.takes(x.event.traffic) && !hidden
+}
+
+priv fn aid_of(x: core.Row) -> u32 { if x.event.id_kind is .None { 0 } else { x.ids.aid } }
+
+priv fn new_truth(c: Case, move ask: Ask) -> Truth {
+    let by: Map<(u32, u64), Vec<u64>> = Map.new()
+    for i in 0..c.world.rows.len() {
+        let x = c.world.rows[i]
+        if x.ids.session != 0 && takes_row(ask, c, i) { by.push_entry((x.dataset, x.ids.session), i) }
+    }
+    let visits: Vec<TrueVisit> = []
+    by.for_each { key, rows => if true_visit(c, key.0, key.1, rows) is .Some(v) { visits.push(v.clone()) } }
+    visits.sort_by_key { v => v.seen.start }
+    Truth { ask, visits }
+}
+
+/// The rows of `rows` in order of time. Those of the same millisecond keep their order.
+priv fn by_time(c: Case, rows: Vec<u64>) -> Vec<u64> {
+    let out = rows.clone()
+    out.sort_by { a, b => if c.world.rows[a].event.ts != c.world.rows[b].event.ts { c.world.rows[a].event.ts.cmp(c.world.rows[b].event.ts) } else { a.cmp(b) } }
+    out
+}
+
+priv fn true_visit(c: Case, dataset: u32, session: u64, rows: Vec<u64>) -> Option<TrueVisit> {
+    let all = by_time(c, rows)
+    let mine = [c.world.rows[i].clone() for i in all]
+    let client = [x.clone() for x in mine if x.event.source.opens_sessions()]
+    if client.is_empty() { return .None }
+    let s = core.Session { id: session, aid: 0, start: client[0].event.ts, end: client[client.len() - 1].event.ts, views: 0, events: mine.len(), actions: 0, engaged_ms: 0, entry: core.Entry {} }
+    let person = NOBODY
+    for x in mine {
+        if core.is_view(x.event.name) { s.views += 1 } else if !core.is_passive(x.event.name) { s.actions += 1 }
+        if x.event.prop(core.P_ENGAGED_MS) is .Int(ms) { s.engaged_ms += ms.to_u64() }
+        if person == NOBODY && aid_of(x) != 0 { person = person_for(aid_of(x)) }
+    }
+    for i in 0..mine.len() {
+        let x = mine[mine.len() - 1 - i]
+        if x.event.id_kind is .User { person = person_for(x.ids.aid) }
+    }
+    let landing = ""
+    for x in client {
+        let e = x.event
+        if s.host.is_empty() { s.host = e.host.clone() }
+        if s.country.is_empty() { s.country = e.country.clone() }
+        if s.browser.is_empty() { s.browser = e.browser.clone() }
+        if s.os.is_empty() { s.os = e.os.clone() }
+        if s.device_type.is_empty() { s.device_type = e.device_type.clone() }
+        if s.release.is_empty() { s.release = e.release.clone() }
+        if core.is_view(e.name) {
+            let place = if e.path.is_empty() { e.screen.clone() } else { e.path.clone() }
+            if landing.is_empty() { landing = place.clone() }
+            if !place.is_empty() { s.exit = place }
+        }
+    }
+    s.source = client[0].event.source
+    s.traffic = client[0].event.traffic
+    for i in 0..mine.len() { if mine[mine.len() - 1 - i].event.entry is .Some(e) { s.entry = e.clone() } }
+    if s.entry.landing.is_empty() { s.entry.landing = landing }
+    .Some(TrueVisit { part: (dataset - 1).to_u64(), session, seen: s, person, rows: all })
+}
+
+/// The visit of event `i`, or the last one of its person before it, at most 30 days before `from`.
+priv fn visit_for(t: Truth, c: Case, i: u64, from: i64) -> Option<core.Session> {
+    let x = c.world.rows[i]
+    let part = (x.dataset - 1).to_u64()
+    for v in t.visits { if v.part == part && x.ids.session != 0 && v.session == x.ids.session { return .Some(v.seen.clone()) } }
+    if aid_of(x) == 0 { return .None }
+    let last: Option<core.Session> = .None
+    for v in t.visits {
+        if v.part == part && v.person == person_for(x.ids.aid) && v.seen.start <= x.event.ts && v.seen.start >= from - 30 * core.DAY_MS { last = .Some(v.seen.clone()) }
+    }
+    last
+}
+
+priv fn true_value(t: Truth, c: Case, i: u64, f: core.Field, from: i64) -> core.Value {
+    let x = c.world.rows[i]
+    match f {
+        .Column(col) => {
+            if col is .Site { return .Str("site-${x.dataset}") }
+            if col is .User { return if aid_of(x) == 0 { .Null } else { .Str("u${x.ids.aid}") } }
+            if !col.is_session() { return x.event.column(col) }
+            let part = (x.dataset - 1).to_u64()
+            if t.ask.parts[part].dataset.id_mode is .Views {
+                let alone = core.Session { id: 0, aid: 0, start: 0, end: 0, views: 0, events: 0, actions: 0, engaged_ms: 0, entry: x.event.entry.clone() ?? core.Entry {} }
+                return alone.column(col)
+            }
+            match visit_for(t, c, i, from) { .Some(s) => s.column(col), .None => .Null }
+        }
+        .Prop(name) => x.event.prop(name),
+        .Person(_) => if aid_of(x) == 0 { .Null } else { tier_of(person_for(x.ids.aid)) },
+        .Group(kind) => if kind != "company" || x.ids.groups[0] == 0 { .Null } else { .Str(COMPANIES[x.ids.groups[0].to_u64()].clone()) },
+        .GroupProp { .. } => match x.ids.groups[0] { 1 | 5 => .Int(10), 2 | 3 => .Int(200), _ => .Null },
+    }
+}
+
+/// An event that a query selects.
+priv struct Hit { row: u64, part: u64, ts: i64, steps: Vec<u64>, name: str }
+
+priv fn matched_steps(t: Truth, c: Case, i: u64, from: i64) -> Vec<u64> fails { core.Error } {
+    let part = (c.world.rows[i].dataset - 1).to_u64()
+    let steps = t.ask.parts[part].site.steps(t.ask.plan.events)?
+    let out: Vec<u64> = []
+    for k in 0..steps.len() {
+        let any = false
+        for m in steps[k].any {
+            if m.event == c.world.rows[i].event.name && m.where.all({ f => f.accepts(true_value(t, c, i, f.field, from)) }) { any = true }
+        }
+        if any { out.push(k) }
+    }
+    out
+}
+
+/// Every event of part `part` in `range` that the plan's events, traffic and filters select. `active` is what
+/// counts when the plan names no event.
+priv fn hits(t: Truth, c: Case, part: u64, range: core.Range, active: bool, once: bool) -> Vec<Hit> fails { core.Error } {
+    let out: Vec<Hit> = []
+    let gone: Vec<u64> = if once { sent_twice(t, c, part, range.from)? } else { [] }
+    for i in 0..c.world.rows.len() {
+        let x = c.world.rows[i]
+        if (x.dataset - 1).to_u64() != part || x.event.ts < range.from || x.event.ts >= range.to || !takes_row(t.ask, c, i) || gone.contains(i) { continue }
+        let steps: Vec<u64> = [0]
+        if !t.ask.plan.events.is_empty() {
+            steps = matched_steps(t, c, i, range.from)?
+            if steps.is_empty() { continue }
+        } else if active && !core.is_active(x.event.name, x.event.source) {
+            continue
+        }
+        if !t.ask.plan.where.all({ f => f.accepts(true_value(t, c, i, f.field, range.from)) }) { continue }
+        out.push(Hit { row: i, part, ts: x.event.ts, steps, name: x.event.name.clone() })
+    }
+    out
+}
+
+/// Rows whose payment counts under another row.
+priv fn sent_twice(t: Truth, c: Case, part: u64, from: i64) -> Vec<u64> fails { core.Error } {
+    let out: Vec<u64> = []
+    let all: Vec<u64> = []
+    for i in 0..c.world.rows.len() {
+        let x = c.world.rows[i]
+        if (x.dataset - 1).to_u64() != part || x.event.txn.is_empty() || !takes_row(t.ask, c, i) { continue }
+        if t.ask.plan.events.is_empty() || !matched_steps(t, c, i, from)?.is_empty() { all.push(i) }
+    }
+    for i in all {
+        let a = c.world.rows[i].event.clone()
+        let beaten = all.any({ k =>
+            let b = c.world.rows[k].event
+            k != i && b.name == a.name && b.txn == a.txn && (if b.trusted != a.trusted { b.trusted } else { b.ts < a.ts || (b.ts == a.ts && k < i) })
+        })
+        if beaten { out.push(i) }
+    }
+    out
+}
+
+/// The actor of an event in one text, or empty.
+priv fn true_actor(t: Truth, c: Case, i: u64, a: core.Actor) -> str {
+    let x = c.world.rows[i]
+    let id: u64 = match a {
+        .Person => if aid_of(x) == 0 { 0 } else { person_for(x.ids.aid).to_u64() },
+        .Session => x.ids.session,
+        .Device => x.ids.device.to_u64(),
+        .Group(kind) => match kind { "company" => x.ids.groups[0].to_u64(), "seat" => x.ids.groups[2].to_u64(), _ => 0 },
+    }
+    if id == 0 { "" } else { "${x.dataset}:$id" }
+}
+
+/// The index of the bucket that holds `ts`.
+priv fn bucket_at(list: Vec<core.Bucket>, ts: i64) -> u64 { list.find_index({ b => ts >= b.from && ts < b.to }) ?? list.len() }
+
+/// Sites share the days of the calendar and the moments of an hour.
+priv fn period_key(p: core.Plan, b: core.Bucket) -> str { if p.interval is .Hour { "${b.from}" } else { b.label.clone() } }
+
+priv fn frame_for(t: Truth, part: u64) -> core.Frame fails { core.Error } {
+    let p = t.ask.parts[part]
+    t.ask.plan.frame(p.zone, p.site.week_start, t.ask.now)?
+}
+
+priv fn ask_engine(c: Case, ask: Ask) -> core.Report fails { core.Error } { provide { Shelf.Memory(c.stored.blobs) } { run(ask)? } }
+
+/// Where an answer differs from the truth.
+@derive(Show)
+priv struct Wrong { what: str }
+

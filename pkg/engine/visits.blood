@@ -1,0 +1,286 @@
+/// Visits, put together again from their events, and what a visit knows that its events do not.
+namespace engine
+
+/// How far back a purchase without a visit of its own looks for the visit that led to it.
+priv const CREDIT_MS: i64 = 30 * core.DAY_MS
+
+@derive(Copy)
+priv struct Stay {
+    /// Times of the first and last event a client sent. `start` is `NEVER` while there is none.
+    start: i64
+    end: i64
+    views: u64
+    events: u64
+    actions: u64
+    engaged: u64
+    /// `NOBODY` until an event has an actor.
+    person: u32
+    person_at: i64
+    /// The person comes from a login and not from a device.
+    login: bool
+}
+
+priv const NEVER: i64 = std.i64.MAX
+priv const NOBODY: u32 = std.u32.MAX
+
+/// One column for all visits, as codes of `Visits.words`.
+priv struct Fact {
+    column: core.Column
+    codes: Vec<u32>
+    /// When the event that said so happened.
+    at: Vec<i64>
+}
+
+struct Visits {
+    index: Index
+    stays: Vec<Stay>
+    facts: Vec<Fact>
+    words: Words
+    /// The path of the first view, for visits whose first event does not name a landing page.
+    first_view: Fact
+    /// Visits of each person in order of time: those of person `p` are `order[heads[p]..heads[p + 1]]`.
+    order: Vec<u32>
+    heads: Vec<u32>
+}
+
+priv fn new_fact(column: core.Column) -> Fact { Fact { column, codes: [], at: [] } }
+
+fn Visits.none() -> Visits { new_visits([], 0) }
+
+priv fn new_visits(facts: Vec<core.Column>, seed: u64) -> Visits {
+    Visits { index: Index.new(), stays: [], facts: [new_fact(c) for c in facts], words: Words.new(seed), first_view: new_fact(.Landing), order: [], heads: [] }
+}
+
+fn Visits.size(v: Visits) -> u64 {
+    v.index.size() + v.stays.len() * (72 + 12 * (v.facts.len() + 1)) + v.words.size() + v.order.len() * 4 + v.heads.len() * 4
+}
+
+/// The visit columns a plan reads: its filters, those of its goals and, for `by`, one more.
+priv fn wanted_facts(fields: Vec<core.Field>) -> Vec<core.Column> {
+    let out: Vec<core.Column> = []
+    for f in fields { if f is .Column(c) && c.is_session() && !out.contains(c) { out.push(c) } }
+    out
+}
+
+/// The lanes that say which visit an event belongs to. `NO_LANE` for those that were not read.
+priv struct VisitLanes { session: u64, view: u64, aid: u64, ts: u64, piece: Piece }
+
+priv const NO_LANE: u64 = std.u64.MAX
+
+priv fn visit_lanes(r: Reader) -> VisitLanes {
+    VisitLanes { session: lane_or_none(r, C_SESSION), view: lane_or_none(r, C_VIEW), aid: lane_or_none(r, C_AID), ts: lane_or_none(r, C_TS), piece: r.piece }
+}
+
+priv fn lane_or_none(r: Reader, column: u32) -> u64 { if r.slot[column.to_u64()] == 0 { NO_LANE } else { lane_of(r, column) } }
+
+priv const VISIT_COLUMNS: [u32; 4] = [C_SESSION, C_AID, C_TS, C_VIEW]
+
+priv fn load_visit_columns(mut r: Reader, ask: Ask, part: Part) needs { Shelf } fails { core.Error } {
+    let columns = [c for c in VISIT_COLUMNS if c != C_VIEW || part.dataset.id_mode is .Views]
+    load(mut r, ask, part, columns)?
+}
+
+/// The id of the event's visit, or 0. Where nobody is told apart, one page load is a visit.
+@inline
+priv fn visit_id(part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u64) -> u64 {
+    if !(part.dataset.id_mode is .Views) { return id_at(lanes[of.session], row) }
+    let code = lanes[of.view].codes[row]
+    if code == 0 { std.rand.splitmix_mix(row_key(of.piece, row)) } else { std.hash.xxh64(lanes[of.view].text(code.to_u64()), 1) | 1 }
+}
+
+/// The event's own visit, or else the last one its person began before it.
+priv fn visit_of(v: Visits, part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u64) -> Option<u64> fails { core.Error } {
+    let id = visit_id(part, lanes, of, row)
+    if id != 0 && v.index.find(id) is .Some(i) && v.stays[i].start != NEVER { return .Some(i) }
+    if v.heads.is_empty() { return .None }
+    let aid = id_at(lanes[of.aid], row)
+    if aid == 0 { return .None }
+    let person = person_of(part, aid)?
+    if person + 1 >= v.heads.len() { return .None }
+    let ts = lanes[of.ts].wide[row]
+    let lo = v.heads[person].to_u64()
+    let hi = v.heads[person + 1].to_u64()
+    let first = lo
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v.stays[v.order[mid].to_u64()].start <= ts { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == first { .None } else { .Some(v.order[lo - 1].to_u64()) }
+}
+
+/// Reads the visits that began in `[from, to)`. Their events may lie a day further out on both sides, the
+/// longest a visit can last. Visits that began earlier are there too but may be cut short.
+priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>) -> Visits needs { Shelf } fails { core.Error } {
+    let v = new_visits(facts, ask.seed)
+    let s = plain_scan(part, from - core.SESSION_MAX_MS, to + core.SESSION_MAX_MS, ask.plan.traffic)
+    let engaged = part.keys.find_index({ k => k == core.P_ENGAGED_MS }) ?? 0
+    let views = part.dataset.id_mode is .Views
+    let rows: Vec<u32> = []
+    for piece in pieces(ask, part, s.from, s.to) {
+        select(mut r, ask, part, Visits.none(), s, piece)?
+        if r.pick.is_empty() { continue }
+        load_visit_columns(mut r, ask, part)?
+        load(mut r, ask, part, [C_NAME, C_SOURCE, C_ID_KIND])?
+        let of = visit_lanes(r)
+        rows.clear()
+        let kept: u64 = 0
+        for i in 0..r.pick.len() {
+            let id = visit_id(part, r.lanes, of, r.pick[i].to_u64())
+            if id == 0 { continue }
+            r.pick[kept] = r.pick[i]
+            kept += 1
+            rows.push(v.index.add(id).to_u32())
+        }
+        r.pick.truncate(kept)
+        r.mask.truncate(kept)
+        grow_visits(mut v)
+        if engaged != 0 { load(mut r, ask, part, [C_PROPS + engaged.to_u32()])? }
+        let time = if engaged == 0 { NO_LANE } else { lane_of(r, C_PROPS + engaged.to_u32()) }
+        read_stays(r, part, s, of, rows, time, mut v)?
+        read_facts(mut r, ask, part, s, rows, mut v)?
+        spend(r, v.size())?
+    }
+    for i in 0..v.facts.len() {
+        if !(v.facts[i].column is .Landing) { continue }
+        for k in 0..v.stays.len() { if v.facts[i].codes[k] == 0 { v.facts[i].codes[k] = v.first_view.codes[k] } }
+    }
+    if !views { order_visits(mut v, part.people.len(), from) }
+    v
+}
+
+priv fn grow_visits(mut v: Visits) {
+    let n = v.index.len()
+    grow_to(mut v.stays, n, Stay { start: NEVER, end: 0, views: 0, events: 0, actions: 0, engaged: 0, person: NOBODY, person_at: NEVER, login: false })
+    for f in mut v.facts {
+        let never = if f.column is .Exit { std.i64.MIN } else { NEVER }
+        grow_fact(mut f, n, never)
+    }
+    grow_fact(mut v.first_view, n, NEVER)
+}
+
+priv fn grow_fact(mut f: Fact, n: u64, at: i64) {
+    grow_to(mut f.codes, n, 0)
+    grow_to(mut f.at, n, at)
+}
+
+priv fn opens(lanes: Vec<Lane>, source: u64, row: u64) -> bool {
+    (core.Source.from_code(id_at(lanes[source], row).to_u8()) ?? .Other).opens_sessions()
+}
+
+priv fn read_stays(r: Reader, part: Part, s: Scan, of: VisitLanes, rows: Vec<u32>, time: u64, mut v: Visits) fails { core.Error } {
+    let name = lane_of(r, C_NAME)
+    let source = lane_of(r, C_SOURCE)
+    let kind = lane_of(r, C_ID_KIND)
+    check_names(r.lanes[name], part.names.len())?
+    let user = core.IdKind.User.code().to_u64()
+    for i in 0..rows.len() {
+        let row = r.pick[i].to_u64()
+        let at = rows[i].to_u64()
+        let ts = r.lanes[of.ts].wide[row]
+        let x = v.stays[at]
+        x.events += 1
+        match s.kinds[id_at(r.lanes[name], row)] { .View => x.views += 1, .Action => x.actions += 1, .Passive => {} }
+        if time != NO_LANE { x.engaged += positive(r.lanes[time], row) }
+        // A server that knows the visit adds to it, but its clock and its delays do not make it longer.
+        if opens(r.lanes, source, row) {
+            x.end = if x.start == NEVER { ts } else { std.num.max(x.end, ts) }
+            x.start = std.num.min(x.start, ts)
+        }
+        let aid = id_at(r.lanes[of.aid], row)
+        if aid != 0 {
+            let login = id_at(r.lanes[kind], row) == user
+            if x.person == NOBODY || (login && !x.login) || (login == x.login && ts < x.person_at) {
+                x.person = person_of(part, aid)?.to_u32()
+                x.person_at = ts
+                x.login = login
+            }
+        }
+        v.stays[at] = x
+    }
+}
+
+/// A number of milliseconds, or 0 for anything else.
+priv fn positive(lane: Lane, row: u64) -> u64 {
+    if lane.int(row) is .Some(n) { return if n > 0 { n.to_u64() } else { 0 } }
+    if lane.shape is .Real && lane.reals[row] > 0.0 { lane.reals[row].to_u64() } else { 0 }
+}
+
+priv fn read_facts(mut r: Reader, ask: Ask, part: Part, s: Scan, rows: Vec<u32>, mut v: Visits) needs { Shelf } fails { core.Error } {
+    let source = lane_of(r, C_SOURCE)
+    let name = lane_of(r, C_NAME)
+    let ts = lane_of(r, C_TS)
+    for f in 0..v.facts.len() {
+        let c = v.facts[f].column
+        let is_landing = c is .Landing
+        if c is .Exit || is_landing {
+            let codes = place_codes(mut r, ask, part, mut v.words)?
+            for i in 0..rows.len() {
+                let row = r.pick[i].to_u64()
+                let at = rows[i].to_u64()
+                if codes[i] == 0 || !(s.kinds[id_at(r.lanes[name], row)] is .View) || !opens(r.lanes, source, row) { continue }
+                let t = r.lanes[ts].wide[row]
+                if !is_landing && t >= v.facts[f].at[at] { set_fact(mut v.facts[f], at, codes[i], t) }
+                if is_landing && t < v.first_view.at[at] { set_fact(mut v.first_view, at, codes[i], t) }
+            }
+            if !is_landing { continue }
+        }
+        if entry_column(c) is .Some(column) {
+            load(mut r, ask, part, [C_ENTRY, column])?
+            let entry = lane_of(r, C_ENTRY)
+            if r.lanes[entry].shape is .Empty { continue }
+            split(mut r, ask, part, Visits.none(), .Stored(column), mut v.words)?
+            for i in 0..rows.len() {
+                let row = r.pick[i].to_u64()
+                let t = r.lanes[ts].wide[row]
+                if id_at(r.lanes[entry], row) == 0 || t >= v.facts[f].at[rows[i].to_u64()] { continue }
+                set_fact(mut v.facts[f], rows[i].to_u64(), r.codes[i], t)
+            }
+            continue
+        }
+        split(mut r, ask, part, Visits.none(), look_for(part, .Column(c), [])?, mut v.words)?
+        for i in 0..rows.len() {
+            let t = r.lanes[ts].wide[r.pick[i].to_u64()]
+            if r.codes[i] == 0 || t >= v.facts[f].at[rows[i].to_u64()] || !opens(r.lanes, source, r.pick[i].to_u64()) { continue }
+            set_fact(mut v.facts[f], rows[i].to_u64(), r.codes[i], t)
+        }
+    }
+}
+
+priv fn set_fact(mut f: Fact, at: u64, code: u32, t: i64) {
+    f.codes[at] = code
+    f.at[at] = t
+}
+
+/// The path of each selected event, or its screen.
+priv fn place_codes(mut r: Reader, ask: Ask, part: Part, mut words: Words) -> Vec<u32> needs { Shelf } fails { core.Error } {
+    split(mut r, ask, part, Visits.none(), .Stored(C_PATH), mut words)?
+    let paths = r.codes.clone()
+    split(mut r, ask, part, Visits.none(), .Stored(C_SCREEN), mut words)?
+    for i in 0..paths.len() { if paths[i] == 0 { paths[i] = r.codes[i] } }
+    paths
+}
+
+priv fn has_person(x: Stay, people: u64, from: i64) -> bool { x.start != NEVER && x.start >= from && x.person.to_u64() < people }
+
+/// Lists the visits that began from `from` on by person. Those that began earlier may be cut short.
+priv fn order_visits(mut v: Visits, people: u64, from: i64) {
+    v.heads = Vec.filled<u32>(people + 1, 0)
+    for x in v.stays { if has_person(x, people, from) { v.heads[x.person.to_u64() + 1] += 1 } }
+    for i in 1..v.heads.len() { v.heads[i] += v.heads[i - 1] }
+    v.order = Vec.filled<u32>(v.heads[people].to_u64(), 0)
+    let next = v.heads.clone()
+    for i in 0..v.stays.len() {
+        if !has_person(v.stays[i], people, from) { continue }
+        let p = v.stays[i].person.to_u64()
+        v.order[next[p].to_u64()] = i.to_u32()
+        next[p] += 1
+    }
+    for p in 0..people {
+        let lo = v.heads[p].to_u64()
+        let hi = v.heads[p + 1].to_u64()
+        if hi - lo < 2 { continue }
+        let some = v.order.slice(lo, hi)
+        some.sort_by { a, b => v.stays[a.to_u64()].start.cmp(v.stays[b.to_u64()].start) }
+        for i in 0..some.len() { v.order[lo + i] = some[i] }
+    }
+}

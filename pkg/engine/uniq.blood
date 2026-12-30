@@ -1,0 +1,192 @@
+/// Distinct actors in many cells at once.
+namespace engine
+
+/// Cells while they are bitsets. Each begins at the first word it needed.
+priv struct Bits { from: u64, words: Vec<u64> }
+
+/// A set of (cell, actor). A bitset for each cell until those take too much, then one hash table.
+struct Uniq {
+    bits: Vec<Bits>
+    dense: bool
+    held: u64
+    slots: Vec<u64>
+    len: u64
+}
+
+priv const MAX_DENSE: u64 = 33_554_432
+priv const FREE: u64 = std.u64.MAX
+
+fn Uniq.new() -> Uniq { Uniq { bits: [], dense: true, held: 0, slots: [], len: 0 } }
+
+/// Memory held.
+fn Uniq.size(u: Uniq) -> u64 { u.held + u.slots.len() * 8 }
+
+/// How many pairs there are.
+fn Uniq.len(u: Uniq) -> u64 { u.len }
+
+/// True when the pair is new.
+@inline
+fn Uniq.add(mut u: Uniq, cell: u64, actor: u64) -> bool {
+    if u.dense && cell < u.bits.len() {
+        let at = actor >> 6
+        let from = u.bits[cell].from
+        if at >= from && at - from < u.bits[cell].words.len() {
+            let bit = 1u64 << (actor & 63)
+            let old = u.bits[cell].words[at - from]
+            if old & bit != 0 { return false }
+            u.bits[cell].words[at - from] = old | bit
+            u.len += 1
+            return true
+        }
+    }
+    add_slow(mut u, cell, actor)
+}
+
+priv fn add_slow(mut u: Uniq, cell: u64, actor: u64) -> bool {
+    if u.dense {
+        let at = actor >> 6
+        let have = if cell < u.bits.len() { u.bits[cell].words.len() } else { 0 }
+        let from = if have == 0 { at } else { std.num.min(u.bits[cell].from, at) }
+        let need = if have == 0 { 1 } else { std.num.max(u.bits[cell].from + have, at + 1) - from }
+        // Room to grow, so a cell whose actors come in order is not copied for each of them.
+        let size = std.num.max(need, have * 2)
+        let fresh_cells = if cell < u.bits.len() { 0 } else { cell + 1 - u.bits.len() }
+        if u.held + (size - have) * 8 + fresh_cells * 40 <= MAX_DENSE {
+            grow_to(mut u.bits, cell + 1, Bits { from: 0, words: [] })
+            u.held += (size - have) * 8 + fresh_cells * 40
+            let words: Vec<u64> = Vec.filled<u64>(size, 0)
+            for i in 0..have { words[u.bits[cell].from - from + i] = u.bits[cell].words[i] }
+            u.bits[cell] = Bits { from, words }
+            return u.add(cell, actor)
+        }
+        make_sparse(mut u)
+    }
+    let key = cell << 32 | actor
+    if !put_key(mut u.slots, key) { return false }
+    u.len += 1
+    if u.len * 2 > u.slots.len() { rehash(mut u, u.slots.len() * 2) }
+    true
+}
+
+priv fn put_key(mut slots: Vec<u64>, key: u64) -> bool {
+    let mask = slots.len() - 1
+    let h = std.rand.splitmix_mix(key) & mask
+    while slots[h] != FREE {
+        if slots[h] == key { return false }
+        h = (h + 1) & mask
+    }
+    slots[h] = key
+    true
+}
+
+priv fn rehash(mut u: Uniq, size: u64) {
+    let next: Vec<u64> = Vec.filled<u64>(size, FREE)
+    for key in u.slots { if key != FREE { let _ = put_key(mut next, key) } }
+    u.slots = move next
+}
+
+priv fn make_sparse(mut u: Uniq) {
+    let size: u64 = 1024
+    while size < u.len * 4 { size *= 2 }
+    let next: Vec<u64> = Vec.filled<u64>(size, FREE)
+    u.each { cell, actor => let _ = put_key(mut next, cell << 32 | actor) }
+    u.slots = move next
+    u.bits = []
+    u.held = 0
+    u.dense = false
+}
+
+@inline
+fn Uniq.has(u: Uniq, cell: u64, actor: u64) -> bool {
+    if u.dense {
+        if cell >= u.bits.len() { return false }
+        let at = actor >> 6
+        let from = u.bits[cell].from
+        return at >= from && at - from < u.bits[cell].words.len() && u.bits[cell].words[at - from] >> (actor & 63) & 1 == 1
+    }
+    let key = cell << 32 | actor
+    let mask = u.slots.len() - 1
+    let h = std.rand.splitmix_mix(key) & mask
+    while u.slots[h] != FREE {
+        if u.slots[h] == key { return true }
+        h = (h + 1) & mask
+    }
+    false
+}
+
+/// Calls `f` with every (cell, actor), in no particular order.
+fn Uniq.each(u: Uniq, f: (u64, u64) -> ()) {
+    for cell in 0..u.bits.len() {
+        for i in 0..u.bits[cell].words.len() {
+            let word = u.bits[cell].words[i]
+            while word != 0 {
+                f(cell, (u.bits[cell].from + i) * 64 + word.trailing_zeros())
+                word = word & (word - 1)
+            }
+        }
+    }
+    for key in u.slots { if key != FREE { f(key >> 32, key & 0xffff_ffff) } }
+}
+
+/// The number of actors in each of `cells` cells.
+fn Uniq.counts(u: Uniq, cells: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(cells, 0)
+    if u.dense {
+        for cell in 0..std.num.min(cells, u.bits.len()) {
+            let n: u64 = 0
+            for w in u.bits[cell].words { n += w.popcount() }
+            out[cell] = n
+        }
+        return out
+    }
+    for key in u.slots { if key != FREE && key >> 32 < cells { out[key >> 32] += 1 } }
+    out
+}
+
+/// Numbers 64-bit ids from 0 in the order they come. 0 is not an id.
+struct Index { slots: Vec<u32>, ids: Vec<u64> }
+
+fn Index.new() -> Index { Index { slots: Vec.filled<u32>(1024, 0), ids: [] } }
+
+fn Index.len(x: Index) -> u64 { x.ids.len() }
+
+fn Index.size(x: Index) -> u64 { x.slots.len() * 4 + x.ids.len() * 8 }
+
+@inline
+fn Index.find(x: Index, id: u64) -> Option<u64> {
+    let mask = x.slots.len() - 1
+    let h = std.rand.splitmix_mix(id) & mask
+    while x.slots[h] != 0 {
+        let at = x.slots[h].to_u64() - 1
+        if x.ids[at] == id { return .Some(at) }
+        h = (h + 1) & mask
+    }
+    .None
+}
+
+@inline
+fn Index.add(mut x: Index, id: u64) -> u64 {
+    if x.find(id) is .Some(at) { return at }
+    x.ids.push(id)
+    if x.ids.len() * 2 > x.slots.len() {
+        x.slots = Vec.filled<u32>(x.slots.len() * 2, 0)
+        for i in 0..x.ids.len() { place_id(mut x.slots, x.ids[i], i) }
+    } else {
+        place_id(mut x.slots, id, x.ids.len() - 1)
+    }
+    x.ids.len() - 1
+}
+
+priv fn place_id(mut slots: Vec<u32>, id: u64, at: u64) {
+    let mask = slots.len() - 1
+    let h = std.rand.splitmix_mix(id) & mask
+    while slots[h] != 0 { h = (h + 1) & mask }
+    slots[h] = at.to_u32() + 1
+}
+
+/// Makes `xs` at least `size` long, with room to grow so that many small steps stay cheap.
+priv fn grow_to<T: std.Clone>(mut xs: Vec<T>, size: u64, x: T) {
+    if xs.len() >= size { return }
+    xs.reserve(std.num.max(size - xs.len(), xs.len()))
+    while xs.len() < size { xs.push(x.clone()) }
+}
