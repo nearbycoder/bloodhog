@@ -152,6 +152,7 @@ priv fn plot_head(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
     v.div(class: "chart-head") { v =>
         v.div { v =>
             v.h2 { v => v.text(if growing { "Growth of ${small_start(s.label(s.metric))}${if s.weeks { ", average of 7 days" } else { "" }}" } else { s.about() }) }
+            if !s.hours().is_empty() { say(mut v, "p", "soft", s.hours()) }
             if growing && s.can_grow() { say(mut v, "p", "soft", "0% is each site's own first week") }
             if s.lens.view == APART {
                 v.p(class: "soft") { v =>

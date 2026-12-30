@@ -45,18 +45,7 @@ pub fn sentence(s: str) -> str {
 
 /// A whole page.
 pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
-    let full = "$title · bloodhog"
-    let styles = "${f.assets}/style.css"
-    let icon = "${f.assets}/icon.svg"
-    let more: Vec<web.Tag> = [
-        web.Tag.meta("color-scheme", "light dark"),
-        web.Tag.meta("referrer", "same-origin"),
-        web.Tag.script("${f.assets}/blood-boot.min.js"),
-        web.Tag.script("${f.assets}/blood-tap.min.js"),
-    ]
-    // Before the page is drawn, so that it never shows its top first.
-    if f.picks is .Some(_) { more.push(web.Tag.script("${f.assets}/stay.js").attr("blocking", "render")) }
-    web.page_bytes(web.Head { title: full, styles, icon, noindex: true, more }) { v =>
+    document(f, title) { v =>
         v.link("#main", class: "skip") { v => v.text("Skip to the content") }
         v.header(class: "top") { v =>
             v.link("/", class: "brand", label: "bloodhog, all sites") { v =>
@@ -82,6 +71,22 @@ pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<
         }
         v.main_el(id: "main") { v => body(mut v) }
     }
+}
+
+/// The head that every page has, and any body.
+priv fn document(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+    let full = "$title · bloodhog"
+    let styles = "${f.assets}/style.css"
+    let icon = "${f.assets}/icon.svg"
+    let more: Vec<web.Tag> = [
+        web.Tag.meta("color-scheme", "light dark"),
+        web.Tag.meta("referrer", "same-origin"),
+        web.Tag.script("${f.assets}/blood-boot.min.js"),
+        web.Tag.script("${f.assets}/blood-tap.min.js"),
+    ]
+    // Before the page is drawn, so that it never shows its top first.
+    if f.picks is .Some(_) { more.push(web.Tag.script("${f.assets}/stay.js").attr("blocking", "render")) }
+    web.page_bytes(web.Head { title: full, styles, icon, noindex: true, more }) { v => body(mut v) }
 }
 
 /// The logo: a hog whose head is a drop of blood.
@@ -201,6 +206,22 @@ priv fn input(mut v: web.View<web.Empty>, name: str, label: str, value: str, o: 
             }
         }
         if !o.help.is_empty() { v.p(class: "hint", id: hint) { v => v.text(o.help) } }
+    }
+}
+
+/// The domains of a site. Each opens the site in a new tab, so that the numbers stay.
+priv fn domains(mut v: web.View<web.Empty>, all: Vec<core.Domain>) {
+    for i in 0..all.len() {
+        if i > 0 { v.text(", ") }
+        match all[i].address() {
+            .Some(href) => v.link(href, class: "out") { v =>
+                v.attr("target", "_blank")
+                v.attr("rel", "noopener noreferrer")
+                v.text(all[i].text())
+                say(mut v, "span", "sr", " (opens in a new tab)")
+            },
+            .None => v.text(all[i].text()),
+        }
     }
 }
 

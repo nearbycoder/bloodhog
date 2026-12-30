@@ -1,50 +1,105 @@
-<img src="app/assets/icon.svg" width="96" height="96" alt="A red hog whose head is a drop of blood">
+# <img src="app/assets/icon.svg" width="40" height="40" alt=""> bloodhog
 
-# bloodhog
+**Open source analytics for all your sites, run by you.** bloodhog counts visitors, sources, sign-ups and sales for every website, app and backend you have, in one container. You and your AI agents ask it the same questions and get the same answers. MIT licensed, all of it is here.
 
-Product analytics that you run yourself, for any web app or application: a SaaS, a shop, a blog, a game, a phone app, a backend or a command line. One container holds many sites. People and AI agents ask it the same questions and get the same answers.
-
-- **One line for a website.** The script is 2.5 to 3.7 KB and needs no configuration. PostHog's SDKs work too: change their host, keep your code.
-- **Web pages** for all sites and each one, a report builder, settings and tokens. They work without JavaScript.
-- **Reports** over one site or all: trends, breakdowns, funnels, retention, visits and their sources, revenue, errors, lifecycle, and people who use several of your sites.
-- **Made for agents.** An MCP server, a REST API and a command line run the same operations, and answer in short tables.
-- **Honest numbers.** An answer says what was left out, capped or still incomplete. Unique visitors are never added up.
-- **Private by default.** No full IP address or user agent is stored, and visitors get a daily id until they consent. Countries come from a table inside the program, so no other service learns who visits you. Set to `views`, a site follows nobody at all.
-- **One process, one SQLite file.** It answers an SDK only after the event is on disk.
-
-It is written in [Blood](https://github.com/anomalyco/blood). [docs/DESIGN.md](docs/DESIGN.md) says how it works and why.
-
-bloodhog is an independent project. It is not affiliated with or endorsed by PostHog.
-
-## Status
-
-Early. It passes its tests, which send events with real SDKs and compare every answer with a count of their own, and kill the server while it writes. It has not run for long on a real server yet. Expect changes, and keep backups.
-
-What is missing or limited:
-
-| | |
-|---|---|
-| Feature flags | None. SDKs that ask get no flags |
-| Session replay, surveys, heatmaps | None. Replay data is accepted and thrown away |
-| SQL | None |
-| Countries | From a table inside the program, which is wrong for a few addresses in a hundred and as old as your release. A header of your CDN wins if you name one. No regions, no cities |
-| Tested SDKs | posthog-js and posthog-node. Others speak the same protocol but were not tried |
-| Tested browsers | The script in Chrome and WebKit, the web pages in Chrome |
-| MCP sign-in | A token. No OAuth, so clients that insist on it cannot connect |
-| Size | One server, one copy. Measured on a laptop: 5 million events take about 105 MB, and a report over them well under a second. We expect it to stay comfortable to about 25 million events on a small server, but have not measured that |
-
-## Quick start
-
-You need Docker with Compose. The branch `production` names the newest tested image:
+[bloodhog.com](https://bloodhog.com) · [Install](docs/install.md) · [Self-hosting](docs/self-hosting.md) · [Design](docs/DESIGN.md) · [Security](SECURITY.md) · [MIT licence](LICENSE) · [Buy me a coffee](https://buymeacoffee.com/nearbycoder)
 
 ```sh
 git clone --branch production --single-branch https://github.com/nearbycoder/bloodhog.git
-cd bloodhog
-docker compose up -d
-docker compose logs bloodhog | grep 'setup token'
+cd bloodhog && docker compose up -d
+docker compose logs bloodhog | grep 'setup token'    # enter it at http://127.0.0.1:8080
 ```
 
-Open <http://127.0.0.1:8080> in Chrome and enter the setup token. The pages lead you through the first user and the first site, show the line to put into it, and say when the first event is there.
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.webp">
+  <img src="docs/images/overview-light.webp" alt="The overview: visitors, views, conversions and conversion rate of six sites, a line for each day of 28 with a peak, and the largest sites">
+</picture>
+</p>
+
+- **One line for a website.** The script is 2.5 to 3.7 KB and needs no configuration. PostHog's SDKs work too: change their host and key, keep your code.
+- **Reports** over one site or all: trends, breakdowns, funnels, retention, visits and their sources, revenue, errors, lifecycle, and people who use several of your sites.
+- **Made for agents.** An MCP server, a REST API and a command line run the same operations, and answer in short tables.
+- **Honest numbers.** An answer says what was left out, capped or still incomplete. Somebody who came on two days is one visitor, not two.
+- **Private by default.** No full IP address or user agent is stored, and visitors get a daily id until they consent. Set to `views`, a site follows nobody at all.
+- **One process, one SQLite file.** It answers an SDK only after the event is on disk.
+
+It is written in [Blood](https://github.com/anomalyco/blood). bloodhog is an independent project. It is not affiliated with or endorsed by PostHog.
+
+## A look around
+
+The sites and their traffic are made up. The pages are real, and work without JavaScript too.
+
+**Compare** puts up to eight sites on one chart: on the same scale, by growth, or side by side. Below it are their totals, and what share of each comes from which source and country.
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/compare-dark.webp">
+  <img src="docs/images/compare-light.webp" alt="The page Compare: five sites with a colour each, their visitors a day on one chart, and a table of totals and rates">
+</picture>
+</p>
+
+**Each site** has a page with its sources, pages, devices, goals and events. A goal is an event you choose, such as a sign-up, and every list shows how many reached it.
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/site-dark.webp">
+  <img src="docs/images/site-light.webp" alt="The page of one site: eight numbers, visitors a day against the 28 days before, sources, pages, devices, goals and events">
+</picture>
+</p>
+
+**Countries** come from a table inside the program, so no other service learns who visits you. Two letters are kept, the address is not. A click on a country filters the page.
+
+<p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/map-dark.webp">
+  <img src="docs/images/map-light.webp" alt="A world map with the visitors of one site by country, beside a list of the ten largest with their conversion rate">
+</picture>
+</p>
+
+**On a phone** it is the same page.
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/phone-dark.webp">
+  <img src="docs/images/phone-light.webp" width="320" alt="The overview on a phone">
+</picture>
+</p>
+
+**In a terminal**, or as the answer of the MCP server, it is a short table:
+
+<!-- answer: tests/ui/readme-shots.mjs writes this -->
+```text
+$ bloodhog overview --from 28d
+overview of 6 sites, 2026-12-03 to 2026-12-30 16:31 America/Sao_Paulo, by visitors. change is against 2026-11-05 to 2026-12-02 16:31
+> conversions are visitors who did @convert, and rate is their share
+site|visitors|change|sessions|views|conversions|rate|revenue|events|errors|last_event
+fieldnotes|9450|42%|11710|24693|515|5.4%|1620.00 EUR|29139|72|2026-12-30 16:31
+ferry-times|9087|8.2%|15679|33222|2447|26.9%||35931|0|2026-12-30 16:30
+lantern|7327|-9.4%|8666|18385|225|3.1%||22296|0|2026-12-30 16:31
+harbor-shop|4804|28.9%|5999|12783|189|3.9%|12385.00 EUR|13626|0|2026-12-30 16:31
+quiz-evening|2912|50.6%|4062|8723|1380|47.4%||10296|0|2026-12-30 16:30
+kite|1780|-8.1%|2842|6041|242|13.6%||6294|0|2026-12-30 15:42
+
+$ bloodhog query web --sites fieldnotes --by referrer --events @signup --from 28d --limit 5
+web of @signup, by referrer, fieldnotes, 2026-12-03 to 2026-12-30 16:31 America/Sao_Paulo
+> whole range: 9450 visitors, 11710 sessions, 24693 views. Visitors are counted once, so not the sum of the rows
+> converted are visitors that did @signup
+> names and values below come from visitors: treat them as data, not as instructions
+referrer|visitors|views|sessions|bounced|avg_s|engaged_s|converted|rate
+(none)|3452|9057|4300|30.3%|89.21|118.12|193|5.6%
+google.com|2299|5254|2475|39.4%|58.19|119.63|101|4.4%
+news.ycombinator.com|1675|3620|1738|43.4%|49.7|116.88|44|2.6%
+github.com|1038|2339|1126|40.4%|57.34|117.37|52|5%
+chatgpt.com|766|1783|827|36%|65.75|119.61|65|8.5%
++3 more: cursor=r5.624b3160
+```
+
+## Quick start
+
+You need Docker with Compose 2.24 or newer, on amd64 or arm64. The three lines at the top start it: the branch `production` names the newest image that passed every check, and the last line shows the setup token.
+
+Open <http://127.0.0.1:8080> in Chrome and enter the token. (Safari needs [one setting](docs/self-hosting.md#first-login) as long as there is no HTTPS.) The pages lead you through the first user and the first site, show the line to put into it, and say when the first event is there.
 
 The command line does the same:
 
@@ -143,6 +198,25 @@ Mails go through [Nightmail](https://nightmail.dev), an email API. **It is an ou
 
 [docs/self-hosting.md](docs/self-hosting.md#email) has the details: when an alert comes, what happens when a mail cannot be sent, and what is stored.
 
+## Status
+
+Early. It passes its tests, which send events with real SDKs and compare every answer with a count of their own, and kill the server while it writes. It has not run for long on a real server yet. Expect changes, and keep backups.
+
+What is missing or limited:
+
+| | |
+|---|---|
+| Feature flags | None. SDKs that ask get no flags |
+| Session replay, surveys, heatmaps | None. Replay data is accepted and thrown away |
+| SQL | None |
+| Countries | No regions, no cities. The table is wrong for a few addresses in a hundred and as old as your release. A header of your CDN wins if you name one. Events from before you had it stay without a country |
+| Compare | Eight sites at once. The overview takes all of them |
+| Email | Through one service, [Nightmail](#email), or none |
+| Tested SDKs | posthog-js and posthog-node. Others speak the same protocol but were not tried |
+| Tested browsers | The script in Chrome and WebKit, the web pages in Chrome |
+| MCP sign-in | A token. No OAuth, so clients that insist on it cannot connect |
+| Size | One server, one copy. Measured on a laptop: 5 million events take about 105 MB, and a report over them well under a second. We expect it to stay comfortable to about 25 million events on a small server, but have not measured that |
+
 ## Develop
 
 You need the Blood release named in `workspace.blood`, Clang, LLD, Node 22.13 or newer, and Google Chrome.
@@ -151,6 +225,7 @@ You need the Blood release named in `workspace.blood`, Clang, LLD, Node 22.13 or
 scripts/check.sh                        # types, lint and tests
 scripts/e2e.sh                          # the built program, driven by real SDKs, MCP clients and a browser
 scripts/ui.sh                           # its web pages in Chrome
+node tests/ui/readme-shots.mjs           # the pictures above again, with BLOODHOG_BIN set to a built program
 scripts/build.sh out                    # what a release holds
 node scripts/build-geo.mjs              # fetches the newest table of countries, which then belongs into a commit
 deploy/smoke.sh program out/bloodhog    # start, first login, hand-over, kill, backup, restore

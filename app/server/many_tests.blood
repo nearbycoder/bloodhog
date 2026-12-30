@@ -74,3 +74,18 @@ test "the comparison shows what its reader may see, also when the address makes 
         assert file[0].status == 200 && file[0].header("Content-Type") == .Some("application/speculationrules+json")
     }
 }
+
+test "both pages name the clock of their hours when sites have different ones, and only then" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let pages = ["/?from=24h", "/compare?from=24h&s=shop.1", "/compare?from=today&s=shop.1", "/compare?from=7d&s=shop.1"]
+        for r in play(app, [page_get(at, k.cookie) for at in pages])? { assert r.status == 200 && !body_of(r).contains("Hours are in") }
+        for (slug, tz) in [("west", "America/Los_Angeles"), ("east", "Asia/Tokyo")] { let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: slug.clone(), tz: .Some(tz.clone()), id_mode: .Some(.Persistent) })? }
+        let _ = play(app, [browsed(k.public)])?
+        let res = play(app, [page_get(at, k.cookie) for at in pages])?
+        for i in 0..2 { assert body_of(res[i]).contains("Hours are in ") && !body_of(res[i]).contains("own midnight") }
+        assert body_of(res[2]).contains("so not every hour has all sites") && !body_of(res[3]).contains("Hours are in")
+    }
+}

@@ -58,8 +58,32 @@ test('the repository names no owner: images, addresses and hosts are examples', 
   for (const f of files) {
     const text = read(f)
     assert.doesNotMatch(text, /ghcr\.io\/(?!\$|OWNER)/, f)
-    for (const [host] of text.matchAll(/https?:\/\/[\w.-]+/g)) assert.match(host, /example\.com$|\/\/(github\.com|posthog\.com|nightmail\.dev|127\.0\.0\.1|localhost|bloodhog(-site)?|ghcr\.io)$/, `${f}: ${host}`)
+    for (const [host] of text.matchAll(/https?:\/\/[\w.-]+/g)) if (!(f === 'README.md' && ['https://bloodhog.com', 'https://buymeacoffee.com'].includes(host))) assert.match(host, /example\.com$|\/\/(github\.com|posthog\.com|nightmail\.dev|127\.0\.0\.1|localhost|bloodhog(-site)?|ghcr\.io)$/, `${f}: ${host}`)
   }
+})
+
+test('every link in the README and the docs leads to a file and a heading that exist', () => {
+  const plain = text => text.replace(/^```[^]*?^```$/gm, '')
+  // As GitHub makes them.
+  const headings = f => [...plain(read(f)).matchAll(/^#+ (.*)$/gm)].map(([, t]) => t.replace(/<[^>]*>/g, '').trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replaceAll(' ', '-'))
+  for (const f of ['README.md', 'SECURITY.md', 'docs/DESIGN.md', 'docs/install.md', 'docs/self-hosting.md']) {
+    const text = plain(read(f))
+    const links = [...text.matchAll(/\]\(([^)\s]+)\)|(?:src|srcset|href)="([^"]+)"/g)].map(m => m[1] ?? m[2]).filter(l => !/^https?:/.test(l))
+    for (const link of links) {
+      const [file, heading] = link.split('#')
+      const to = file ? path.join(path.dirname(f), file) : f
+      assert.ok(fs.existsSync(path.join(ROOT, to)), `${f}: ${link}`)
+      if (heading) assert.ok(headings(to).includes(heading), `${f}: ${link}`)
+    }
+  }
+})
+
+test('the README shows every picture, light and dark, and they stay small', () => {
+  const dir = path.join(ROOT, 'docs/images'), files = fs.readdirSync(dir), text = read('README.md')
+  const shown = [...text.matchAll(/docs\/images\/([\w.-]+)/g)].map(m => m[1])
+  assert.deepEqual(shown.sort(), files.sort())
+  for (const f of files) assert.ok(files.includes(f.replace(/-(light|dark)\./, (_, side) => side === 'light' ? '-dark.' : '-light.')), f)
+  assert.ok(files.reduce((n, f) => n + fs.statSync(path.join(dir, f)).size, 0) < 1_500_000)
 })
 
 test('the website runs with the same limits, keeps nothing and takes no setting', () => {

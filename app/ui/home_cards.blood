@@ -36,6 +36,7 @@ priv fn together(mut v: web.View<web.Empty>, f: Frame, s: Scene, low: bool) {
         let how = s.smoothing()
         if !how.is_empty() { segments(mut v, f, "One point for", how) }
     }
+    if !s.hours().is_empty() { say(mut v, "p", "soft", s.hours()) }
     many_chart(mut v, f, s.all_lines(if low { .Low } else { .Mid }), "${none_of(s)} ${range_words(s.lens)}.")
 }
 

@@ -43,7 +43,7 @@ pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
                     if !p.site.archived { go(mut v, Lens { from: p.look.from.clone(), to: p.look.to.clone(), picks: .Some(Picks.of([p.site.slug.clone()])) }.href("/compare"), "Compare with other sites", "small") }
                 }
                 v.p(class: "sub") { v =>
-                    v.text(std.text.join([d.text() for d in p.site.domains], ", "))
+                    if !p.site.domains.is_empty() { v.span { v => domains(mut v, p.site.domains) } }
                     say(mut v, "span", "tag", mode_name(p.mode))
                     if p.site.archived { say(mut v, "span", "tag", "archived") }
                 }

@@ -25,6 +25,8 @@ pub struct BoardSite {
 pub struct Board {
     pub about: core.About
     pub buckets: Vec<core.Bucket>
+    /// The time zone of the hours, when some site has another time. Else empty.
+    pub clock: str
     /// In the order of `Ask.parts`.
     pub sites: Vec<BoardSite>
 }
@@ -33,7 +35,7 @@ pub struct Board {
 /// goal of the plan may be missing on some sites when it says `own_goals`.
 pub fn board(ask: Ask, by: Vec<core.Field>) -> Board needs { Shelf } fails { core.Error } {
     if by.any({ f => !is_visit_field(f) }) { fail core.Error.bad("a board is split by fields of visits only", "use one such as referrer, channel, country or landing") }
-    let (axis, r) = open(ask, true)?
+    let (axis, r) = open(ask)?
     let notes: Vec<str> = []
     let sites: Vec<BoardSite> = []
     for i in 0..ask.parts.len() {
@@ -56,7 +58,7 @@ pub fn board(ask: Ask, by: Vec<core.Field>) -> Board needs { Shelf } fails { cor
     }
     if ask.parts.any({ p => !(p.dataset.id_mode is .Views) }) { add_active(mut r, ask, axis, mut sites)? }
     let about = about_of(ask, axis, r, notes)
-    Board { about, buckets: axis.buckets.clone(), sites }
+    Board { about, buckets: axis.buckets.clone(), clock: if has_other_clock(ask, axis) { ask.parts[axis.clock].zone.name.clone() } else { "" }, sites }
 }
 
 priv fn values_of(c: Cut) -> Vec<(core.Slice, core.Visit)> {

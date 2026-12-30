@@ -7,34 +7,37 @@ priv struct Axis {
     buckets: Vec<core.Bucket>
     /// For each part, where its own buckets are in `buckets`.
     places: Vec<Vec<u32>>
+    /// The part whose zone names the hours of all of them.
+    clock: u64
 }
 
-/// Days of different zones are the same day of the calendar, and hours are the same moment. In some zones hours begin at
-/// half past, and then sites have none in common: with `near` an hour is that of the clock in Greenwich in which it began.
-priv fn new_axis(ask: Ask, near: bool = false) -> Axis fails { core.Error } {
-    let a = Axis { frames: [], buckets: [], places: [] }
+/// Days of different zones are the same day of the calendar. Hours are those of one clock for all sites: two clocks would
+/// give one moment two names, and where hours begin at half past, sites would have none in common. The first hour of such a
+/// site can be cut short.
+priv fn new_axis(ask: Ask) -> Axis fails { core.Error } {
+    let a = Axis { frames: [], buckets: [], places: [], clock: common_zone(ask) }
+    let clock: Option<core.Zone> = .Some(ask.parts[a.clock].zone.clone())
     let hours = ask.plan.interval is .Hour
+    // What they are sorted by. An hour happens once, and its name says so in autumn too, but does not sort then.
     let names: Vec<str> = []
     // How many parts have it. A period that one of them does not have is not complete.
     let had: Vec<u64> = []
     let seen = Map.new<str, u32>()
     for i in 0..ask.parts.len() {
         let p = ask.parts[i]
-        let f = ask.plan.frame(p.zone, p.site.week_start, ask.now)?
+        let f = ask.plan.frame(p.zone, p.site.week_start, ask.now, clock)?
         // The range before has a period for each one of the range and gets its place, so that both can be compared.
-        let now = if ask.plan.earlier { core.Plan { earlier: false, ..ask.plan.clone() }.frame(p.zone, p.site.week_start, ask.now)?.buckets } else { f.buckets.clone() }
+        let now = if ask.plan.earlier { core.Plan { earlier: false, ..ask.plan.clone() }.frame(p.zone, p.site.week_start, ask.now, clock)?.buckets } else { f.buckets.clone() }
         let place: Vec<u32> = []
         for k in 0..now.len() {
-            let name = if hours { hour_name(now, k, near) } else { now[k].label.clone() }
-            let slot = seen.ensure(name.clone(), a.buckets.len().to_u32())
+            let slot = seen.ensure(now[k].label.clone(), a.buckets.len().to_u32())
             let at = seen.values_view()[slot].to_u64()
             if at == a.buckets.len() {
                 a.buckets.push(f.buckets[k].clone())
-                names.push(name)
+                names.push(if hours { "${now[k].from + 1_000_000_000_000_000}" } else { now[k].label.clone() })
                 had.push(0)
             } else if f.buckets[k].partial { a.buckets[at].partial = true }
-            // Clocks that change by half an hour can put two periods into one.
-            if place.is_empty() || place[place.len() - 1] != at.to_u32() { had[at] += 1 }
+            had[at] += 1
             place.push(at.to_u32())
         }
         a.frames.push(f)
@@ -50,15 +53,26 @@ priv fn new_axis(ask: Ask, near: bool = false) -> Axis fails { core.Error } {
     a
 }
 
-/// When period `k` begins, as text that sorts like the number.
-priv fn hour_name(list: Vec<core.Bucket>, k: u64, near: bool) -> str {
-    let from = list[k].from
-    if near {
-        // The range can cut the first one short.
-        if k == 0 && list.len() > 1 { from = list[0].to - core.HOUR_MS }
-        from = core.floor_div(from, core.HOUR_MS) * core.HOUR_MS
+/// The first part in the zone that most of them are in.
+priv fn common_zone(ask: Ask) -> u64 {
+    let first = Map.new<str, u64>()
+    let count: Vec<u64> = Vec.filled<u64>(ask.parts.len(), 0)
+    let best: u64 = 0
+    for i in 0..ask.parts.len() {
+        let name = ask.parts[i].zone.name
+        let at = first.lookup(name) ?? i
+        if at == i { first.insert(name.clone(), i) }
+        count[at] += 1
     }
-    "${from + 1_000_000_000_000_000}"
+    for i in 0..count.len() { if count[i] > count[best] { best = i } }
+    best
+}
+
+/// Whether some site has another time than the clock of the hours.
+priv fn has_other_clock(ask: Ask, a: Axis) -> bool {
+    if !(ask.plan.interval is .Hour) || a.buckets.is_empty() { return false }
+    let zone = ask.parts[a.clock].zone
+    [a.buckets[0].from, a.buckets[a.buckets.len() - 1].from].any({ at => ask.parts.any({ p => p.zone.name != zone.name && p.zone.offset_at(at) != zone.offset_at(at) }) })
 }
 
 /// `buckets` of one part with where each goes, or the range to compare with as one bucket.

@@ -12,6 +12,12 @@ test "domains take their own hosts and whole path parts" {
     }
 }
 
+test "a domain has an address unless it stands for many" {
+    assert Domain.parse("example.com/docs/")?.address() == .Some("https://example.com/docs")
+    assert Domain.parse("localhost")?.address() == .Some("http://localhost")
+    assert Domain.parse("*.example.com")?.address() == .None
+}
+
 test "local traffic is recognised with and without a port" {
     for host in ["localhost", "localhost:3000", "127.0.0.1:80", "[::1]:8080", "my-mac.local", "app.localhost"] { assert is_local_host(host) }
     for host in ["example.com", "localhost.example.com", "local", "10.0.0.1", ""] { assert !is_local_host(host) }

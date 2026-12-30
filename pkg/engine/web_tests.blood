@@ -52,7 +52,7 @@ priv fn true_credits(t: Truth, c: Case, earlier: bool) -> Vec<Credit> fails { co
                 .Some(v) => visit_keys(t, c, t.visits[v], range.from),
                 .None => if p.where.all({ f => f.accepts(true_value(t, c, i, f.field, range.from)) }) { .Some(if p.by is .Some(f) { [true_value(t, c, i, f, range.from).text()] } else { [] }) } else { .None },
             }
-            if keys is .Some(k) { out.push(Credit { who: "$part:${person_for(x.ids.aid)}", period: if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, x.event.ts)]) }, keys: k.clone() }) }
+            if keys is .Some(k) { out.push(Credit { who: "$part:${person_for(x.ids.aid)}", period: if earlier { "" } else { frame.buckets[bucket_at(frame.buckets, x.event.ts)].label.clone() }, keys: k.clone() }) }
         }
     }
     out
@@ -61,7 +61,6 @@ priv fn true_credits(t: Truth, c: Case, earlier: bool) -> Vec<Credit> fails { co
 priv fn true_seen(t: Truth, c: Case, earlier: bool) -> Seen fails { core.Error } { Seen { rounds: true_rounds(t, c, earlier)?, credits: true_credits(t, c, earlier)? } }
 
 priv fn true_rounds(t: Truth, c: Case, earlier: bool) -> Vec<Round> fails { core.Error } {
-    let p = t.ask.plan
     let out: Vec<Round> = []
     for i in 0..t.visits.len() {
         let v = t.visits[i]
@@ -69,7 +68,7 @@ priv fn true_rounds(t: Truth, c: Case, earlier: bool) -> Vec<Round> fails { core
         let range = if earlier { frame.before ?? frame.range } else { frame.range }
         if v.seen.start < range.from || v.seen.start >= range.to { continue }
         let .Some(keys) = visit_keys(t, c, v, range.from) else { continue }
-        out.push(Round { visit: i, period: if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, v.seen.start)]) }, keys: keys.clone() })
+        out.push(Round { visit: i, period: if earlier { "" } else { frame.buckets[bucket_at(frame.buckets, v.seen.start)].label.clone() }, keys: keys.clone() })
     }
     out
 }
@@ -151,7 +150,7 @@ priv fn check_web(c: Case, q: core.Query, batch: u64) fails { core.Error, Wrong 
     let listed = Set.new<str>()
     for row in visits.rows {
         let key: Option<str> = match row.key { .Is(x) => .Some(x.clone()), .Missing => .Some(""), _ => .None }
-        let period: Option<str> = match row.key { .Period(i) => .Some(period_key(t.ask.plan, visits.buckets[i])), _ => .None }
+        let period: Option<str> = match row.key { .Period(i) => .Some(visits.buckets[i].label.clone()), _ => .None }
         if row.key is .Other { continue }
         let want = true_sum(t, c, now, key, period)
         if row.now != want { fail Wrong { what: "$q ${row.key}: got ${row.now}, want $want" } }

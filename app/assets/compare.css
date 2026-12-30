@@ -25,7 +25,7 @@
 /* A name gets the whole width, and the cross comes over it when it is needed. */
 .board .names .off { position: absolute; right: 0; background: var(--panel); } @media (hover: none) { .board .names .off { display: none; } }
 .board .hint { margin-top: 8px; } .board .none { padding: 28px 0 16px; } .board .none + .controls { margin: 0; }
-.panel + .panel, .mixes { margin-top: 16px; } .totals table { margin-top: 8px; font-size: 14px; }
+main > .panel + .panel, .mixes { margin-top: 16px; } .totals table { margin-top: 8px; font-size: 14px; }
 .totals .key { min-width: 0; } .totals .key .n { text-decoration: none; font-weight: 560; overflow-wrap: anywhere; }
 .totals th, .totals table td { padding: 11px 0 11px 18px; border-bottom: 1px solid var(--grid); text-align: right; white-space: nowrap; } .totals th:first-child { text-align: left; padding-left: 0; white-space: normal; min-width: 130px; } .totals thead > tr > * { padding-block: 6px; border-color: var(--line); } .totals thead [colspan] { text-align: left; }
 .totals .bar-at { width: 17%; min-width: 60px; } .totals .num { font-weight: 600; padding-left: 12px !important; } .totals .no { font-weight: 400; color: var(--soft); font-size: 13px; }

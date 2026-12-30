@@ -13,7 +13,7 @@ priv fn true_pays(t: Truth, c: Case, earlier: bool) -> Vec<Pay> fails { core.Err
             let e = c.world.rows[h.row].event
             let .Some(x) = e.amount else { continue }
             let key = match p.by { .Some(f) => true_value(t, c, h.row, f, range.from).text(), .None => "" }
-            let period = if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, h.ts)]) }
+            let period = if earlier { "" } else { frame.buckets[bucket_at(frame.buckets, h.ts)].label.clone() }
             out.push(Pay { key, period, currency: e.currency.clone(), x, who: true_actor(t, c, h.row, p.actor), trusted: e.trusted })
         }
     }
@@ -54,7 +54,7 @@ priv fn check_revenue(c: Case, q: core.Query) fails { core.Error, Wrong } {
     let gross: i64 = 0
     for row in r.rows {
         let key = match row.key { .Is(x) => x.clone(), _ => "" }
-        let period = match row.key { .Period(i) => period_key(t.ask.plan, r.buckets[i]), _ => "" }
+        let period = match row.key { .Period(i) => r.buckets[i].label.clone(), _ => "" }
         let want = true_takings(pays, key, period, row.currency)
         if row.now != want { fail Wrong { what: "$q ${row.key} ${row.currency}: got ${row.now}, want $want" } }
         gross += row.now.gross

@@ -81,6 +81,20 @@ test('from the setup token to the first event of a new site', async () => {
   }
 })
 
+test('the sign-in has the typefaces of the website, and the hog looks away while a password is typed', async () => {
+  const p = await b.page({ width: 390, height: 844 })
+  await p.go(`${s.url}/login`)
+  assert.deepEqual(await p.run(`document.fonts.ready.then(f => [...f].filter(x => x.status === 'loaded').map(x => x.family).sort())`), ['Bagel', 'Familjen'])
+  const eyes = () => p.run(`['.eyes', '.lids'].map(e => getComputedStyle(document.querySelector('.hog ' + e)).opacity)`)
+  assert.equal(await p.run('document.activeElement.name'), 'email')
+  assert.deepEqual(await eyes(), ['1', '0'])
+  await p.run(`document.querySelector('input[type=password]').focus()`)
+  assert.deepEqual(await eyes(), ['0', '1'])
+  assert.deepEqual(await p.run(STICKS_OUT), [])
+  clean(p)
+  p.close()
+})
+
 test('every page fits wide and narrow, names its fields and breaks no rule of its policy', async () => {
   // Once more with letters as wide as on Linux, where it is narrow.
   for (const [width, wide] of [[1440], [1280], [1024], [768], [390], [360], [320], [390, true], [320, true]]) {
@@ -119,6 +133,15 @@ test('a table that goes on beyond its box fades out there, until its end is in v
   await page.look()
   await page.go(`${s.url}/reports?kind=retention&site=fieldnotes&e=$pageview&interval=day`)
   for (const x of await page.run(fades)) assert.ok(x.hidden <= 1 && x.right === 0, JSON.stringify(x))
+})
+
+test('the domain of a site opens it in a new tab, from its page and from the overview', async () => {
+  const link = `(e => e && [e.protocol, e.target, e.rel, e.firstChild.textContent === e.host + e.pathname.replace(/\\/$/, '')])`
+  for (const where of ['/sites/fieldnotes', '/?view=table']) {
+    await page.go(s.url + where)
+    assert.deepEqual(await page.run(`${link}(document.querySelector('main a.out'))`), ['https:', '_blank', 'noopener noreferrer', true], where)
+  }
+  clean(page)
 })
 
 test('retention of everybody is empty for periods that no group has finished', async () => {

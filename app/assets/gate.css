@@ -1,0 +1,49 @@
+/* The pages before the sign-in: the look of the website, the same hog, and one thing to do. */
+@font-face { font-family: Bagel; src: url(bagel.woff2) format("woff2"); font-display: swap; }
+@font-face { font-family: Familjen; src: url(familjen.woff2) format("woff2"); font-weight: 400 700; font-display: swap; }
+.door {
+  --blood: #d0213c; --fat: Bagel, "Arial Black", system-ui, sans-serif; --side: clamp(20px, 5vw, 84px);
+  display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) minmax(0, 1.15fr); min-height: 100vh; min-height: 100svh; position: relative; overflow: clip;
+  font: 17px/1.45 Familjen, system-ui, sans-serif;
+}
+.door > header { grid-area: 1 / 1 / 2 / 3; padding: 20px var(--side) 0; z-index: 1; }
+.door .brand { display: inline-flex; gap: 10px; font: 27px/1 var(--fat); letter-spacing: 0; }
+.door .mark svg { width: 38px; height: 38px; transition: transform .3s cubic-bezier(.3, 2.4, .5, 1); } .door .brand:hover svg { transform: rotate(-9deg) scale(1.1); }
+.door > main { align-self: center; width: 100%; max-width: none; margin: 0; padding: 32px var(--side) 72px; z-index: 1; }
+.gate { max-width: 430px; display: grid; gap: 18px; animation: rise .45s cubic-bezier(.2, .8, .3, 1) backwards; }
+.gate h1 { font: 400 clamp(46px, 5.6vw, 84px)/.98 var(--fat); letter-spacing: -.015em; margin-bottom: 6px; overflow-wrap: normal; }
+.gate .sub, .gate .hint { font-size: 16px; line-height: 1.45; text-wrap: pretty; } .gate .hint { font-size: 14.5px; }
+.gate .note { margin: 0; border-radius: 14px; font-size: 16px; }
+.gate .form { gap: 18px; } .gate .field label { gap: 6px; } .gate .field label > span { font-size: 16px; font-weight: 600; }
+.gate input { min-height: 54px; padding: 8px 16px; border: 2px solid var(--ink); border-radius: 14px; font-size: 18px; transition: border-color .15s, box-shadow .15s; }
+.gate input:focus { outline: 0; border-color: var(--thread); box-shadow: 0 0 0 4px color-mix(in srgb, var(--thread) 30%, transparent); }
+.gate .button { min-height: 58px; padding: 0 34px; margin-top: 4px; border: 0; border-radius: 99px; background: var(--blood); color: #fff; font: 400 22px/1 var(--fat); transition: transform .2s cubic-bezier(.3, 2.4, .5, 1), background .15s; }
+.gate .button:hover { background: #b8182f; transform: scale(1.03) rotate(-1deg); } .gate .button:active { transform: scale(.98); }
+.gate .button:focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 99px; }
+.gate a { font-weight: 600; text-decoration-color: currentColor; text-decoration-thickness: 1.5px; text-underline-offset: 4px; } .gate a:hover { color: var(--thread-ink); }
+
+.hog { grid-area: 1 / 2 / 3 / 3; align-self: end; justify-self: center; width: min(52vw, 92vh, 860px); margin-bottom: max(-9vh, -7vw); pointer-events: none; }
+.hog svg { display: block; width: 100%; overflow: visible; }
+.hog .skin, .hog .drop { fill: var(--blood); } .hog .eyes, .hog .snout { fill: #fcfdfc; } .hog .holes { fill: #17201e; }
+.hog .lids { fill: none; stroke: #17201e; stroke-width: 1.5; stroke-linecap: round; opacity: 0; }
+.hog .head { transform-origin: 32px 61px; animation: land 4.2s infinite; }
+.hog .drop { transform: translateY(-70px); animation: fall 4.2s infinite; }
+.hog .eyes { transform-origin: 32px 28.5px; animation: blink 6.3s infinite; }
+.hog .nose { transform-origin: 32px 45px; animation: sniff 5.1s infinite; }
+/* It does not look while a password is typed, and it shakes its head at a wrong one. */
+.door:has(input[type=password]:focus) .eyes { animation: none; opacity: 0; } .door:has(input[type=password]:focus) .lids { opacity: 1; }
+.door:has(.note.bad) .hog { animation: refuse .5s .15s; }
+@keyframes rise { from { opacity: 0; transform: translateY(14px); } }
+@keyframes fall { 0% { transform: translateY(-70px); animation-timing-function: cubic-bezier(.5, 0, .9, .6); } 21%, 100% { transform: translateY(15px); } }
+@keyframes land { 0%, 17% { transform: none; } 22% { transform: scale(1.03, .965); } 29% { transform: scale(.985, 1.02); } 37%, 100% { transform: none; } }
+@keyframes blink { 0%, 94%, 100% { transform: none; } 97% { transform: scaleY(.06); } }
+@keyframes sniff { 0%, 60%, 76%, 100% { transform: none; } 64%, 72% { transform: translateY(-.7px) scale(1.03); } 68% { transform: none; } }
+@keyframes refuse { 20%, 60% { transform: translateX(-2.4%) rotate(-1.5deg); } 40%, 80% { transform: translateX(2.4%) rotate(1.5deg); } }
+
+@media (max-width: 820px) {
+  .door { grid-template: auto auto minmax(min-content, 1fr) / minmax(0, 1fr); }
+  .door > header { grid-area: 1 / 1; } .door > main { grid-area: 2 / 1; padding: 34px var(--side) 0; } .gate { max-width: 480px; margin: 0 auto; }
+  .gate h1 { font-size: clamp(44px, 13vw, 64px); } .gate .button { width: 100%; }
+  .hog { grid-area: 3 / 1; align-self: end; width: min(84vw, 440px); height: min(50vw, 262px); margin: 20px 0 0; }
+}
+@media (forced-colors: active) { .hog .skin, .hog .drop { fill: CanvasText; } }

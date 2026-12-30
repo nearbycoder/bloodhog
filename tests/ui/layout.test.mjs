@@ -107,6 +107,17 @@ test('the list of all sites is never wider than the page, with large numbers', a
   })
 })
 
+test('boxes in one row of a page begin at the same height', async () => {
+  // Rules for the panels of one page once moved those of another.
+  for (const where of ['/', '/sites/big-shop']) {
+    await atEach([1440, 1024], where, async (_, at) => {
+      const rows = await page.run(`[...document.querySelectorAll('.grid, .home-cards')].map(g => [...g.children].filter(e => e.getClientRects().length).map(e => parseFloat(getComputedStyle(e).marginTop)))`)
+      assert.ok(rows.flat().length > 1, where)
+      for (const row of rows) for (const margin of row) assert.equal(margin, 0, `a panel is lower than its row on ${where} at ${at}`)
+    })
+  }
+})
+
 test('a sum of millions stays within its box, and no box is cut', async () => {
   await atEach(WIDTHS, '/sites/big-shop', async (width, at) => {
     const stats = await boxes('.stat'), numbers = await boxes('.stat strong')
