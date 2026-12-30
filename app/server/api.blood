@@ -22,6 +22,14 @@ priv struct TestBody { to: str }
 priv struct PasswordBody { current: str, password: str }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NameBody { name: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EmailBody { email: str }
+
+@derive(std.Json)
 priv struct Me { who: str, scopes: Vec<str>, sites: Vec<str>, user: bool }
 
 /// One operation, as the CLI and the MCP bridge read it.
@@ -93,11 +101,18 @@ priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response
             let l = app.desk.change_password(app.store, need_user(c)?, b.current, b.password)?
             answered(req, core.Answer { head: "the password of ${l.user.email} is changed", notes: ["every other session is signed out. API tokens go on working"] }).with_header("Set-Cookie", session_cookie(l.token, app.cfg.secure_cookies))
         }
+        R_SIGN_INS => answered(req, ops.show_sign_ins(app.store, need_user(c)?, cookie_token(req, app.cfg.secure_cookies) ?? "")?),
+        R_SIGN_INS_END => {
+            let user = need_user(c)?
+            let here = cookie_token(req, app.cfg.secure_cookies) ?? ""
+            let b = core.decode_args<ops.SignInArgs>(text_of(req.body_bytes()))?
+            answered(req, ops.end_sign_ins(app.store, user, here, b)?)
+        }
+        R_ME_NAME => answered(req, ops.set_own_name(app.store, need_user(c)?, read_body<NameBody>(req, "{\"name\":\"..\"}")?.name)?),
+        R_WITHDRAW => answered(req, ops.withdraw_invite(app.store, need_user(c)?, read_body<EmailBody>(req, "{\"email\":\"..\"}")?.email)?),
+        R_SERVER => answered(req, server_facts(app, need_user(c)?)?.answer()),
         R_BACKUP => {
-            c.access.need(.Export)?
-            let answer = make_backup(app.store, app.cfg, app.room.last())?
-            app.store.log(c.access.who, "backup", "database", answer.head)?
-            answered(req, answer)
+            answered(req, copy_now(app, c.access)?)
         }
         _ => fail core.Error.new(.NotFound, "no such path", "GET /api/v1/ops lists the operations"),
     }

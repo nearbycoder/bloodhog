@@ -1,0 +1,82 @@
+/// What somebody who is signed in sees and changes about themselves, and the people of the server as a page draws them.
+/// None of this is for the bearer of a token.
+namespace ops
+
+/// Where `user` is signed in, newest first. `here` is the token in the cookie of who asks.
+pub fn sign_ins(s: view store.Store, user: store.User, here: str) -> Vec<store.LoginInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { s.logins(user.id, here)? }
+
+pub fn end_sign_in(s: view store.Store, user: store.User, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { s.end_login(user.email, user.id, id.trim())? }
+
+/// Ends every sign-in but this one, and says how many.
+pub fn end_other_sign_ins(s: view store.Store, user: store.User, here: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { s.end_other_logins(user.email, user.id, here)? }
+
+pub fn show_sign_ins(s: view store.Store, user: store.User, here: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows: Vec<Vec<core.Cell>> = []
+    for l in sign_ins(s, user, here)? { rows.push([.Text(l.id.clone()), time_cell(l.created), time_cell(l.expires), if l.here { .Text("yes") } else { .Empty }]) }
+    core.Answer { head: "where ${user.email} is signed in, times in UTC", cols: ["id", "since", "until", "this_one"], rows }
+}
+
+/// Which sign-ins to end.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SignInArgs {
+    /// The id of one of them
+    pub id: Option<str> = .None
+    /// Or all but the one that asks
+    pub others: bool = false
+}
+
+pub fn end_sign_ins(s: view store.Store, user: store.User, here: str, a: SignInArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if a.id is .Some(_) == a.others { fail core.Error.bad("which sign-ins?", "send id for one, or others=true for all but this one") }
+    let .Some(id) = a.id else { return core.Answer { head: "${core.plural(end_other_sign_ins(s, user, here)?, "other sign-in")} ended" } }
+    end_sign_in(s, user, id)?
+    core.Answer { head: "the sign-in ${id.trim()} ended" }
+}
+
+/// Everybody chooses their own name, whatever their role. An empty one takes it away.
+pub fn set_own_name(s: view store.Store, user: store.User, name: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let clean = name.trim()
+    if clean.len() > 100 || core.one_line(clean) != clean { fail core.Error.bad("the name is too long or has line breaks", "send at most 100 bytes on one line") }
+    s.rename_user(user.email, user.id, clean)?
+    core.Answer { head: if clean.is_empty() { "${user.email} has no name now" } else { "${user.email} is called $clean now" } }
+}
+
+/// An invitation that nobody has used yet.
+@derive(Eq, Show)
+pub struct Invite {
+    /// Until when its link works. `.None` when it ran out.
+    pub until: Option<i64>
+    /// The mail with the link: when it was written, whether it was handed over, and why not. `.None` after 30 days.
+    pub mail: Option<store.MailLine>
+}
+
+@derive(Eq, Show)
+pub struct Person {
+    pub user: store.User
+    /// The one who asks.
+    pub me: bool
+    /// Only for somebody who has no password yet.
+    pub invite: Option<Invite>
+}
+
+/// Everybody with an account, by address, for who may manage users.
+pub fn people(s: view store.Store, user: store.User) -> Vec<Person> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    user.access().need(.MembersWrite)?
+    let waiting = s.invited()?
+    let out: Vec<Person> = []
+    for u in s.users()? {
+        let invite: Option<Invite> = match waiting.find({ w => w.user == u.id }) { .Some(w) => .Some(Invite { until: w.until, mail: w.mail.clone() }), .None => .None }
+        out.push(Person { me: u.id == user.id, invite, user: u.clone() })
+    }
+    out
+}
+
+/// Takes back an invitation that nobody has used. Whoever has a password already stays.
+pub fn withdraw_invite(s: view store.Store, user: store.User, email: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let mine = user.access()
+    mine.need(.MembersWrite)?
+    let address = std.text.ascii_lower_str(email.trim())
+    let .Some(u) = s.users()?.find({ x => x.email == address }) else { fail core.Error.new(.NotFound, "nobody was invited as ${core.one_line(core.clip(address, 80))}", "members list shows everybody") }
+    s.withdraw(mine.who, u.id)?
+    core.Answer { head: "the invitation of $address is withdrawn", notes: ["the link in the mail does not work any more"] }
+}

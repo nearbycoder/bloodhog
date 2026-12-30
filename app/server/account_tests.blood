@@ -1,0 +1,96 @@
+/// What only somebody who is signed in may ask for, and the state of the server.
+namespace server
+
+priv fn get_as(path: str, cookie: str) -> http.TestReq { http.TestReq.get(path).host(HOST).header("Cookie", cookie).header("Accept", "text/plain") }
+
+priv fn send_as(path: str, cookie: str, body: str) -> http.TestReq { post(path, body).header("Cookie", cookie).header("Origin", "https://$HOST").header("Accept", "text/plain") }
+
+test "no token reaches sign-ins, names, invitations or the state of the server" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [
+            http.TestReq.get("/api/v1/sign-ins").host(HOST).bearer(k.token),
+            call("/api/v1/sign-ins/end", k.token, "{\"others\":true}"),
+            call("/api/v1/me", k.token, "{\"name\":\"Eve\"}"),
+            call("/api/v1/members/withdraw", k.token, "{\"email\":\"ann@example.com\"}"),
+            http.TestReq.get("/api/v1/server").host(HOST).bearer(k.token),
+            http.TestReq.get("/api/v1/server").host(HOST),
+            // The cookie writes from our own pages only.
+            post("/api/v1/sign-ins/end", "{\"others\":true}").header("Cookie", k.cookie),
+        ])?
+        assert statuses(res) == [403, 403, 403, 403, 403, 401, 403]
+        assert app.store.users()?[0].name == "Ann" && app.store.logins(1)?.len() == 1
+    }
+}
+
+test "a signed-in user ends the others, takes a name, and reads the state of the server" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let other = app.store.login("ann@example.com", "a long password")?.token
+        let res = play(app, [
+            get_as("/api/v1/sign-ins", k.cookie),
+            send_as("/api/v1/sign-ins/end", k.cookie, "{\"others\":true}"),
+            send_as("/api/v1/me", k.cookie, "{\"name\":\"Ann Example\"}"),
+            send_as("/api/v1/me", k.cookie, "{\"nam\":\"x\"}"),
+            send_as("/api/v1/members/withdraw", k.cookie, "{\"email\":\"ann@example.com\"}"),
+            send_as("/api/v1/backup", k.cookie, "{}"),
+            get_as("/api/v1/server", k.cookie),
+        ])?
+        assert statuses(res) == [200, 200, 200, 400, 409, 200, 200]
+        assert body_of(res[0]).contains("yes") && body_of(res[1]).contains("1 other sign-in ended")
+        assert app.store.signed_in(other)? is .None && app.store.users()?[0].name == "Ann Example"
+        let said = body_of(res[6])
+        assert said.contains(VERSION) && said.contains("https://stats.example") && said.contains("bloodhog-20261005-1200")
+    }
+}
+
+test "the time of a copy is read back out of its name" {
+    for ms in [0i64, NOON, NOON + 45_296_000, 1_709_164_800_000] { assert copy_time(backup_name(ms)) == .Some(ms) }
+    for name in ["", "bloodhog-old.db", "bloodhog-20261305-120000.db", "bloodhog-20261005x120000.db", "bloodhog-2026100a-120000.db"] { assert copy_time(name) is .None }
+}
+
+test "one copy at a time, and a failure stays in sight until one works" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        let ann = app.store.users()?[0].clone()
+        assert app.pulse.start_copy() && server_facts(app, ann)?.run.copying
+        assert (try copy_now(app, owner())) is .Err(e) && e.code is .Conflict
+        app.pulse.end_copy(.Some(core.Error.new(.DiskFull, "no copy was made", "enlarge the volume")))
+        let bad = server_facts(app, ann)?.run
+        assert !bad.copying && bad.copies.is_empty() && bad.failed is .Some(x) && x.1.code is .DiskFull
+        let _ = copy_now(app, owner())?
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let _ = copy_now(app, owner())?
+        let good = server_facts(app, ann)?.run
+        assert good.failed is .None && good.copies.len() == 2 && good.since == NOON && good.version == VERSION
+        assert good.copies[0].at is .Some(a) && good.copies[1].at is .Some(b) && a > b && good.copies[0].bytes > 0
+        assert (try copy_now(app, core.Access { who: "ci", scopes: core.agent_scopes(), sites: [.All] })) is .Err(e) && e.code is .Forbidden
+    }
+}
+
+priv fn kept(app: view App) -> u32 { match app.store.catalog().datasets.find({ d => d.env is .Prod }) { .Some(d) => d.keep_days, .None => 0 } }
+
+test "a shorter keep time on the page asks before it deletes events" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let old = "{\"api_key\":\"${k.secret}\",\"historical_migration\":true,\"batch\":[{\"event\":\"opened\",\"uuid\":\"01a2c44b-0000-7000-8000-000000000001\",\"distinct_id\":\"u1\",\"timestamp\":\"2026-03-05T11:59:00Z\"}]}"
+        let form = "do=privacy&id_mode=persistent&keep_days="
+        let res = play(app, [post("/batch/", old), page_post("/sites/shop/settings", "${form}400", k.cookie), page_post("/sites/shop/settings", "${form}30", k.cookie)])?
+        assert statuses(res) == [200, 303, 200]
+        let page = body_of(res[2])
+        assert page.contains("Delete events older than 30 days") && page.contains("1 event in prod")
+        assert kept(app) == 400
+        let parts = page.split("name=\"confirm\" value=\"")
+        assert parts.len() == 2
+        let done = play(app, [page_post("/sites/shop/settings", "${form}30&confirm=${ui.url_part(parts[1].split("\"")[0])}", k.cookie)])?
+        assert statuses(done) == [303] && kept(app) == 30
+    }
+}

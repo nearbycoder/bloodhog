@@ -345,6 +345,7 @@ test "with no free byte people still sign in and out, and tokens read" {
                 tokens.push(s.login("bob@example.com", "battery staple")?.token.clone())
                 assert ask(s, "SELECT count(*) FROM login")? == 0
                 for t in tokens { assert s.signed_in(t)?.is_some() }
+                assert [l.here for l in s.logins(ann, tokens[1])?].len() == 3 && s.logins(ann, tokens[1])?.any({ l => l.here })
                 s.logout(tokens[0])?
                 assert s.signed_in(tokens[0])? is .None && s.signed_in(tokens[1])? is .Some(u) && u.id == ann
                 let _ = s.maintain()
