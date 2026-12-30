@@ -2,7 +2,7 @@
 import test, { after, before, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { Server, wait } from './lib/server.mjs'
-import { BROWSER, Web, ready, tag } from './lib/browser.mjs'
+import { BROWSER, Web, fileTag, ready, tag } from './lib/browser.mjs'
 
 let server, web, key
 const GOALS = ['convert=/play', 'store=store.example/app/details?id=7', 'any=/docs/*', 'steam=steam://run/7']
@@ -110,6 +110,26 @@ test('nothing is stored or even looked up, and the body holds no id and nothing 
   const text = JSON.stringify(kept)
   assert.ok(!/SECRET|ada@|203\.0\.113|Mozilla/.test(text), text)
   await person.close()
+})
+
+test('the address of the page stays in the browser, whatever the site says about referrers', async () => {
+  const open = { 'referrer-policy': 'unsafe-url' }
+  web.put('blog.example/open', { headers: open, body: tag(key) })
+  web.put('blog.example/open-file', { headers: open, body: fileTag(key) })
+  for (const [path, cache] of [['/open', true], ['/open', false], ['/open-file', true]]) {
+    web.forget()
+    const person = await web.person()
+    const page = await person.newPage()
+    // Playwright turns the cache off with this, so `import` asks the server a second time.
+    if (!cache) await page.route('http://nobody.example/', r => r.abort())
+    await page.goto(`http://blog.example${path}?email=ada@example.com&token=SECRET`)
+    await web.until(all => all.some(e => e.event === '$pageview'))
+    assert.deepEqual([...new Set(web.calls.map(c => c.path))].sort(), ['/i', '/t.js'])
+    if (!cache) assert.equal(web.calls.filter(c => c.path === '/t.js').length, 2)
+    // WebKit names the host when it imports, never more.
+    for (const c of web.calls) assert.match(c.headers.referer ?? '', /^(http:\/\/blog\.example\/)?$/, `${path} ${c.path}`)
+    await person.close()
+  }
 })
 
 test('the program for this mode has no word for a store or an id', async () => {

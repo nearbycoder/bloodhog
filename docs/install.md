@@ -19,18 +19,18 @@ bloodhog sites-write create my-site --domains example.com --id-mode views
 ```
 
 ```html
-<script>(async u=>{try{await fetch(u);await import(u)}catch{}})("https://stats.example.com/t.js?k=KEY")</script>
+<script referrerpolicy="no-referrer">(async u=>{try{await fetch(u,{referrerPolicy:"no-referrer"});await import(u)}catch{}})("https://stats.example.com/t.js?k=KEY")</script>
 ```
 
 Put the tag anywhere in the page, best in `<head>`. It sends one `$pageview` for each view, and a new one when the address changes without a load or when the browser brings a page back from its cache.
 
-The script has no dependencies and is about 2.5 KB packed for a site that counts views, and 3.7 KB for others. If the server is down, slow or blocked, the page does not notice. That is why the tag is not a plain `<script src>`: a browser would hold back the page's `load` event until the server answers, also with `async`, and everything that waits for `load` with it. A plain one would also send your server the cookies of your whole domain. For a policy without inline scripts there is [another tag](#content-security-policy-and-own-domain).
+The script has no dependencies and is about 2.5 KB packed for a site that counts views, and 3.7 KB for others. If the server is down, slow or blocked, the page does not notice. That is why the tag is not a plain `<script src>`: a browser would hold back the page's `load` event until the server answers, also with `async`, and everything that waits for `load` with it. A plain one would also send your server the cookies of your whole domain, and the full address of the page if your site has an open referrer policy. For a policy without inline scripts there is [another tag](#content-security-policy-and-own-domain).
 
 Pages on `localhost` and `*.local` count for the environment `dev`, also with this key, so look for your first test with `--env dev`.
 
 ### Options
 
-Attributes of the tag, such as `<script data-time>(async u=>...`:
+Attributes of the tag, such as `<script data-time referrerpolicy="no-referrer">(async u=>...`:
 
 | Attribute | Effect |
 |---|---|
@@ -142,8 +142,8 @@ Use the same tag. There is no package to install, and the router needs no code: 
 import Script from 'next/script'
 
 export default function Layout({ children }) {
-  return <html><body>{children}<Script id="stats">
-    {'(async u=>{try{await fetch(u);await import(u)}catch{}})("https://stats.example.com/t.js?k=KEY")'}
+  return <html><body>{children}<Script id="stats" referrerPolicy="no-referrer">
+    {'(async u=>{try{await fetch(u,{referrerPolicy:"no-referrer"});await import(u)}catch{}})("https://stats.example.com/t.js?k=KEY")'}
   </Script></body></html>
 }
 ```
@@ -159,7 +159,7 @@ createRoot(element, { onCaughtError: report, onUncaughtError: report })
 app.config.errorHandler = error => { console.error(error); report(error) }
 ```
 
-A tag manager may add the script later. That works too. So does `import('https://stats.example.com/t.js?k=KEY')` in code of your own; options need a tag.
+A tag manager may add the script later. That works too. So does `import('https://stats.example.com/t.js?k=KEY')` in code of your own; options need a tag. Your page's own referrer policy decides then what the request for the script says about the page.
 
 ## GitHub Pages and other static hosts
 
@@ -237,7 +237,7 @@ script-src 'nonce-VALUE' https://stats.example.com; connect-src https://stats.ex
 The tag is an inline script, so it needs the page's nonce: `<script nonce="VALUE">`. A policy without a nonce and without `'unsafe-inline'` takes this one instead, with only the address in `script-src`:
 
 ```html
-<script async crossorigin="anonymous" src="https://stats.example.com/t.js?k=KEY"></script>
+<script async crossorigin="anonymous" referrerpolicy="no-referrer" src="https://stats.example.com/t.js?k=KEY"></script>
 ```
 
 It counts the same. The one difference: while the server accepts connections but does not answer, the page's `load` event waits for it.

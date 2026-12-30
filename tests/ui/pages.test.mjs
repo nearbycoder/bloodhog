@@ -58,8 +58,8 @@ test('from the setup token to the first event of a new site', async () => {
     assert.match(await p.text('h1'), /^My <b>app<\/b> is ready/)
     const [tag, plain, snippet] = await p.run(`[...document.querySelectorAll('.copy pre')].map(e => e.textContent.trim())`)
     const key = /bhp_[\w-]+/.exec(tag)[0]
-    assert.equal(tag, `<script>(async u=>{try{await fetch(u);await import(u)}catch{}})("${fresh.url}/t.js?k=${key}")</script>`)
-    assert.equal(plain, `<script async crossorigin="anonymous" src="${fresh.url}/t.js?k=${key}"></script>`, 'for sites that allow no inline script')
+    assert.equal(tag, `<script referrerpolicy="no-referrer">(async u=>{try{await fetch(u,{referrerPolicy:"no-referrer"});await import(u)}catch{}})("${fresh.url}/t.js?k=${key}")</script>`)
+    assert.equal(plain, `<script async crossorigin="anonymous" referrerpolicy="no-referrer" src="${fresh.url}/t.js?k=${key}"></script>`, 'for sites that allow no inline script')
     assert.ok(snippet.includes(`posthog.init('${key}'`) && snippet.includes(`api_host: '${fresh.url}'`), snippet)
     assert.match(await p.text('.wait'), /Waiting for the first event/)
 

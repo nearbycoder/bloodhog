@@ -143,10 +143,10 @@ export class Web {
 }
 
 /** What the install page and the guide give. `attributes` are options of the counter. */
-export const tag = (key, attributes = '') => `<script ${attributes}>(async u=>{try{await fetch(u);await import(u)}catch{}})("${ORIGIN}/t.js?k=${key}")</script>`
+export const tag = (key, attributes = '') => `<script referrerpolicy="no-referrer" ${attributes}>(async u=>{try{await fetch(u,{referrerPolicy:"no-referrer"});await import(u)}catch{}})("${ORIGIN}/t.js?k=${key}")</script>`
 
 /** The one for pages whose policy forbids inline scripts. */
-export const fileTag = (key, attributes = '') => `<script async crossorigin="anonymous" src="${ORIGIN}/t.js?k=${key}" ${attributes}></script>`
+export const fileTag = (key, attributes = '') => `<script async crossorigin="anonymous" referrerpolicy="no-referrer" src="${ORIGIN}/t.js?k=${key}" ${attributes}></script>`
 
 /** Waits until the counter runs in the page. */
 export const ready = page => page.waitForFunction(() => window.bloodhog && window.bloodhog.capture)

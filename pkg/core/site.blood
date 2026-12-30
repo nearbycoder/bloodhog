@@ -295,7 +295,7 @@ pub fn Site.steps(s: Site, events: Vec<EventRef>) -> Vec<Step> fails { Error } {
 /// page's `load` event for as long as the server does not answer, also with `async`, and brings the server
 /// the cookies of the whole domain. `import` alone would delay it in Safari, so `fetch` waits for the
 /// server, and `import` finds in the browser's cache what it brought.
-pub fn tracker_tag(origin: str, key: str) -> str { "<script>(async u=>{try{await fetch(u);await import(u)}catch{}})(\"$origin/t.js?k=$key\")</script>" }
+pub fn tracker_tag(origin: str, key: str) -> str { "<script referrerpolicy=\"no-referrer\">(async u=>{try{await fetch(u,{referrerPolicy:\"no-referrer\"});await import(u)}catch{}})(\"$origin/t.js?k=$key\")</script>" }
 
 /// The same for pages whose policy forbids inline scripts.
-pub fn tracker_file_tag(origin: str, key: str) -> str { "<script async crossorigin=\"anonymous\" src=\"$origin/t.js?k=$key\"></script>" }
+pub fn tracker_file_tag(origin: str, key: str) -> str { "<script async crossorigin=\"anonymous\" referrerpolicy=\"no-referrer\" src=\"$origin/t.js?k=$key\"></script>" }

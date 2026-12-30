@@ -60,7 +60,7 @@ To receive events from the internet, put a proxy with TLS in front: [docs/self-h
 From a website:
 
 ```html
-<script>(async u=>{try{await fetch(u);await import(u)}catch{}})("https://stats.example.com/t.js?k=THE-PUBLIC-KEY")</script>
+<script referrerpolicy="no-referrer">(async u=>{try{await fetch(u,{referrerPolicy:"no-referrer"});await import(u)}catch{}})("https://stats.example.com/t.js?k=THE-PUBLIC-KEY")</script>
 ```
 
 It counts views, also in single-page apps, and links that people follow to your app or a shop. A site chooses whether it only counts views, tells visitors apart for one day, asks for consent, or remembers visitors. [docs/install.md](docs/install.md) has the four modes, frameworks, events of your own, servers and [posthog-js](https://github.com/PostHog/posthog-js).

@@ -68,7 +68,7 @@
         delay = Math.min(delay * 2 || 2000, 300000)
         wait(Math.max(delay * (1 + Math.random() / 4), seconds * 1000))
       }
-      new Promise(sent => sent(fetch(base + 'i', { method: 'POST', body, keepalive: flying < MAX_FLYING, credentials: 'omit' }))).then(r => {
+      new Promise(sent => sent(fetch(base + 'i', { method: 'POST', body, keepalive: flying < MAX_FLYING, credentials: 'omit', referrerPolicy: 'no-referrer' }))).then(r => {
         if (r.status === 429 || r.status >= 500) return again(+r.headers.get('retry-after') || 0)
         landed()
         delay = 0
