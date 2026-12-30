@@ -18,28 +18,28 @@ This document is binding. If code needs to differ, change this file in the same 
 
 | Path | Namespace | Caps | Holds |
 |---|---|---|---|
-| `pkg/core` | `core` | none | ids, event row, `Query` and result types, time zones and day boundaries, errors, scopes, compact table and columnar JSON output |
+| `pkg/core` | `core` | none | ids, event row, `Query` and result types, the board of many sites with its averages and growth, time zones and day boundaries, errors, scopes, compact table and columnar JSON output |
 | `pkg/wire` | `wire` | none | decode PostHog v0/v1 and native bodies, normalise, clean URLs, user agent and bot marks, channel rules, money |
-| `pkg/engine` | `engine` | none | segment codec, MemTable, kernels: trend, breakdown, funnel, retention, sessions, overlap, lifecycle |
+| `pkg/engine` | `engine` | none | segment codec, MemTable, kernels: trend, breakdown, funnel, retention, sessions, overlap, lifecycle, and the board, which gives each site its own numbers |
 | `pkg/store` | `store` | Clock, Fs, Stdio, Random | the one SQLite file: hot log, segments, dictionaries, dedupe, identity, metadata, auth, audit, migrations |
-| `pkg/ops` | `ops` | from store | operation structs and handlers, permission checks, query admission |
-| `pkg/charts` | `charts` | none | SVG/HTML string charts used by UI and exports |
+| `pkg/ops` | `ops` | from store | operation structs and handlers, permission checks, query admission, and what only the pages ask: several reports at once and the board of all sites |
+| `pkg/charts` | `charts` | none | SVG/HTML string charts used by UI and exports; `many.blood` has the plot of many sites, its strips of days and small lines |
 | `app/server` | `server` | host | HTTP, the two worker pools, jobs, signing in, MCP over HTTP, static assets, UI pages |
-| `app/ui`, `app/wasm` | `ui`, `island` | none | pages, and the one WASM module with their four live parts, on blood-web |
-| `app/assets` | `assets` | none | style sheet, icon, blood-web's three small scripts, and `files.blood`, which holds all of them and the module, packed |
+| `app/ui`, `app/wasm` | `ui`, `island` | none | pages, and the one WASM module with their six live parts, on blood-web |
+| `app/assets` | `assets` | none | the style sheet and `many.css`, which the build joins to it, icon, the rules for loading ahead (`ahead.json`), blood-web's three small scripts, and `files.blood`, which holds all of them and the module, packed |
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
 | `js/` | | | the browser counter (`tracker.js`), the only hand-written JavaScript of the product, and its build, which writes `pkg/wire/tracker_js.blood` |
 | `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script |
 | `tests/deploy/` | | | the release script against a repository on disk, and whether the files that say how bloodhog runs agree |
 | `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the counter in a real browser, the MCP SDKs, REST and the CLI, checked against a count made in the test |
-| `tests/ui/` | | | the pages in a real headless Chrome with made-up traffic, and `shots.mjs`, which takes pictures of all of them |
+| `tests/ui/` | | | the pages in a real headless Chrome with made-up traffic, `crowd.mjs` with worlds of 130 sites, 3 sites and 12 visitors, `start.mjs`, which leaves one running to look at, and `shots.mjs`, which takes pictures of all pages |
 | `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
 `scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node, Google Chrome (or `BROWSER=webkit` and the like) and, the first time, npm. It also fails when `tracker_js.blood` is not what `tracker.js` gives or is over its size limit. `node --test tests/deploy/*.test.mjs` needs Node and git. `scripts/ui.sh` runs `tests/ui`; it needs Node and a Chrome. CI runs all of them.
 
-`node scripts/build-ui.mjs` writes `app/assets/files.blood` and must run after a change to the style sheet, the live parts, `pkg/charts` or `app/wasm`; it needs `wasm-ld` from LLVM. The result is committed, so building the server needs no second target, and `scripts/check.sh` fails when it is older than its sources.
+`node scripts/build-ui.mjs` writes `app/assets/files.blood` and must run after a change to the style sheets, the live parts, `pkg/charts` or `app/wasm`; it needs `wasm-ld` from LLVM. The result is committed, so building the server needs no second target, and `scripts/check.sh` fails when it is older than its sources.
 
 Files stay under 800 lines. Packages without caps stay pure so they test fast and can compile to WASM.
 
@@ -168,9 +168,9 @@ The CLI reads its address and token from `BLOODHOG_URL` and `BLOODHOG_TOKEN`, or
 
 ## Pages
 
-- Addresses: `/` (all sites), `/sites/{site}`, `/sites/{site}/install`, `/sites/{site}/settings`, `/new`, `/reports`, `/settings` (API tokens), `/settings/people`, `/setup`, `/login`. Range, filters, environment and the chosen number are in the query string, so every view can be kept and shared. `/ui/...` answers parts of a page to its own script.
+- Addresses: `/` (all sites), `/compare`, `/go` (where the field for a site leads without a script), `/sites/{site}`, `/sites/{site}/install`, `/sites/{site}/settings`, `/new`, `/reports`, `/settings` (API tokens), `/settings/people`, `/setup`, `/login`. Range, filters, environment and the chosen number are in the query string, so every view can be kept and shared. `/ui/...` answers parts of a page to its own script.
 - The query pool answers them, so a page never delays an event. Pages call `pkg/ops` like an agent does, with the rights of the signed-in user. `pkg/ops/board.blood` adds what an answer in text cannot give: several reports in one slot, where a refused one costs only its own panel and those that differ only in how they are split are read together, and typed facts about a site.
-- **Every page is complete without a script.** Links and forms do everything; each chart has its numbers as a table. The module (93 KB packed) adds four parts: values of a chart by pointer and arrow keys, the live panel, finding a site while typing, and a sign that a page is loading. Copy buttons come from blood-web.
+- **Every page is complete without a script.** Links and forms do everything; each chart has its numbers as a table. The module (166 KB packed) adds six parts: values of a chart by pointer and arrow keys, the same for a plot of many sites, the live panel, finding a site in a list, the field that goes to a site or puts one on the chart, and a sign that a page is loading. Every page loads it, because every page has the field; it is kept for a year. Copy buttons come from blood-web.
 - A form posts to its own page and is refused unless `Origin` or `Sec-Fetch-Site` says it comes from there. When it worked the reader is sent on; when not, the page returns with what was typed, except a password. Deleting a site and making a key ask once more with the confirm token of `sites_write`.
 - The content policy allows only files of this server: no inline script or style, no frame, no form to elsewhere. The module needs `wasm-unsafe-eval`. So a place on a chart is an SVG attribute or a class, never a style. A page with a new secret is not compressed. Files have the hash of their content in the address and are kept for a year.
 - Text from outside is escaped by blood-web, or by `charts.esc` in the markup of charts and lists. No other markup is inserted.
@@ -180,7 +180,18 @@ The CLI reads its address and token from `BLOODHOG_URL` and `BLOODHOG_TOKEN`, or
 - The list of all sites gives up columns in steps as the window gets narrower: events, then visits and errors, then views, rate and the last event, then conversions, then revenue. Each step has room for numbers of eight digits, sums in two currencies and a font as wide as Verdana, because the fonts of Linux are wider than those of a Mac.
 - One of something is said in the singular, on pages and in answers: `core.noun` gives the word.
 - One query takes 10 goals, so the page asks for more in several. A goal whose answer failed shows `–`, never 0.
-- The last point of a chart is dotted when its period is not over, and so is the last point of the period before, which ends at the same time of day. Changes have no colour, because more is not always better.
+- The last point of a chart is dotted when its period is not over, and so is the last point of the period before, which ends at the same time of day. Changes have no colour on the pages of one site, because more is not always better there: think of errors. On the pages about many sites, which show only visitors, views, conversions and their rate, a change is green or red with an arrow, because the eye has to find the few that moved among 130.
+
+### Pages about many sites
+
+- They read one board: `Desk.sites_board` gives each site its tiles by hour, day, week or month, now and before, its totals, sources and countries. It takes two passes over the events of a range, one about visits and one about everybody who was active, however many sites and splits there are. The time before takes two more, all in one slot and one budget of time and memory. Days are those of the site's own zone, and the time before ends at the same time of day. Development never appears.
+- **Visitors are counted per site** and the sum over sites says so, because somebody on two sites is two visitors. A site in `views` mode has no visitors, so it is in no sum of visitors and has no line there; its rate is conversions for each view. The conversion is the goal `@convert` of each site. When all sites call it the same, that is its name on the page, else it is "Conversions".
+- An answer that took more than 60 ms is given again for 10 s to whoever may see the same sites (`Boards`), because every click on a box is a new page. A quick server always answers from the events.
+- **Grey is a site that is not picked, a colour is one that is, and crimson is only for all together.** Up to 8 sites are picked. The address holds them with their colours (`s=shop.1~blog.3`), so a site keeps its colour while others come and go and a link shows the same to everybody. `s=none` is an empty chart; without `s` the page picks. Sites the reader may not see are left out without a word. All pages about many sites read the same address (`Lens`), so links between them keep everything.
+- **Few is said, not drawn.** A plot reaches at least to 10. A line begins at the first day with data, and nothing is drawn as zero before it. A rate of fewer than 20 visitors is told as "2 of 3". Growth compares with the first 7 full days and needs 20 visitors in them; sites with fewer are named as left out. An average of 7 days needs 4 of them and has no value for today. It is the usual form from 5 lines and 28 days on, unless there are only a few visitors a day; a switch always says which form is shown.
+- Each name stands at the value of the last full day and today's dotted piece runs on behind it. On a phone the names are below, or above the strips of days.
+- A plot is one SVG that is stretched to its box, with lines that keep their width and words in HTML beside it. A wide and a narrow copy would double the largest part of the page. Each grey line is a path of its own, so CSS alone can bring one out while its name anywhere on the page is pointed at. The build writes these rules for 200 marks; sites past those have no such highlight.
+- **The next page is loaded while the pointer rests on its link**, by a `Speculation-Rules` header that names a file of ours, so the content policy stays as it is. Chrome does it also with `no-store`: such a page is used once, by the click, and dropped with the page it was linked from. It can be as old as the time between pointing and clicking. This is safe because no page changes anything on GET, and it costs a page view on the server for a link that was only pointed at. Other browsers ignore the header. Page changes are `@view-transition` in CSS; nothing moves under `prefers-reduced-motion`.
 
 ## Client side
 

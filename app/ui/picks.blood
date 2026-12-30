@@ -103,7 +103,7 @@ pub fn Picks.is_same(p: Picks, slugs: Vec<str>) -> bool { p.list.len() == slugs.
 pub struct Lens {
     pub from: str = USUAL_RANGE
     pub to: str = "now"
-    /// A name of `ops.METRICS`. Empty is visitors.
+    /// A name of `core.METRICS`. Empty is visitors.
     pub metric: str = ""
     /// Only sites with this tag.
     pub tag: str = ""
