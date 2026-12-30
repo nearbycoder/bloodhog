@@ -61,17 +61,28 @@ priv fn load_crowds(mut c: Conn, mut l: Live) needs { std.sys.Fs } fails { core.
         note_actor(mut l.crowds, (row >> 32).to_u32(), low_id(row), low_id(as_int(cell(st, 1)?)), as_int(cell(st, 2)?))
         true
     }?
+    // Events may still have the ids of deleted people, also the highest ones.
+    conn_each<core.Error>(mut c, "SELECT id, next_id FROM dataset", []) { st =>
+        let at = l.crowds.ensure(as_u32(cell(st, 0)?), Crowd { person: [], first: [] })
+        let len = as_uint(cell(st, 1)?)
+        l.crowds.with_value_mut(at) { mut x => make_room(mut x, len) }
+        true
+    }?
 }
 
 priv fn note_actor(mut crowds: Map<u32, Crowd>, dataset: u32, aid: u32, person: u32, first: i64) {
     let at = crowds.ensure(dataset, Crowd { person: [], first: [] })
     crowds.with_value_mut(at) { mut x =>
-        while x.person.len() <= aid.to_u64() {
-            x.person.push(0)
-            x.first.push(std.i64.MAX)
-        }
+        make_room(mut x, std.num.max(aid, person).to_u64() + 1)
         x.person[aid.to_u64()] = person
         x.first[aid.to_u64()] = first
+    }
+}
+
+priv fn make_room(mut c: Crowd, len: u64) {
+    while c.person.len() < len {
+        c.person.push(0)
+        c.first.push(std.i64.MAX)
     }
 }
 

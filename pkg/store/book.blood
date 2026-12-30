@@ -31,6 +31,7 @@ priv struct Book {
     site: u32
     mode: core.IdMode
     keep_days: u32
+    archived: bool
     next_id: u32
     next_session: u64
     moved: bool
@@ -67,13 +68,14 @@ priv const MAX_CACHED: u64 = 200_000
 priv const COARSE_MS: i64 = 3_600_000
 
 priv fn load_book(mut c: Conn, dataset: u32, sip: std.crypto.SipKey) -> Book needs { std.sys.Fs } fails { core.Error } {
-    let row = conn_first(mut c, "SELECT site, id_mode, keep_days, next_id, next_session FROM dataset WHERE id=?", [int(dataset.to_i64())])?
+    let row = conn_first(mut c, "SELECT site, id_mode, keep_days, next_id, next_session, (SELECT archived FROM site WHERE site.id=dataset.site) FROM dataset WHERE id=?", [int(dataset.to_i64())])?
     let .Some(d) = row else { fail core.Error.new(.NotFound, "no dataset $dataset", "create the site first") }
     let b = Book {
         dataset,
         site: as_u32(d[0]),
         mode: id_mode(as_int(d[1])),
         keep_days: as_u32(d[2]),
+        archived: as_int(d[5]) != 0,
         next_id: as_u32(d[3]),
         next_session: as_uint(d[4]),
         moved: false,

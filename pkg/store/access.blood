@@ -1,0 +1,329 @@
+/// Who may use the store's data: users with passwords, their sign-ins, and API tokens.
+///
+/// Tokens are 256 random bits and shown once. The file has only their BLAKE3 hash, which is enough
+/// because nobody can guess them. Passwords can be guessed, so they get Argon2id.
+namespace store
+
+/// Argon2id with 19 MiB, 2 passes and 1 lane: the least OWASP allows, and small enough for a VPS with
+/// 1 GB. One run takes about 9 ms on a fast desk machine.
+priv const ARGON_KIB: u32 = 19_456
+priv const ARGON_PASSES: u32 = 2
+priv const ARGON_LANES: u32 = 1
+
+pub const MIN_PASSWORD: u64 = 10
+priv const MAX_PASSWORD: u64 = 1_024
+
+/// How long a sign-in lasts.
+pub const LOGIN_MS: i64 = 30 * 86_400_000
+
+/// A hash of no password, at the current cost. An unknown email address takes as long as a wrong password.
+priv const DECOY_HASH: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+@derive(Eq, Show)
+pub struct User {
+    pub id: u32
+    pub email: str
+    pub name: str
+    pub role: core.Role
+    /// Given on top of the role, such as `persons:read`.
+    pub extra: core.Scopes
+    pub sites: Vec<core.SiteRef>
+    pub disabled: bool
+    pub created: i64
+}
+
+@derive(Eq, Show)
+pub struct Login {
+    pub user: User
+    /// For the cookie.
+    pub token: str
+    pub expires: i64
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub id: u32
+    pub name: str
+    pub scopes: core.Scopes
+    pub sites: Vec<core.SiteRef>
+    /// Whose it is. It never gives more than this user has now.
+    pub user: Option<u32>
+    pub created: i64
+    /// 0 means never.
+    pub expires: i64
+    /// The last use, to the hour. 0 means never.
+    pub used: i64
+    pub revoked: bool
+}
+
+@derive(Eq, Show)
+pub struct NewToken { pub token: Token, pub text: str }
+
+/// What a new token may do.
+@derive(Eq, Show)
+pub struct Grant {
+    pub name: str
+    pub scopes: core.Scopes
+    pub sites: Vec<core.SiteRef>
+    pub user: Option<u32> = .None
+    pub days: Option<u32> = .None
+}
+
+/// What a new user gets, and what an update replaces.
+@derive(Eq, Show)
+pub struct Member {
+    pub name: str
+    pub role: core.Role
+    pub extra: core.Scopes = core.Scopes {}
+    pub sites: Vec<core.SiteRef> = [.All]
+    pub disabled: bool = false
+}
+
+pub fn User.access(u: User) -> core.Access { core.Access { who: u.email.clone(), scopes: u.role.scopes().union(u.extra), sites: u.sites.clone() } }
+
+priv fn hash_password(password: str) -> str needs { std.sys.Random } fails { core.Error } {
+    if password.len() < MIN_PASSWORD || password.len() > MAX_PASSWORD { fail core.Error.bad("the password has ${password.len()} bytes", "choose one with $MIN_PASSWORD to $MAX_PASSWORD") }
+    let salt = random_bytes(16)?
+    let tag = std.crypto.argon2id(password, salt, ARGON_KIB, ARGON_PASSES, ARGON_LANES, 32) catch { _ => fail core.Error.new(.Internal, "the password could not be hashed", "check the free memory of the host") }
+    "$$argon2id$$v=19$$m=$ARGON_KIB,t=$ARGON_PASSES,p=$ARGON_LANES$$${std.enc.base64_str(salt, .StandardNoPad)}$$${std.enc.base64_str(tag, .StandardNoPad)}"
+}
+
+/// Reads the cost from the hash, so older ones stay good when the constants change.
+priv fn is_password(password: str, phc: str) -> bool {
+    if password.len() > MAX_PASSWORD { return false }
+    let parts = phc.split("$$")
+    if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" { return false }
+    let cost = parts[3].split(",")
+    if cost.len() != 3 { return false }
+    try {
+        let m = cost_of(cost[0], "m=")?
+        let t = cost_of(cost[1], "t=")?
+        let p = cost_of(cost[2], "p=")?
+        if m > 262_144 || t > 16 || p > 16 { return false }
+        let salt = std.enc.base64_decode_vec(parts[4], .StandardNoPad)?
+        let want = std.enc.base64_decode_vec(parts[5], .StandardNoPad)?
+        let got = std.crypto.argon2id(password, salt, m.to_u32(), t.to_u32(), p.to_u32(), want.len())?
+        std.crypto.ct_eq(got, want)
+    } catch { _ => false }
+}
+
+priv fn cost_of(part: str, name: str) -> u64 fails { std.Malformed, std.Overflow } {
+    if !part.starts_with(name) { fail std.Malformed { at: 0 } }
+    std.num.parse_u64(part[name.len()..part.len()])?
+}
+
+priv fn clean_email(raw: str) -> str fails { core.Error } {
+    let email = std.text.ascii_lower_str(raw.trim())
+    let at: Option<u64> = try email.find("@")
+    let bad = email.len() > 254 || core.one_line(email) != email || email.contains(" ") || (at ?? 0) == 0 || (at ?? 0) + 1 >= email.len()
+    if bad { fail core.Error.bad("'${core.one_line(core.clip(raw, 80))}' is not an email address", "send one such as ann@example.com") }
+    email
+}
+
+priv fn role_code(r: core.Role) -> i64 { match r { .Viewer => 0, .Editor => 1, .Admin => 2, .Owner => 3 } }
+priv fn role_from(code: i64) -> core.Role { match code { 1 => .Editor, 2 => .Admin, 3 => .Owner, _ => .Viewer } }
+
+priv fn refs_text(refs: Vec<core.SiteRef>) -> str { std.text.join([r.text() for r in refs], ",") }
+priv fn refs_from(joined: str) -> Vec<core.SiteRef> fails { core.Error } { [core.SiteRef.parse(x)? for x in list_of(joined)] }
+
+priv const USER_COLUMNS: str = "SELECT id, email, name, role, scopes, sites, disabled, created, password FROM user"
+
+priv fn user_from(r: Vec<bsqlite.OwnedVal>) -> User fails { core.Error } {
+    User { id: as_u32(r[0]), email: as_text(r[1]), name: as_text(r[2]), role: role_from(as_int(r[3])), extra: core.Scopes { bits: as_u32(r[4]) }, sites: refs_from(as_text(r[5]))?, disabled: as_int(r[6]) != 0, created: as_int(r[7]) }
+}
+
+priv fn user_row(mut c: Conn, id: u32) -> User needs { std.sys.Fs } fails { core.Error } {
+    let .Some(r) = conn_first(mut c, "$USER_COLUMNS WHERE id=?", [int(id.to_i64())])? else { fail core.Error.new(.NotFound, "no user $id", "list the users") }
+    user_from(r)?
+}
+
+pub fn Store.users(s: view Store) -> Vec<User> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "$USER_COLUMNS ORDER BY email", [])? }?
+    [user_from(r)? for r in rows]
+}
+
+/// The token that lets somebody create the first user, or `.None` when there is one already. `given`
+/// comes from `BLOODHOG_SETUP_TOKEN`. Without it a random one is made, which is new at each start.
+pub fn Store.setup_token(s: view Store, given: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if given is .Some(t) && t.len() < 16 { fail core.Error.bad("the setup token is too short", "set BLOODHOG_SETUP_TOKEN to at least 16 random letters, or leave it out") }
+    let token = match given { .Some(t) => t.clone(), .None => new_token("bh_setup_")? }
+    let none = with_writer<bool, core.Error>(s) { mut w =>
+        let none = conn_int(mut w.conn, "SELECT count(*) FROM user", [])? == 0
+        if none { meta_put(mut w.conn, "setup", std.bytes.of_str(token_hash(token)))? }
+        none
+    }?
+    if none { .Some(token) } else { .None }
+}
+
+/// Creates the first user, who is an owner, and signs them in. Works once.
+pub fn Store.setup(s: view Store, token: str, email: str, name: str, password: str) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let address = clean_email(email)?
+    let given = token_hash(token)
+    let wrong = core.Error.new(.Unauthorized, "the setup token is wrong or used up", "read it from the server's log")
+    // Before the costly hash, so that strangers cannot keep the server busy with it.
+    let open = read<bool, core.Error>(s) { mut c => is_setup(mut c, given)? }?
+    if !open { fail wrong.clone() }
+    let phc = hash_password(password)?
+    let id = change<u32, core.Error>(s, log_of(address, "user.setup", address), false) { mut c, mut _ =>
+        if !is_setup(mut c, given)? { fail wrong.clone() }
+        let _ = conn_run(mut c, "DELETE FROM meta WHERE k='setup'", [])?
+        insert_user(mut c, address, phc, Member { name: name.clone(), role: .Owner })?
+    }?
+    open_login(s, id)?
+}
+
+priv fn is_setup(mut c: Conn, given: str) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let want = meta_get(mut c, "setup")? ?? []
+    let users = conn_int(mut c, "SELECT count(*) FROM user", [])?
+    users == 0 && std.crypto.ct_eq(want, std.bytes.of_str(given))
+}
+
+priv fn insert_user(mut c: Conn, email: str, phc: str, m: Member) -> u32 needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    if conn_int(mut c, "SELECT count(*) FROM user WHERE email=?", [text(email)])? > 0 { fail core.Error.new(.Conflict, "there is a user $email already", "change that one, or use another address") }
+    // The number of a deleted user is never used again: tokens and the audit log may name it.
+    let id = next_number(mut c, "last_user")?
+    let _ = conn_run(mut c, "INSERT INTO user(id,email,name,password,scopes,sites,role,disabled,created) VALUES(?,?,?,?,?,?,?,?,?)", [int(id), text(email), text(core.clip(core.one_line(m.name), 100)), text(phc), int(m.extra.bits.to_i64()), text(refs_text(m.sites)), int(role_code(m.role)), flag(m.disabled), int(now_ms())])?
+    id.to_u32()
+}
+
+priv fn member_text(m: Member) -> str { "role=${core.wire_name(m.role)} sites=${refs_text(m.sites)} extra=${m.extra.text()}${if m.disabled { " disabled" } else { "" }}" }
+
+pub fn Store.add_user(s: view Store, who: str, email: str, password: str, member: Member) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let address = clean_email(email)?
+    let phc = hash_password(password)?
+    change<u32, core.Error>(s, log_of(who, "user.add", address, member_text(member)), false) { mut c, mut _ => insert_user(mut c, address, phc, member)? }?
+}
+
+/// Replaces everything but the address and the password. A disabled user is signed out.
+pub fn Store.update_user(s: view Store, who: str, id: u32, member: Member) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, "user.update", "user $id", member_text(member)), false) { mut c, mut _ =>
+        let _ = user_row(mut c, id)?
+        let _ = conn_run(mut c, "UPDATE user SET name=?, role=?, scopes=?, sites=?, disabled=? WHERE id=?", [text(core.clip(core.one_line(member.name), 100)), int(role_code(member.role)), int(member.extra.bits.to_i64()), text(refs_text(member.sites)), flag(member.disabled), int(id.to_i64())])?
+        need_owner(mut c)?
+        if member.disabled { sign_out_all(mut c, id)? }
+    }?
+}
+
+pub fn Store.delete_user(s: view Store, who: str, id: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, "user.delete", "user $id"), false) { mut c, mut _ =>
+        let _ = user_row(mut c, id)?
+        let _ = conn_run(mut c, "DELETE FROM user WHERE id=?", [int(id.to_i64())])?
+        need_owner(mut c)?
+        sign_out_all(mut c, id)?
+        let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
+    }?
+}
+
+/// Signs the user out everywhere.
+pub fn Store.set_password(s: view Store, who: str, id: u32, password: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let phc = hash_password(password)?
+    change<(), core.Error>(s, log_of(who, "user.password", "user $id"), false) { mut c, mut _ =>
+        let _ = user_row(mut c, id)?
+        let _ = conn_run(mut c, "UPDATE user SET password=? WHERE id=?", [text(phc), int(id.to_i64())])?
+        sign_out_all(mut c, id)?
+    }?
+}
+
+priv fn sign_out_all(mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } { let _ = conn_run(mut c, "DELETE FROM login WHERE user=?", [int(id.to_i64())])? }
+
+priv fn need_owner(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
+    if conn_int(mut c, "SELECT count(*) FROM user WHERE role=? AND disabled=0", [int(role_code(.Owner))])? == 0 { fail core.Error.new(.Conflict, "this would leave no owner", "make another user an owner first") }
+}
+
+/// Checks a password and signs the user in. Costs one Argon2 run also for an unknown address, so call
+/// it from a worker and limit how often one address may try.
+pub fn Store.login(s: view Store, email: str, password: str) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let address = std.text.ascii_lower_str(email.trim())
+    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE email=?", [text(address)])? }?
+    let phc = match row { .Some(r) => as_text(r[8]), .None => DECOY_HASH }
+    let good = is_password(password, phc)
+    let wrong = core.Error.new(.Unauthorized, "the email address or the password is wrong", "try again, or ask an owner for a new password")
+    let .Some(r) = row else { fail wrong.clone() }
+    let user = user_from(r)?
+    if !good || user.disabled { fail wrong.clone() }
+    open_login(s, user.id)?
+}
+
+priv fn open_login(s: view Store, id: u32) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let token = new_token("bh_login_")?
+    let now = now_ms()
+    let user = change<User, core.Error>(s, log_of("user $id", "user.login", "user $id"), false) { mut c, mut _ =>
+        let _ = conn_run(mut c, "INSERT INTO login(hash,user,created,expires) VALUES(?,?,?,?)", [text(token_hash(token)), int(id.to_i64()), int(now), int(now + LOGIN_MS)])?
+        user_row(mut c, id)?
+    }?
+    Login { user, token, expires: now + LOGIN_MS }
+}
+
+/// The user behind the cookie, if the sign-in is still good.
+pub fn Store.signed_in(s: view Store, token: str) -> Option<User> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE disabled=0 AND id=(SELECT user FROM login WHERE hash=? AND expires>?)", [text(token_hash(token)), int(now)])? }?
+    match row { .Some(r) => .Some(user_from(r)?), .None => .None }
+}
+
+pub fn Store.logout(s: view Store, token: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w => let _ = conn_run(mut w.conn, "DELETE FROM login WHERE hash=?", [text(token_hash(token))])? }?
+}
+
+priv const TOKEN_COLUMNS: str = "SELECT id, name, scopes, sites, user, created, expires, used, revoked FROM token"
+
+priv fn token_from(r: Vec<bsqlite.OwnedVal>) -> Token fails { core.Error } {
+    let user: Option<u32> = match as_opt_int(r[4]) { .Some(n) => .Some(n.to_u32()), .None => .None }
+    Token { id: as_u32(r[0]), name: as_text(r[1]), scopes: core.Scopes { bits: as_u32(r[2]) }, sites: refs_from(as_text(r[3]))?, user, created: as_int(r[5]), expires: as_int(r[6]), used: as_int(r[7]), revoked: as_int(r[8]) != 0 }
+}
+
+/// Makes an API token. The caller has checked that `grant` gives nothing its maker lacks.
+pub fn Store.create_token(s: view Store, who: str, grant: Grant) -> NewToken needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let name = core.one_line(grant.name.trim())
+    if name.is_empty() || name.len() > 100 { fail core.Error.bad("a token needs a name of 1 to 100 bytes", "name it after what will use it, such as ci or laptop") }
+    if grant.sites.is_empty() { fail core.Error.bad("the token would see no site", "name sites, tag:NAME, or * for all") }
+    let whole = new_token("bh_")?
+    let now = now_ms()
+    let expires = match grant.days { .Some(d) => now + d.to_i64() * core.DAY_MS, .None => 0 }
+    let detail = "scopes=${grant.scopes.text()} sites=${refs_text(grant.sites)}"
+    let token = change<Token, core.Error>(s, log_of(who, "token.create", name, detail), false) { mut c, mut _ =>
+        let owner: Option<i64> = match grant.user { .Some(u) => .Some(user_row(mut c, u)?.id.to_i64()), .None => .None }
+        let _ = conn_run(mut c, "INSERT INTO token(name,hash,scopes,sites,user,created,expires,used,revoked) VALUES(?,?,?,?,?,?,?,0,0)", [text(name), text(token_hash(whole)), int(grant.scopes.bits.to_i64()), text(refs_text(grant.sites)), opt_int(owner), int(now), int(expires)])?
+        let .Some(r) = conn_first(mut c, "$TOKEN_COLUMNS WHERE id=last_insert_rowid()", [])? else { fail damaged("token") }
+        token_from(r)?
+    }?
+    NewToken { token, text: whole }
+}
+
+pub fn Store.tokens(s: view Store) -> Vec<Token> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "$TOKEN_COLUMNS ORDER BY id DESC", [])? }?
+    [token_from(r)? for r in rows]
+}
+
+pub fn Store.revoke_token(s: view Store, who: str, id: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, "token.revoke", "token $id"), false) { mut c, mut _ =>
+        if conn_run(mut c, "UPDATE token SET revoked=1 WHERE id=?", [int(id.to_i64())])? == 0 { fail core.Error.new(.NotFound, "no token $id", "list the tokens") }
+    }?
+}
+
+/// What the bearer of an API token may do, or `.None` for a token that is unknown, revoked or too old.
+/// A user's token gives no scope the user has lost, and only sites both may see.
+pub fn Store.bearer(s: view Store, token: str) -> Option<core.Access> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    let hash = token_hash(token)
+    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$TOKEN_COLUMNS WHERE hash=? AND revoked=0 AND (expires=0 OR expires>?)", [text(hash), int(now)])? }?
+    let .Some(r) = row else { return .None }
+    let t = token_from(r)?
+    let access = core.Access { who: t.name.clone(), scopes: t.scopes, sites: t.sites.clone() }
+    if t.user is .Some(id) {
+        let users = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE id=? AND disabled=0", [int(id.to_i64())])? }?
+        let .Some(u) = users else { return .None }
+        let owner = user_from(u)?.access()
+        access.who = "${t.name} (${owner.who})"
+        access.scopes = core.Scopes { bits: access.scopes.bits & owner.scopes.bits }
+        access.sites = both_see(s, access.sites, owner.sites)
+    }
+    if t.used + core.HOUR_MS < now { with_writer<(), core.Error>(s) { mut w => let _ = conn_run(mut w.conn, "UPDATE token SET used=? WHERE id=?", [int(now), int(t.id.to_i64())])? }? }
+    .Some(access)
+}
+
+priv fn both_see(s: view Store, a: Vec<core.SiteRef>, b: Vec<core.SiteRef>) -> Vec<core.SiteRef> {
+    if b.any({ r => r is .All }) { return a.clone() }
+    if a.any({ r => r is .All }) { return b.clone() }
+    s.held.with { mut h => [core.SiteRef.Slug(x.slug.clone()) for x in h.catalog.sites if a.any({ r => r.takes(x) }) && b.any({ r => r.takes(x) })] }
+}

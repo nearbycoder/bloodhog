@@ -1,0 +1,77 @@
+/// Changes that people make: each one is a transaction together with its row in the audit log.
+namespace store
+
+/// One row of the audit log.
+@derive(Eq, Show)
+pub struct Entry {
+    pub id: i64
+    pub at: i64
+    /// The user or token.
+    pub who: str
+    /// Such as `site.create`.
+    pub action: str
+    /// What was changed, such as a site id.
+    pub target: str
+    pub detail: str
+}
+
+priv struct Log { who: str, action: str, target: str, detail: str }
+
+priv fn log_of(who: str, action: str, target: str, detail: str = "") -> Log { Log { who: who.clone(), action: action.clone(), target: target.clone(), detail: detail.clone() } }
+
+/// Runs `body` in a transaction and writes `log` in the same one. With `settings`, what the writer and
+/// the requests remember about sites is read again afterwards.
+priv fn change<R, E>(s: view Store, log: Log, settings: bool, body: (mut Conn, mut State) -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, E } {
+    let w = take_writer(s)?
+    defer give_writer(s, move w)
+    if w.stale { revive(s, mut w)? }
+    // A failure is most often a wrong argument. Only a failed commit makes the caches wrong, and to
+    // read them again costs time in a large database.
+    errdefer {
+        forget_books(mut w)
+        w.state.folk.moved.clear()
+        if !can_read(mut w.conn) { w.stale = true }
+    }
+    let out = logged<R, E>(mut w.conn, mut w.state, log, body)?
+    if settings {
+        forget_books(mut w)
+        load_held(s, mut w.conn)?
+    }
+    let moved = std.mem.replace<Vec<Moved>>(mut w.state.folk.moved, [])
+    s.live.with { mut l => for m in moved { note_actor(mut l.crowds, m.dataset, m.aid, m.person, m.first) } }
+    out
+}
+
+priv fn logged<R, E>(mut c: Conn, mut state: State, log: Log, body: (mut Conn, mut State) -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { core.Error, E } {
+    let _ = conn_run(mut c, "BEGIN IMMEDIATE", [])?
+    errdefer roll_back(mut c)
+    add_entry(mut c, log)?
+    let out = body(mut c, mut state)?
+    let _ = conn_run(mut c, "COMMIT", [])?
+    out
+}
+
+priv fn can_read(mut c: Conn) -> bool needs { std.sys.Fs } { !c.db.is_in_transaction() && (try conn_int(mut c, "SELECT count(*) FROM meta", [])).is_ok() }
+
+priv fn add_entry(mut c: Conn, log: Log) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let _ = conn_run(mut c, "INSERT INTO audit(at,who,action,target,detail) VALUES(?,?,?,?,?)", [int(now_ms()), text(log.who), text(log.action), text(log.target), text(core.clip(log.detail, 4_000))])?
+}
+
+/// Runs `body` with a connection of its own that only reads.
+priv fn read<R, E>(s: view Store, body: (mut Conn) -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, E } {
+    let c = take_reader(s)?
+    defer give_reader(s, move c)
+    body(mut c)?
+}
+
+/// Writes down something that changed nothing in the store, such as an export of people.
+pub fn Store.log(s: view Store, who: str, action: str, target: str, detail: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, action, target, detail), false) { mut _, mut _ => () }?
+}
+
+/// The audit log, newest first. `before` is the id of the last row the caller has, or 0.
+pub fn Store.audit(s: view Store, before: i64, limit: u64) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let from = if before <= 0 { std.i64.MAX } else { before }
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT id, at, who, action, target, detail FROM audit WHERE id<? ORDER BY id DESC LIMIT ?", [int(from), uint(limit)])? }?
+    [Entry { id: as_int(r[0]), at: as_int(r[1]), who: as_text(r[2]), action: as_text(r[3]), target: as_text(r[4]), detail: as_text(r[5]) } for r in rows]
+}

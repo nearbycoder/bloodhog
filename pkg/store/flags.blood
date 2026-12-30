@@ -1,0 +1,96 @@
+/// Feature flags. A flag belongs to one dataset.
+namespace store
+
+@derive(Eq, Show)
+pub struct Flag {
+    pub dataset: u32
+    pub name: str
+    pub enabled: bool
+    /// Percent of actors.
+    pub rollout: u32
+    pub variants: Vec<core.Variant>
+    pub where: Vec<core.Filter>
+    pub actor: core.Actor
+    /// Goes up with each change.
+    pub version: u32
+    pub updated: i64
+}
+
+priv fn read_flags(mut c: Conn) -> Map<u32, Vec<Flag>> needs { std.sys.Fs } fails { core.Error } {
+    let out: Map<u32, Vec<Flag>> = Map.new()
+    for r in conn_rows(mut c, "SELECT dataset, name, enabled, rollout, variants, rules, actor, version, updated FROM feature ORDER BY dataset, name", [])? {
+        let f = Flag {
+            dataset: as_u32(r[0]),
+            name: as_text(r[1]),
+            enabled: as_int(r[2]) != 0,
+            rollout: as_u32(r[3]),
+            variants: read_variants(as_text(r[4]))?,
+            where: [core.Filter.parse(x)? for x in as_text(r[5]).split("\n") if !x.is_empty()],
+            actor: core.Actor.parse(as_text(r[6]))?,
+            version: as_u32(r[7]),
+            updated: as_int(r[8]),
+        }
+        let at = out.ensure(f.dataset, [])
+        out.with_value_mut(at) { mut list => list.push(f.clone()) }
+    }
+    out
+}
+
+priv fn read_variants(joined: str) -> Vec<core.Variant> fails { core.Error } {
+    let out: Vec<core.Variant> = []
+    for part in list_of(joined) {
+        let sides = part.split("=")
+        let share: Option<u32> = if sides.len() == 2 { try std.num.parse_u32(sides[1]) } else { .None }
+        let .Some(percent) = share else { fail damaged("flag") }
+        out.push(core.Variant { name: sides[0].clone(), percent })
+    }
+    out
+}
+
+/// From memory: this answers every `/flags` request.
+pub fn Store.flags(s: view Store, dataset: u32) -> Vec<Flag> { s.held.with { mut h => h.flags.lookup(dataset) ?? [] } }
+
+/// Creates or changes a flag in all of these datasets, or in none. A new flag is on when `edit` turns it
+/// on or gives a rollout, for everybody unless a rollout says less.
+pub fn Store.set_flag(s: view Store, who: str, datasets: Vec<u32>, name: str, edit: core.FlagEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    change<(), core.Error>(s, log_of(who, "flag.set", name, "${place_text(datasets)} ${flag_text(edit)}"), true) { mut c, mut _ =>
+        for d in datasets {
+            need_dataset(mut c, d)?
+            let row = conn_first(mut c, "SELECT enabled, rollout, variants, rules, actor, version FROM feature WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])?
+            let old: Vec<bsqlite.OwnedVal> = row ?? [flag(edit.rollout.is_some()), int(100), text(""), text(""), text("person"), int(0)]
+            let enabled = match edit.enabled { .Some(on) => flag(on), .None => old[0].clone() }
+            let rollout = match edit.rollout { .Some(n) => int(n.to_i64()), .None => old[1].clone() }
+            let variants = match edit.variants { .Some(v) => text(std.text.join(["${x.name}=${x.percent}" for x in v], ",")), .None => old[2].clone() }
+            let rules = match edit.where { .Some(v) => text(std.text.join([f.text() for f in v], "\n")), .None => old[3].clone() }
+            let actor = match edit.actor { .Some(a) => text(a.text()), .None => old[4].clone() }
+            let _ = conn_run(mut c, "INSERT INTO feature(dataset,name,enabled,rollout,variants,rules,actor,version,updated) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset,name) DO UPDATE SET enabled=excluded.enabled, rollout=excluded.rollout, variants=excluded.variants, rules=excluded.rules, actor=excluded.actor, version=excluded.version, updated=excluded.updated", [int(d.to_i64()), text(name), enabled, rollout, variants, rules, actor, int(as_int(old[5]) + 1), int(now)])?
+        }
+    }?
+}
+
+priv fn need_dataset(mut c: Conn, d: u32) needs { std.sys.Fs } fails { core.Error } {
+    if conn_int(mut c, "SELECT count(*) FROM dataset WHERE id=?", [int(d.to_i64())])? == 0 { fail core.Error.new(.NotFound, "no dataset $d", "sites lists the sites") }
+}
+
+priv fn place_text(datasets: Vec<u32>) -> str { "datasets ${std.text.join(["$d" for d in datasets], ",")}" }
+
+priv fn flag_text(e: core.FlagEdit) -> str {
+    let out: Vec<str> = []
+    if e.enabled is .Some(x) { out.push("enabled=$x") }
+    if e.rollout is .Some(x) { out.push("rollout=$x") }
+    if e.variants is .Some(v) { out.push("variants=${std.text.join(["${x.name}=${x.percent}" for x in v], ",")}") }
+    if e.where is .Some(v) { out.push("where=${std.text.join([f.text() for f in v], " and ")}") }
+    if e.actor is .Some(x) { out.push("actor=${x.text()}") }
+    std.text.join(out, " ")
+}
+
+/// Answers how many of the datasets had the flag.
+pub fn Store.delete_flag(s: view Store, who: str, datasets: Vec<u32>, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<u64, core.Error>(s, log_of(who, "flag.delete", name, place_text(datasets)), true) { mut c, mut _ =>
+        let n: u64 = 0
+        for d in datasets { n += conn_run(mut c, "DELETE FROM feature WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])? }
+        if n == 0 { fail core.Error.new(.NotFound, "no flag '$name' on these sites", "flags lists them") }
+        n
+    }?
+}

@@ -76,6 +76,7 @@ pub fn Store.maintain(s: view Store) -> Upkeep needs { std.sys.Fs, std.sys.Clock
     }
     note(mut out, try sweep(s))
     note(mut out, try resume_erasures(s))
+    note(mut out, try finish_deletions(s))
     note(mut out, try trim_daily(s))
     out
 }

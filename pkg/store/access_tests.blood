@@ -1,0 +1,113 @@
+namespace store
+
+test "the setup token makes one owner and no second one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        assert (try s.setup_token(.Some("short"))) is .Err(_)
+        let old = s.setup_token(.None)? ?? ""
+        let token = s.setup_token(.None)? ?? ""
+        assert old.len() > 40 && old != token
+        assert (try s.setup(old, "ann@example.com", "Ann", "correct horse")) is .Err(e) && e.code == .Unauthorized
+        assert (try s.setup("", "ann@example.com", "Ann", "correct horse")) is .Err(e) && e.code == .Unauthorized
+        assert (try s.setup(token, "ann", "Ann", "correct horse")) is .Err(e) && e.code == .BadArgument
+        assert (try s.setup(token, "ann@example.com", "Ann", "short")) is .Err(e) && e.code == .BadArgument
+        let login = s.setup(token, "Ann@Example.com ", "Ann", "correct horse")?
+        assert login.user.email == "ann@example.com" && login.user.role == .Owner
+        assert s.signed_in(login.token)? is .Some(u) && u.id == login.user.id
+        assert (try s.setup(token, "eve@example.com", "Eve", "correct horse")) is .Err(e) && e.code == .Unauthorized
+        assert s.setup_token(.Some("a-long-enough-token"))? is .None
+        assert (try s.setup("a-long-enough-token", "eve@example.com", "Eve", "correct horse")).is_err()
+        assert s.users()?.len() == 1
+    }
+}
+
+test "a sign-in needs the right password, ends, and dies with the user" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let owner = s.add_user("cli", "ann@example.com", "correct horse", Member { name: "Ann", role: .Owner })?
+        let bob = s.add_user("ann@example.com", "bob@example.com", "battery staple", Member { name: "Bob", role: .Viewer, extra: core.Scopes.of([.PersonsRead]), sites: [.Slug("shop")] })?
+        assert (try s.add_user("ann@example.com", "BOB@example.com", "battery staple", Member { name: "Bob", role: .Viewer })) is .Err(e) && e.code == .Conflict
+        assert (try s.login("bob@example.com", "correct horse")) is .Err(e) && e.code == .Unauthorized
+        assert (try s.login("nobody@example.com", "correct horse")) is .Err(e) && e.code == .Unauthorized
+        let one = s.login("BOB@example.com", "battery staple")?
+        let two = s.login("bob@example.com", "battery staple")?
+        assert one.token != two.token
+        let access = (s.signed_in(one.token)? ?? { assert false }).access()
+        assert access.scopes.has(.PersonsRead) && !access.scopes.has(.ConfigWrite) && access.sites == [core.SiteRef.Slug("shop")]
+        s.logout(one.token)?
+        assert s.signed_in(one.token)? is .None && s.signed_in(two.token)?.is_some()
+        s.set_password("ann@example.com", bob, "another secret")?
+        assert s.signed_in(two.token)? is .None
+        let three = s.login("bob@example.com", "another secret")?
+        std.sys.Clock.Test.advance(std.time.millis(LOGIN_MS - 1))
+        assert s.signed_in(three.token)?.is_some()
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert s.signed_in(three.token)? is .None
+        let four = s.login("bob@example.com", "another secret")?
+        s.update_user("ann@example.com", bob, Member { name: "Bob", role: .Admin, disabled: true })?
+        assert s.signed_in(four.token)? is .None && (try s.login("bob@example.com", "another secret")).is_err()
+        assert (try s.update_user("ann@example.com", owner, Member { name: "Ann", role: .Admin })) is .Err(e) && e.code == .Conflict
+        assert (try s.delete_user("ann@example.com", owner)) is .Err(e) && e.code == .Conflict
+        s.delete_user("ann@example.com", bob)?
+        assert [u.id for u in s.users()?] == [owner]
+        assert s.add_user("ann@example.com", "bob@example.com", "battery staple", Member { name: "Bob", role: .Viewer })? > bob
+    }
+}
+
+test "no password and no token is in the files" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = s.add_user("cli", "ann@example.com", "correct horse", Member { name: "Ann", role: .Owner })?
+        let login = s.login("ann@example.com", "correct horse")?
+        let made = s.create_token("ann@example.com", Grant { name: "ci", scopes: core.agent_scopes(), sites: [.All] })?
+        let _ = s.create_site("ann@example.com", "shop", no_edit())?
+        let secret = s.rotate_key("ann@example.com", "shop", .Prod, .Secret)?
+        for file in ["/bloodhog.db", "/bloodhog.db-wal"] {
+            let raw = std.sys.Fs.read(file)?
+            for word in ["correct horse", login.token.clone(), made.text.clone(), secret.text.clone()] { assert !holds(raw, word) }
+        }
+        assert s.door(secret.text) is .Some(d) && d.key.kind == .Secret
+    }
+}
+
+test "a token gives what it says, for as long as it says, and never more than its user has" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        for slug in ["blog", "docs", "shop"] { let _ = s.create_site("cli", slug, no_edit())? }
+        let ann = s.add_user("cli", "ann@example.com", "correct horse", Member { name: "Ann", role: .Owner })?
+        let bob = s.add_user("cli", "bob@example.com", "battery staple", Member { name: "Bob", role: .Editor, sites: [.Slug("blog"), .Slug("docs")] })?
+        let free = s.create_token("ann@example.com", Grant { name: "agent", scopes: core.agent_scopes(), sites: [.Slug("shop")], days: .Some(2) })?
+        let access = s.bearer(free.text)? ?? { assert false }
+        assert access == core.Access { who: "agent", scopes: core.agent_scopes(), sites: [.Slug("shop")] }
+        assert s.tokens()?[0].used == NOON
+        assert s.bearer("bh_wrong")? is .None && s.bearer("")? is .None
+        let bobs = s.create_token("bob@example.com", Grant { name: "laptop", scopes: core.Role.scopes(.Owner), sites: [.Slug("docs"), .Slug("shop")], user: .Some(bob) })?
+        let less = s.bearer(bobs.text)? ?? { assert false }
+        assert less.scopes == core.Role.scopes(.Editor) && less.sites == [core.SiteRef.Slug("docs")]
+        assert less.who == "laptop (bob@example.com)"
+        s.update_user("ann@example.com", bob, Member { name: "Bob", role: .Viewer })?
+        let viewer = s.bearer(bobs.text)? ?? { assert false }
+        assert viewer.scopes == core.Role.scopes(.Viewer) && viewer.sites == [core.SiteRef.Slug("docs"), .Slug("shop")]
+        s.delete_user("ann@example.com", bob)?
+        assert s.bearer(bobs.text)? is .None
+        std.sys.Clock.Test.advance(std.time.millis(2 * core.DAY_MS))
+        assert s.bearer(free.text)? is .None
+        let last = s.create_token("ann@example.com", Grant { name: "x", scopes: core.agent_scopes(), sites: [.All], user: .Some(ann) })?
+        s.revoke_token("ann@example.com", last.token.id)?
+        assert s.bearer(last.text)? is .None
+        assert (try s.create_token("ann@example.com", Grant { name: "x", scopes: core.agent_scopes(), sites: [] })).is_err()
+    }
+}
+
+priv fn holds(raw: Vec<u8>, word: str) -> bool {
+    let want = std.bytes.of_str(word)
+    if raw.len() < want.len() { return false }
+    for i in 0..raw.len() - want.len() + 1 {
+        if raw[i] == want[0] && raw.view_range(i, i + want.len()) == want.view_of() { return true }
+    }
+    false
+}

@@ -13,6 +13,7 @@ priv fn trim_daily(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     defer give_jobs(s, move j)
     let today = core.floor_div(now_ms(), core.DAY_MS)
     if today <= j.trimmed { return }
+    prune_salts(s)?
     let rows = with_writer<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut w =>
         let _ = conn_run(mut w.conn, "DELETE FROM health WHERE day<?", [int(today - HEALTH_DAYS)])?
         let _ = conn_run(mut w.conn, "DELETE FROM login WHERE expires<?", [int(now_ms())])?
@@ -35,6 +36,7 @@ priv fn trim_dataset(s: view Store, dataset: u32, cutoff: i64) needs { std.sys.F
     if !old.is_empty() { swap_segments(s, old, [])? }
     let blocks = with_writer<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut w =>
         let _ = conn_run(mut w.conn, "DELETE FROM prop_change WHERE dataset=? AND ts<?", [int(dataset.to_i64()), int(cutoff)])?
+        let _ = conn_run(mut w.conn, "UPDATE dataset SET trimmed=max(trimmed, ?) WHERE id=?", [int(cutoff), int(dataset.to_i64())])?
         let _ = conn_run(mut w.conn, "DELETE FROM merge WHERE dataset=? AND at<?", [int(dataset.to_i64()), int(cutoff)])?
         conn_rows(mut w.conn, "SELECT id FROM session_block WHERE id>=? AND id<? AND hi<?", [int(first_session(dataset, 0)), int(first_session(dataset + 1, 0)), int(cutoff)])?
     }?

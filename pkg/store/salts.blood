@@ -1,0 +1,89 @@
+/// The secrets that make the daily ids of visitors who may not be recognised for longer.
+///
+/// They live in a file of their own, so that no backup has them. When a salt is deleted, nobody can
+/// work out any more which address had which id on that day.
+namespace store
+
+/// The salt of one local day of one time zone.
+@derive(Copy, Eq, Show)
+pub struct DaySalt {
+    pub from: i64
+    pub to: i64
+    pub key: [u8; 32]
+}
+
+/// Late events of a day still get its ids for this long after it.
+priv const SALT_KEEP_MS: i64 = 86_400_000
+
+priv fn salts_path(path: str) -> str { "$path.salts" }
+
+/// The salts for events that happen today or yesterday where `zone` is. Makes today's when it is missing.
+pub fn Store.salts(s: view Store, zone: core.Zone) -> Vec<DaySalt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    let today = zone.date(now)
+    let from = zone.day_start(today)
+    let to = zone.day_end(today)
+    let have = s.salts.with { mut all => all.clone() }
+    if !have.any({ x => x.from == from && x.to == to }) {
+        let raw = random_bytes(32)?
+        let key: [u8; 32] = [0; 32]
+        for i in 0..32 { key[i] = raw[i] }
+        let path = salts_path(s.options.path)
+        let r = s.salts.with { mut all => try add_salt(mut all, DaySalt { from, to, key }, now, path) }
+        r?
+        have = s.salts.with { mut all => all.clone() }
+    }
+    [x for x in have if x.to == from || x.from == from && x.to == to]
+}
+
+priv fn is_kept(x: DaySalt, now: i64) -> bool { x.to + SALT_KEEP_MS > now }
+
+/// Deletes the salts of days that are over.
+priv fn prune_salts(s: view Store) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let now = now_ms()
+    let path = salts_path(s.options.path)
+    let r = s.salts.with { mut all => try drop_salts(mut all, now, path) }
+    r?
+}
+
+priv fn drop_salts(mut all: Vec<DaySalt>, now: i64, path: str) needs { std.sys.Fs } fails { core.Error } {
+    let left = [x for x in all if is_kept(x, now)]
+    if left.len() < all.len() { put_salts(mut all, left, path)? }
+}
+
+priv fn add_salt(mut all: Vec<DaySalt>, one: DaySalt, now: i64, path: str) needs { std.sys.Fs } fails { core.Error } {
+    if all.any({ x => x.from == one.from && x.to == one.to }) { return }
+    let next = [x for x in all if is_kept(x, now)]
+    next.push(one)
+    put_salts(mut all, next, path)?
+}
+
+/// The file is written first: ids made with a salt that a crash forgets would count visitors twice.
+priv fn put_salts(mut all: Vec<DaySalt>, next: Vec<DaySalt>, path: str) needs { std.sys.Fs } fails { core.Error } {
+    let text = std.text.join(["${x.from} ${x.to} ${std.enc.hex_32(x.key)}\n" for x in next], "")
+    let part = "$path.part"
+    {
+        let fd = std.sys.Fs.open(part, .Truncate) catch { e => fail io_error(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text)) catch { e => fail io_error(e) }
+        std.sys.Fs.sync(fd, .Stable) catch { e => fail io_error(e) }
+    }
+    std.sys.Fs.rename(part, path) catch { e => fail io_error(e) }
+    all = next.clone()
+}
+
+priv fn read_salts(path: str) -> Vec<DaySalt> needs { std.sys.Fs } fails { core.Error } {
+    let file = salts_path(path)
+    if !(std.sys.Fs.exists(file) catch { e => fail io_error(e) }) { return [] }
+    let out: Vec<DaySalt> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(file) catch { e => fail io_error(e) }).lines() {
+        let parts = line.split(" ")
+        if parts.len() != 3 { continue }
+        let raw = std.enc.hex_decode_vec(parts[2]) ?? []
+        if raw.len() != 32 { continue }
+        let key: [u8; 32] = [0; 32]
+        for i in 0..32 { key[i] = raw[i] }
+        out.push(DaySalt { from: std.num.parse_i64(parts[0]) ?? 0, to: std.num.parse_i64(parts[1]) ?? 0, key })
+    }
+    out
+}

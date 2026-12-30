@@ -5,9 +5,9 @@ namespace store
 priv const NOON: i64 = 1_791_201_600_000
 
 /// Moves the test clock to noon and opens a store with datasets 1 (persistent) and 2 (views mode).
-priv fn open_test(limits: engine.Limits = engine.Limits {}) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { core.Error } {
+priv fn open_test(limits: engine.Limits = engine.Limits {}, reserve: u64 = 65_536) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { core.Error } {
     if now_ms() < NOON { std.sys.Clock.Test.advance(std.time.millis(NOON - now_ms())) }
-    let s = reopen_test(limits)?
+    let s = reopen_test(limits, reserve)?
     errdefer Store.close(move s)
     let w = take_writer(s)?
     let r = try seed_datasets(mut w.conn)
@@ -16,14 +16,16 @@ priv fn open_test(limits: engine.Limits = engine.Limits {}) -> Store needs { std
     move s
 }
 
-priv fn reopen_test(limits: engine.Limits = engine.Limits {}) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    Store.open(Options { path: "/bloodhog.db", limits, reserve: 1_048_576 })?
+priv fn reopen_test(limits: engine.Limits = engine.Limits {}, reserve: u64 = 65_536) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    Store.open(Options { path: "/bloodhog.db", limits, reserve })?
 }
 
 priv fn seed_datasets(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
     for d in 1i64..3 {
         let _ = conn_run(mut c, "INSERT INTO dataset(id,site,env,id_mode,keep_days) VALUES(?,?,0,?,0)", [int(d), int(d), int(if d == 1 { 1 } else { 3 })])?
     }
+    meta_put_int(mut c, "last_site", 2)?
+    meta_put_int(mut c, "last_dataset", 2)?
 }
 
 /// An event of a known user in the browser. `n` makes the uuid.

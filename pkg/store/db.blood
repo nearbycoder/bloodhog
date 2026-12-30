@@ -67,6 +67,12 @@ priv fn conn_open(path: str, write: bool, key: std.crypto.SipKey) -> Conn needs 
     }
 }
 
+/// Stands in for a connection that is being replaced.
+priv fn conn_none() -> Conn needs { std.sys.Fs } fails { core.Error } {
+    let db = bsqlite.Database.open_memory_rw() catch { e => fail db_error(e) }
+    Conn { db, at: Map.new(), stmts: Vec.new_linear() }
+}
+
 priv fn end_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
     match move bsqlite.Statement.cancel(move st, mut db) {
         .Closed | .Failed(_) => {},

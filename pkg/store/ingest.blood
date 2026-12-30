@@ -186,6 +186,8 @@ priv fn place_range(mut c: Conn, mut state: State, mut items: Vec<Item>, from: u
 priv fn reload(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     w.stale = true
     let sip = w.state.sip
+    // The old one goes first: after a failed write it may hold locks a new one waits for.
+    conn_close(move std.mem.replace<Conn>(mut w.conn, conn_none()?))
     let fresh = conn_open(s.options.path, true, sip)?
     conn_close(move std.mem.replace<Conn>(mut w.conn, move fresh))
     w.state = load_state(mut w.conn, sip)?

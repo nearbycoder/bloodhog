@@ -28,7 +28,6 @@ priv fn count_in(mut counts: Map<(u32, str), u64>, dataset: u32, what: str, n: u
 priv const KEY_ACTOR: u8 = 1
 priv const KEY_GROUP: u8 = 2
 priv const KEY_SESSION: u8 = 3
-priv const KEY_LINK: u8 = 4
 
 priv fn key_of(secret: [u8; 32], dataset: u32, kind: u8, raw: str) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(raw.len() + 8)
@@ -176,7 +175,15 @@ priv fn link_ids(mut c: Conn, mut b: Book, mut f: Folk, at: u64, fresh: bool, li
         set_person(mut b, at, other.person)
         return
     }
+    if was_undone(mut c, b.dataset, other.person, me.person)? {
+        count_one(mut f, b.dataset, "link refused: an operator took it back")
+        return
+    }
     merge_people(mut c, mut b, mut f, other.person, me.person, ts)?
+}
+
+priv fn was_undone(mut c: Conn, dataset: u32, x: u32, y: u32) -> bool needs { std.sys.Fs } fails { core.Error } {
+    conn_int(mut c, "SELECT count(*) FROM merge WHERE dataset=?1 AND undone=1 AND (kept=?2 AND gone=?3 OR kept=?3 AND gone=?2)", [int(dataset.to_i64()), int(x.to_i64()), int(y.to_i64())])? > 0
 }
 
 priv fn set_person(mut b: Book, at: u64, person: u32) {

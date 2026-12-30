@@ -1,0 +1,48 @@
+/// Deleting a site with everything in it.
+namespace store
+
+/// Later than any event. Retention up to here leaves nothing.
+priv const FOREVER: i64 = 253_402_300_800_000
+
+/// Deletes the site. It is gone for everybody when this returns; its events and people are removed
+/// from the file by the next rounds of `Store.maintain`.
+pub fn Store.delete_site(s: view Store, who: str, slug: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, "site.delete", slug), true) { mut c, mut _ =>
+        let site = int(site_row(mut c, slug)?)
+        for r in conn_rows(mut c, "SELECT id FROM dataset WHERE site=?", [site.clone()])? {
+            let _ = conn_run(mut c, "INSERT INTO gone(dataset,at,done) VALUES(?,?,0)", [r[0].clone(), int(now_ms())])?
+            for table in ["ingest_key", "health", "feature"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE dataset=?", [r[0].clone()])? }
+        }
+        for table in ["dataset", "goal", "group_type", "link_group", "annotation", "doc"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE site=?", [site.clone()])? }
+        // A link group of one site is none.
+        let _ = conn_run(mut c, "DELETE FROM link_group WHERE name IN (SELECT name FROM link_group GROUP BY name HAVING count(*)=1)", [])?
+        let _ = conn_run(mut c, "DELETE FROM site WHERE id=?", [site])?
+    }?
+}
+
+/// Removes what deleted sites left. Every step can be repeated.
+priv fn finish_deletions(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = with_writer<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut w => conn_rows(mut w.conn, "SELECT dataset FROM gone WHERE done=0", [])? }?
+    if rows.is_empty() { return }
+    let j = take_jobs(s)?
+    defer give_jobs(s, move j)
+    // Events in memory of a dataset that is not there are left out of the new segments.
+    let _ = flush_with(s, mut j, true)?
+    for r in rows {
+        let d = as_u32(r[0])
+        trim_dataset(s, d, FOREVER)?
+        with_writer<(), core.Error>(s) { mut w => conn_tx<(), core.Error>(mut w.conn) { mut c => drop_rest(mut c, d)? }? }?
+        s.live.with { mut l => let _ = l.crowds.remove(d) }
+    }
+    sweep(s)?
+    let busy = s.live.with { mut l => !l.dead.is_empty() }
+    if busy { return }
+    scrub(s)?
+    with_writer<(), core.Error>(s) { mut w => for r in rows { let _ = conn_run(mut w.conn, "UPDATE gone SET done=1 WHERE dataset=?", [r[0].clone()])? } }?
+}
+
+priv fn drop_rest(mut c: Conn, d: u32) needs { std.sys.Fs } fails { core.Error } {
+    let range = [int(first_row(d, 0)), int(first_row(d + 1, 0))]
+    for table in ["name", "prop", "grp", "grp_key", "person", "actor_key"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE id>=? AND id<?", range)? }
+    for table in ["merge", "prop_change", "erased", "health"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE dataset=?", [int(d.to_i64())])? }
+}

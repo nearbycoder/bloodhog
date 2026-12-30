@@ -1,0 +1,273 @@
+/// Sites, their datasets, goals and keys. Requests read them from memory; a change writes the file
+/// first and then replaces what is in memory.
+namespace store
+
+/// Every site and dataset, for permission checks and queries.
+@derive(Eq, Show)
+pub struct Catalog {
+    pub sites: Vec<core.Site>
+    pub datasets: Vec<core.Dataset>
+}
+
+/// What a key opens.
+@derive(Eq, Show)
+pub struct Door {
+    pub key: core.Key
+    pub site: core.Site
+    pub main: core.Dataset
+    /// Where `localhost` traffic goes.
+    pub dev: Option<core.Dataset>
+}
+
+@derive(Eq, Show)
+pub struct KeyInfo {
+    pub key: core.Key
+    pub env: core.Env
+    /// The whole key when it is public, else its first letters.
+    pub shown: str
+    pub created: i64
+}
+
+/// A key as it is given out. The text of a secret one is not stored and cannot be shown again.
+@derive(Eq, Show)
+pub struct NewKey {
+    pub info: KeyInfo
+    pub text: str
+}
+
+/// The catalog and what is found through it.
+priv struct Shelves {
+    catalog: Catalog
+    /// Row ids and time zones, in the order of `catalog.sites`.
+    ids: Vec<i64>
+    zones: Vec<core.Zone>
+    /// By the hash of the key.
+    doors: Map<str, Door>
+    flags: Map<u32, Vec<Flag>>
+    /// Link group by site slug.
+    links: Map<str, str>
+}
+
+priv const ENVS: [core.Env; 3] = [.Prod, .Staging, .Dev]
+
+priv fn env_code(e: core.Env) -> i64 { match e { .Prod => 0, .Staging => 1, .Dev => 2 } }
+priv fn env_from(code: i64) -> core.Env { match code { 0 => .Prod, 1 => .Staging, _ => .Dev } }
+priv fn kind_code(k: core.KeyKind) -> i64 { match k { .Public => 0, .Secret => 1 } }
+priv fn state_code(k: core.KeyState) -> i64 { match k { .Active => 0, .Retired => 1, .Blocked => 2 } }
+priv fn week_code(w: core.WeekStart) -> i64 { match w { .Monday => 0, .Sunday => 1, .Saturday => 2 } }
+priv fn week_from(code: i64) -> core.WeekStart { match code { 1 => .Sunday, 2 => .Saturday, _ => .Monday } }
+
+priv fn list_of(joined: str) -> Vec<str> { [p.clone() for p in joined.split(",") if !p.is_empty()] }
+
+priv fn empty_held() -> Shelves { Shelves { catalog: Catalog { sites: [], datasets: [] }, ids: [], zones: [], doors: Map.new(), flags: Map.new(), links: Map.new() } }
+
+priv fn load_held(s: view Store, mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
+    let fresh = read_held(mut c)?
+    s.held.with { mut h => h = fresh }
+}
+
+priv fn read_held(mut c: Conn) -> Shelves needs { std.sys.Fs } fails { core.Error } {
+    let h = empty_held()
+    for r in conn_rows(mut c, "SELECT id, slug, name, tags, domains, zone, currency, week_start, controller, preset, archived FROM site ORDER BY slug", [])? {
+        let goals = [core.Goal.parse(as_text(g[0]))? for g in conn_rows(mut c, "SELECT rule FROM goal WHERE site=? ORDER BY name", [int(as_int(r[0]))])?]
+        h.ids.push(as_int(r[0]))
+        h.zones.push(core.Zone.named(as_text(r[5]))?)
+        h.catalog.sites.push(core.Site {
+            slug: as_text(r[1]),
+            name: as_text(r[2]),
+            tags: list_of(as_text(r[3])),
+            domains: [core.Domain.parse(d)? for d in list_of(as_text(r[4]))],
+            zone: as_text(r[5]),
+            currency: as_text(r[6]),
+            week_start: week_from(as_int(r[7])),
+            controller: as_text(r[8]),
+            preset: as_text(r[9]),
+            goals,
+            archived: as_int(r[10]) != 0,
+        })
+    }
+    for r in conn_rows(mut c, "SELECT dataset.id, slug, env, id_mode, keep_days FROM dataset JOIN site ON site.id=dataset.site ORDER BY dataset.id", [])? {
+        h.catalog.datasets.push(core.Dataset { id: as_u32(r[0]), site: as_text(r[1]), env: env_from(as_int(r[2])), id_mode: id_mode(as_int(r[3])), keep_days: as_u32(r[4]) })
+    }
+    for r in conn_rows(mut c, "SELECT hash, id, dataset, kind, state FROM ingest_key", [])? {
+        let main = h.catalog.datasets.find({ d => d.id == as_u32(r[2]) })
+        let .Some(d) = main else { continue }
+        let .Some(site) = h.catalog.sites.find({ x => x.slug == d.site }) else { continue }
+        let dev = h.catalog.datasets.find({ x => x.site == d.site && x.env is .Dev })
+        let _ = h.doors.insert(as_text(r[0]), Door { key: key_from(as_u32(r[1]), as_u32(r[2]), as_int(r[3]), as_int(r[4])), site: site.clone(), main: d.clone(), dev: match dev { .Some(x) => .Some(x.clone()), .None => .None } })
+    }
+    for r in conn_rows(mut c, "SELECT slug, link_group.name FROM link_group JOIN site ON site.id=link_group.site", [])? { let _ = h.links.insert(as_text(r[0]), as_text(r[1])) }
+    h.flags = read_flags(mut c)?
+    h
+}
+
+priv fn key_from(id: u32, dataset: u32, kind: i64, state: i64) -> core.Key {
+    core.Key { id, dataset, kind: if kind == 1 { .Secret } else { .Public }, state: match state { 0 => .Active, 1 => .Retired, _ => .Blocked } }
+}
+
+pub fn Store.catalog(s: view Store) -> Catalog { s.held.with { mut h => h.catalog.clone() } }
+
+/// What the key opens. A blocked key is found too, so that the answer can say so.
+pub fn Store.door(s: view Store, key: str) -> Option<Door> {
+    let hash = token_hash(key)
+    s.held.with { mut h => h.doors.lookup(hash) }
+}
+
+/// The hash is all the file has of a random text of 256 bits.
+priv fn token_hash(token: str) -> str { std.enc.hex_32(std.hash.blake3(token)) }
+
+priv fn new_token(prefix: str) -> str needs { std.sys.Random } fails { core.Error } { "$prefix${std.enc.base64_str(random_bytes(32)?, .UrlNoPad)}" }
+
+priv fn site_row(mut c: Conn, slug: str) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    let id = conn_int(mut c, "SELECT id FROM site WHERE slug=?", [text(slug)])?
+    if id == 0 { fail core.Error.new(.NotFound, "no site '$slug'", "sites lists them") }
+    id
+}
+
+priv fn dataset_row(mut c: Conn, slug: str, env: core.Env) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    let site = site_row(mut c, slug)?
+    conn_int(mut c, "SELECT id FROM dataset WHERE site=? AND env=?", [int(site), int(env_code(env))])?
+}
+
+/// Numbers for sites and datasets that are never used again, also after a deletion.
+priv fn next_number(mut c: Conn, name: str) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    let n = meta_int(mut c, name)? + 1
+    meta_put_int(mut c, name, n)?
+    n
+}
+
+/// Creates a site with its three datasets and a public key for each. `id_mode` and `keep_days` of
+/// `edit` go to all three; `dev` keeps 30 days unless `edit` says otherwise.
+pub fn Store.create_site(s: view Store, who: str, slug: str, edit: core.SiteEdit) -> Vec<NewKey> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let keys = [new_token("bhp_")? for _ in ENVS]
+    let now = now_ms()
+    change<Vec<NewKey>, core.Error>(s, log_of(who, "site.create", slug), true) { mut c, mut _ =>
+        if conn_int(mut c, "SELECT count(*) FROM site WHERE slug=?", [text(slug)])? > 0 { fail core.Error.new(.Conflict, "there is a site '$slug' already", "choose another id, or use action update") }
+        let site = next_number(mut c, "last_site")?
+        let blank = core.Site { slug: slug.clone(), name: slug.clone() }
+        let _ = conn_run(mut c, "INSERT INTO site(id,slug,name,tags,domains,zone,currency,week_start,controller,preset,archived,created) VALUES(?,?,?,'','',?,?,0,'','',0,?)", [int(site), text(slug), text(slug), text(blank.zone), text(blank.currency), int(now)])?
+        let out: Vec<NewKey> = []
+        for i in 0..ENVS.len() {
+            let id = next_number(mut c, "last_dataset")?
+            let keep = edit.keep_days ?? (if ENVS[i] is .Dev { 30u32 } else { 0 })
+            let _ = conn_run(mut c, "INSERT INTO dataset(id,site,env,id_mode,keep_days) VALUES(?,?,?,?,?)", [int(id), int(site), int(env_code(ENVS[i])), int(id_mode_code(edit.id_mode ?? .Consent)), int(keep.to_i64())])?
+            out.push(add_key(mut c, id, ENVS[i], .Public, keys[i], now)?)
+        }
+        apply_edit(mut c, site, edit)?
+        out
+    }?
+}
+
+/// Changes what `edit` names. `id_mode` and `keep_days` go to the dataset of `env`.
+pub fn Store.update_site(s: view Store, who: str, slug: str, env: core.Env, edit: core.SiteEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, "site.update", slug, edit_text(env, edit)), true) { mut c, mut _ =>
+        let site = site_row(mut c, slug)?
+        apply_edit(mut c, site, edit)?
+        if edit.id_mode is .Some(m) { let _ = conn_run(mut c, "UPDATE dataset SET id_mode=? WHERE site=? AND env=?", [int(id_mode_code(m)), int(site), int(env_code(env))])? }
+        if edit.keep_days is .Some(n) { let _ = conn_run(mut c, "UPDATE dataset SET keep_days=? WHERE site=? AND env=?", [int(n.to_i64()), int(site), int(env_code(env))])? }
+        let shared = conn_int(mut c, "SELECT count(DISTINCT controller) FROM site JOIN link_group ON link_group.site=site.id WHERE link_group.name=(SELECT name FROM link_group WHERE site=?)", [int(site)])?
+        if shared > 1 { fail core.Error.new(.Conflict, "the site shares people with sites of another controller", "take it out of its link group first") }
+    }?
+}
+
+priv fn edit_text(env: core.Env, e: core.SiteEdit) -> str {
+    let out: Vec<str> = []
+    if e.name is .Some(x) { out.push("name=$x") }
+    if e.domains is .Some(x) { out.push("domains=${std.text.join([d.text() for d in x], ",")}") }
+    if e.tags is .Some(x) { out.push("tags=${std.text.join(x, ",")}") }
+    if e.zone is .Some(x) { out.push("tz=$x") }
+    if e.currency is .Some(x) { out.push("currency=$x") }
+    if e.week_start is .Some(x) { out.push("week_start=${core.wire_name(x)}") }
+    if e.controller is .Some(x) { out.push("controller=$x") }
+    if e.preset is .Some(x) { out.push("preset=$x") }
+    for g in e.goals { out.push("goal ${g.text()}") }
+    for g in e.drop_goals { out.push("goal $g=") }
+    if e.id_mode is .Some(x) { out.push("${core.wire_name(env)} id_mode=${core.wire_name(x)}") }
+    if e.keep_days is .Some(x) { out.push("${core.wire_name(env)} keep_days=$x") }
+    std.text.join(out, " ")
+}
+
+priv fn apply_edit(mut c: Conn, site: i64, e: core.SiteEdit) needs { std.sys.Fs } fails { core.Error } {
+    if e.name is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET name=? WHERE id=?", [text(x), int(site)])? }
+    if e.domains is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET domains=? WHERE id=?", [text(std.text.join([d.text() for d in x], ",")), int(site)])? }
+    if e.tags is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET tags=? WHERE id=?", [text(std.text.join(x, ",")), int(site)])? }
+    if e.zone is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET zone=? WHERE id=?", [text(x), int(site)])? }
+    if e.currency is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET currency=? WHERE id=?", [text(x), int(site)])? }
+    if e.week_start is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET week_start=? WHERE id=?", [int(week_code(x)), int(site)])? }
+    if e.controller is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET controller=? WHERE id=?", [text(x), int(site)])? }
+    if e.preset is .Some(x) { let _ = conn_run(mut c, "UPDATE site SET preset=? WHERE id=?", [text(x), int(site)])? }
+    for g in e.goals { let _ = conn_run(mut c, "INSERT INTO goal(site,name,rule) VALUES(?,?,?) ON CONFLICT(site,name) DO UPDATE SET rule=excluded.rule", [int(site), text(g.name), text(g.text())])? }
+    for name in e.drop_goals {
+        if conn_run(mut c, "DELETE FROM goal WHERE site=? AND name=?", [int(site), text(name)])? == 0 { fail core.Error.new(.NotFound, "the site has no goal '$name'", "sites shows its goals") }
+    }
+}
+
+/// An archived site takes no events and is left out of `*`. Its data stays.
+pub fn Store.archive_site(s: view Store, who: str, slug: str, archived: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, if archived { "site.archive" } else { "site.restore" }, slug), true) { mut c, mut _ =>
+        let site = site_row(mut c, slug)?
+        let _ = conn_run(mut c, "UPDATE site SET archived=? WHERE id=?", [flag(archived), int(site)])?
+    }?
+}
+
+priv fn add_key(mut c: Conn, dataset: i64, env: core.Env, kind: core.KeyKind, whole: str, now: i64) -> NewKey needs { std.sys.Fs } fails { core.Error } {
+    let shown = if kind is .Public { whole.clone() } else { "${whole[..10]}..." }
+    let _ = conn_run(mut c, "INSERT INTO ingest_key(dataset,kind,state,hash,shown,created) VALUES(?,?,0,?,?,?)", [int(dataset), int(kind_code(kind)), text(token_hash(whole)), text(shown), int(now)])?
+    let id = conn_int(mut c, "SELECT last_insert_rowid()", [])?.to_u32()
+    NewKey { info: KeyInfo { key: core.Key { id, dataset: dataset.to_u32(), kind, state: .Active }, env, shown, created: now }, text: whole.clone() }
+}
+
+/// Makes a new key. Older ones of the same kind stay accepted, with a warning.
+pub fn Store.rotate_key(s: view Store, who: str, slug: str, env: core.Env, kind: core.KeyKind) -> NewKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let whole = new_token(if kind is .Public { "bhp_" } else { "bhs_" })?
+    let now = now_ms()
+    change<NewKey, core.Error>(s, log_of(who, "key.rotate", slug, "${core.wire_name(env)} ${core.wire_name(kind)}"), true) { mut c, mut _ =>
+        let dataset = dataset_row(mut c, slug, env)?
+        let _ = conn_run(mut c, "UPDATE ingest_key SET state=1 WHERE dataset=? AND kind=? AND state=0", [int(dataset), int(kind_code(kind))])?
+        add_key(mut c, dataset, env, kind, whole, now)?
+    }?
+}
+
+pub fn Store.set_key_state(s: view Store, who: str, key: u32, state: core.KeyState) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<(), core.Error>(s, log_of(who, "key.${core.wire_name(state)}", "key $key"), true) { mut c, mut _ =>
+        if conn_run(mut c, "UPDATE ingest_key SET state=? WHERE id=?", [int(state_code(state)), int(key.to_i64())])? == 0 { fail core.Error.new(.NotFound, "no key $key", "sites lists the keys of a site") }
+    }?
+}
+
+pub fn Store.keys(s: view Store, slug: str) -> Vec<KeyInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT ingest_key.id, dataset, kind, state, env, shown, ingest_key.created FROM ingest_key JOIN dataset ON dataset.id=dataset JOIN site ON site.id=site WHERE slug=? ORDER BY env, kind, ingest_key.id DESC", [text(slug)])? }?
+    [KeyInfo { key: key_from(as_u32(r[0]), as_u32(r[1]), as_int(r[2]), as_int(r[3])), env: env_from(as_int(r[4])), shown: as_text(r[5]), created: as_int(r[6]) } for r in rows]
+}
+
+/// Puts these sites into one link group, in place of the sites it had. No site ends it.
+///
+/// People of the group are the same person where the person property `link_id` is the same. Equal
+/// distinct ids are not enough: every product has a user 42.
+pub fn Store.set_link_group(s: view Store, who: str, name: str, slugs: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !core.is_slug(name) { fail core.Error.bad("'${core.one_line(core.clip(name, 64))}' cannot be a group name", "use lower-case letters, digits and -") }
+    if slugs.len() == 1 { fail core.Error.bad("a link group needs two sites", "name at least two, or none to end the group") }
+    change<(), core.Error>(s, log_of(who, "link.set", name, std.text.join(slugs, " ")), true) { mut c, mut _ =>
+        let _ = conn_run(mut c, "DELETE FROM link_group WHERE name=?", [text(name)])?
+        for slug in slugs {
+            let site = site_row(mut c, slug)?
+            if conn_int(mut c, "SELECT count(*) FROM link_group WHERE site=?", [int(site)])? > 0 { fail core.Error.new(.Conflict, "$slug is in another link group", "take it out there first") }
+            let _ = conn_run(mut c, "INSERT INTO link_group(site,name) VALUES(?,?)", [int(site), text(name)])?
+        }
+        let owners = conn_int(mut c, "SELECT count(DISTINCT controller) FROM site JOIN link_group ON link_group.site=site.id WHERE link_group.name=?", [text(name)])?
+        if owners > 1 { fail core.Error.new(.Forbidden, "these sites have different controllers", "only sites of one controller can share people") }
+    }?
+}
+
+/// The sites of each link group.
+pub fn Store.link_groups(s: view Store) -> Vec<(str, Vec<str>)> {
+    let pairs = s.held.with { mut h => h.links.entries() }
+    let out: Vec<(str, Vec<str>)> = []
+    for (slug, name) in pairs {
+        match out.find_index({ g => g.0 == name }) {
+            .Some(i) => out[i].1.push(slug.clone()),
+            .None => out.push((name.clone(), [slug.clone()])),
+        }
+    }
+    for i in 0..out.len() { out[i].1.sort() }
+    out
+}

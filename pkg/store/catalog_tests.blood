@@ -1,0 +1,205 @@
+namespace store
+
+priv fn no_edit() -> core.SiteEdit {
+    core.SiteEdit { name: .None, domains: .None, tags: .None, zone: .None, currency: .None, week_start: .None, controller: .None, preset: .None, goals: [], drop_goals: [], id_mode: .None, keep_days: .None }
+}
+
+priv fn line(list: Vec<str>) -> str { std.text.join(list, ", ") }
+
+priv fn edit_of(a: core.SitesWriteArgs) -> core.SiteEdit fails { core.Error } { a.check()? }
+
+test "a new site has three datasets and a key for each" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let made: Vec<NewKey> = []
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            let edit = edit_of(core.SitesWriteArgs { action: .Create, site: "shop", name: .Some("The Shop"), domains: ["shop.example", "*.shop.example/en"], tags: ["paid", "eu"], tz: .Some("Europe/Berlin"), currency: .Some("eur"), week_start: .Some(.Sunday), controller: .Some("Example Ltd"), goals: ["signup=sign_up|joined{props.plan=pro}"], id_mode: .Some(.Persistent), keep_days: .Some(400) })?
+            made = s.create_site("ann", "shop", edit)?
+            assert [k.info.env for k in made] == [core.Env.Prod, .Staging, .Dev]
+            assert (try s.create_site("ann", "shop", no_edit())) is .Err(e) && e.code == .Conflict
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        let all = s.catalog()
+        let site = all.sites[0]
+        assert site.name == "The Shop" && site.zone == "Europe/Berlin" && site.currency == "EUR" && site.week_start == .Sunday
+        assert line([d.text() for d in site.domains]) == "shop.example, *.shop.example/en" && line(site.tags) == "paid, eu"
+        assert line([g.text() for g in site.goals]) == "signup=sign_up|joined{props.plan=pro}"
+        assert all.datasets.len() == 3 && all.datasets.all({ d => d.id_mode == .Persistent && d.keep_days == 400 && d.site == "shop" })
+        let door = s.door(made[0].text) ?? { assert false }
+        assert door.main.env == .Prod && door.site == site && door.key.state == .Active
+        assert door.dev is .Some(d) && d.env == .Dev
+        assert s.door("bhp_unknown") is .None
+        assert line([k.shown.clone() for k in s.keys("shop")?]) == line([k.text.clone() for k in made])
+    }
+}
+
+test "an update changes what it names, at once and for the writer too" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let made = s.create_site("ann", "shop", edit_of(core.SitesWriteArgs { action: .Create, site: "shop", tags: ["a"], goals: ["signup=x", "buy=y"], id_mode: .Some(.Persistent) })?)?
+        let prod = (s.door(made[0].text) ?? { assert false }).main.id
+        assert s.ingest(Batch { dataset: prod, events: [event(1, "x", "u1", NOON)] })?.stored == 1
+        assert ask(s, "SELECT count(*) FROM actor")? == 1
+        s.update_site("ann", "shop", .Prod, edit_of(core.SitesWriteArgs { action: .Update, site: "shop", goals: ["signup=z", "buy="], clear: ["tags"], id_mode: .Some(.Views) })?)?
+        let site = s.catalog().sites[0]
+        assert site.tags.is_empty() && line([g.text() for g in site.goals]) == "signup=z"
+        assert [d.id_mode for d in s.catalog().datasets] == [core.IdMode.Views, .Persistent, .Persistent]
+        // In views mode no id is kept, whatever the client sends.
+        assert s.ingest(Batch { dataset: prod, events: [event(2, "x", "u2", NOON)] })?.stored == 1
+        assert ask(s, "SELECT count(*) FROM actor")? == 1
+        assert (try s.update_site("ann", "shop", .Prod, edit_of(core.SitesWriteArgs { action: .Update, site: "shop", name: .Some("New"), goals: ["nothing="] })?)) is .Err(e) && e.code == .NotFound
+        assert s.catalog().sites[0].name == "shop"
+        assert (try s.update_site("ann", "none", .Prod, no_edit())) is .Err(e) && e.code == .NotFound
+    }
+}
+
+test "an archived site takes no events, and a key goes from active to retired to blocked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let old = s.create_site("ann", "shop", no_edit())?[0]
+        let new = s.rotate_key("ann", "shop", .Prod, .Public)?
+        assert s.door(old.text) is .Some(d) && d.key.state == .Retired
+        assert s.door(new.text) is .Some(d) && d.key.state == .Active
+        s.set_key_state("ann", old.info.key.id, .Blocked)?
+        assert s.door(old.text) is .Some(d) && d.key.state == .Blocked
+        assert (try s.set_key_state("ann", 999, .Blocked)).is_err()
+        let secret = s.rotate_key("ann", "shop", .Prod, .Secret)?
+        assert secret.info.shown.len() < 20 && s.door(new.text) is .Some(d) && d.key.state == .Active
+        s.archive_site("ann", "shop", true)?
+        let r = s.ingest(Batch { dataset: new.info.key.dataset, events: [event(1, "x", "u1", NOON)] })?
+        assert r.stored == 0 && r.dropped[0].why == "the site is archived"
+        s.archive_site("ann", "shop", false)?
+        assert s.ingest(Batch { dataset: new.info.key.dataset, events: [event(1, "x", "u1", NOON)] })?.stored == 1
+    }
+}
+
+test "deleting a site removes all of it and nothing of another one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test(TINY)?
+        defer Store.close(move s)
+        let a = s.create_site("ann", "secretshop", edit_of(core.SitesWriteArgs { action: .Create, site: "secretshop", id_mode: .Some(.Persistent) })?)?[0]
+        let b = s.create_site("ann", "blog", edit_of(core.SitesWriteArgs { action: .Create, site: "blog", id_mode: .Some(.Persistent) })?)?[0]
+        let (from, keep) = (a.info.key.dataset, b.info.key.dataset)
+        for d in [from, keep] {
+            let events = [core.Event { props: [prop("plan", .Str("plan-of-$d"))], change: .Some(core.Change { set: [prop("city", .Str("city-of-$d"))] }), groups: [core.GroupKey { kind: "team", key: "team-of-$d" }], ..event(d.to_u64() * 1_000 + n, "name-of-$d", "user-$n-of-$d", NOON + n.to_i64()) } for n in 0u64..60]
+            assert s.ingest(Batch { dataset: d, events })?.stored == 60
+            let _ = s.flush(true)?
+        }
+        let _ = s.annotate("ann", .Some("secretshop"), NOON, "note-of-$from")?
+        assert s.ingest(Batch { dataset: from, events: [event(1, "last-of-$from", "u", NOON)] })?.stored == 1
+        s.delete_site("ann", "secretshop")?
+        assert s.door(a.text) is .None && s.catalog().sites.len() == 1
+        let late = s.ingest(Batch { dataset: from, events: [event(2, "x", "u", NOON)] })?
+        assert late.dropped[0].why == "no such dataset"
+        let done = s.maintain()
+        assert done.errors.is_empty()
+        assert visible(s, from)? == 0 && visible(s, keep)? == 60
+        assert ask(s, "SELECT count(*) FROM gone WHERE done=0")? == 0
+        let raw = std.sys.Fs.read("/bloodhog.db")?
+        let left = [what.clone() for what in ["name", "user-7", "city", "team", "plan", "note", "last"] if holds(raw, "$what-of-$from")]
+        assert line(left) == ""
+        assert holds(raw, "name-of-$keep") && holds(raw, "user-7-of-$keep") && holds(raw, "team-of-$keep")
+        // The number is not used again.
+        assert s.create_site("ann", "third", no_edit())?[0].info.key.dataset > keep
+    }
+}
+
+test "flags change together, keep what an edit leaves out, and answer from memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            let d = s.create_site("ann", "shop", no_edit())?[0].info.key.dataset
+            let edit = core.FlagsWriteArgs { action: .Set, flag: "new-cart", sites: ["shop"], rollout: .Some(20), variants: ["a=40", "b=60"], where: ["country=DE|FR", "props.text=a,b"], actor: .Some("group:team") }.check()?
+            s.set_flag("ann", [d], "new-cart", edit)?
+            let f = s.flags(d)[0]
+            assert f.enabled && f.rollout == 20 && f.version == 1 && f.variants == [core.Variant { name: "a", percent: 40 }, core.Variant { name: "b", percent: 60 }]
+            assert edit.where is .Some(w) && w == f.where && f.actor == .Group("team")
+            assert (try s.set_flag("ann", [d, 999], "new-cart", edit)) is .Err(e) && e.code == .NotFound
+            assert s.flags(d)[0].version == 1
+            s.set_flag("ann", [d, d + 1], "new-cart", core.FlagsWriteArgs { action: .Set, flag: "new-cart", sites: ["shop"], enabled: .Some(false) }.check()?)?
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        let d = s.catalog().datasets[0].id
+        let f = s.flags(d)[0]
+        assert !f.enabled && f.rollout == 20 && f.version == 2 && f.where.len() == 2
+        assert s.flags(d + 1)[0].rollout == 100 && !s.flags(d + 1)[0].enabled
+        assert s.delete_flag("ann", [d, d + 1], "new-cart")? == 2 && s.flags(d).is_empty()
+        assert (try s.delete_flag("ann", [d], "new-cart")) is .Err(e) && e.code == .NotFound
+    }
+}
+
+test "notes, dashboards and alerts are kept, and every change is in the audit log with its author" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = s.create_site("ann", "shop", no_edit())?
+        let _ = s.create_site("ann", "blog", no_edit())?
+        let first = s.annotate("bot", .Some("shop"), NOON, " price change ")?
+        let _ = s.annotate("bot", .None, NOON + 5, "outage")?
+        assert line([a.text.clone() for a in s.annotations(["shop"], NOON, NOON + 10)?]) == "price change, outage"
+        assert line([a.text.clone() for a in s.annotations(["blog"], NOON, NOON + 10)?]) == "outage"
+        assert s.annotations(["shop"], NOON, NOON + 5)?.len() == 1
+        assert (try s.annotate("bot", .Some("none"), NOON, "x")) is .Err(e) && e.code == .NotFound
+        assert (try s.annotate("bot", .None, NOON, "  ")).is_err()
+        s.delete_annotation("ann", first)?
+        let id = s.save_doc("ann", 0, .Alert, .Some("shop"), "No orders", "{\"below\":3}")?
+        s.set_doc_state(id, "fired 5")?
+        assert s.save_doc("ann", id, .Alert, .None, "No orders", "{\"below\":4}")? == id
+        assert (try s.save_doc("ann", id, .Dashboard, .None, "x", "{}")) is .Err(e) && e.code == .NotFound
+        assert (try s.save_doc("ann", 0, .Alert, .None, "x", "not json")).is_err()
+        let doc = s.docs(.Alert)?[0]
+        assert doc.body == "{\"below\":4}" && doc.state == "fired 5" && doc.site is .None && s.docs(.Dashboard)?.is_empty()
+        s.delete_doc("ann", .Alert, id)?
+        s.log("ann", "persons.export", "shop", "12 people")?
+        let log = s.audit(0, 5)?
+        assert line(["${e.who} ${e.action} ${e.target}" for e in log]) == "ann persons.export shop, ann alert.delete alert $id, ann alert.save No orders, ann alert.save No orders, ann annotation.delete annotation $first"
+        assert line(["${e.who} ${e.action}" for e in s.audit(log[4].id, 10)?]) == "bot annotation.add, bot annotation.add, ann site.create, ann site.create"
+    }
+}
+
+test "only sites of one controller share people" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        for (slug, who) in [("a", "One Ltd"), ("b", "One Ltd"), ("c", "Two Ltd")] { let _ = s.create_site("ann", slug, edit_of(core.SitesWriteArgs { action: .Create, site: slug.clone(), controller: .Some(who.clone()) })?)? }
+        assert (try s.set_link_group("ann", "apps", ["a", "c"])) is .Err(e) && e.code == .Forbidden
+        assert (try s.set_link_group("ann", "apps", ["a"])).is_err()
+        s.set_link_group("ann", "apps", ["a", "b"])?
+        assert s.link_groups() == [("apps", ["a", "b"])]
+        assert (try s.set_link_group("ann", "more", ["a", "c"])) is .Err(e) && e.code == .Conflict
+        assert (try s.update_site("ann", "b", .Prod, edit_of(core.SitesWriteArgs { action: .Update, site: "b", controller: .Some("Two Ltd") })?)) is .Err(e) && e.code == .Conflict
+        s.delete_site("ann", "b")?
+        assert s.link_groups().is_empty()
+    }
+}
+
+test "a day's salt survives a restart and is gone two days later" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let zone = core.Zone.named("Asia/Tokyo")?
+        let one: Vec<DaySalt> = []
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            one = s.salts(zone)?
+            assert one.len() == 1 && one[0].from <= NOON && one[0].to > NOON && s.salts(zone)? == one
+            assert s.salts(core.Zone.utc())?[0].key != one[0].key
+            assert s.backup("/copy.db")?.events == 0 && !holds(std.sys.Fs.read("/copy.db")?, std.enc.hex_32(one[0].key))
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        assert s.salts(zone)? == one
+        std.sys.Clock.Test.advance(std.time.millis(core.DAY_MS))
+        let two = s.salts(zone)?
+        assert two.len() == 2 && two[0] == one[0] && two[1].from == one[0].to
+        std.sys.Clock.Test.advance(std.time.millis(core.DAY_MS * 2))
+        assert s.maintain().errors.is_empty()
+        assert !holds(std.sys.Fs.read("/bloodhog.db.salts")?, std.enc.hex_32(one[0].key))
+        assert s.salts(zone)?.all({ x => x != one[0] })
+    }
+}

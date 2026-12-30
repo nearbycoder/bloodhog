@@ -84,7 +84,7 @@ test "after a power loss at any write every promised event is there once" {
 }
 
 test "one failed write is repaired and nobody notices" {
-    for bad in [5u64, 40, 77, 120, 161, 200] {
+    for bad in [5u64, 23, 40, 58, 77, 99, 120, 141, 161, 162, 163, 180, 200, 230] {
         provide { std.sim.SimDisk } {
             provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
                 { Store.close(move open_test(TINY)?) }
@@ -105,10 +105,10 @@ test "one failed write is repaired and nobody notices" {
 test "a full disk refuses events, loses none, and takes them again after a deletion" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
-            let s = open_test(TINY)?
+            let s = open_test(TINY, 1_048_576)?
             defer Store.close(move s)
             let stored: u64 = 0
-            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db-wal") + 1_048_576
+            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db-wal") + file_size("/bloodhog.db.reserve")
             std.sim.Disk.faults(faults(0, used + 900_000))
             let why = core.Error.new(.Internal, "", "")
             for b in 0u64..2_000 {
