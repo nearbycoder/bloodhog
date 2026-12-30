@@ -17,7 +17,15 @@ const FROM = [
   ['', 9], ['https://www.google.com/', 8], ['https://duckduckgo.com/', 2], ['https://news.ycombinator.com/', 3], ['https://www.reddit.com/', 3],
   ['https://chatgpt.com/', 2], ['https://github.com/', 2], ['https://t.co/x', 1], ['https://partner.example.org/tools', 1],
 ]
-const LANDS = [['US', 9], ['DE', 5], ['GB', 4], ['NL', 2], ['BR', 2], ['IN', 3], ['JP', 2], ['CA', 2]]
+/** A few large ones, many with a handful, some too small to see on a map, and visitors whose country is not known. */
+const LANDS = [
+  ['US', 300], ['DE', 110], ['GB', 90], ['NL', 40], ['IN', 60], ['FR', 45], ['CA', 40], ['BR', 32], ['JP', 24], ['AU', 20], ['SE', 16], ['ES', 16], ['PL', 14], ['IT', 14], ['', 40],
+  ...'CH AT BE DK NO FI IE PT CZ UA TR MX AR CL CO ZA NG KE EG IL AE ID PH VN TH MY KR TW NZ RO HU GR'.split(' ').map(c => [c, 4]),
+  ...'SG HK MT LU BH MU IS EE LV RS XK CY JM BB TT FJ MV PE EC MA SN GH ET KZ PK BD LK NP GL PG'.split(' ').map(c => [c, 1.5]),
+]
+
+/** What a server needs in its environment to learn the country of made-up visitors: a proxy would name it. */
+export const COUNTRY = { BLOODHOG_COUNTRY_HEADER: 'x-country' }
 
 /** `kind` says what traffic a site gets. `per` is about how many visits a day it has at the end. */
 export const SITES = [
@@ -71,7 +79,7 @@ function visit(site, d, who, start, out, now) {
   let at = start
   const put = (event, properties = {}, step = 4_000) => {
     at += step + d.upto(50_000)
-    out.push({ event, uuid: uuid(), distinct_id: who.user ?? who.id, session_id: session, timestamp: new Date(at).toISOString(), source: 'web', properties: { $raw_user_agent: who.agent, $geoip_country_code: who.land, ...properties } })
+    out.push({ event, uuid: uuid(), distinct_id: who.user ?? who.id, session_id: session, timestamp: new Date(at).toISOString(), source: 'web', land: who.land, properties: { $raw_user_agent: who.agent, ...properties } })
   }
   if (site.kind === 'backend') {
     for (let n = 1 + d.upto(5); n > 0; n--) put(d.chance(0.8) ? 'api_used' : 'job_finished', { endpoint: d.pick(['/v1/tides', '/v1/pools', '/v1/export']), ms: 12 + d.upto(300) })
@@ -92,7 +100,7 @@ function visit(site, d, who, start, out, now) {
   }
   if (site.kind === 'saas' && !who.user && d.chance(0.09)) {
     who.user = `user-${who.id.slice(0, 8)}`
-    out.push({ event: '$identify', uuid: uuid(), distinct_id: who.user, session_id: session, timestamp: new Date(at + 500).toISOString(), source: 'web', properties: { $anon_distinct_id: who.id } })
+    out.push({ event: '$identify', uuid: uuid(), distinct_id: who.user, session_id: session, timestamp: new Date(at + 500).toISOString(), source: 'web', land: who.land, properties: { $anon_distinct_id: who.id } })
     put('sign_up', { plan: d.pick(['free', 'free', 'pro', 'team']), $current_url: `https://${host}/pricing` }, 900)
   }
   if (site.kind === 'saas' && who.user) for (let n = d.upto(4); n > 0; n--) put('note_created', { words: d.upto(900) })
@@ -105,10 +113,10 @@ function visit(site, d, who, start, out, now) {
   if (d.chance(0.012)) put('$exception', { $exception_list: [{ type: 'TypeError', value: "Cannot read properties of undefined (reading 'id')" }] })
 }
 
-/** Creates `SITES` with an owner's token and sends their traffic. */
+/** Creates `SITES` with an owner's token and sends their traffic. Countries are only known when the server was started with `COUNTRY`. */
 export async function seed(base, token, options = {}) {
-  const ask = async (where, body, bearer) => {
-    const r = await fetch(base + where, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` } })
+  const ask = async (where, body, bearer, more = {}) => {
+    const r = await fetch(base + where, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}`, ...more } })
     const text = await r.text()
     if (r.status !== 200) throw new Error(`${where} answered ${r.status}: ${text}`)
     return JSON.parse(text)
@@ -121,9 +129,13 @@ export async function seed(base, token, options = {}) {
   let sent = 0
   await Promise.all(SITES.map(async site => {
     const events = trafficOf(site, options)
-    for (let i = 0; i < events.length; i += 500) {
-      const said = await ask('/v1/events', { batch: events.slice(i, i + 500) }, keys[site.slug])
-      if (Object.keys(said.results).length) throw new Error(`${site.slug}: ${JSON.stringify(said.results).slice(0, 300)}`)
+    // One request comes from one country.
+    for (const [land, own] of Map.groupBy(events, e => e.land)) {
+      for (let i = 0; i < own.length; i += 500) {
+        const batch = own.slice(i, i + 500).map(({ land: _, ...e }) => e)
+        const said = await ask('/v1/events', { batch }, keys[site.slug], land ? { 'x-country': land } : {})
+        if (Object.keys(said.results).length) throw new Error(`${site.slug}: ${JSON.stringify(said.results).slice(0, 300)}`)
+      }
     }
     sent += events.length
   }))
