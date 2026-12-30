@@ -1,0 +1,55 @@
+/// Boards that took a while, kept for a few seconds: whoever picks sites on a page loads it again for every click.
+namespace ops
+
+/// How long a board is good for, and how long it must have taken to be worth keeping.
+priv const KEEP_MS: i64 = 10_000
+priv const SLOW_MS: i64 = 60
+priv const KEPT_BOARDS: u64 = 4
+
+priv struct KeptBoard { key: str, at: i64, board: Board }
+
+/// Close it with `Boards.close`.
+pub struct Boards {
+    kept: std.sync.Mutex<Vec<KeptBoard>>
+    slow_ms: i64
+}
+
+pub fn Boards.new(slow_ms: i64 = SLOW_MS) -> Boards { Boards { kept: std.sync.Mutex.new([]), slow_ms } }
+
+pub fn Boards.close(move b: Boards) {
+    let Boards { kept, .. } = move b
+    let _ = std.sync.Mutex.into_inner(move kept)
+}
+
+/// The same as `Desk.sites_board`. An answer that took more than 60 ms is given again for 10 s, to everybody who may see
+/// the same sites, so a small server is always up to date and a large one is quick.
+pub fn Boards.read(b: view Boards, d: view Desk, s: view store.Store, who: core.Access, a: BoardArgs) -> Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let begun = now_ms()
+    let (at, plan) = board_question(s, who, a)?
+    let key = board_key(at, plan)
+    let found = b.kept.with { mut list =>
+        list.retain { k => begun >= k.at && begun - k.at < KEEP_MS }
+        match list.find({ k => k.key == key }) { .Some(k) => Option.Some(k.board.clone()), .None => Option.None }
+    }
+    if found is .Some(old) {
+        // Names and tags can have changed since.
+        for i in 0..old.sites.len() { old.sites[i].site = at.sites[i].clone() }
+        return old
+    }
+    let out = read_board(d, s, at, plan)?
+    if now_ms() - begun > b.slow_ms {
+        b.kept.with { mut list =>
+            // The oldest is the first.
+            if list.len() == KEPT_BOARDS { list = list.slice(1, KEPT_BOARDS) }
+            list.push(KeptBoard { key: key.clone(), at: begun, board: out.clone() })
+        }
+    }
+    out
+}
+
+/// Everything the numbers depend on, but the events.
+priv fn board_key(at: Picked, plan: core.Plan) -> str {
+    let out = plan.tag.clone()
+    for i in 0..at.sites.len() { out.push(" ${at.datasets[i].id} ${std.text.show(at.datasets[i].id_mode)} ${at.sites[i].zone} ${std.text.show(at.sites[i].goals)}") }
+    out
+}

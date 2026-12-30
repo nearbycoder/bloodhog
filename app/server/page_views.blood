@@ -230,3 +230,10 @@ priv fn tokens_view(app: view App, req: http.Request, user: store.User, note: Op
 priv fn people_view(app: view App, req: http.Request, user: store.User, note: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     html(req, status, ui.people_page(frame(user.email, "settings"), ui.People { table: ops.list_members(app.store, user)?, me: user.email.clone(), note: note.clone() }))
 }
+
+priv fn compare_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let t0 = std.sys.Clock.now()
+    let b = app.boards.read(app.desk, app.store, user.access(), ops.BoardArgs { from: query_of(req).get("from") ?? "28d" })?
+    let ms = (std.sys.Clock.now() - t0) / 1_000
+    html(req, 200, std.bytes.of_str("${ms} ${b.sites.len()} ${b.of_range(.Visitors) ?? 0.0} ${b.of_range(.Views) ?? 0.0} ${b.notes}"))
+}

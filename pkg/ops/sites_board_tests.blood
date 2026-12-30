@@ -84,3 +84,26 @@ test "conversions are called what the sites call them, when they agree" {
     for odd in ["order_paid", "$$pageview", "play|order", "Kauf", "a_b_c_click", "click_done"] { assert goal_label([site(odd)]) == "Conversions" }
     assert goal_label([]) == "Conversions"
 }
+
+test "a slow board is given again for ten seconds, and only to who may see the same sites" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        // The test clock stands still, so every board counts as slow here and none as slow there.
+        let kept = Boards.new(-1)
+        defer Boards.close(move kept)
+        let fresh = Boards.new()
+        defer Boards.close(move fresh)
+        assert kept.read(d, s, admin(), BoardArgs {})?.of_range(.Views) == .Some(6.0)
+        put(s, dataset_of(s.catalog(), "blog", .Prod)?.id, [event(90, "$$pageview", "new", NOON - 500)])?
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Update, site: "blog", name: .Some("Other name") })?
+        let again = kept.read(d, s, admin(), BoardArgs {})?
+        assert again.of_range(.Views) == .Some(6.0) && by_slug(again, "blog")?.site.name == "Other name"
+        assert fresh.read(d, s, admin(), BoardArgs {})?.of_range(.Views) == .Some(7.0)
+        assert [x.site.slug.clone() for x in kept.read(d, s, agent([.Slug("blog")]), BoardArgs {})?.sites] == ["blog"]
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        assert kept.read(d, s, admin(), BoardArgs {})?.of_range(.Views) == .Some(7.0)
+    }
+}

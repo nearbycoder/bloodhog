@@ -21,6 +21,7 @@ priv const R_ACCOUNT: u32 = 413
 priv const R_ACCOUNT_FORM: u32 = 414
 priv const R_PEOPLE: u32 = 415
 priv const R_PEOPLE_FORM: u32 = 416
+priv const R_COMPARE: u32 = 417
 /// Parts of a page, asked for by its script.
 priv const R_PIECE: u32 = 430
 priv const R_LIVE: u32 = 430
@@ -28,7 +29,7 @@ priv const R_WAIT: u32 = 431
 priv const R_ROWS: u32 = 432
 priv const R_ASSET: u32 = 440
 
-priv const PAGE_PATHS: [(http.Method, str, u32); 21] = [
+priv const PAGE_PATHS: [(http.Method, str, u32); 22] = [
     (.Get, "/", R_HOME),
     (.Get, "/login", R_LOGIN_PAGE),
     (.Post, "/login", R_LOGIN_FORM),
@@ -41,6 +42,7 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 21] = [
     (.Get, "/sites/{site}/install", R_INSTALL),
     (.Get, "/sites/{site}/settings", R_SITE_SETTINGS),
     (.Post, "/sites/{site}/settings", R_SITE_FORM),
+    (.Get, "/compare", R_COMPARE),
     (.Get, "/reports", R_REPORTS),
     (.Get, "/settings", R_ACCOUNT),
     (.Post, "/settings", R_ACCOUNT_FORM),
@@ -179,6 +181,7 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
         R_WAIT => wait_view(app, req, user)?,
         R_SITE_SETTINGS => site_settings_view(app, req, user, said(req), "", .None, 200)?,
         R_SITE_FORM => site_form(app, req, user)?,
+        R_COMPARE => compare_view(app, req, user)?,
         R_REPORTS => report_view(app, req, user)?,
         R_ACCOUNT => tokens_view(app, req, user, said(req), "", "", 200)?,
         R_ACCOUNT_FORM => tokens_form(app, req, user)?,

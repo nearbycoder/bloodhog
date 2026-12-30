@@ -89,13 +89,20 @@ priv struct Half { all: engine.Board, first: Vec<Option<i64>> }
 
 /// Reads the range and the one before it for each site. The rights are those of `query`.
 pub fn Desk.sites_board(d: view Desk, s: view store.Store, who: core.Access, a: BoardArgs) -> Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let (at, plan) = board_question(s, who, a)?
+    read_board(d, s, at, plan)?
+}
+
+priv fn board_question(s: view store.Store, who: core.Access, a: BoardArgs) -> (Picked, core.Plan) needs { std.sys.Clock } fails { core.Error } {
     who.need(.QueryRead)?
     let at = pick(s, who, core.parse_site_refs(a.sites)?, a.env)?
     if at.sites.len() > MAX_BOARD_SITES { fail core.Error.new(.TooExpensive, "${at.sites.len()} sites on one page", "choose at most $MAX_BOARD_SITES, for example those with one tag") }
-    let goal = "@$MAIN_GOAL"
     let some = at.sites.any({ x => has_main_goal(x) })
-    let q = core.Query { kind: .Sessions, env: a.env, from: a.from.clone(), to: a.to.clone(), events: if some { [goal] } else { [] } }
-    let plan = core.Plan { own_goals: true, ..q.check(now_ms())? }
+    let q = core.Query { kind: .Sessions, env: a.env, from: a.from.clone(), to: a.to.clone(), events: if some { ["@$MAIN_GOAL"] } else { [] } }
+    (at, core.Plan { own_goals: true, ..q.check(now_ms())? })
+}
+
+priv fn read_board(d: view Desk, s: view store.Store, at: Picked, plan: core.Plan) -> Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let (now, before) = admitted<(Half, Half), core.Error>(d) { t =>
         let later = half(s, t, at, plan, [.Column(.Referrer), .Column(.Country)])?
         (later, half(s, t, at, core.Plan { earlier: true, ..plan.clone() }, [])?)
