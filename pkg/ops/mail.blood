@@ -159,7 +159,7 @@ pub enum Stop { Weekly, Alerts }
 priv fn stop_word(k: Stop) -> str { match k { .Weekly => "weekly", .Alerts => "alerts" } }
 
 /// The address that ends a kind of mail for somebody. It needs no sign-in, can do nothing else, and stays good.
-priv fn stop_url(d: view Desk, s: view store.Store, user: u32, kind: Stop) -> str {
+pub fn stop_url(d: view Desk, s: view store.Store, user: u32, kind: Stop) -> str {
     let what = "${stop_word(kind)}-$user"
     "${d.mail.base}/unsubscribe?u=$what-${s.seal("stop $what")}"
 }

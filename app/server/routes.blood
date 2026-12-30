@@ -22,6 +22,11 @@ priv const R_MEMBERS: u32 = 328
 priv const R_MEMBER_SET: u32 = 329
 priv const R_BACKUP: u32 = 330
 priv const R_MCP: u32 = 331
+priv const R_MAILS: u32 = 332
+priv const R_MAIL_TEST: u32 = 333
+priv const R_MAIL_CHOICE: u32 = 334
+priv const R_MAIL_CHOOSE: u32 = 335
+priv const R_PASSWORD: u32 = 336
 
 /// Everything an SDK may call. What each means is up to `wire.Route`.
 priv const CLIENT_PATHS: [str; 25] = [
@@ -66,6 +71,11 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Post, "/api/v1/tokens/revoke", R_TOKEN_REVOKE, api)?
     b.add_with_plan(.Get, "/api/v1/members", R_MEMBERS, api)?
     b.add_with_plan(.Post, "/api/v1/members", R_MEMBER_SET, api)?
+    b.add_with_plan(.Get, "/api/v1/mail", R_MAILS, api)?
+    b.add_with_plan(.Post, "/api/v1/mail/test", R_MAIL_TEST, api)?
+    b.add_with_plan(.Get, "/api/v1/mail/mine", R_MAIL_CHOICE, api)?
+    b.add_with_plan(.Post, "/api/v1/mail/mine", R_MAIL_CHOOSE, api)?
+    b.add_with_plan(.Post, "/api/v1/password", R_PASSWORD, api)?
     b.add_with_plan(.Post, "/api/v1/backup", R_BACKUP, api)?
     b.add_with_plan(.Post, "/mcp", R_MCP, api)?
     add_page_routes(mut b)?

@@ -30,6 +30,8 @@ priv fn api_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Op
         if req.header("Origin") is .Some(_) && !same_origin(req) { return .Some(refusal(req, cross_site())) }
         return .None
     }
+    // Each try costs a slow hash, as a sign-in does.
+    if meta.route_id == R_PASSWORD && Limits.wait_for_ip(.SignIn, client_ip(forwarded_for(req), app.cfg.proxy_hops), std.sys.Clock.now()) is .Some(secs) { return .Some(too_many(req, secs)) }
     if meta.route_id == R_LOGOUT || req.bearer() is .Some(_) || cookie_token(req, app.cfg.secure_cookies) is .Some(_) { return .None }
     .Some(refusal(req, core.Error.new(.Unauthorized, "sign in or send a bearer token", "send the header Authorization: Bearer TOKEN")))
 }

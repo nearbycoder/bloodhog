@@ -4,7 +4,7 @@ namespace server
 priv fn login_view(app: view App, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if ops.needs_setup(app.store)? { return see("/setup") }
     if !name_of(app, req).is_empty() { return see("/") }
-    html(req, 200, ui.login_page(frame("", ""), ui.Gate { next: ui.safe_next(query_of(req).get("next") ?? "/") }))
+    html(req, 200, ui.login_page(frame("", ""), ui.Gate { next: ui.safe_next(query_of(req).get("next") ?? "/"), note: said(req) }))
 }
 
 priv fn setup_view(app: view App, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -228,5 +228,5 @@ priv fn tokens_view(app: view App, req: http.Request, user: store.User, note: Op
 }
 
 priv fn people_view(app: view App, req: http.Request, user: store.User, note: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    html(req, status, ui.people_page(frame(user.email, "settings"), ui.People { table: ops.list_members(app.store, user)?, me: user.email.clone(), note: note.clone() }))
+    html(req, status, ui.people_page(frame(user.email, "settings"), ui.People { table: ops.list_members(app.store, user)?, me: user.email.clone(), mail_on: app.desk.mail_setup().is_on(), mail: app.desk.mail_setup().text(), note: note.clone() }))
 }

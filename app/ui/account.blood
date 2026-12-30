@@ -19,12 +19,15 @@ pub struct People {
     pub table: core.Answer
     /// The address of the reader.
     pub me: str
+    /// Whether invitations can be sent, and one line that says so.
+    pub mail_on: bool = false
+    pub mail: str = ""
     pub note: Option<Note> = .None
 }
 
 priv fn settings_tabs(mut v: web.View<web.Empty>, here: str) {
     v.nav(class: "seg", label: "Settings") { v =>
-        for (href, text) in [("/settings", "API tokens"), ("/settings/people", "People")] {
+        for (href, text) in [("/settings", "API tokens"), ("/settings/people", "People"), ("/settings/email", "Email"), ("/settings/account", "Your account")] {
             let on = href == here
             v.link(href, class: if on { "on" } else { "" }) { v =>
                 if on { v.attr("aria-current", "page") }
@@ -187,13 +190,13 @@ pub fn people_page(f: Frame, p: People) -> Vec<u8> {
                 act(mut v, "/settings/people", "add", "form") { v =>
                     v.div(class: "row") { v =>
                         input(mut v, "email", "Email address", "", kind: "email", needed: true)
-                        input(mut v, "password", "First password", "", kind: "password", needed: true, fill: "new-password", help: MIN_PASSWORD_TEXT)
+                        input(mut v, "password", if p.mail_on { "First password, if you want to set it yourself" } else { "First password" }, "", kind: "password", needed: !p.mail_on, fill: "new-password", help: if p.mail_on { "Left empty, they get an email with a link to choose one." } else { MIN_PASSWORD_TEXT })
                     }
                     select(mut v, "role", "Role", "viewer", ROLES)
                     input(mut v, "sites", "Sites", "*", needed: true, help: "* for all, or ids and tag:NAME separated by commas.")
                     v.submit("Add", class: "button")
                 }
-                v.p(class: "hint") { v => v.text("No email is sent. Tell them the address of this server and the password yourself.") }
+                v.p(class: "hint") { v => v.text(if p.mail_on { "With a password no email is sent: tell them the address of this server and the password yourself." } else { "Tell them the address of this server and the password yourself. ${p.mail}" }) }
             }
         }
     }
@@ -202,6 +205,7 @@ pub fn people_page(f: Frame, p: People) -> Vec<u8> {
 priv fn member(mut v: web.View<web.Empty>, p: People, i: u64) {
     let email = cell_at(p.table, i, "email")
     let off = !cell_at(p.table, i, "disabled").is_empty()
+    let waits = !cell_at(p.table, i, "invited").is_empty()
     let grant = cell_at(p.table, i, "grant")
     v.el("details", class: "member") { v =>
         if email == p.me { v.attr("open", "") }
@@ -209,6 +213,7 @@ priv fn member(mut v: web.View<web.Empty>, p: People, i: u64) {
             v.el("strong") { v => v.text(email) }
             say(mut v, "span", "tag", cell_at(p.table, i, "role"))
             if off { say(mut v, "span", "tag", "cannot sign in") }
+            if waits { say(mut v, "span", "tag", "invited, no password yet") }
             if grant.contains("persons:read") { say(mut v, "span", "tag", "sees single events") }
         }
         act(mut v, "/settings/people", "save", "form") { v =>
@@ -220,6 +225,12 @@ priv fn member(mut v: web.View<web.Empty>, p: People, i: u64) {
             check(mut v, "persons-$i", "persons", "May see single events and who sent them (persons:read). No role includes this, not even owner.", grant.contains("persons:read"))
             if email != p.me { check(mut v, "off-$i", "off", "Cannot sign in any more", off) }
             v.submit("Save", class: "button quiet")
+        }
+        if waits && !off && p.mail_on {
+            act(mut v, "/settings/people", "again", "form") { v =>
+                hidden(mut v, "email", email)
+                v.submit("Send the invitation again", class: "button quiet")
+            }
         }
     }
 }

@@ -1,0 +1,176 @@
+/// Pages about passwords and email: the ones a link in a mail leads to, your own account, and what an owner sees of
+/// the mails of this server. Nothing here knows how a mail is sent.
+namespace ui
+
+/// Asks for the address of somebody who forgot the password.
+pub fn forgot_page(f: Frame, mail_on: bool, note: Option<Note>) -> Vec<u8> {
+    page(f, "Forgot your password?") { v =>
+        v.div(class: "gate") { v =>
+            v.h1 { v => v.text("Forgot your password?") }
+            notice(mut v, note)
+            if mail_on {
+                v.p(class: "sub") { v => v.text("You get an email with a link to choose a new one. It works once, for one hour.") }
+                act(mut v, "/forgot", "", "form") { v =>
+                    input(mut v, "email", "Email address", "", kind: "email", needed: true, fill: "username", focus: true)
+                    v.submit("Send the link", class: "button")
+                }
+            } else {
+                v.p(class: "sub") { v => v.text("This server sends no email, so it cannot send you a link. Ask an owner to set a new password for you.") }
+            }
+            v.p { v => v.link("/login") { v => v.text("Back to the sign-in") } }
+        }
+    }
+}
+
+/// Where somebody with a link from a mail chooses a password.
+pub struct Choose {
+    /// Whose password it will be.
+    pub email: str
+    /// The secret of the link.
+    pub secret: str
+    /// They have none yet.
+    pub first: bool
+    pub note: Option<Note> = .None
+}
+
+pub fn choose_page(f: Frame, c: Choose) -> Vec<u8> {
+    let title = if c.first { "Choose a password" } else { "Choose a new password" }
+    page(f, title) { v =>
+        v.div(class: "gate") { v =>
+            v.h1 { v => v.text(title) }
+            v.p(class: "sub") { v => v.text(if c.first { "You sign in with ${c.email} and this password." } else { "For ${c.email}. You are signed out everywhere, and sign in again with it." }) }
+            notice(mut v, c.note)
+            act(mut v, "/password", "", "form") { v =>
+                hidden(mut v, "t", c.secret)
+                // For password managers, which save the pair.
+                v.el("input") { v =>
+                    v.attr("type", "hidden")
+                    v.attr("name", "username")
+                    v.attr("autocomplete", "username")
+                    v.attr("value", c.email)
+                }
+                input(mut v, "password", "New password", "", kind: "password", needed: true, fill: "new-password", focus: true, help: MIN_PASSWORD_TEXT)
+                v.submit("Save the password", class: "button")
+            }
+        }
+    }
+}
+
+/// `what` are the mails, such as `the weekly summary`. `code` is empty once they have ended.
+pub fn stop_page(f: Frame, what: str, code: str) -> Vec<u8> {
+    page(f, "Stop these mails") { v =>
+        v.div(class: "gate") { v =>
+            if code.is_empty() {
+                v.h1 { v => v.text("You get no more of these mails") }
+                v.p(class: "sub") { v => v.text("This was about $what. You can turn it on again under Settings, Your account.") }
+            } else {
+                v.h1 { v => v.text("Stop these mails?") }
+                v.p(class: "sub") { v => v.text("This is about $what. Other mails go on.") }
+                act(mut v, address("/unsubscribe", [("u", code.clone())]), "", "form") { v => v.submit("Stop them", class: "button") }
+            }
+        }
+    }
+}
+
+/// What somebody can change about themselves.
+pub struct You {
+    pub email: str
+    pub weekly: bool
+    pub alerts: bool
+    pub zone: str
+    pub zones: Vec<str>
+    /// One line that says whether this server sends mails, and what to do when not.
+    pub mail: str
+    pub mail_on: bool
+    pub note: Option<Note> = .None
+}
+
+pub fn you_page(f: Frame, y: You) -> Vec<u8> {
+    page(f, "Your account") { v =>
+        v.div(class: "narrow") { v =>
+            heading(mut v, "Settings", "") { _ => }
+            settings_tabs(mut v, "/settings/account")
+            notice(mut v, y.note)
+            v.section(class: "step") { v =>
+                v.h2 { v => v.text("Mails you get") }
+                if y.mail_on { mail_choice(mut v, y) } else { v.p(class: "hint") { v => v.text(y.mail) } }
+            }
+            v.section(class: "step") { v =>
+                v.h2 { v => v.text("Password") }
+                act(mut v, "/settings/account", "password", "form") { v =>
+                    input(mut v, "current", "Current password", "", kind: "password", needed: true, fill: "current-password")
+                    input(mut v, "password", "New password", "", kind: "password", needed: true, fill: "new-password", help: MIN_PASSWORD_TEXT)
+                    v.submit("Change the password", class: "button")
+                }
+                v.p(class: "hint") { v => v.text("Every other session is signed out. API tokens go on working.") }
+            }
+        }
+    }
+}
+
+priv fn mail_choice(mut v: web.View<web.Empty>, y: You) {
+    act(mut v, "/settings/account", "mail", "form") { v =>
+        check(mut v, "weekly", "weekly", "A summary of the week, every Monday morning: your sites with their visitors, what rose and fell most, and where visitors came from.", y.weekly)
+        check(mut v, "alerts", "alerts", "An alert when a site that sent events steadily stops, and once more when it is back. Small sites that are often quiet cause none.", y.alerts)
+        input(mut v, "tz", "Time zone of these mails", y.zone, needed: true, list: "zones", help: "Such as Europe/London")
+        v.el("datalist", id: "zones") { v => for z in y.zones { v.el("option") { v => v.attr("value", z) } } }
+        v.submit("Save", class: "button")
+    }
+    v.p(class: "hint") { v => v.text("They go to ${y.email}. Each has a link that ends it with one click.") }
+}
+
+/// What an owner sees of the mails of this server.
+pub struct Mailbox {
+    /// From the operation that lists mails.
+    pub table: core.Answer
+    pub mail: str
+    pub mail_on: bool
+    /// Where the test goes.
+    pub to: str
+    pub note: Option<Note> = .None
+}
+
+pub fn mailbox_page(f: Frame, m: Mailbox) -> Vec<u8> {
+    page(f, "Email") { v =>
+        v.div(class: "narrow") { v =>
+            heading(mut v, "Settings", "") { _ => }
+            settings_tabs(mut v, "/settings/email")
+            notice(mut v, m.note)
+            v.section(class: "step") { v =>
+                v.h2 { v => v.text("Email of this server") }
+                v.p { v => v.text(m.mail) }
+                if m.mail_on {
+                    act(mut v, "/settings/email", "test", "form") { v =>
+                        input(mut v, "to", "Send a test to", m.to, kind: "email", needed: true)
+                        v.submit("Send the test", class: "button")
+                    }
+                    v.p(class: "hint") { v => v.text("It waits for the answer of the mail service, up to 15 seconds, and shows it here.") }
+                } else {
+                    v.p(class: "hint") { v => v.text("Without it nobody gets an invitation, a link for a new password, a weekly summary or an alert. Everything else works.") }
+                }
+            }
+            v.section(class: "step") { v =>
+                v.h2 { v => v.text("Mails of the last 30 days") }
+                mail_table(mut v, m.table)
+            }
+        }
+    }
+}
+
+priv fn mail_table(mut v: web.View<web.Empty>, a: core.Answer) {
+    if a.rows.is_empty() {
+        nothing(mut v, "No mails yet.")
+        return
+    }
+    v.div(class: "scroll") { v =>
+        v.el("table", class: "nums texts") { v =>
+            v.el("thead") { v => v.el("tr") { v => for c in ["Written, UTC", "Mail", "To", "State", "Why not"] { column(mut v, c) } } }
+            v.el("tbody") { v =>
+                for i in 0..a.rows.len() {
+                    v.el("tr") { v => for c in ["created", "mail", "to", "state", "error"] { say(mut v, "td", "left", cell_at(a, i, c)) } }
+                }
+            }
+        }
+    }
+    v.p(class: "hint") { v => v.text("“handed over” means that the mail service took it. Whether it arrived, only the service knows.") }
+}
