@@ -107,6 +107,16 @@ priv fn key_from(id: u32, dataset: u32, kind: i64, state: i64) -> core.Key {
 
 pub fn Store.catalog(s: view Store) -> Catalog { s.held.with { mut h => h.catalog.clone() } }
 
+/// The time zone of a site, without reading the zone database again.
+pub fn Store.zone(s: view Store, slug: str) -> Option<core.Zone> {
+    s.held.with { mut h =>
+        for i in 0..h.catalog.sites.len() {
+            if h.catalog.sites[i].slug == slug { return .Some(h.zones[i].clone()) }
+        }
+        .None
+    }
+}
+
 /// What the key opens. A blocked key is found too, so that the answer can say so.
 pub fn Store.door(s: view Store, key: str) -> Option<Door> {
     let hash = token_hash(key)

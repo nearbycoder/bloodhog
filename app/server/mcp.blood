@@ -1,0 +1,162 @@
+/// Stateless MCP over Streamable HTTP: every POST is complete in itself, for all three versions.
+///
+/// `2026-07-28` has no handshake. For `2025-*`, a session id would live in this process, so a
+/// deploy would break every connected client. No id is issued instead (the specification lets a
+/// server skip it), and each request replays the `initialize` the client already did.
+namespace server
+
+/// JSON-RPC code of `2026-07-28` for a header that is missing or disagrees with the body.
+priv const HEADER_MISMATCH: i32 = -32020
+
+pub struct Mcp {
+    config: mcp.Session.Config
+    /// Each tool with the operation it calls.
+    tools: Vec<(core.Op, mcp.Tool)>
+}
+
+/// The settings of a session, for this endpoint and for the stdio bridge.
+pub fn session_config() -> mcp.Session.Config {
+    mcp.Session.Config { instructions: .Some(ops.INSTRUCTIONS.clone()), max_message_bytes: 1_048_576, ..mcp.Session.Config.new("bloodhog", VERSION.clone()) }
+}
+
+/// A tool from its parts, which the bridge gets from `/api/v1/ops`.
+pub fn tool_of(name: str, about: str, writes: bool, schema: str) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), about.clone(), mcp.Schema.parse(schema)?).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(!writes), destructive_hint: .Some(writes), open_world_hint: .Some(false) })
+}
+
+/// The tools of this build.
+pub fn served_tools() -> Vec<(core.Op, mcp.Tool)> fails { mcp.Error } {
+    [(o, tool_of(o.name(), o.about(), o.writes(), o.schema().encode())?) for o in ops.SERVED]
+}
+
+pub fn Mcp.new() -> Mcp fails { core.Error } {
+    Mcp { config: session_config(), tools: served_tools() catch { e => fail core.Error.new(.Internal, "the tool list is broken: ${e.message}", "report this") } }
+}
+
+/// The parts of the JSON-RPC message that the HTTP headers must agree with.
+priv struct Envelope {
+    method: str = ""
+    /// As JSON, to echo in an error.
+    id: str = "null"
+    /// `params._meta["io.modelcontextprotocol/protocolVersion"]`, which only `2026-07-28` sends.
+    meta_version: str = ""
+    name: str = ""
+}
+
+priv fn text_at(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// Empty fields for a body that is not a JSON object: `Session.feed` answers those itself.
+priv fn read_envelope(body: str) -> Envelope {
+    let .Ok(doc) = try std.json.Doc.parse(body) else { return Envelope {} }
+    let root = doc.root()
+    let e = Envelope { method: text_at(root, "method") }
+    if root.get("id") is .Some(id) {
+        if id.as_i64() is .Some(n) { e.id = "$n" } else if id.as_str() is .Some(s) { e.id = std.json.encode(s) }
+    }
+    if root.get("params") is .Some(params) {
+        e.name = text_at(params, "name")
+        if params.get("_meta") is .Some(meta) {
+            e.meta_version = text_at(meta, "io.modelcontextprotocol/protocolVersion")
+        }
+    }
+    e
+}
+
+/// What is wrong with a `2026-07-28` request's headers, if anything.
+priv fn header_fault(req: http.Request, e: Envelope) -> Option<str> {
+    if (req.header("MCP-Protocol-Version") ?? "") != e.meta_version {
+        return .Some("MCP-Protocol-Version must equal params._meta protocolVersion")
+    }
+    if (req.header("Mcp-Method") ?? "") != e.method { return .Some("Mcp-Method must equal method") }
+    if e.method == "tools/call" && (req.header("Mcp-Name") ?? "") != e.name {
+        return .Some("Mcp-Name must equal params.name")
+    }
+    .None
+}
+
+priv fn rpc_error(status: u16, code: i32, message: str, id: str = "null") -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_raw("id", id) catch { std.json.Bad { .. } => w.field_null("id") }
+    w.field_object("error") { mut o =>
+        o.field_i64("code", code.to_i64())
+        o.field_str("message", message)
+    }
+    w.end_object()
+    http.Response.text(status, w.finish()).with_content_type("application/json")
+}
+
+/// `2026-07-28` maps protocol faults to HTTP statuses. Tool failures are results, so they stay 200.
+priv fn status_of_reply(reply: str, modern: bool) -> u16 {
+    let .Ok(doc) = try std.json.Doc.parse(reply) else { return 500 }
+    let .Some(error) = doc.root().get("error") else { return 200 }
+    let code: i64 = if error.get("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }
+    match code {
+        -32700 | -32600 => 400,
+        -32601 if modern => 404,
+        -32602 | -32020 | -32021 | -32022 if modern => 400,
+        _ => 200,
+    }
+}
+
+/// The handshake a `2025-*` client finished on some earlier connection.
+priv fn replay_initialize(mut session: mcp.Session, version: str) {
+    let _ = session.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$version\",\"capabilities\":{},\"clientInfo\":{\"name\":\"replay\",\"version\":\"0\"}}}"))
+    let _ = session.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+    let _ = session.take_outbound()
+}
+
+/// Answers one request on `/mcp` for a caller whose bearer token was checked. The caller sees only the
+/// tools it may call.
+priv fn answer_mcp(app: view App, req: http.Request, who: core.Access) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if req.header("Origin") is .Some(_) && !same_origin(req) { return rpc_error(403, -32600, "origin not allowed") }
+    if !std.text.ascii_lower_str(req.header("Content-Type") ?? "").starts_with("application/json") {
+        return rpc_error(415, -32600, "Content-Type must be application/json")
+    }
+    speak(app, req, who) catch { mcp.Error { message, .. } => {
+        std.Log.error("mcp: $message")
+        rpc_error(500, -32603, "the server failed")
+    } }
+}
+
+priv fn speak(app: view App, req: http.Request, who: core.Access) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { mcp.Error } {
+    let envelope = read_envelope(text_of(req.body_bytes()))
+    // Without the header the specification assumes 2025-03-26, which differs from 2025-06-18 only
+    // in batching. `pkg/mcp` speaks neither batches nor that version.
+    let header = req.header("MCP-Protocol-Version") ?? "2025-06-18"
+    let version = if header == "2025-03-26" { "2025-06-18" } else { header }
+    let known = mcp.Version.parse(version)
+    let modern = !envelope.meta_version.is_empty() || (known is .Some(v) && v.era() is .Modern)
+
+    let catalog = mcp.Catalog.new(tools: [t.1.clone() for t in app.mcp.tools if who.may_call(t.0)])?
+    let session = mcp.Session.new(app.mcp.config.clone(), catalog)?
+    if modern {
+        if header_fault(req, envelope) is .Some(fault) { return rpc_error(400, HEADER_MISMATCH, fault, envelope.id) }
+    } else if envelope.method != "initialize" {
+        if known is .None { return rpc_error(400, -32600, "unsupported MCP-Protocol-Version", envelope.id) }
+        replay_initialize(mut session, version)
+    }
+
+    if session.feed(req.body_bytes()) is .Some(.CallTool { call }) {
+        let result = match try call_op(app, who, call.name, call.arguments_raw) {
+            .Ok(answer) => mcp.Tool.Result.text(answer.to_text()),
+            .Err(e) => mcp.Tool.Result.error(e.to_text()),
+        }
+        let _ = session.reply_tool(call.id, move result)
+    }
+    for frame in session.take_outbound() {
+        if frame.kind is .ImmediateReply | .Reply { .. } {
+            let answer = text_of(frame.bytes)
+            return http.Response.text(status_of_reply(answer, modern), answer).with_content_type("application/json")
+        }
+    }
+    // A notification has no reply.
+    http.Response.empty(202)
+}
+
+priv fn call_op(app: view App, who: core.Access, name: str, json: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    app.desk.call(app.store, who, core.Op.parse(name)?, json)?
+}

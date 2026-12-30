@@ -5,6 +5,7 @@ namespace ops
 priv const HEALTH_DAYS: u32 = 7
 
 /// What was stored and refused lately. Duplicates are neither: a client may send an event twice.
+@derive(Copy)
 priv struct Recent { stored: u64 = 0, dropped: u64 = 0, last: Option<i64> = .None }
 
 priv fn recent(s: view store.Store, dataset: u32) -> Recent needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

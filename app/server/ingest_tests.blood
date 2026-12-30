@@ -1,0 +1,129 @@
+/// The client paths, from the first byte of the head to the rows a report counts.
+namespace server
+
+test "every registered client path means something to wire" {
+    for path in CLIENT_PATHS { assert wire.Route.of(path) is .Some(r) && !(r is .Config { .. }) }
+    for path in LIGHT_PATHS { assert wire.Route.of(path.replace("{key}", "pk")) is .Some(.Config { .. }) }
+}
+
+test "an accepted event is in the next report, once, whatever way it came" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let plain = batch(k.public, 0, 3)
+        let count = call("/api/v1/query", k.token, "{\"kind\":\"trend\",\"sites\":[\"shop\"],\"events\":[\"opened\"],\"measure\":\"events\",\"interval\":\"total\"}")
+        let res = play(app, [
+            post("/batch/", plain),
+            post("/batch", plain),
+            post("/i", batch(k.public, 3, 2)).header("Content-Encoding", "gzip").body_bytes(std.compress.gzip.compress_level(batch(k.public, 3, 2), 6)),
+            http.TestReq.post("/i/v1/analytics/events").host(HOST).bearer(k.secret).body_text(batch(k.secret, 5, 1, "u2")),
+            http.TestReq.get("/e/?data=${std.enc.base64_str("{\"event\":\"opened\",\"distinct_id\":\"u3\"}", .Url)}&token=${k.public}").host(HOST),
+            count,
+        ])?
+        assert statuses(res) == [200, 200, 200, 200, 200, 200]
+        assert body_of(res[0]) == "{\"status\":1,\"results\":{}}"
+        for i in 0..5 { assert res[i].header("Access-Control-Allow-Origin") == .Some("*") }
+        assert res[5].header("Access-Control-Allow-Origin") is .None
+        assert body_of(res[5]).ends_with("\nopened|7")
+    }
+}
+
+test "what cannot be used is refused, and one bad event does not cost the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let mixed = "{\"api_key\":\"${k.public}\",\"batch\":[{\"event\":\"\",\"uuid\":\"01a2c44b-0000-7000-8000-000000000001\",\"distinct_id\":\"u\"},{\"event\":\"ok\",\"distinct_id\":\"u\"}]}"
+        let res = play(app, [
+            post("/i?k=nope", "{"),
+            post("/i", batch("nope", 0, 1)),
+            post("/i?k=${k.public}", "{"),
+            post("/i", "{\"batch\":[]}"),
+            post("/i", mixed),
+            post("/api/surveys/?token=${k.public}", ""),
+            post("/s/?token=${k.public}", "x"),
+            http.TestReq.get("/array/${k.public}/config").host(HOST),
+            http.TestReq.get("/array/nope/config").host(HOST),
+            http.TestReq.options("/i").host(HOST).header("Origin", "https://app.example").header("Access-Control-Request-Method", "POST"),
+            http.TestReq.get("/nothing").host(HOST),
+            post("/flags/?v=2", "{\"token\":\"${k.public}\",\"distinct_id\":\"u\"}"),
+        ])?
+        assert statuses(res) == [401, 401, 400, 400, 200, 400, 200, 200, 401, 204, 404, 200]
+        assert body_of(res[4]) == "{\"status\":1,\"results\":{\"01a2c44b-0000-7000-8000-000000000001\":{\"result\":\"drop\",\"details\":\"blank_event\"}}}"
+        assert res[9].header("Access-Control-Allow-Origin") == .Some("*")
+        assert body_of(res[11]).contains("\"flags\":{}")
+    }
+}
+
+test "a blocked key and an archived site are unknown, a retired key still works" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let id = match app.store.door(k.public) { .Some(d) => d.key.id, .None => 0 }
+        app.store.set_key_state("ann", id, .Retired)?
+        assert statuses(play(app, [post("/i", batch(k.public, 0, 1))])?) == [200]
+        app.store.set_key_state("ann", id, .Blocked)?
+        assert statuses(play(app, [post("/i", batch(k.public, 1, 1)), post("/i?k=${k.public}", "")])?) == [401, 401]
+        app.store.set_key_state("ann", id, .Active)?
+        app.store.archive_site("ann", "shop", true)?
+        assert statuses(play(app, [post("/i", batch(k.public, 1, 1))])?) == [401]
+    }
+}
+
+test "an eager address waits, its neighbour and a backend do not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(Config { ip_per_sec: 1, ip_burst: 2, ..test_config() })?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let one = post("/i", batch(k.public, 0, 1))
+        let own = http.TestReq.post("/i").host(HOST).header("X-Forwarded-For", "203.0.113.9").bearer(k.secret).body_text(batch(k.secret, 0, 1))
+        // The client's own line comes first and is worth nothing.
+        let forged = http.TestReq.post("/i").host(HOST).header("X-Forwarded-For", "198.51.100.1").header("X-Forwarded-For", "203.0.113.9").body_text(batch(k.public, 0, 1))
+        let other = http.TestReq.post("/i").host(HOST).header("X-Forwarded-For", "203.0.113.10").body_text(batch(k.public, 0, 1))
+        let res = play(app, [one.clone(), one.clone(), one.clone(), forged, other, own.clone(), own.clone(), own])?
+        assert statuses(res) == [200, 200, 429, 429, 200, 200, 200, 200]
+        assert res[2].header("Retry-After") == .Some("1") && res[2].header("Access-Control-Allow-Origin") == .Some("*")
+    }
+}
+
+test "bodies in flight are capped, and a request that broke off is forgotten" {
+    provide { std.sys.Random.Live } {
+        provide { Limits.Memory(Config { bytes_in_flight: 100 }) } {
+            assert Limits.book(1, 60, 0)
+            assert !Limits.book(2, 60, 0)
+            assert Limits.book(2, 40, 0)
+            // The next request of connection 1 replaces its booking.
+            assert Limits.book(1, 10, 0) && Limits.book(3, 50, 0) && !Limits.book(4, 1, 0)
+            Limits.unbook(3)
+            assert Limits.book(4, 1, 0)
+            Limits.prune(BOOKING_NS + 1)
+            // One body may be larger than the cap when nothing else is on its way.
+            assert Limits.book(5, 1_000, 0) && !Limits.book(6, 1, 0)
+        }
+    }
+}
+
+priv fn seen(key: str, ip: str, agent: str) -> http.TestReq {
+    http.TestReq.post("/i").host(HOST).header("X-Forwarded-For", ip).header("User-Agent", agent).body_text("{\"api_key\":\"$key\",\"batch\":[{\"event\":\"$$pageview\",\"source\":\"web\",\"properties\":{\"$$current_url\":\"https://shop.example/\"}}]}")
+}
+
+test "a visitor without consent is one person for each address and browser, and never stored as such" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Update, site: "shop", id_mode: .Some(.Cookieless) })?
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+        let fox = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
+        let res = play(app, [
+            seen(k.public, "203.0.113.1", mac), seen(k.public, "203.0.113.1", mac), seen(k.public, "203.0.113.1", fox), seen(k.public, "203.0.113.2", mac),
+            call("/api/v1/query", k.token, "{\"kind\":\"trend\",\"sites\":[\"shop\"],\"events\":[\"$$pageview\"],\"measure\":\"users\",\"interval\":\"total\"}"),
+            call("/api/v1/events", k.token, "{\"site\":\"shop\"}"),
+        ])?
+        assert statuses(res) == [200, 200, 200, 200, 200, 200]
+        assert body_of(res[4]).ends_with("|3")
+        assert !body_of(res[5]).contains("203.0.113") && !body_of(res[5]).contains("AppleWebKit")
+    }
+}

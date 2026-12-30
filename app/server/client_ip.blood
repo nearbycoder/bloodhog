@@ -1,0 +1,71 @@
+/// The caller's address, read from `X-Forwarded-For` only as far as our own proxies wrote it.
+namespace server
+
+/// The address `hops` proxies in front of this server vouch for, or `.None`.
+///
+/// Each proxy appends the address it saw, so with one proxy the last entry is the only one a
+/// client cannot forge; with `n` proxies it is the `n`-th from the right. A header shorter than
+/// that did not come through the proxies, and an entry that is not an IP is refused, never guessed.
+/// `pkg/http` 0.0.26 does not expose the socket's peer address, so there is no other source.
+pub fn client_ip(forwarded_for: str, hops: u64) -> Option<std.sys.IpAddr> {
+    if hops == 0 { return .None }
+    let end = forwarded_for.len()
+    let left = hops
+    loop {
+        let start = end
+        while start > 0 && forwarded_for.byte(start - 1) != ',' { start -= 1 }
+        left -= 1
+        if left == 0 { return parse_hop(forwarded_for[start..end].trim()) }
+        if start == 0 { return .None }
+        end = start - 1
+    }
+}
+
+/// Every `X-Forwarded-For` line of `req`, joined in order as RFC 9110 reads repeated headers.
+///
+/// `Request.header` answers only the first line. A proxy may add its entry as a line of its own,
+/// and then the first line is whatever the client made up.
+pub fn forwarded_for(req: http.Request) -> str {
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    let at = lines.off.to_u64()
+    let out = ""
+    while at < end {
+        let rest = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
+        let found = http.header_in(rx, rest, "X-Forwarded-For") ?? break
+        let stop = found.off.to_u64() + found.len.to_u64()
+        if !out.is_empty() { out.push(",") }
+        out.push(std.text.from_utf8_lossy(rx[found.off.to_u64()..stop]))
+        at = std.bytes.find(rx, stop, end, b"\n") + 1
+    }
+    out
+}
+
+/// One `X-Forwarded-For` entry: a bare address, `v4:port`, or `[v6]:port`.
+priv fn parse_hop(text: str) -> Option<std.sys.IpAddr> {
+    let bare = if text.starts_with("[") {
+        let close = text.find("]") ?? return .None
+        text[1..close].clone()
+    } else if text.contains(".") && text.contains(":") && !text.starts_with(":") && !text.contains("::") {
+        let colon = text.find(":") ?? return .None
+        text[0..colon].clone()
+    } else {
+        text.clone()
+    }
+    let ip: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(bare)
+    ip
+}
+
+/// The bytes a limiter counts `ip` by: all of an IPv4 address, the `/64` of an IPv6 one, because
+/// one subscriber owns a whole `/64`. An IPv4-mapped IPv6 address counts as its IPv4 address.
+pub fn ip_bucket(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(v4) => v4.octets().to_vec(),
+        .V6(v6) => {
+            let b = v6.octets()
+            let mapped = for i in 0..10 { if b[i] != 0 { break false } } else { b[10] == 255 && b[11] == 255 }
+            if mapped { b[12..16].to_vec() } else { b[0..8].to_vec() }
+        },
+    }
+}

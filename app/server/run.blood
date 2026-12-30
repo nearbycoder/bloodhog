@@ -1,0 +1,117 @@
+/// Starts everything, serves, and stops in an order that loses nothing.
+///
+/// The main thread is the only reactor. Beside it run the two worker pools and one task for each job.
+/// On SIGTERM the reactor takes no more connections and finishes the open requests, then the pools end,
+/// then the jobs, and the store closes last.
+namespace server
+
+/// Why the server could not start or had to stop.
+@derive(Eq, Show)
+pub struct Stop { pub message: str }
+
+/// Serves until SIGTERM or SIGINT.
+pub fn run(cfg: Config)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.Log }
+    fails { Stop }
+{
+    cfg.check() catch { BadConfig { name, value } => fail Stop { message: "$name cannot be '$value'" } }
+    // Watched before the store waits for its lock, so that a stop works then too.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "cannot watch signals: $e" } }
+    defer { signals.close() ?? () }
+    let opened = App.open(cfg) catch {
+        std.sys.IoError { path, .. } => fail Stop { message: "cannot write to $path: let this user write there, or set BLOODHOG_DATA" },
+        core.Error { message, fix, .. } => fail Stop { message: "$message. $fix" },
+    }
+    let held = Held { app: std.sync.Shared.new<App>(move opened) }
+    defer held.release()
+    let why = std.sync.Shared.with<App, Option<str>>(held.app) { app => served(app, held, signals) }
+    if why is .Some(message) { fail Stop { message } }
+    std.Log.info("stopped, everything accepted is stored")
+}
+
+priv fn served(app: view App, held: Held, signals: std.sys.SignalWatcher) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.Log }
+{
+    try {
+        greet(app)?
+        provide { Limits.Memory(app.cfg), http.SseHub.Memory(.{}) } { serve(app, held, signals)? }
+        .None
+    } catch {
+        core.Error { message, fix, .. } => .Some("$message. $fix"),
+        Stop { message } => .Some(message),
+        std.os.Errno { .. } | std.sys.IoError { .. } => .Some("the system gives no random numbers"),
+        ratelimit.Error.InvalidConfig | ratelimit.Error.KeyLimitReached => .Some("the limits do not fit: check the BLOODHOG_IP_ and BLOODHOG_KEY_ settings"),
+    }
+}
+
+/// Tells the operator how to create the first user.
+priv fn greet(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
+    let given = app.cfg.setup_token.clone()
+    let .Some(token) = app.store.setup_token(given)? else { return }
+    std.Log.info(if given is .Some(_) { "no user yet: sign up with the token in BLOODHOG_SETUP_TOKEN" } else { "no user yet: sign up with the setup token $token" })
+}
+
+priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
+    needs { Limits, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.Log }
+    fails { Stop }
+{
+    let cfg = app.cfg.clone()
+    let (server, handle) = http.BoundServer.bind(.{
+        addr: cfg.addr,
+        port: cfg.port,
+        max_conns: cfg.max_conns,
+        drain_ms: cfg.drain_ms,
+        tick_ms: .Some(1_000),
+        // The proxy must drop an idle connection before we do, or it sends a request into a closed one:
+        // Traefik and Go keep them for 90 s. `read_progress_ms` is what ends slow uploads.
+        config: .{ max_body: wire.MAX_WIRE_BYTES, max_head: 65_536, read_progress_ms: 10_000, idle_ms: 120_000, write_ms: 30_000 },
+    }) catch { std.sys.IoError { kind, .. } => fail Stop { message: "cannot listen on port ${cfg.port}: $kind" } }
+    defer handle.release()
+    let (ingest, query) = pools(cfg) catch { http.WorkerLimitExceeded { requested, limit } => {
+        server.close()
+        fail Stop { message: "$requested workers asked, $limit allowed" }
+    } }
+    defer ingest.release()
+    defer query.release()
+    std.Log.info("listening on port ${handle.port()}")
+    let why = provide { WorkerHandler.OfApp(held) } {
+        scope {
+            let upkeep = fork { run_upkeep(app) }
+            let backups = fork { run_backups(app) }
+            let writers = fork { ingest.run() }
+            let readers = fork { query.run() }
+            let why = provide { WorkerLane.Two(ingest, query), Exchange.Main(app), Ticker.Main, http.PipeLane.None } { react(move server, signals) }
+            ingest.close()
+            query.close()
+            writers.join_ok()
+            readers.join_ok()
+            app.stopping.store(true, .Release)
+            upkeep.join_ok()
+            backups.join_ok()
+            why
+        }
+    }
+    if why is .Some(message) { fail Stop { message } }
+}
+
+priv fn pools(cfg: Config) -> (http.WorkerPool, http.WorkerPool) needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    let ingest = http.WorkerPool.new(.{ workers: cfg.ingest_workers, offload: .{ max_in_flight: 1_024, retry_after_secs: .Some(2) } })?
+    errdefer ingest.release()
+    let query = http.WorkerPool.new(.{ workers: cfg.query_workers, offload: .{ max_in_flight: 128, retry_after_secs: .Some(2) } })?
+    (ingest, query)
+}
+
+/// Runs the reactor until a signal. `.Some` is why it ended early.
+priv fn react(move server: http.BoundServer, signals: std.sys.SignalWatcher) -> Option<str>
+    needs { http.Exchange, http.WorkerLane, http.Ticker, http.PipeLane, http.SseHub, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals }
+{
+    try {
+        server.run_on_signals(signals)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("the reactor failed: $kind"),
+        http.RouteConflict.Duplicate | http.RouteConflict.AmbiguousParam | http.RouteConflict.AmbiguousAffix
+            | http.RouteConflict.DuplicateRouteId | http.RouteConflict.InvalidPattern
+            | http.RouteConflict.BacktrackLimitExceeded => .Some("two routes conflict"),
+    }
+}

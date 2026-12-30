@@ -1,0 +1,95 @@
+/// `/api/v1/*`: every operation with JSON arguments, and signing in. Runs on the query workers.
+namespace server
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SetupBody { setup_token: str, email: str, password: str, name: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LoginBody { email: str, password: str }
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RevokeBody { id: u32 }
+
+@derive(std.Json)
+priv struct Me { who: str, scopes: Vec<str>, sites: Vec<str>, user: bool }
+
+/// One operation, as the CLI and the MCP bridge read it.
+@derive(Eq, Show, std.Json)
+pub struct OpInfo {
+    pub name: str
+    pub description: str
+    pub write: bool
+    /// JSON Schema of the arguments, as text.
+    pub schema: str
+}
+
+priv fn me_json(a: core.Access, user: bool) -> str {
+    std.json.encode(Me { who: a.who.clone(), scopes: [x.clone() for x in a.scopes.text().split(",") if !x.is_empty()], sites: [r.text() for r in a.sites], user })
+}
+
+priv fn read_body<T: std.Json>(req: http.Request, shape: str) -> T fails { core.Error } {
+    std.json.decode_bytes<T>(req.body_bytes()) catch { _ => fail core.Error.bad("the body does not fit", "send $shape") }
+}
+
+/// Answers a route of the API or `/mcp`.
+priv fn answer_api(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    route_api(app, meta.route_id, req) catch { e => {
+        if e.code is .Internal | .Corrupt | .DiskFull { std.Log.error("${text_of(req.path())}: ${e.message}. ${e.fix}") }
+        refusal(req, e)
+    } }
+}
+
+priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
+    match route {
+        R_SETUP => {
+            let b = read_body<SetupBody>(req, "{\"setup_token\":\"..\",\"email\":\"..\",\"password\":\"..\"}")?
+            return signed_in(app, app.store.setup(b.setup_token, b.email, b.name, b.password)?)
+        }
+        R_LOGIN => {
+            let b = read_body<LoginBody>(req, "{\"email\":\"..\",\"password\":\"..\"}")?
+            return signed_in(app, app.store.login(b.email, b.password)?)
+        }
+        R_LOGOUT => {
+            if !same_origin(req) { fail cross_site() }
+            if cookie_token(req, app.cfg.secure_cookies) is .Some(t) { app.store.logout(t)? }
+            return http.Response.no_content().with_header("Set-Cookie", session_cookie("", app.cfg.secure_cookies))
+        }
+        _ => {},
+    }
+    let c = caller_of(app, req)?
+    if route >= R_OP && route < R_OP + ops.SERVED.len().to_u32() {
+        let json = if req.body_bytes().is_empty() { "{}" } else { text_of(req.body_bytes()) }
+        return answered(req, app.desk.call(app.store, c.access, ops.SERVED[(route - R_OP).to_u64()], json)?)
+    }
+    match route {
+        R_MCP => {
+            if req.bearer() is .None { fail core.Error.new(.Unauthorized, "MCP needs a bearer token", "send the header Authorization: Bearer TOKEN") }
+            answer_mcp(app, req, c.access)
+        }
+        R_OPS => reply(req, 200, JSON, std.json.encode([OpInfo { name: o.name(), description: o.about(), write: o.writes(), schema: o.schema().encode() } for o in ops.served(c.access)])),
+        R_ME => reply(req, 200, JSON, me_json(c.access, c.user is .Some(_))),
+        R_TOKENS => answered(req, ops.list_tokens(app.store, need_user(c)?)?),
+        R_TOKEN_NEW => answered(req, ops.create_token(app.store, need_user(c)?, core.decode_args<ops.TokenArgs>(text_of(req.body_bytes()))?)?),
+        R_TOKEN_REVOKE => answered(req, ops.revoke_token(app.store, need_user(c)?, read_body<RevokeBody>(req, "{\"id\":1}")?.id)?),
+        R_MEMBERS => answered(req, ops.list_members(app.store, need_user(c)?)?),
+        R_MEMBER_SET => answered(req, ops.set_member(app.store, need_user(c)?, core.decode_args<ops.MemberArgs>(text_of(req.body_bytes()))?)?),
+        R_BACKUP => {
+            c.access.need(.Export)?
+            let answer = make_backup(app.store, app.cfg)?
+            app.store.log(c.access.who, "backup", "database", answer.head)?
+            answered(req, answer)
+        }
+        _ => fail core.Error.new(.NotFound, "no such path", "GET /api/v1/ops lists the operations"),
+    }
+}
+
+priv fn answered(req: http.Request, a: core.Answer) -> http.Response {
+    if wants_text(req) { reply(req, 200, PLAIN, a.to_text()) } else { reply(req, 200, JSON, a.to_json()) }
+}
+
+priv fn signed_in(app: view App, l: store.Login) -> http.Response {
+    http.Response.text(200, me_json(l.user.access(), true)).with_content_type(JSON).with_header("Cache-Control", "no-store").with_header("Set-Cookie", session_cookie(l.token, app.cfg.secure_cookies))
+}

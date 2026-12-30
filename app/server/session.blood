@@ -1,0 +1,57 @@
+/// Who is asking: an API token, or somebody signed in through the cookie.
+namespace server
+
+priv struct Caller {
+    access: core.Access
+    /// Only with a cookie. Some things a token must never do.
+    user: Option<store.User> = .None
+}
+
+/// `__Host-` makes browsers insist on `Secure`, `Path=/` and no `Domain`, so a sibling subdomain cannot
+/// plant one. Plain HTTP cannot use it.
+priv fn cookie_name(secure: bool) -> str { if secure { "__Host-bh_session" } else { "bh_session" } }
+
+/// A `Set-Cookie` value for `token`. An empty token makes one that deletes the cookie.
+priv fn session_cookie(token: str, secure: bool) -> str {
+    let age: u64 = if token.is_empty() { 0 } else { (store.LOGIN_MS / 1_000).to_u64() }
+    http.Cookie.format(cookie_name(secure), token, .{ secure, max_age: .Some(age) }) ?? ""
+}
+
+priv fn cookie_token(req: http.Request, secure: bool) -> Option<str> {
+    let jar = req.header("Cookie") ?? return .None
+    http.Cookie.get(jar, cookie_name(secure))
+}
+
+/// Whether a request that carries a cookie came from our own pages.
+///
+/// Browsers send `Sec-Fetch-Site`, which scripts cannot set. Older ones send `Origin`, which must name
+/// the host asked for. A request with neither is refused: tools use a bearer token, which no browser
+/// sends by itself.
+priv fn same_origin(req: http.Request) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" }
+    let origin = req.header("Origin") ?? return false
+    let host = req.header("Host") ?? return false
+    !host.is_empty() && (origin == "https://$host" || origin == "http://$host")
+}
+
+priv fn cross_site() -> core.Error { core.Error.new(.Forbidden, "this request did not come from this site", "use the web page, or send a bearer token") }
+
+/// The caller of an API request. Reads the store, so it belongs on a worker.
+priv fn caller_of(app: view App, req: http.Request) -> Caller needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if req.bearer() is .Some(token) {
+        let .Some(access) = app.store.bearer(token)? else { fail core.Error.new(.Unauthorized, "the token is unknown, revoked or too old", "create a new one with bloodhog login or in the settings") }
+        return Caller { access }
+    }
+    let nobody = core.Error.new(.Unauthorized, "sign in or send a bearer token", "send the header Authorization: Bearer TOKEN")
+    let .Some(cookie) = cookie_token(req, app.cfg.secure_cookies) else { fail nobody }
+    let .Some(user) = app.store.signed_in(cookie)? else { fail nobody }
+    if !(req.method() is .Get | .Head) && !same_origin(req) { fail cross_site() }
+    Caller { access: user.access(), user: .Some(user) }
+}
+
+priv fn need_user(c: Caller) -> store.User fails { core.Error } {
+    match c.user {
+        .Some(u) => u.clone(),
+        .None => fail core.Error.new(.Forbidden, "a token cannot manage tokens or users", "sign in with an email address and a password"),
+    }
+}

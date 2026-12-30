@@ -1,0 +1,82 @@
+/// What the reactor does itself: routing, refusals that need no body, and the light answers. Nothing
+/// here may wait.
+namespace server
+
+/// Everything that is answered on a worker. Without workers, as in tests, the reactor calls it too.
+priv fn answer(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if meta.route_id >= R_API { answer_api(app, meta, req) } else { answer_wire(app, meta, req) }
+}
+
+/// The one `App`, as workers can hold it. A shareable layer cannot take a view.
+pub struct Held { app: std.sync.Shared<App> }
+
+pub fn Held.release(move h: Held) needs { std.sys.Fs } {
+    let Held { app } = move h
+    std.sync.Shared.release_with<App>(move app) { move a => App.close(move a) }
+}
+
+pub layer WorkerHandler.OfApp(held: Held): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(std.sync.Shared.with<App, http.Response>(held.app) { app => answer(app, meta, req) })
+    }
+}
+
+/// The largest part of an API request that is refused for free.
+priv fn api_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
+    if meta.route_id == R_LOGIN || meta.route_id == R_SETUP {
+        let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
+        if Limits.wait_for_ip(.SignIn, ip, std.sys.Clock.now()) is .Some(secs) { return .Some(too_many(req, secs)) }
+        // There is no cookie yet, but a foreign page must not sign anybody in either.
+        if req.header("Origin") is .Some(_) && !same_origin(req) { return .Some(refusal(req, cross_site())) }
+        return .None
+    }
+    if meta.route_id == R_LOGOUT || req.bearer() is .Some(_) || cookie_token(req, app.cfg.secure_cookies) is .Some(_) { return .None }
+    .Some(refusal(req, core.Error.new(.Unauthorized, "sign in or send a bearer token", "send the header Authorization: Bearer TOKEN")))
+}
+
+pub layer Exchange.Main(app: view App): http.Exchange needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let no = if meta.route_id == http.NO_ROUTE || meta.route_id < R_LIGHT { return .Proceed } else if meta.route_id >= R_API { api_head(app, meta, req) } else { wire_head(app, meta, req) }
+        match move no {
+            .Some(r) => .Reply(move r),
+            .None => .Proceed,
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(match meta.route_id {
+            id if id == R_HEALTH => http.Response.text(200, "ok"),
+            id if id == R_READY => {
+                let h = app.pulse.now()
+                http.Response.text(if h.ready { 200 } else { 503 }, std.json.encode(h)).with_content_type(JSON).with_header("Cache-Control", "no-store")
+            }
+            id if id == http.NO_ROUTE => {
+                if req.method() is .Options && wire.Route.of(text_of(req.path())) is .Some(_) { with_cors(http.Response.empty(204)) } else { http.unmatched_response(req) ?? refusal(req, core.Error.new(.NotFound, "no such path", "GET /api/v1/ops lists the operations")) }
+            }
+            _ => answer(app, meta, req),
+        })
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id >= R_LIGHT && meta.route_id < R_API { for (name, value) in wire.CORS { head.headers.set(name, value) ?? () } }
+        head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { Limits.unbook(meta.conn_id.slot) }
+}
+
+priv fn with_cors(move r: http.Response) -> http.Response {
+    let out = move r
+    for (name, value) in wire.CORS { out = out.with_header(name, value) }
+    out
+}
+
+/// Housekeeping of the reactor. Keep it to microseconds.
+pub layer Ticker.Main: http.Ticker needs { Limits } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Limits.prune(now_ms * 1_000_000)
+        .Continue
+    }
+}

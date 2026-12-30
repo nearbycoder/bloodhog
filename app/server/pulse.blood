@@ -1,0 +1,41 @@
+/// Whether the server can do its work, as last seen by the upkeep task. Requests read it without
+/// waiting for the store.
+namespace server
+
+@derive(Eq, Show, std.Json)
+pub struct Health {
+    pub ready: bool = false
+    /// Why not, or empty.
+    pub why: str = "starting"
+    /// Events that are on disk but in no segment yet.
+    pub hot_events: u64 = 0
+    pub segments: u64 = 0
+    pub db_bytes: u64 = 0
+    pub waiting_bytes: u64 = 0
+}
+
+pub struct Pulse { health: std.sync.Mutex<Health>, at: std.sync.Atomic<i64> }
+
+pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0) } }
+
+pub fn Pulse.close(move p: Pulse) {
+    let Pulse { health, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move health)
+}
+
+/// A round of upkeep can take a while when it merges.
+priv const STALE_MS: i64 = 120_000
+
+pub fn Pulse.set(p: Pulse, h: Health) needs { std.sys.Clock } {
+    p.health.with { mut old => old = h.clone() }
+    p.at.store(now_ms(), .Release)
+}
+
+pub fn Pulse.now(p: Pulse) -> Health needs { std.sys.Clock } {
+    let h = p.health.with { mut old => old.clone() }
+    if h.ready && p.at.load(.Acquire) + STALE_MS < now_ms() {
+        h.ready = false
+        h.why = "upkeep has not finished for two minutes"
+    }
+    h
+}

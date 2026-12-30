@@ -1,0 +1,157 @@
+/// The paths apps send to. Runs on the ingest workers, because it waits for the disk.
+namespace server
+
+/// Reads what the server knows about a request before its body.
+priv fn wire_request(req: http.Request, received_at: i64) -> wire.Request {
+    wire.Request {
+        path: text_of(req.path()),
+        query: text_of(req.query()),
+        encoding: req.header("Content-Encoding") ?? "",
+        authorization: req.header("Authorization") ?? "",
+        origin: req.header("Origin") ?? "",
+        user_agent: req.header("User-Agent") ?? "",
+        sdk_info: req.header("PostHog-Sdk-Info") ?? "",
+        sent_at: req.header("PostHog-Request-Timestamp") ?? "",
+        opt_out: req.header("Sec-GPC") == .Some("1") || req.header("DNT") == .Some("1"),
+        received_at,
+    }
+}
+
+priv const LONGEST_UPLOAD_MS: u64 = 900_000
+
+/// When the head of the request arrived. The upload and the queue came after it.
+priv fn arrived_at(meta: http.RequestMeta) -> i64 needs { std.sys.Clock } {
+    let waited = std.sys.Clock.now().saturating_sub(meta.start_ns) / 1_000_000
+    now_ms() - if meta.start_ns == 0 || waited > LONGEST_UPLOAD_MS { 0 } else { waited.to_i64() }
+}
+
+priv fn client_reply(r: wire.Reply) -> http.Response {
+    let out = http.Response.text(r.status, r.body.clone()).with_content_type(r.content_type)
+    if r.retry_after == 0 { out } else { out.with_header("Retry-After", "${r.retry_after}") }
+}
+
+/// The door of a key that may send. A blocked key and an archived site look like no key at all.
+priv fn open_door(s: view store.Store, key: str) -> Option<store.Door> {
+    let door = s.door(key) ?? return .None
+    if door.key.state is .Blocked || door.site.archived { .None } else { .Some(door) }
+}
+
+/// Refuses on the head alone, so that junk is neither received nor unpacked.
+priv fn wire_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let key = wire_request(req, 0).key()
+    let door: Option<store.Door> = if key.is_empty() { .None } else { open_door(app.store, key) }
+    if !key.is_empty() && door is .None { return .Some(client_reply(wire.unknown_key())) }
+    let trusted = door is .Some(d) && d.key.kind is .Secret
+    // The servers of an app all share one address.
+    if !trusted {
+        let wait = Limits.wait_for_ip(.Ingest, client_ip(forwarded_for(req), app.cfg.proxy_hops), now) ?? match door { .Some(d) => Limits.wait_for_key(d.key.id, now) ?? 0, .None => 0 }
+        if wait > 0 { return .Some(client_reply(slow_down(wait))) }
+    }
+    let said: Option<u64> = try std.num.parse_u64((req.header("Content-Length") ?? "").trim())
+    // Chunks do not say how much is coming.
+    let size = said ?? if req.header("Transfer-Encoding") is .Some(_) { wire.MAX_WIRE_BYTES } else { 0 }
+    if !Limits.book(meta.conn_id.slot, size, now) { return .Some(client_reply(wire.busy(5))) }
+    .None
+}
+
+priv fn slow_down(secs: u64) -> wire.Reply {
+    let r = wire.refuse(429, "slow_down", "too many requests, send the same events again later")
+    r.retry_after = std.num.min(secs, 30).to_u32()
+    r
+}
+
+/// Answers a client path. `route` is what `wire` calls it.
+priv fn answer_wire(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let r = wire_request(req, arrived_at(meta))
+    let .Some(route) = wire.Route.of(r.path) else { return client_reply(wire.not_supported()) }
+    client_reply(match route {
+        .Events | .Engage => take_events(app, req, r),
+        .Flags => take_flag_call(app, req, r),
+        .Replay => wire.replay_ignored(),
+        .Config { key, script } => {
+            if open_door(app.store, key) is .None { wire.unknown_key() } else if script { wire.config_script(key, false) } else { wire.config_reply(false) }
+        }
+        .NotSupported => wire.not_supported(),
+    })
+}
+
+/// No flag can be made yet, so every flag is off.
+priv fn take_flag_call(app: view App, req: http.Request, r: wire.Request) -> wire.Reply needs { std.sys.Random, std.sys.Clock } {
+    let call = r.flag_call(req.body_bytes()) catch { e => return e.reply() }
+    if open_door(app.store, call.key) is .None { return wire.unknown_key() }
+    wire.no_flags(random_id())
+}
+
+priv fn random_id() -> std.Uuid needs { std.sys.Random, std.sys.Clock } {
+    let raw = seed() ?? [0; 32]
+    std.Uuid.v7_from(now_ms().to_u64(), std.bytes.load_u64_le(raw, 0) & 0xfff, std.bytes.load_u64_le(raw, 8) & 0x3fff_ffff_ffff_ffff)
+}
+
+priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = raw[i] }
+    out
+}
+
+/// Stores the events of a request. It answers 200 only when each one is on disk, was there before, or
+/// is named in the answer.
+priv fn take_events(app: view App, req: http.Request, r: wire.Request) -> wire.Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let (batch, door) = match read_events(app, req, r) {
+        .Ok(x) => x,
+        .Err(no) => return no,
+    }
+    let main = door.main.id
+    for d in batch.dropped { app.store.count(main, "dropped: ${core.wire_name(d.reason)}", 1) }
+    for (what, n) in batch.warnings.counts { app.store.count(main, "warning: ${core.wire_name(what)}", n) }
+    if door.key.state is .Retired { app.store.count(main, "warning: retired_key", batch.accepted.len()) }
+
+    let sets: Vec<u32> = []
+    for a in batch.accepted { if !sets.contains(a.dataset) { sets.push(a.dataset) } }
+    for id in sets {
+        let events = [a.event.clone() for a in batch.accepted if a.dataset == id]
+        let ids = [(e.uuid.text(), e.name.clone()) for e in events]
+        let got = app.store.ingest(store.Batch { dataset: id, events }) catch { e => return not_stored(e) }
+        for d in got.dropped {
+            batch.dropped.push(wire.Dropped { uuid: ids[d.at].0.clone(), event: ids[d.at].1.clone(), reason: .Malformed })
+        }
+    }
+    batch.reply(r)
+}
+
+/// Whatever went wrong, the client still has the events and should come back with them.
+priv fn not_stored(e: core.Error) -> wire.Reply needs { std.Log } {
+    if !(e.code is .Busy) { std.Log.error("events not stored: ${e.message}. ${e.fix}") }
+    wire.busy(if e.code is .DiskFull { 30 } else { 5 })
+}
+
+/// The part that needs memory rather than time.
+priv fn read_events(app: view App, req: http.Request, r: wire.Request) -> Result<(wire.Batch, store.Door), wire.Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if !app.parsers.acquire_timeout(1, std.time.millis(10_000)) { return .Err(wire.busy(5)) }
+    defer app.parsers.release(1)
+    let envelope = r.open(req.body_bytes()) catch { e => {
+        let key = r.key()
+        if !key.is_empty() && open_door(app.store, key) is .Some(d) { app.store.count(d.main.id, "dropped: request ${core.wire_name(e)}", 1) }
+        return .Err(e.reply())
+    } }
+    let .Some(door) = open_door(app.store, envelope.key) else { return .Err(wire.unknown_key()) }
+    let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
+    let salts = salts_of(app.store, door.site.slug) catch { e => return .Err(not_stored(e)) }
+    let fresh = seed() catch { _ => return .Err(wire.busy(5)) }
+    let target = wire.Target {
+        main: door.main.clone(),
+        dev: door.dev.clone(),
+        trusted: door.key.kind is .Secret,
+        ip: match ip { .Some(a) => a.text(), .None => "" },
+        country: if app.cfg.country_header.is_empty() { "" } else { req.header(app.cfg.country_header) ?? "" },
+        salts,
+        seed: fresh,
+    }
+    .Ok((envelope.read(r, door.site, target), door))
+}
+
+priv fn salts_of(s: view store.Store, slug: str) -> Vec<wire.Salt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let zone = s.zone(slug) ?? return []
+    [wire.Salt { from: x.from, to: x.to, key: x.key } for x in s.salts(zone)?]
+}

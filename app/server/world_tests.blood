@@ -1,0 +1,67 @@
+/// What the tests of this package share: a server in memory with one site, one owner and one token.
+namespace server
+
+/// 2026-10-05T12:00:00Z, a Monday
+priv const NOON: i64 = 1_791_201_600_000
+
+priv const SETUP: str = "setup-token-for-tests"
+priv const HOST: str = "stats.example"
+
+priv struct Keys { public: str, secret: str, token: str, cookie: str }
+
+priv fn owner() -> core.Access { core.Access { who: "ann", scopes: core.Role.Owner.scopes().union(core.Scopes.of([.PersonsRead])), sites: [.All] } }
+
+priv fn test_config() -> Config { Config { data: "/data", origin: "https://stats.example", setup_token: .Some(SETUP.clone()) } }
+
+/// Moves the test clock to noon and opens an app without sites and users.
+priv fn open_app(cfg: Config) -> App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { core.Error, std.sys.IoError } {
+    if now_ms() < NOON { std.sys.Clock.Test.advance(std.time.millis(NOON - now_ms())) }
+    App.open(cfg)?
+}
+
+priv fn furnish(app: view App) -> Keys needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let _ = app.store.setup_token(app.cfg.setup_token)?
+    let l = app.store.setup(SETUP, "ann@example.com", "Ann", "a long password")?
+    let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: "shop", id_mode: .Some(.Persistent), goals: ["signup=joined"] })?
+    let secret = app.store.rotate_key("ann@example.com", "shop", .Prod, .Secret)?
+    let token = app.store.create_token("ann@example.com", store.Grant { name: "ci", scopes: core.Role.Owner.scopes().union(core.Scopes.of([.PersonsRead])), sites: [.All] })?
+    let public = match app.store.keys("shop")?.find({ x => x.env is .Prod && x.key.kind is .Public }) { .Some(x) => x.shown.clone(), .None => "" }
+    Keys { public, secret: secret.text, token: token.text, cookie: "__Host-bh_session=${l.token}" }
+}
+
+priv fn post(path: str, body: str) -> http.TestReq {
+    http.TestReq.post(path).host(HOST).header("X-Forwarded-For", "203.0.113.9").header("Content-Type", "application/json").body_text(body)
+}
+
+priv fn call(path: str, token: str, body: str) -> http.TestReq { post(path, body).bearer(token).header("Accept", "text/plain") }
+
+priv fn body_of(r: http.TestRes) -> str { text_of(r.body) }
+
+/// Sends `reqs` in order to a fresh reactor, a few milliseconds apart: a report ends before now.
+priv fn play(app: view App, reqs: [http.TestReq]) -> Vec<http.TestRes> needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.Log } fails { std.os.Errno, ratelimit.Error, http.RouteConflict } {
+    provide { Limits.Memory(app.cfg) } {
+        provide { Exchange.Main(app) } {
+            let server = http.TestServer.new(.{ max_body: wire.MAX_WIRE_BYTES })?
+            let out: Vec<http.TestRes> = []
+            for r in reqs {
+                std.sys.Clock.Test.advance(std.time.millis(5))
+                out.push(server.call(r))
+            }
+            out
+        }
+    }
+}
+
+priv fn statuses(all: Vec<http.TestRes>) -> Vec<u16> { [r.status for r in all] }
+
+/// `count` events of one person, with ids that start at `from`.
+priv fn batch(key: str, from: u64, count: u64, who: str = "u1") -> str {
+    let events: Vec<str> = []
+    for i in from..from + count { events.push("{\"event\":\"opened\",\"uuid\":\"01a2c44b-0000-7000-8000-${pad12(i)}\",\"distinct_id\":\"$who\",\"timestamp\":\"2026-10-05T11:59:00Z\"}") }
+    "{\"api_key\":\"$key\",\"batch\":[${std.text.join(events, ",")}]}"
+}
+
+priv fn pad12(n: u64) -> str {
+    let digits = "$n"
+    "${"0".repeat(12 - digits.len())}$digits"
+}

@@ -1,0 +1,67 @@
+/// Every path with its number. The numbers also say which pool answers: `R_WIRE` and up is ingest,
+/// `R_API` and up is everything that reads.
+namespace server
+
+priv const R_HEALTH: u32 = 1
+priv const R_READY: u32 = 2
+/// Client paths that need no worker: they touch neither the disk nor a body.
+priv const R_LIGHT: u32 = 10
+priv const R_WIRE: u32 = 100
+priv const R_API: u32 = 300
+priv const R_OP: u32 = 300
+priv const R_OPS: u32 = 320
+priv const R_ME: u32 = 321
+priv const R_SETUP: u32 = 322
+priv const R_LOGIN: u32 = 323
+priv const R_LOGOUT: u32 = 324
+priv const R_TOKENS: u32 = 325
+priv const R_TOKEN_NEW: u32 = 326
+priv const R_TOKEN_REVOKE: u32 = 327
+priv const R_MEMBERS: u32 = 328
+priv const R_MEMBER_SET: u32 = 329
+priv const R_BACKUP: u32 = 330
+priv const R_MCP: u32 = 331
+
+/// Everything an SDK may call. What each means is up to `wire.Route`.
+priv const CLIENT_PATHS: [str; 25] = [
+    "/i", "/v1/events", "/i/v1/analytics/events", "/i/v1/ai/events", "/batch", "/e", "/i/v0/e", "/capture", "/track", "/i/v0/ai", "/i/v0/ai/batch", "/engage", "/flags", "/decide", "/s",
+    "/flags/definitions", "/api/surveys", "/api/early_access_features", "/api/web_experiments", "/api/push_subscriptions", "/api/feature_flag/local_evaluation", "/i/v1/logs", "/i/v1/metrics", "/i/v1/traces", "/i/v0/ai/otel",
+]
+priv const LIGHT_PATHS: [str; 2] = ["/array/{key}/config", "/array/{key}/config.js"]
+
+/// Bodies outside ingest are small.
+priv const API_BODY: u64 = 1_048_576
+
+priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add_with_plan(.Get, "/healthz", R_HEALTH, .Discard)?
+    b.add_with_plan(.Get, "/readyz", R_READY, .Discard)?
+    let id = R_WIRE
+    for path in CLIENT_PATHS {
+        for form in [path.clone(), "$path/"] {
+            b.add_with_plan(.Post, form, id, .Worker { max_bytes: .Some(wire.MAX_WIRE_BYTES) })?
+            b.add_with_plan(.Get, form, id + 1, .Worker { max_bytes: .Some(0) })?
+            id += 2
+        }
+    }
+    id = R_LIGHT
+    for path in LIGHT_PATHS {
+        for form in [path.clone(), "$path/"] {
+            b.add_with_plan(.Get, form, id, .Discard)?
+            id += 1
+        }
+    }
+    let api = http.BodyPlan.Worker { max_bytes: .Some(API_BODY) }
+    for i in 0..ops.SERVED.len() { b.add_with_plan(.Post, "/api/v1/${ops.SERVED[i].name()}", R_OP + i.to_u32(), api)? }
+    b.add_with_plan(.Get, "/api/v1/ops", R_OPS, api)?
+    b.add_with_plan(.Get, "/api/v1/me", R_ME, api)?
+    b.add_with_plan(.Post, "/api/v1/setup", R_SETUP, api)?
+    b.add_with_plan(.Post, "/api/v1/login", R_LOGIN, api)?
+    b.add_with_plan(.Post, "/api/v1/logout", R_LOGOUT, api)?
+    b.add_with_plan(.Get, "/api/v1/tokens", R_TOKENS, api)?
+    b.add_with_plan(.Post, "/api/v1/tokens", R_TOKEN_NEW, api)?
+    b.add_with_plan(.Post, "/api/v1/tokens/revoke", R_TOKEN_REVOKE, api)?
+    b.add_with_plan(.Get, "/api/v1/members", R_MEMBERS, api)?
+    b.add_with_plan(.Post, "/api/v1/members", R_MEMBER_SET, api)?
+    b.add_with_plan(.Post, "/api/v1/backup", R_BACKUP, api)?
+    b.add_with_plan(.Post, "/mcp", R_MCP, api)?
+}

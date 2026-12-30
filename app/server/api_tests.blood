@@ -1,0 +1,174 @@
+/// Who gets in, by which door, and what MCP clients of each version hear.
+namespace server
+
+priv fn cookie_post(path: str, cookie: str, body: str) -> http.TestReq { post(path, body).header("Cookie", cookie) }
+
+test "without a token or a cookie nothing is told, and a revoked token is nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [
+            post("/api/v1/overview", "{}"),
+            call("/api/v1/overview", "bh_wrong", "{}"),
+            call("/api/v1/overview", k.token, "{}"),
+            call("/api/v1/overview", k.token, "{\"site\":\"x\"}"),
+            call("/api/v1/flags", k.token, "{}"),
+            http.TestReq.get("/api/v1/ops").host(HOST).bearer(k.token),
+            http.TestReq.get("/api/v1/me").host(HOST).bearer(k.token),
+        ])?
+        assert statuses(res) == [401, 401, 200, 400, 404, 200, 200]
+        assert res[0].header("WWW-Authenticate") == .Some("Bearer")
+        assert body_of(res[3]).contains("fix: ")
+        assert std.text.join([o.name.clone() for o in std.json.decode<Vec<OpInfo>>(body_of(res[5]))?], " ") == "overview query events schema sites sites_write"
+        assert body_of(res[6]).contains("\"user\":false")
+        app.store.revoke_token("ann", 1)?
+        assert statuses(play(app, [call("/api/v1/overview", k.token, "{}")])?) == [401]
+    }
+}
+
+priv fn sign_up(t: str) -> http.TestReq { post("/api/v1/setup", "{\"setup_token\":\"$t\",\"email\":\"ann@example.com\",\"password\":\"a long password\"}") }
+
+test "the first user is made once, with the setup token" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let _ = app.store.setup_token(app.cfg.setup_token)?
+        let res = play(app, [sign_up("wrong-wrong-wrong"), sign_up(SETUP), sign_up(SETUP), post("/api/v1/login", "{\"email\":\"ann@example.com\",\"password\":\"a long passwort\"}"), post("/api/v1/login", "{\"email\":\"ann@example.com\",\"password\":\"a long password\"}")])?
+        assert statuses(res) == [401, 200, 401, 401, 200]
+        let set = res[4].header("Set-Cookie") ?? ""
+        assert set.starts_with("__Host-bh_session=bh_login_")
+        for part in ["Path=/", "Secure", "HttpOnly", "SameSite=Lax"] { assert set.contains(part) }
+    }
+}
+
+test "a cookie writes only from our own pages, and only a signed-in user manages tokens" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let want = "{\"name\":\"agent\"}"
+        let res = play(app, [
+            cookie_post("/api/v1/overview", k.cookie, "{}"),
+            cookie_post("/api/v1/overview", k.cookie, "{}").header("Sec-Fetch-Site", "same-site"),
+            cookie_post("/api/v1/overview", k.cookie, "{}").header("Origin", "https://evil.example"),
+            cookie_post("/api/v1/overview", k.cookie, "{}").header("Sec-Fetch-Site", "same-origin"),
+            cookie_post("/api/v1/tokens", k.cookie, want).header("Origin", "https://$HOST"),
+            call("/api/v1/tokens", k.token, want),
+            http.TestReq.get("/api/v1/tokens").host(HOST).header("Cookie", k.cookie),
+            http.TestReq.get("/api/v1/members").host(HOST).bearer(k.token),
+            cookie_post("/api/v1/tokens/revoke", k.cookie, "{\"id\":2}").header("Sec-Fetch-Site", "same-origin"),
+            cookie_post("/api/v1/logout", k.cookie, "").header("Sec-Fetch-Site", "same-origin"),
+            http.TestReq.get("/api/v1/me").host(HOST).header("Cookie", k.cookie),
+        ])?
+        assert statuses(res) == [403, 403, 403, 200, 200, 403, 200, 403, 200, 204, 401]
+        assert res[9].header("Set-Cookie") is .Some(c) && c.contains("Max-Age=0")
+        // A new token has the few scopes an agent needs.
+        assert body_of(res[4]).contains("query:read,config:read,annotations:write")
+    }
+}
+
+test "guessing a password is slow, with or without a known address" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let guess = http.TestReq.post("/api/v1/login").host(HOST).body_text("{}")
+        let res = play(app, [guess.clone() for _ in 0..11])?
+        assert res[9].status == 400 && res[10].status == 429
+        assert res[10].header("Retry-After") is .Some(_)
+    }
+}
+
+priv fn rpc(token: str, version: str, body: str) -> http.TestReq { http.TestReq.post("/mcp").host(HOST).bearer(token).header("Content-Type", "application/json").header("MCP-Protocol-Version", version).body_text(body) }
+
+test "MCP answers each version without a session, with the tools the caller may use" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let few = app.store.create_token("ann", store.Grant { name: "few", scopes: core.agent_scopes(), sites: [.All] })?.text
+        let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+        let list = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"
+        let run = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"overview\",\"arguments\":{\"from\":\"7d\"}}}"
+        let bad = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"overview\",\"arguments\":{\"frm\":\"7d\"}}}"
+        let new = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"t\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+        let res = play(app, [
+            rpc(k.token, "2025-11-25", hello),
+            rpc(k.token, "2025-11-25", list),
+            rpc(few, "2025-06-18", list),
+            rpc(k.token, "2025-06-18", run),
+            rpc(k.token, "2025-06-18", bad),
+            rpc(k.token, "2026-07-28", new).header("Mcp-Method", "tools/list"),
+            rpc(k.token, "2026-07-28", new),
+            rpc("bh_none", "2025-06-18", list),
+            post("/mcp", list),
+            http.TestReq.get("/mcp").host(HOST).bearer(k.token),
+            rpc(k.token, "2025-06-18", list).header("Origin", "https://evil.example"),
+            rpc(k.token, "2025-06-18", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"),
+        ])?
+        assert statuses(res) == [200, 200, 200, 200, 200, 200, 400, 401, 401, 405, 403, 202]
+        assert body_of(res[0]).contains("\"protocolVersion\":\"2025-11-25\"") && body_of(res[0]).contains("Start with overview")
+        assert body_of(res[1]).contains("\"sites_write\"") && body_of(res[1]).contains("\"events\"")
+        assert !body_of(res[2]).contains("\"sites_write\"") && body_of(res[2]).contains("\"overview\"")
+        assert body_of(res[3]).contains("site|") && !body_of(res[3]).contains("\"isError\":true")
+        assert body_of(res[4]).contains("\"isError\":true") && body_of(res[4]).contains("fix: ")
+        assert body_of(res[5]).contains("\"overview\"")
+    }
+}
+
+test "health is told without a token, readiness only after a round of upkeep" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let ask = [http.TestReq.get("/healthz").host(HOST), http.TestReq.get("/readyz").host(HOST)]
+        assert statuses(play(app, ask)?) == [200, 503]
+        let _ = app.store.maintain()
+        app.pulse.set(look(app))
+        assert statuses(play(app, ask)?) == [200, 200]
+        std.sys.Clock.Test.advance(std.time.millis(STALE_MS + 1))
+        assert statuses(play(app, ask)?) == [200, 503]
+    }
+}
+
+test "copies are named by time and the oldest go" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        assert backup_name(NOON) == "bloodhog-20261005-120000.db"
+        for _ in 0..3 {
+            let _ = make_backup(app.store, app.cfg)?
+            std.sys.Clock.Test.advance(std.time.millis(1_000))
+        }
+        let have = backups_in(app.cfg.backup_dir())?
+        assert have.len() == 2 && have[0] < have[1] && !have.contains("bloodhog-20261005-120000.db")
+        assert store.check_file("${app.cfg.backup_dir()}/${have[1]}")?.bytes > 0
+    }
+}
+
+test "an answer is packed only for who takes it" {
+    assert accepts_gzip("gzip, br") && accepts_gzip("br;q=1.0, GZIP;q=0.5")
+    assert !accepts_gzip("gzip;q=0") && !accepts_gzip("gzip;q=0.000, br") && !accepts_gzip("")
+}
+
+test "the address is the one our own proxies saw" {
+    for (header, hops, want) in [
+        ("6.6.6.6, 1.2.3.4", 1u64, "1.2.3.4"), ("6.6.6.6, 1.2.3.4, 10.0.0.9", 2, "1.2.3.4"), ("1.2.3.4", 2, "-"), ("1.2.3.4", 0, "-"), ("", 1, "-"),
+        ("unknown", 1, "-"), ("1.2.3.4,", 1, "-"), ("1.2.3.4:5678", 1, "1.2.3.4"), ("[2001:db8::1]:443", 1, "2001:db8::1"), ("2001:db8::1", 1, "2001:db8::1"),
+    ] { assert (match client_ip(header, hops) { .Some(a) => a.text(), .None => "-" }) == want }
+}
+
+priv fn read_env(pairs: [(str, str)]) -> Config fails { BadConfig } {
+    let map = std.sys.EnvMap.from(pairs) catch { std.Malformed { .. } => fail BadConfig { name: "", value: "" } }
+    provide { std.sys.Env.Fixed(map) } { Config.from_env()? }
+}
+
+test "settings come from the environment, and a bad one is named" {
+    assert read_env([])? == Config {}
+    let c = read_env([("PORT", "9000"), ("BLOODHOG_DATA", " /data "), ("BLOODHOG_LOCK_WAIT_S", "5"), ("BLOODHOG_QUERY_MB", "64"), ("BLOODHOG_BACKUP_KEEP", "0"), ("BLOODHOG_URL", "https://stats.example")])?
+    assert c.port == 9_000 && c.db_path() == "/data/bloodhog.db" && c.lock_wait_ms == 5_000 && c.queries.memory == 67_108_864 && c.backups == 0
+    assert read_env([("PORT", "9000"), ("BLOODHOG_PORT", "9001")])?.port == 9_001
+    for (name, value) in [("BLOODHOG_PORT", "70000"), ("PORT", "http"), ("BLOODHOG_IP_PER_SEC", "0"), ("BLOODHOG_URL", "stats.example"), ("BLOODHOG_INGEST_WORKERS", "1000"), ("BLOODHOG_PROXY_HOPS", "-1")] {
+        assert (try read_env([(name.clone(), value.clone())])) is .Err(BadConfig { value: v, .. }) && v == value
+    }
+}

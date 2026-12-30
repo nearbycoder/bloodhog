@@ -1,0 +1,104 @@
+/// Process configuration, read once at the start: defaults, then the environment, then flags.
+namespace server
+
+/// Every limit the server runs under. The defaults suit a VPS with 2 GB behind one TLS proxy.
+@derive(Eq, Show)
+pub struct Config {
+    pub addr: u32 = http.ANY_ADDR
+    pub port: u16 = 8080
+    /// The database, its lock, the salts and `backups/` live here.
+    pub data: str = "./data"
+    /// The address clients use, such as `https://stats.example.com`. Goes into install snippets.
+    pub origin: str = ""
+    /// How long to wait for the previous server to let go of `data`.
+    pub lock_wait_ms: i64 = 60_000
+    /// Proxies in front of this process that append to `X-Forwarded-For`. 0 ignores the header, and
+    /// then there is no address for limits and daily ids.
+    pub proxy_hops: u64 = 1
+    /// A header in which the proxy puts the visitor's country, such as `CF-IPCountry`.
+    pub country_header: str = ""
+    /// Off only to try the UI over plain HTTP.
+    pub secure_cookies: bool = true
+    pub setup_token: Option<str> = .None
+    /// Workers wait for the disk most of the time, and those that wait together share a commit.
+    pub ingest_workers: u64 = 32
+    /// Bodies unpacked and read at once. One can grow to 64 MiB.
+    pub parsers: u64 = 2
+    pub query_workers: u64 = 6
+    pub queries: ops.Limits = ops.Limits {}
+    /// Bodies being received or read, in bytes on the wire.
+    pub bytes_in_flight: u64 = 134_217_728
+    /// Stored events waiting for the disk, in bytes.
+    pub max_waiting: u64 = 67_108_864
+    pub max_conns: u64 = 10_000
+    pub drain_ms: u64 = 5_000
+    pub ip_per_sec: u64 = 100
+    pub ip_burst: u64 = 400
+    /// Requests of one public key.
+    pub key_per_sec: u64 = 2_000
+    pub key_burst: u64 = 10_000
+    /// Daily copies kept in `data/backups`. 0 makes none.
+    pub backups: u64 = 2
+}
+
+/// A setting whose value cannot be used.
+@derive(Eq, Show)
+pub struct BadConfig { pub name: str, pub value: str }
+
+pub fn Config.db_path(c: Config) -> str { "${c.data}/bloodhog.db" }
+pub fn Config.backup_dir(c: Config) -> str { "${c.data}/backups" }
+
+priv fn env_text(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw = (std.sys.Env.var(name) ?? "").trim()
+    if raw.is_empty() { .None } else { .Some(raw) }
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadConfig } {
+    let .Some(raw) = env_text(name) else { return fallback }
+    std.num.parse_u64(raw) catch { _ => fail BadConfig { name: name.clone(), value: raw } }
+}
+
+/// A number that must not be 0, because nothing would ever be let through.
+priv fn env_some(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadConfig } {
+    let n = env_u64(name, fallback)?
+    if n == 0 { fail BadConfig { name: name.clone(), value: "0" } }
+    n
+}
+
+/// Reads `BLOODHOG_*` and `PORT`. Anything unset or blank keeps its default.
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { BadConfig } {
+    let d = Config {}
+    let port = env_u64("BLOODHOG_PORT", env_u64("PORT", d.port.to_u64())?)?
+    if port > 65_535 { fail BadConfig { name: "BLOODHOG_PORT", value: "$port" } }
+    let q = ops.Limits {}
+    let c = Config {
+        port: port.to_u16(),
+        data: env_text("BLOODHOG_DATA") ?? d.data.clone(),
+        origin: env_text("BLOODHOG_URL") ?? "",
+        lock_wait_ms: std.num.min(env_u64("BLOODHOG_LOCK_WAIT_S", 60)?, 86_400).to_i64() * 1_000,
+        proxy_hops: env_u64("BLOODHOG_PROXY_HOPS", d.proxy_hops)?,
+        country_header: env_text("BLOODHOG_COUNTRY_HEADER") ?? "",
+        secure_cookies: env_u64("BLOODHOG_SECURE_COOKIES", 1)? != 0,
+        setup_token: env_text("BLOODHOG_SETUP_TOKEN"),
+        ingest_workers: env_some("BLOODHOG_INGEST_WORKERS", d.ingest_workers)?,
+        query_workers: env_some("BLOODHOG_QUERY_WORKERS", d.query_workers)?,
+        queries: ops.Limits { queries: env_some("BLOODHOG_QUERIES", q.queries)?, memory: env_some("BLOODHOG_QUERY_MB", q.memory / 1_048_576)? * 1_048_576, ..q },
+        ip_per_sec: env_some("BLOODHOG_IP_PER_SEC", d.ip_per_sec)?,
+        ip_burst: env_some("BLOODHOG_IP_BURST", d.ip_burst)?,
+        key_per_sec: env_some("BLOODHOG_KEY_PER_SEC", d.key_per_sec)?,
+        key_burst: env_some("BLOODHOG_KEY_BURST", d.key_burst)?,
+        backups: env_u64("BLOODHOG_BACKUP_KEEP", d.backups)?,
+        ..d
+    }
+    c.check()?
+    c
+}
+
+/// Call it again after flags changed something.
+pub fn Config.check(c: Config) fails { BadConfig } {
+    if c.data.is_empty() { fail BadConfig { name: "BLOODHOG_DATA", value: "" } }
+    if !c.origin.is_empty() && !c.origin.starts_with("https://") && !c.origin.starts_with("http://") { fail BadConfig { name: "BLOODHOG_URL", value: c.origin.clone() } }
+    if c.ingest_workers > 128 { fail BadConfig { name: "BLOODHOG_INGEST_WORKERS", value: "${c.ingest_workers}" } }
+    if c.query_workers > 32 { fail BadConfig { name: "BLOODHOG_QUERY_WORKERS", value: "${c.query_workers}" } }
+    if c.proxy_hops > 10 { fail BadConfig { name: "BLOODHOG_PROXY_HOPS", value: "${c.proxy_hops}" } }
+}
