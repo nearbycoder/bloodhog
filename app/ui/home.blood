@@ -167,7 +167,7 @@ priv fn site_table(mut v: web.View<web.Empty>, p: HomePage) {
     }
     // The rows say themselves which sites count views, and the settings are a click away.
     let notes = [n.clone() for n in p.table.notes if !n.contains("sites_write") && !n.contains("count views only") && !n.contains("counts views only")]
-    if !notes.is_empty() { v.ul(class: "notes") { v => for n in notes { say(mut v, "li", "", sentence(n.replace("@convert", "the goal @convert"))) } } }
+    footnotes(mut v, [n.replace("@convert", "the goal @convert") for n in notes])
 }
 
 priv fn sort_column(mut v: web.View<web.Empty>, p: HomePage, text: str, sort: str, class: str) {
