@@ -474,7 +474,7 @@ priv fn devices(mut v: web.View<web.Empty>, p: SitePage) {
     }
 }
 
-/// Only behind a proxy that names the country. Without one there is nothing to show, so no panel.
+/// Only where some country is known. Without the table and without a header that names it there is no panel.
 priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
     let (rows, _) = rows_of(p.rest.get(.Countries), p.blind())
     if !any_known(rows) { return }

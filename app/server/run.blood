@@ -34,6 +34,7 @@ priv fn served(app: view App, held: Held, signals: std.sys.SignalWatcher) -> Opt
 {
     try {
         greet(app)?
+        app.atlas.greet(app.cfg)
         provide { Limits.Memory(app.cfg), http.SseHub.Memory(.{}) } { serve(app, held, signals)? }
         .None
     } catch {

@@ -237,6 +237,46 @@ test "a backend may name its user's address, which is used and not kept" {
     assert b.accepted[0].event.country.is_empty() && b.accepted[0].event.prop("utm_source").text() == "crm"
     // From a browser it is a claim about somebody else.
     assert read(body.replace("posthog-node", "web"), .Persistent)?.accepted[0].geo_ip.is_empty()
+    // posthog-node writes this unless told otherwise.
+    assert read(body.replace("\"$$ip\"", "\"$$geoip_disable\":true,\"$$ip\""), .Persistent)?.accepted[0].geo_ip.is_empty()
+    assert read(body.replace("\"$$ip\"", "\"$$geoip_country_code\":\"pt\",\"$$ip\""), .Persistent)?.accepted[0].event.country == "PT"
+}
+
+priv fn land_of(source: str, to: Target) -> str fails { Refusal } {
+    read_as(post("/i"), "{\"event\":\"a\",\"distinct_id\":\"u\",\"source\":\"$source\"}", to)?.accepted[0].event.country.clone()
+}
+
+test "the country of the connection is that of a person only when their own program sent the event" {
+    let to = target(.Persistent)
+    to.country = ""
+    to.located = "SE"
+    for source in ["web", "ios", "android", "desktop", "cli"] { assert land_of(source, to)? == "SE" }
+    for source in ["server", "import", "other"] { assert land_of(source, to)?.is_empty() }
+    to.trusted = true
+    for source in ["web", "ios", "cli", "server"] { assert land_of(source, to)?.is_empty() }
+}
+
+test "a header wins over the table, and an event can refuse only the table" {
+    let to = target(.Views)
+    to.located = "SE"
+    let no = web(",\"properties\":{\"$$geoip_disable\":true}")
+    assert read_as(post("/i"), web(""), to)?.accepted[0].event.country == "DE" && read_as(post("/i"), no, to)?.accepted[0].event.country == "DE"
+    to.country = ""
+    assert read_as(post("/i"), web(""), to)?.accepted[0].event.country == "SE" && read_as(post("/i"), no, to)?.accepted[0].event.country.is_empty()
+    // A page cannot say where its visitor is.
+    assert read_as(post("/i"), web(",\"properties\":{\"$$geoip_country_code\":\"FR\"}"), to)?.accepted[0].event.country == "SE"
+}
+
+test "events moved here from elsewhere keep their country and do not get that of whoever moves them" {
+    let to = target(.Persistent)
+    let body = "{\"historical_migration\":true,\"batch\":[{\"event\":\"a\",\"distinct_id\":\"u\",\"properties\":{\"$$lib\":\"web\",\"$$geoip_country_code\":\"FR\"}},{\"event\":\"b\",\"distinct_id\":\"u\",\"properties\":{\"$$lib\":\"web\"}}]}"
+    let b = read_as(post("/batch/"), body, to)?
+    assert b.accepted[0].event.country == "FR" && b.accepted[1].event.country.is_empty()
+}
+
+test "only two letters are a country, and what means that nobody knows is none" {
+    assert country_code("de") == "DE" && country_code("XK") == "XK"
+    for bad in ["", "XX", "xx", "ZZ", "T1", "D", "DEU", "D ", "Ü", "Germany"] { assert country_code(bad).is_empty() }
 }
 
 priv fn crash(message: str, file: str, function: str, line: i64) -> str fails { Refusal, core.Error } {
