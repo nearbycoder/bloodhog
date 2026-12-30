@@ -1,13 +1,15 @@
 # Running bloodhog
 
-One container, one volume, no other service. Exactly one copy may run on a volume: a second one waits for the first to end.
+One container, one volume, no other service unless you turn on [email](#email). Exactly one copy may run on a volume: a second one waits for the first to end.
 
 You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is enough to start; big reports take up to 256 MB each, two at a time. The disk holds the database, two copies of it, and 128 MB in reserve.
 
 - [Start](#start)
 - [First login](#first-login)
 - [A proxy in front](#a-proxy-in-front)
+- [Countries](#countries)
 - [Coolify](#coolify)
+- [Email](#email)
 - [Backup](#backup)
 - [Restore](#restore)
 - [Upgrade and going back](#upgrade-and-going-back)
@@ -104,6 +106,20 @@ BLOODHOG_ALIAS=bloodhog
 
 `proxy` stands for the name that `docker network ls` shows. The network must exist. The proxy then reaches the server at `http://bloodhog:8080`, and that name stays the same when the container is replaced. Choose another alias if two installations share a network.
 
+## Countries
+
+Each event of a visitor gets a country, worked out from the address in `X-Forwarded-For` with a table that is part of the program. No other service is asked and nothing has to be set.
+
+- **What is kept** are two letters on the event, such as `DE`. The address itself is used for that, for the limits and for the daily id, and is never written to the disk or the log. Copies of the database have the two letters too.
+- **How right it is.** The table agrees with other free ones for about 95 of 100 IPv4 addresses. A VPN shows the country of the VPN, or what its operator says about it. Private and reserved addresses have no country.
+- **A header of your CDN** wins if you name it, such as `BLOODHOG_COUNTRY_HEADER=CF-IPCountry`. Only name one that your CDN always sets itself, or visitors can choose their country. When it says `XX`, the table is asked. `T1`, which stands for Tor, means no country.
+- **Off:** `BLOODHOG_COUNTRY=off`. Then no address is looked up. A header still counts, and so does what a backend [names itself](https://github.com/nearbycoder/bloodhog/blob/main/docs/install.md#servers-scripts-and-command-lines). Events that are stored already keep their country.
+- **Events before this version**, or before you turned it on, stay without a country. Their address is not known any more.
+
+**A newer table** comes with a newer release. The log says at each start from which day it is: `countries come from the table of 2026-12-25`. Addresses move slowly, so a table some months old is good enough. If you build the program yourself, `node scripts/build-geo.mjs` fetches the newest one, compares its hash, refuses it when it looks wrong, and writes `pkg/geo/table.blood`. Build again after it.
+
+**Licence of the data.** The table is `user-country` of [ip-location-db](https://github.com/sapics/ip-location-db), dedicated to the public domain under the PDDL 1.0. You need not name it anywhere. Its makers build it from the statistics of the five address registries, from public routing tables and from lists in which network operators say where their addresses are used. They say that many of those lists name no licence of their own.
+
 ## Coolify
 
 Use a **Docker Compose application from this Git repository**, not a pasted compose file: only the first can follow a branch.
@@ -120,6 +136,38 @@ The container joins the network `coolify` under the name `bloodhog`. If your own
 Coolify pulls the new image first, then stops the old container and starts the new one. That is a gap of a few seconds, in which clients get an error and send their events again.
 
 If a deployment stops with `error from registry: denied`, the server has a saved login for ghcr.io that GitHub no longer accepts. It is sent for public images too. Renew it with `docker login ghcr.io`, or remove it with `docker logout ghcr.io` if nothing else on the server needs it.
+
+## Email
+
+The [README](../README.md#email) has the steps for Nightmail. You need `BLOODHOG_NIGHTMAIL_KEY`, `BLOODHOG_MAIL_FROM` and `BLOODHOG_URL`. While one is missing, no email is sent, and **Settings, Email** and `bloodhog mail status` name the one.
+
+**Compose:** put them into `.env` beside the compose file and run `docker compose up -d`. A sender with a name needs no quotes: `BLOODHOG_MAIL_FROM=bloodhog <hello@example.com>`. **Coolify:** the fields are under **Environment Variables**. Fill them in, lock the key so that nobody can read it there again, and deploy.
+
+```sh
+docker compose exec bloodhog bloodhog mail test you@example.com --as you@example.com
+docker compose exec bloodhog bloodhog mail status --as you@example.com
+docker compose exec bloodhog bloodhog members set eve@example.com --invite --as you@example.com
+docker compose exec bloodhog bloodhog mail mine --weekly on --alerts on --tz Europe/London --as you@example.com
+```
+
+**Links.** An invitation works once, for 7 days, and a link for a new password once, for one hour. The sign-in page answers the same whether or not somebody has the address. One address gets at most 3 links an hour, and one client can ask 5 times at once and then once a minute. A new password ends every session of that user. API tokens go on working, so when somebody else knew the old password, revoke the tokens you do not know under **Settings**. Whoever had a password gets a mail when it was changed, also by an owner. Somebody who may not sign in cannot be invited; `bloodhog members set EMAIL --enabled --as YOU` lets them in again. When the owner has lost the password and email is off, another owner has to set a new one.
+
+**The summary** covers Monday to Sunday in the time zone the user chose, and is sent on Monday from 8:00. If the server was off then, it is sent until Wednesday, and after that not at all. It lists only sites that the user may see, and none is sent for a week in which nothing happened. The first one comes on the Monday after it was turned on.
+
+**An alert** is sent when all of this is true:
+
+- For two hours or more nothing happened in `prod`, and the server was running all that time. An event counts from its own time, but at most from when it arrived, so a visitor whose clock is ahead hides nothing.
+- On each of the last seven days, 20 events or more came in the same hours. The most recent hour is left out, because a day can begin a little later.
+
+So it does not ask how long a site is quiet, but whether it is quiet when it never is. A shop that sleeps at night raises no alarm at night, and a site with two visits a day never raises one. The price: such a small site can break without an alert. A busy site is noticed after 2 to 3 hours, a slower one later. Sites that stop together come in one mail, and each comes once more when events arrive again. After that a site is watched again when it was steady for seven days. A summary or an alert that cannot be worked out, because the report needs too much memory or time, is in the log with the user or site; the others get theirs.
+
+**When a mail cannot be sent** it waits in the database and is tried again after 30 seconds, then after twice that, up to an hour, and not before Nightmail allows it. It keeps its `Idempotency-Key`, so that a mail whose answer was lost is not sent twice. That includes a wrong key, a sender that is not verified and an empty balance: mend it, restart if a setting changed, and what waits is sent at its next try. An error about the mail itself, such as an address that bounced, ends it at once. A mail also ends when it is no longer useful: a link for a new password after an hour, an alert after 12 hours, a summary on Wednesday, an invitation after 7 days. When Nightmail refuses a mail for good, its link stops working at once. When a mail ran out of time, an earlier try may have arrived, so its link works until its own end. **Settings, Email** shows the mails of the last 30 days with the reason. "Handed over" means that Nightmail took it, not that it arrived.
+
+**What is stored.** Of a link only a hash. The mail with the link in it stays in the database until it was handed over or given up, then its texts are deleted. A backup made while it waits holds it too; the link in it is good for as long as said above. The key is only in the environment of the server. It is never shown, logged or returned.
+
+**The connection** uses Blood's own TLS 1.3 with the certificates of the system. It refuses a certificate that is unknown, too old or for another name, follows no redirect, and nothing turns this off. The authors of Blood say that this code has not been audited. If that is not enough for you, leave email off.
+
+`BLOODHOG_NIGHTMAIL_URL` is for a Nightmail that you run yourself. Plain HTTP works only to the same machine, for tests.
 
 ## Backup
 
@@ -197,6 +245,9 @@ The next push to main releases again.
 | `/readyz` answers 503, `/healthz` 200 | The disk is full. Reading and deleting still work. Ingest goes on by itself once there is room |
 | Many `429` answers | `BLOODHOG_PROXY_HOPS` is too low, so all visitors share the address of your CDN and with it one limit |
 | `counts visitors, but their address does not arrive` in the log | The proxy does not set `X-Forwarded-For`. Views, pages and sources are right, but visitors and countries stay unknown for what arrives until it does |
+| `BLOODHOG_MAIL_FROM` or `BLOODHOG_NIGHTMAIL_KEY` in the log, and the server does not start | The value cannot be used. The line says how to write it |
+| No email arrives | **Settings, Email** or `bloodhog mail status` shows why. `handed over` there means: look into the spam folder, then at the list of emails in Nightmail |
+| `the table of countries is damaged` in the log | The program was built from a broken file. Everything else works, but events get no country. Take another release |
 | The container stops at once with exit code 132 | An image built with another `BLOOD_CPU` than `generic` on an older processor |
 
 The image has `sqlite3` for looking into the database. Only read with it: `docker compose exec bloodhog sqlite3 -readonly /data/bloodhog.db`.
