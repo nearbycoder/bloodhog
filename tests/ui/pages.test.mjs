@@ -283,6 +283,31 @@ test('a filter from a list narrows everything and can be taken away', async () =
   page.problems.length = 0
 })
 
+test('a menu opens, takes a choice by keyboard and by mouse, and stays within the window', async () => {
+  const menu = 'select[name=by]', open = `document.querySelector('${menu}').matches(':open')`
+  for (const height of [900, 420]) {
+    const p = await b.page({ width: 1280, height })
+    await signIn(p, s.url, OWNER, PASSWORD)
+    await p.go(`${s.url}/reports?kind=trend&site=fieldnotes&e=$pageview&by=browser`)
+    await p.click(menu)
+    await p.until(open)
+    const seen = await p.run(`(() => { const r = document.querySelector('${menu} option:checked').getBoundingClientRect(); return [r.top >= 0, r.bottom <= innerHeight, r.width > 200] })()`)
+    assert.deepEqual(seen, [true, true, true], `the choice is in view in a window ${height} high`)
+    await p.key('ArrowUp')
+    await p.key('Enter')
+    await p.until(`!(${open})`)
+    assert.equal(await p.run(`document.querySelector('${menu}').value`), 'device_type')
+    await p.click(menu)
+    await p.until(open)
+    await p.click(`${menu} option[value=country]`)
+    await p.until(`!(${open})`)
+    await p.after(() => p.click('main form .button'))
+    assert.equal(await p.run(`new URL(location).searchParams.get('by')`), 'country')
+    clean(p)
+    p.close()
+  }
+})
+
 test('a token is shown once with the command for Claude Code, and it works', async () => {
   await page.go(`${s.url}/settings`)
   await page.fill('input[name=name]', 'Claude Code')
