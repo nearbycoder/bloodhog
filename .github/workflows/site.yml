@@ -18,6 +18,11 @@ on:
       - deploy/docker-compose.site.yml
       - deploy/smoke-site.sh
       - deploy/release.sh
+      - deploy/site-claims.mjs
+      # A new Blood brings a new HTTP library, which is most of the program.
+      - workspace.blood
+      - package.lock
+      - scripts/install-blood.sh
       - .github/workflows/site.yml
   pull_request:
     paths: *paths
@@ -40,6 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - run: node --test tests/deploy/*.test.mjs
+      - run: node deploy/site-claims.mjs
       - name: Install Blood
         run: |
           sudo apt-get update -qq

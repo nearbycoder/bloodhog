@@ -2,7 +2,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import { spawnSync } from 'node:child_process'
 
 const ROOT = path.resolve(import.meta.dirname, '../..')
 const read = f => fs.readFileSync(path.join(ROOT, f), 'utf8')
@@ -84,4 +86,28 @@ test('the website is released from the original repository only, and when someth
   const paths = text.slice(text.indexOf('paths: &paths'), text.indexOf('  pull_request:')).match(/^ {6}- (.*)$/gm).map(l => l.trim().slice(2))
   for (const f of paths) assert.ok(fs.existsSync(path.join(ROOT, f.replace('/**', ''))), `${f} does not exist`)
   for (const f of fs.readdirSync(path.join(ROOT, 'deploy')).filter(f => f.includes('site'))) assert.ok(paths.includes(`deploy/${f}`), `a change of deploy/${f} would not be released`)
+  // What the image is built from, apart from the sources of bloodhog.
+  for (const [, from] of read('deploy/site.Dockerfile').matchAll(/^COPY ([\w./-]+) /gm)) if (!['app', 'bench', 'pkg', 'site'].includes(from)) assert.ok(paths.includes(from), `a change of ${from} would not be released`)
+  assert.match(text.slice(text.indexOf('\n  check:'), text.indexOf('\n  image:')), /^ {6}- run: node deploy\/site-claims\.mjs$/m)
+})
+
+test('the website is not released while it tells of something that bloodhog does not have', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodhog-claims-'))
+  const put = (f, text) => { fs.mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); fs.writeFileSync(path.join(dir, f), text) }
+  const run = () => { const r = spawnSync(process.execPath, [path.join(ROOT, 'deploy/site-claims.mjs'), dir], { encoding: 'utf8' }); return [r.status, r.stderr.trim().split('\n').length, r.stderr] }
+  try {
+    put('site/index.html', read('site/index.html'))
+    assert.deepEqual(run().slice(0, 2), [1, 3])
+    put('pkg/geo/geo.blood', '/// Countries.\nnamespace geo\n')
+    put('pkg/charts/many_tests.blood', 'pub const PICKED: u64 = 8\n')
+    put('app/ui/compare.blood', 'priv const GROWTH: str = "growth"\n')
+    const [code, , said] = run()
+    assert.equal(code, 1)
+    assert.match(said, /^the website says "Pick up to eight", but pkg\/charts has no .*\n$/)
+    put('pkg/charts/many.blood', 'pub const PICKED: u64 = 8\n')
+    assert.deepEqual(run(), [0, 1, ''])
+    fs.rmSync(path.join(dir, 'pkg'), { recursive: true })
+    put('site/index.html', '<p>Nothing special')
+    assert.deepEqual(run(), [0, 1, ''])
+  } finally { fs.rmSync(dir, { recursive: true }) }
 })
