@@ -219,6 +219,8 @@ test('clients that ask for everything and read nothing do not take more memory t
       await new Promise(r => setTimeout(r, 400))
       most = Math.max(most, Number(spawnSync('ps', ['-o', 'rss=', '-p', String(s.child.pid)], { encoding: 'utf8' }).stdout) / 1024)
       for (const c of clients) c.destroy()
+      // Without this pause the next clients take the memory of the last, and it grows less.
+      await new Promise(r => setTimeout(r, 60))
     }
     assert.ok(most > 20 && most < Number(limit), `it took ${Math.round(most)} MB, and the container has ${limit}`)
     assert.equal((await fetch(`${s.url}/healthz`)).status, 200)
