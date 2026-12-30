@@ -39,7 +39,8 @@ priv fn serve()
     let (server, handle) = http.BoundServer.bind(.{
         addr: http.ANY_ADDR,
         port: at,
-        // 500 clients that ask for everything and read nothing took 160 MB. More wait until one is done.
+        // More wait until one is done. Not fewer: Traefik keeps up to 200 idle connections, and a health check must
+        // still get in. The memory that so many can take is in deploy/docker-compose.site.yml.
         max_conns: 500,
         drain_ms: 5_000,
         // No body is ever read, see `refused`, which can only say so when the body is not too large before that.

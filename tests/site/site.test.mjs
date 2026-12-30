@@ -108,6 +108,9 @@ test('redirects, health and unknown paths', async () => {
   safe(login, 'login')
   const index = await get('/index.html')
   assert.deepEqual([index.status, index.headers.location], [308, '/'])
+  const campaign = await get('/index.html?utm_source=x&y=%0d%0aX-Evil:1')
+  assert.deepEqual([campaign.status, campaign.headers.location], [308, '/?utm_source=x&y=%0d%0aX-Evil:1'])
+  assert.doesNotMatch((await get('/index.html?a\rX-Evil:1\xff\xfe')).all, /^x-evil/im)
   const health = await get('/healthz')
   assert.deepEqual([health.status, health.body.toString(), health.headers['cache-control']], [200, 'ok', 'no-store'])
   for (const p of ['/nope', '/404.html', '/login/', '/make/', '/make/page.html', '/make/build.mjs', '/make/data.json', '/.vercel/project.json', '/vercel.json', '/js', '/js/', '/.git/config', '/bloodhog-site']) {
@@ -203,6 +206,23 @@ test('SIGTERM ends it with 0 after the answers are out, and the health check not
   assert.ok(size > fs.statSync(path.join(DIR, 'index.html')).size)
   assert.equal(await s.ended, 0)
   assert.equal(health(), 1)
+})
+
+test('clients that ask for everything and read nothing do not take more memory than the container has', own, async () => {
+  const [, limit] = fs.readFileSync(path.join(DIR, '../deploy/docker-compose.site.yml'), 'utf8').match(/^ {4}mem_limit: (\d+)m$/m)
+  const all = ['/', '/css/site.css', '/js/main.js', '/assets/og.png'].map(p => `GET ${p} HTTP/1.1\r\nHost: x\r\n\r\n`).join('').repeat(100)
+  const s = await start()
+  try {
+    let most = 0
+    for (let round = 0; round < 12; round++) {
+      const clients = Array.from({ length: 500 }, () => net.connect(s.port, '127.0.0.1', function () { this.write(all) }).on('error', () => {}).pause())
+      await new Promise(r => setTimeout(r, 400))
+      most = Math.max(most, Number(spawnSync('ps', ['-o', 'rss=', '-p', String(s.child.pid)], { encoding: 'utf8' }).stdout) / 1024)
+      for (const c of clients) c.destroy()
+    }
+    assert.ok(most > 20 && most < Number(limit), `it took ${Math.round(most)} MB, and the container has ${limit}`)
+    assert.equal((await fetch(`${s.url}/healthz`)).status, 200)
+  } finally { s.child.kill('SIGKILL') }
 })
 
 test('a folder or a port that cannot be used ends the start with a reason', own, () => {

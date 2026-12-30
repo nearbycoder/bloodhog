@@ -23,7 +23,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-docker run -d --name "$id" --read-only --memory 256m --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1::8080 "$image" >/dev/null
+docker run -d --name "$id" --read-only --memory 768m --cap-drop ALL --security-opt no-new-privileges -p 127.0.0.1::8080 "$image" >/dev/null
 for _ in $(seq 60); do
     [ "$(docker inspect -f '{{.State.Health.Status}}' "$id")" = healthy ] && break
     sleep 0.5

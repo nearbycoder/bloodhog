@@ -13,8 +13,9 @@ services:
         aliases:
           - bloodhog-site
     read_only: true
-    # It needs 5 MB. 500 clients that ask for everything and read nothing, which is all it lets in, took 160 MB.
-    mem_limit: 256m
+    # It needs 5 MB. The 500 clients it lets in took about 500 MB on macOS when they asked for everything, read
+    # nothing and came back again and again. tests/site does the same for a few seconds.
+    mem_limit: 768m
     cap_drop:
       - ALL
     security_opt:
