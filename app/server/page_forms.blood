@@ -93,6 +93,14 @@ priv fn site_change(app: view App, req: http.Request, user: store.User) -> http.
             a.id_mode = .Some(ui.mode_of(field(f, "id_mode")))
             a.keep_days = number_in(f, "keep_days", "the number of days")?
             if a.keep_days is .None { a.clear.push("keep_days") }
+            if !field(f, "confirm").is_empty() { a.confirm = .Some(field(f, "confirm")) }
+            let c = app.desk.change_sites(app.store, who, a)?
+            if !c.token.is_empty() {
+                let fields = [("do", what), ("id_mode", field(f, "id_mode")), ("keep_days", field(f, "keep_days"))]
+                let ask = ui.Confirm { what: "delete events older than ${field(f, "keep_days")} days", notes: [c.delete_text()], token: c.token, fields: [x.clone() for x in fields], button: "Save and delete them" }
+                return site_settings_view(app, req, user, .None, "", .Some(ask), 200)?
+            }
+            return see("$back?ok=$done")
         }
         "goal" => {
             a.goals = ["${field(f, "goal")}=${field(f, "event")}"]
@@ -119,7 +127,7 @@ priv fn site_change(app: view App, req: http.Request, user: store.User) -> http.
     see("$back?ok=$done")
 }
 
-/// The two changes that ask once more: a new key and the end of a site.
+/// Two changes that ask once more: a new key and the end of a site. A shorter keep time does too, when it deletes something.
 priv fn confirmed(app: view App, req: http.Request, user: store.User, f: web.Form, what: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let slug = slug_in(req)
     let rotate = what == "rotate"

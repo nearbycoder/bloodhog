@@ -118,6 +118,8 @@ bloodhog query trend --sites my-site --events @convert --measure events --by ref
 | `/docs/*` | every page below it |
 | `store.example/app/42` | a page of another site, with or without `www.` |
 | `store.example/app?id=42` | the same, when the link has that parameter. It may have others |
+
+`sites-write test_goals my-site --goals ...` saves nothing and says what goals about events would have counted in the last 28 days, with similar names when an event of that name never came. Clicks on links are counted only from the moment such a goal is saved.
 | `steam://run/7` | an app |
 
 Clicks, taps, the middle button, the keyboard and new tabs all count. A place counts once for each view, however often somebody clicks. Links to the page somebody is on do not count.
@@ -173,7 +175,7 @@ Places in goals begin at the host, so the project's path is part of them. Projec
 
 ## Servers, scripts and command lines
 
-Send to `/v1/events` with the **secret** key, which `bloodhog sites-write rotate_key my-site --key secret` makes; it first says what will happen and gives a `--confirm` to repeat it with. An event sent with it is trusted, which matters for payments. Keep it out of pages and apps.
+Send to `/v1/events` with the **secret** key, which `bloodhog sites-write rotate_key my-site --key secret` makes; it first says what will happen and gives a `--confirm` to repeat it with. An old key goes on working until `sites-write block_key my-site --old-key KEY` ends it. An event sent with it is trusted, which matters for payments. Keep it out of pages and apps.
 
 ```sh
 curl -sS "$BLOODHOG_URL/v1/events" -H "Authorization: Bearer $BLOODHOG_KEY" -H 'Content-Type: application/json' \

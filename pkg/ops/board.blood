@@ -101,6 +101,8 @@ pub struct Arrived {
     pub refused: Vec<(str, u64)>
     /// Events of visitors whose address did not arrive, on a site that counts visitors.
     pub hidden: u64 = 0
+    /// Stored events that came with a key which has been replaced.
+    pub old_keys: u64 = 0
 }
 
 /// One site with everything its settings and its install page show.
@@ -127,6 +129,7 @@ pub fn Desk.site_facts(_d: view Desk, s: view store.Store, who: core.Access, slu
         for t in h.tallies {
             if t.what == "stored" { one.stored += t.n }
             if t.what == "warning: no_address" && !(set.id_mode is .Views) { one.hidden += t.n }
+            if t.what == OLD_KEY { one.old_keys += t.n }
             if !t.what.starts_with("dropped") { continue }
             match one.refused.find_index({ r => r.0 == t.what }) {
                 .Some(i) => one.refused[i] = (t.what.clone(), one.refused[i].1 + t.n),

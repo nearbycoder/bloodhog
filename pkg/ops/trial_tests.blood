@@ -1,0 +1,83 @@
+/// Goals that are tried before they are saved, and the counts beside those that are.
+namespace ops
+
+priv fn trial(d: view Desk, s: view store.Store, rule: str, link: str = "") -> GoalTest needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { d.test_goal(s, admin(), "shop", .Prod, core.Goal.parse(rule)?, link)? }
+
+test "a goal is counted before it is saved, with what fits and what is left out" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let plain = trial(d, s, "signup=sign_up")?
+        assert plain.events == 2 && plain.parts[0].events == 2 && plain.parts[0].last == .Some(NOON - 5_000) && plain.parts[0].similar.is_empty() && plain.tried is .None
+        // Event 4 has the plan pro, event 5 has free.
+        let some = trial(d, s, "signup=sign_up{props.plan=pro}")?.parts[0]
+        assert some.events == 1 && some.all == 2 && some.values == [("free", 1), ("pro", 1)]
+        // One event that fits twice is one event.
+        let twice = trial(d, s, "any=sign_up|sign_up{props.plan=pro}|purchase")?
+        assert twice.events == 3 && [p.events for p in twice.parts] == [2, 1, 1]
+        // A page view of 8 days ago is in, one of 40 days ago would not be.
+        assert trial(d, s, "x=$$pageview")?.events == 4
+        let typo = trial(d, s, "signup=signup")?
+        assert typo.events == 0 && typo.parts[0].last is .None && typo.parts[0].similar[0] == "sign_up" && typo.known == ["$$pageview", "sign_up", "purchase"] && typo.others == 0
+        // Nothing of it is saved, and the site's own goals are still themselves.
+        assert s.catalog().sites.find({ x => x.slug == "shop" }) is .Some(x) && [g.name.clone() for g in x.goals] == ["convert"]
+        assert code_of(try d.test_goal(s, core.Access { scopes: core.Scopes.of([.ConfigRead]), ..admin() }, "shop", .Prod, plain.goal)) == "forbidden"
+        assert code_of(try d.test_goal(s, agent([.Slug("blog")]), "shop", .Prod, plain.goal)) == "not_found"
+        // A count can say that a person exists.
+        assert code_of(try d.test_goal(s, agent([.All]), "shop", .Prod, core.Goal.parse("x=sign_up{user=ann}")?)) == "forbidden"
+        assert code_of(try d.test_goal(s, admin(), "shop", .Prod, core.Goal.parse("x=sign_up{user=ann}")?)) == "ok"
+    }
+}
+
+test "an address says whether a click on it would count" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { domains: ["shop.example"], ..act(.Update, "shop") })?
+        let rule = "convert=/play|store.example/app/7"
+        assert trial(d, s, rule, "https://shop.example/play?from=menu")?.tried is .Some(t) && t.by == .Some("/play") && t.near is .None
+        assert trial(d, s, rule, "store.example/app/7")?.tried is .Some(t) && t.by == .Some("store.example/app/7")
+        assert trial(d, s, rule, "https://shop.example/play/two")?.tried is .Some(t) && t.by is .None && t.near == .Some("/play/*")
+        assert trial(d, s, rule, "https://shop.example/playground")?.tried is .Some(t) && t.by is .None && t.near is .None
+        let p = trial(d, s, rule)?.parts[0]
+        assert p.link && p.similar.is_empty()
+    }
+}
+
+test "agents try goals through sites_write, which saves nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let a = d.sites_write(s, admin(), core.SitesWriteArgs { goals: ["signup=signup", "paid=sign_up{props.plan=gold}", "go=/play", "both=sign_up|purchase"], ..act(.TestGoals, "shop") })?
+        assert note(a, "no event was ever called signup. Did you mean sign_up?") && note(a, "never fits. props.plan was free (1), pro (1)") && note(a, "/play is a link")
+        assert [std.text.join([c.text() for c in r], "|") for r in a.rows][1..] == ["@paid|sign_up{props.plan=gold}|0|2", "@go|/play|0|0", "@both|sign_up|2|2", "@both|purchase|1|1", "@both|any of them|3|"]
+        assert s.catalog().sites.find({ x => x.slug == "shop" }) is .Some(x) && x.goals.len() == 1
+        for bad in [act(.TestGoals, "shop"), core.SitesWriteArgs { goals: ["x="], ..act(.TestGoals, "shop") }, core.SitesWriteArgs { goals: ["x=y"], name: .Some("z"), ..act(.TestGoals, "shop") }, core.SitesWriteArgs { goals: ["x=y"], ..act(.TestGoals, "*") }] { assert code_of(try d.sites_write(s, admin(), bad)) == "bad_argument" }
+    }
+}
+
+test "the counts of goals come together, or are left out when the server is busy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits { queries: 1 }, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        // More than one report takes.
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { goals: ["g$i=${if i % 2 == 0 { "sign_up" } else { "purchase" }}" for i in 0..11u64], ..act(.Update, "shop") })?
+        let all = d.goal_counts(s, admin(), "shop", .Prod)?
+        assert all.len() == 12 && all[0] == ("convert", .Some(2u64)) && [g.0.clone() for g in all if g.1 == .Some(1u64)] == ["g1", "g3", "g5", "g7", "g9"] && all.all({ g => g.1 is .Some(_) })
+        assert d.goal_counts(s, admin(), "blog", .Prod)?.is_empty()
+        // The only slot is taken.
+        assert d.slots.acquire_timeout(1, std.time.millis(1))
+        assert d.goal_counts(s, admin(), "shop", .Prod, 10)?.all({ g => g.1 is .None })
+        d.slots.release(1)
+        assert d.goal_counts(s, admin(), "shop", .Prod, -1)?.all({ g => g.1 is .None })
+        assert code_of(try d.goal_counts(s, agent([.Slug("blog")]), "shop", .Prod)) == "not_found"
+    }
+}

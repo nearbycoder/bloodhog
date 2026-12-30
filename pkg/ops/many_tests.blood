@@ -1,0 +1,179 @@
+/// Changing many sites at once, and asking before a shorter keep time deletes events.
+namespace ops
+
+priv fn update(site: str) -> core.SitesWriteArgs { act(.Update, site) }
+
+priv fn tags_of(s: view store.Store, slug: str) -> str { match s.catalog().sites.find({ x => x.slug == slug }) { .Some(x) => std.text.join(x.tags, " "), .None => "gone" } }
+
+priv fn move_of(c: SitesChange, slug: str) -> SiteMove fails { core.Error } { (c.sites.find({ m => m.site.slug == slug }) ?? { fail core.Error.new(.Internal, "$slug is not in it", "") }).clone() }
+
+/// Previews and does it.
+priv fn confirmed(d: view Desk, s: view store.Store, a: core.SitesWriteArgs) -> SitesChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { d.change_sites(s, admin(), core.SitesWriteArgs { confirm: .Some(d.change_sites(s, admin(), a)?.token), ..a.clone() })? }
+
+priv fn days(n: u32) -> core.SitesWriteArgs { core.SitesWriteArgs { keep_days: .Some(n), ..update("shop") } }
+
+test "many sites change with one token, which holds for these sites as they are" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { add_tags: ["spring"], ..update("blog") })?
+        assert tags_of(s, "blog") == "docs spring"
+        let a = core.SitesWriteArgs { add_tags: ["spring"], drop_tags: ["apps"], ..update("shop, blog,kiosk") }
+        let ask = d.change_sites(s, admin(), a)?
+        assert !ask.done && !ask.token.is_empty() && ask.moved() == 2 && ask.same() == 1 && ask.deletes() == 0
+        assert move_of(ask, "shop")?.changes == [("tags", "apps", "spring")] && move_of(ask, "shop")?.after.tags == ["spring"]
+        assert !move_of(ask, "blog")?.moves() && tags_of(s, "shop") == "apps"
+        let sure = core.SitesWriteArgs { confirm: .Some(ask.token), ..a.clone() }
+        // Not for other sites, other people, or after one of them changed.
+        assert code_of(try d.change_sites(s, admin(), core.SitesWriteArgs { site: "shop,kiosk", ..sure.clone() })) == "needs_confirm"
+        assert code_of(try d.change_sites(s, core.Access { who: "bob", ..admin() }, sure)) == "needs_confirm"
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { tags: ["apps", "new"], ..update("shop") })?
+        assert code_of(try d.change_sites(s, admin(), sure)) == "needs_confirm"
+        assert tags_of(s, "kiosk") == "apps"
+        let done = confirmed(d, s, a)?
+        assert done.done && done.token == "" && done.moved() == 2
+        assert tags_of(s, "shop") == "new spring" && tags_of(s, "kiosk") == "spring" && tags_of(s, "blog") == "docs spring"
+        // Each site has its own row in the log.
+        let log = s.audit(0, 2)?
+        assert [e.target.clone() for e in log] == ["shop", "kiosk"] && log.all({ e => e.action == "site.update" && e.who == "ann" && e.detail.contains("spring") })
+        // Once more there is nothing to do, and nothing to confirm.
+        let again = d.change_sites(s, admin(), a)?
+        assert again.token == "" && !again.done && again.moved() == 0
+        assert d.sites_write(s, admin(), a)?.head == "nothing changes"
+    }
+}
+
+test "the text answer about many sites is short and names who cannot be changed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let apps = core.Access { who: "apps", scopes: core.Role.Editor.scopes(), sites: [.Tag("apps"), .Slug("blog")] }
+        let a = core.SitesWriteArgs { drop_tags: ["apps", "docs"], week_start: .Some(.Sunday), ..update("*") }
+        let ask = d.sites_write(s, apps, a)?
+        assert ask.head == "preview: update 1 site" && note(ask, "not changed: kiosk shop. without its tags") && row(ask, "week_start") == "week_start|monday|sunday|blog"
+        let done = d.sites_write(s, apps, core.SitesWriteArgs { confirm: .Some(token_in(ask)), ..a })?
+        assert done.head == "update of 1 site is done" && tags_of(s, "shop") == "apps" && tags_of(s, "blog") == ""
+        // Two sites with the same change share a line.
+        let same = d.sites_write(s, admin(), core.SitesWriteArgs { tz: .Some("Asia/Tokyo"), ..update("*") })?
+        assert row(same, "tz") == "tz|UTC|Asia/Tokyo|blog kiosk shop"
+        // Each action keeps its own scope, and sites out of sight stay so.
+        assert code_of(try d.sites_write(s, apps, act(.Archive, "*"))) == "forbidden"
+        let docs = core.Access { sites: [.Slug("blog")], ..apps }
+        assert d.change_sites(s, docs, core.SitesWriteArgs { tz: .Some("Asia/Tokyo"), ..update("*") })?.hidden == 2
+        assert code_of(try d.sites_write(s, docs, core.SitesWriteArgs { tz: .Some("Asia/Tokyo"), ..update("blog,shop") })) == "not_found"
+        for bad in [core.SitesWriteArgs { name: .Some("x"), ..update("*") }, act(.Delete, "shop,blog"), act(.RotateKey, "tag:apps"), act(.Create, "a,b"), core.SitesWriteArgs { add_tags: ["x"], tags: ["y"], ..update("shop") }, core.SitesWriteArgs { add_tags: ["x"], ..act(.Archive, "shop") }] {
+            assert code_of(try d.sites_write(s, admin(), bad)) == "bad_argument"
+        }
+    }
+}
+
+test "many sites are archived and brought back, and get the goals they lack" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let _ = confirmed(d, s, act(.Archive, "tag:apps"))?
+        assert [x.slug.clone() for x in s.catalog().sites if x.archived] == ["kiosk", "shop"]
+        // A list never means archived sites, except to bring them back.
+        assert [m.site.slug.clone() for m in d.change_sites(s, admin(), core.SitesWriteArgs { currency: .Some("EUR"), ..update("*") })?.sites] == ["blog"]
+        let back = act(.Restore, "*")
+        let ask = d.change_sites(s, admin(), back)?
+        assert [m.site.slug.clone() for m in ask.sites] == ["kiosk", "shop"]
+        let _ = d.change_sites(s, admin(), core.SitesWriteArgs { confirm: .Some(ask.token), ..back })?
+        assert s.catalog().sites.all({ x => !x.archived })
+        let usual = core.SitesWriteArgs { preset: .Some("backend"), ..update("shop,blog") }
+        let first = d.change_sites(s, admin(), usual)?
+        assert first.moved() == 2 && move_of(first, "shop")?.changes.any({ c => c == ("goal @active", "", "api_used|job_finished") })
+        let _ = d.change_sites(s, admin(), core.SitesWriteArgs { confirm: .Some(first.token), ..usual.clone() })?
+        assert d.change_sites(s, admin(), usual)?.moved() == 0
+        // The site has its own goal of that name, and keeps it.
+        assert s.catalog().sites.find({ x => x.slug == "shop" }) is .Some(x) && x.goals.any({ g => g.text() == "convert=sign_up" })
+    }
+}
+
+test "a shorter keep time says how many events go, before they go" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        // It is October 5. Whole months go, so 30 days keep September and all of it.
+        let shop = make(d, s, "shop", "apps", [])?
+        put(s, shop, [event(1, "$$pageview", "ann", NOON - 1_000), event(2, "$$pageview", "ann", NOON - 34 * DAY), event(3, "$$pageview", "ann", NOON - 40 * DAY), event(4, "$$pageview", "ann", NOON - 90 * DAY)])?
+        let blog = make(d, s, "blog", "docs", [])?
+        put(s, blog, [event(5, "$$pageview", "ann", NOON - 80 * DAY)])?
+        assert d.change_sites(s, admin(), days(400))?.done
+        let ask = d.change_sites(s, admin(), days(30))?
+        assert !ask.done && ask.deletes() == 2 && ask.sites[0].before == NOON - 34 * DAY - 12 * HOUR && ask.sites[0].set.keep_days == 400
+        assert ask.delete_text().starts_with("2 events in prod from before 2026-09-01 are deleted")
+        assert dataset_of(s.catalog(), "shop", .Prod)?.keep_days == 400
+        assert note(d.sites_write(s, admin(), days(30))?, "2 events in prod from before 2026-09-01")
+        // The same number after the events have been written to segments.
+        let _ = s.flush()?
+        assert d.change_sites(s, admin(), days(30))?.deletes() == 2
+        // Longer, as long as before, and in another environment there is nothing to lose.
+        assert d.change_sites(s, admin(), days(500))?.done && d.change_sites(s, admin(), days(400))?.done && d.change_sites(s, admin(), days(400))?.done && d.change_sites(s, admin(), days(0))?.done
+        assert d.change_sites(s, admin(), core.SitesWriteArgs { env: .Staging, ..days(1) })?.done
+        assert dataset_of(s.catalog(), "shop", .Staging)?.keep_days == 1 && dataset_of(s.catalog(), "shop", .Prod)?.keep_days == 0
+        let all = core.SitesWriteArgs { keep_days: .Some(30), ..update("*") }
+        let both = d.change_sites(s, admin(), all)?
+        assert both.deletes() == 3 && move_of(both, "blog")?.deletes == 1
+        assert d.change_sites(s, admin(), core.SitesWriteArgs { confirm: .Some(both.token), ..all })?.done
+        go_to(NOON + DAY)
+        let _ = s.maintain()
+        // What was promised is what went.
+        let october = NOON - 4 * DAY - 12 * HOUR
+        assert s.events_before(shop, october) == 1 && s.events_before(blog, october) == 0
+    }
+}
+
+test "sites that share people change their controller only together" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { link_with: ["blog"], ..act(.Link, "shop") })?
+        let a = core.SitesWriteArgs { controller: .Some("Acme"), ..update("shop,kiosk") }
+        let part = d.change_sites(s, admin(), a)?
+        assert move_of(part, "shop")?.refused is .Some(e) && e.code == .Conflict && part.moved() == 1
+        assert code_of(try d.change_sites(s, admin(), core.SitesWriteArgs { controller: .Some("Acme"), ..update("shop") })) == "conflict"
+        let _ = d.change_sites(s, admin(), core.SitesWriteArgs { confirm: .Some(part.token), ..a })?
+        assert [x.slug.clone() for x in s.catalog().sites if x.controller == "Acme"] == ["kiosk"]
+        let whole = core.SitesWriteArgs { controller: .Some("Acme"), ..update("shop,blog") }
+        let _ = confirmed(d, s, whole)?
+        assert s.catalog().sites.all({ x => x.controller == "Acme" })
+    }
+}
+
+test "an old key is blocked after a question, the one in use is not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let old = s.keys("shop")?.find({ k => k.env is .Prod }) ?? { fail core.Error.new(.Internal, "no key", "") }
+        let block = core.SitesWriteArgs { old_key: .Some(old.shown.clone()), ..act(.BlockKey, "shop") }
+        assert code_of(try d.sites_write(s, admin(), block)) == "conflict"
+        let _ = s.rotate_key("ann", "shop", .Prod, .Public)?
+        s.count(old.key.dataset, "warning: retired_key", 12)
+        let _ = s.maintain()
+        assert d.site_facts(s, admin(), "shop")?.arrived[0].old_keys == 12
+        let ask = d.sites_write(s, admin(), block)?
+        assert note(ask, "12 events came with an old prod key") && s.door(old.shown) is .Some(x) && x.key.state is .Retired
+        let sure = core.SitesWriteArgs { confirm: .Some(token_in(ask)), ..block.clone() }
+        assert code_of(try d.sites_write(s, core.Access { scopes: core.Role.Editor.scopes(), ..admin() }, sure)) == "forbidden"
+        assert d.sites_write(s, admin(), sure)?.head.starts_with("blocked the prod public key bhp_")
+        assert s.door(old.shown) is .Some(x) && x.key.state is .Blocked
+        assert code_of(try d.sites_write(s, admin(), sure)) == "conflict"
+        // By its number, and never a key of another site.
+        assert code_of(try d.sites_write(s, admin(), core.SitesWriteArgs { old_key: .Some("${old.key.id}"), ..act(.BlockKey, "shop") })) == "conflict"
+        assert code_of(try d.sites_write(s, admin(), core.SitesWriteArgs { site: "blog", ..block.clone() })) == "not_found"
+        assert code_of(try d.sites_write(s, admin(), act(.BlockKey, "shop"))) == "bad_argument"
+        assert s.audit(0, 1)?[0].action == "key.blocked" && s.audit(0, 1)?[0].target == "shop"
+    }
+}

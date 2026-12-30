@@ -1,0 +1,60 @@
+/// The places where somebody is signed in, and ending them.
+///
+/// The file knows of a sign-in only when it began and when it ends: no browser, no address, no last use.
+namespace store
+
+@derive(Eq, Show)
+pub struct LoginInfo {
+    /// The first letters of the hash. They open nothing and only name it.
+    pub id: str
+    pub created: i64
+    pub expires: i64
+    /// The one that asks.
+    pub here: bool
+}
+
+priv const LOGIN_ID: u64 = 16
+
+/// Where a user is signed in, newest first. `here` is the token of who asks, or empty.
+pub fn Store.logins(s: view Store, user: u32, here: str = "") -> Vec<LoginInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    let mine = token_hash(here)
+    let held = s.owed.with { mut o => [(l.hash.clone(), l.created, l.expires) for l in o.logins if l.user == user] }
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT hash, created, expires FROM login WHERE user=?", [int(user.to_i64())])? }?
+    for r in rows { held.push((as_text(r[0]), as_int(r[1]), as_int(r[2]))) }
+    let out: Vec<LoginInfo> = []
+    for (hash, created, expires) in held {
+        let id = hash[..LOGIN_ID].clone()
+        // One that was held can have been written down in between.
+        if expires > now && !out.any({ l => l.id == id }) { out.push(LoginInfo { id, created, expires, here: hash == mine }) }
+    }
+    out.sort_by { a, b => if a.created != b.created { b.created.cmp(a.created) } else { a.id.cmp(b.id) } }
+    out
+}
+
+/// Ends one of the user's own sign-ins. Somebody else's is answered like one that does not exist.
+pub fn Store.end_login(s: view Store, who: str, user: u32, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let gone = core.Error.new(.NotFound, "there is no such sign-in any more", "reload the page to see those that are left")
+    if id.len() != LOGIN_ID { fail gone }
+    if end_logins(s, who, user, "one", { hash => hash.starts_with(id) })? == 0 { fail gone }
+}
+
+/// Ends all sign-ins of the user but the one of `here`. Says how many.
+pub fn Store.end_other_logins(s: view Store, who: str, user: u32, here: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let mine = token_hash(here)
+    end_logins(s, who, user, "all others", { hash => hash != mine })?
+}
+
+priv fn end_logins(s: view Store, who: str, user: u32, detail: str, which: (str) -> bool from { which }) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<u64>(s, log_of(who, "user.sign_out", "user $user", detail), false) { mut c, mut _ => try {
+        let n = s.owed.with { mut o =>
+            let had = o.logins.len()
+            o.logins.retain { l => l.user != user || !which(l.hash) }
+            had - o.logins.len()
+        }
+        for r in conn_rows(mut c, "SELECT hash FROM login WHERE user=?", [int(user.to_i64())])? {
+            if which(as_text(r[0])) { n += conn_run(mut c, "DELETE FROM login WHERE hash=?", [r[0].clone()])? }
+        }
+        n
+    } }?
+}

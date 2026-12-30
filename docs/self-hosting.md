@@ -63,6 +63,17 @@ Nobody may read data about single people until it is granted by name, not even t
 docker compose exec bloodhog bloodhog members set you@example.com --as you@example.com --grant persons:read
 ```
 
+## Change many sites at once
+
+`update`, `archive` and `restore` take several sites: `a,b`, `tag:NAME` or `'*'`. The first call says what would change, the second does it with the token from the first:
+
+```sh
+bloodhog sites-write update tag:docs --keep-days 400 --add-tags small
+bloodhog sites-write update tag:docs --keep-days 400 --add-tags small --confirm TOKEN
+```
+
+A shorter `--keep-days` says how many events it deletes, also for one site. They are deleted after the next midnight UTC, whole months only.
+
 ## A proxy in front
 
 bloodhog speaks plain HTTP. A proxy has to end TLS, because the sign-in cookie works over HTTPS only. The proxy must

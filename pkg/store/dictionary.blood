@@ -66,6 +66,14 @@ priv fn kinds_of(bits: u32) -> Vec<ValueKind> {
     [all[i].1 for i in 0..all.len() if bits & all[i].0 != 0]
 }
 
+/// When the newest event of each dataset happened, for all of them in one read. Those without an event are left out.
+pub fn Store.last_events(s: view Store) -> Map<u32, i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT id>>32, max(last_ts) FROM name WHERE events>0 GROUP BY id>>32", [])? }?
+    let out: Map<u32, i64> = Map.new()
+    for r in rows { out.insert(as_u32(r[0]), as_int(r[1])) }
+    out
+}
+
 pub fn Store.health(s: view Store, dataset: u32, days: u32) -> Health needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let since = core.floor_div(now_ms(), core.DAY_MS) - days.to_i64()
     let last = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "SELECT max(last_ts) FROM name WHERE id>=? AND id<?", range_of(dataset))? }?

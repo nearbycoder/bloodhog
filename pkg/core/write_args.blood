@@ -15,6 +15,12 @@ pub enum SiteAction {
     /// Make a new key. The old one stays accepted, with a warning
     @cli.Value(name: "rotate_key", alias: "rotate-key")
     RotateKey
+    /// Refuse an old key from now on
+    @cli.Value(name: "block_key", alias: "block-key")
+    BlockKey
+    /// Say what goals would count in the last 28 days. Changes nothing
+    @cli.Value(name: "test_goals", alias: "test-goals")
+    TestGoals
     /// Count people of this site and of link_with as one where their person property link_id is the same
     Link
     /// Take the site out of its link group
@@ -26,7 +32,7 @@ pub enum SiteAction {
 pub struct SitesWriteArgs {
     @cli.Command(positional: true)
     pub action: SiteAction
-    /// Site id. create: the id to use, such as my-app
+    /// Site id. create: the id to use, such as my-app. update, archive and restore also take several: a,b or tag:NAME or *
     @cli.Command(positional: true)
     pub site: str
     pub name: Option<str> = .None
@@ -36,6 +42,12 @@ pub struct SitesWriteArgs {
     /// Replaces the list
     @cli.Command(delimiter: ",")
     pub tags: Vec<str> = []
+    /// Adds to the tags
+    @cli.Command(delimiter: ",")
+    pub add_tags: Vec<str> = []
+    /// Takes these tags away
+    @cli.Command(delimiter: ",")
+    pub drop_tags: Vec<str> = []
     /// IANA name such as Europe/London. Days, weeks and months follow it
     pub tz: Option<str> = .None
     /// ISO 4217, used when an event has an amount and no currency
@@ -57,10 +69,12 @@ pub struct SitesWriteArgs {
     pub keep_days: Option<u32> = .None
     /// rotate_key: which key
     pub key: KeyKind = .Public
+    /// block_key: the old key, as sites shows it
+    pub old_key: Option<str> = .None
     /// link: the other sites of the group, which need the same controller. Replaces the group
     @cli.Command(delimiter: ",")
     pub link_with: Vec<str> = []
-    /// Token from the preview. delete and rotate_key run only with it
+    /// Token from the preview. Needed for delete, rotate_key, block_key, several sites, and a keep_days that deletes events
     pub confirm: Option<str> = .None
 }
 
@@ -86,8 +100,42 @@ pub fn SitesWriteArgs.scope(a: SitesWriteArgs) -> Scope {
         .Update => .ConfigWrite,
         .Create | .Archive | .Restore | .Delete => .SitesWrite,
         .Link | .Unlink => .LinksWrite,
-        .RotateKey => .KeysWrite,
+        .RotateKey | .BlockKey => .KeysWrite,
+        .TestGoals => .QueryRead,
     }
+}
+
+/// The sites it is about.
+pub fn SitesWriteArgs.refs(a: SitesWriteArgs) -> Vec<SiteRef> fails { Error } { parse_site_refs(a.site.split(","))? }
+
+/// Whether it names sites in a way that can mean several.
+pub fn SitesWriteArgs.is_many(a: SitesWriteArgs) -> bool { a.site.contains(",") || a.site.contains(":") || a.site.trim() == "*" }
+
+/// The tags a site has afterwards, or `.None` when they stay as they are.
+pub fn SitesWriteArgs.tags_after(a: SitesWriteArgs, have: Vec<str>) -> Option<Vec<str>> {
+    let out = [t.clone() for t in have if !a.drop_tags.contains(t)]
+    for t in a.add_tags { if !out.contains(t) { out.push(t.clone()) } }
+    if out == have { .None } else { .Some(out) }
+}
+
+priv fn check_sites(a: SitesWriteArgs) fails { Error } {
+    if !a.is_many() {
+        if is_slug(a.site) && a.site != "all" { return }
+        fail Error.bad("'${one_line(clip(a.site, 64))}' cannot be a site id", "use 1 to 64 lower-case letters, digits and -, such as my-app")
+    }
+    if !(a.action is .Update | .Archive | .Restore) { fail Error.bad("${wire_name(a.action)} takes one site, not '${one_line(clip(a.site, 64))}'", "send one site id. sites lists them") }
+    let _ = a.refs()?
+    if a.name is .Some(_) || !a.domains.is_empty() || a.clear.contains("domains") { fail Error.bad("a name and domains belong to one site", "send them with one site id") }
+}
+
+priv fn check_tags(a: SitesWriteArgs) fails { Error } {
+    for list in [a.tags.clone(), a.add_tags.clone(), a.drop_tags.clone()] {
+        for t in list { if !is_slug(t) { fail Error.bad("'${one_line(clip(t, 64))}' cannot be a tag", "use lower-case letters, digits and -") } }
+    }
+    if a.add_tags.is_empty() && a.drop_tags.is_empty() { return }
+    if !(a.action is .Update) { fail Error.bad("add_tags and drop_tags are only for action update", "send tags to create a site with them") }
+    if !a.tags.is_empty() || a.clear.contains("tags") { fail Error.bad("tags replaces the list that add_tags and drop_tags change", "send either tags or the other two") }
+    if a.add_tags.any({ t => a.drop_tags.contains(t) }) { fail Error.bad("the same tag is added and taken away", "name it once") }
 }
 
 priv fn short_text(name: str, text: Option<str>) -> Option<str> fails { Error } {
@@ -104,9 +152,8 @@ priv fn check_clear(asked: Vec<str>, names: Vec<str>) fails { Error } {
 }
 
 pub fn SitesWriteArgs.check(a: SitesWriteArgs) -> SiteEdit fails { Error } {
-    if !is_slug(a.site) || a.site == "all" {
-        fail Error.bad("'${one_line(clip(a.site, 64))}' cannot be a site id", "use 1 to 64 lower-case letters, digits and -, such as my-app")
-    }
+    check_sites(a)?
+    check_tags(a)?
     let edit = SiteEdit {
         name: short_text("name", a.name)?,
         domains: .None,
@@ -122,9 +169,6 @@ pub fn SitesWriteArgs.check(a: SitesWriteArgs) -> SiteEdit fails { Error } {
         keep_days: a.keep_days,
     }
     if !a.domains.is_empty() { edit.domains = .Some([Domain.parse(d)? for d in a.domains]) }
-    for t in a.tags {
-        if !is_slug(t) { fail Error.bad("'${one_line(clip(t, 64))}' cannot be a tag", "use lower-case letters, digits and -") }
-    }
     if !a.tags.is_empty() { edit.tags = .Some(a.tags.clone()) }
     check_clear(a.clear, ["domains", "tags", "controller", "keep_days"])?
     for name in a.clear {
@@ -153,13 +197,43 @@ pub fn SitesWriteArgs.check(a: SitesWriteArgs) -> SiteEdit fails { Error } {
             edit.goals.push(Goal.parse(text)?)
         }
     }
-    let changes = edit != no_edit()
-    if a.action is .Update && !changes { fail Error.bad("update changes nothing", "send at least one of name, domains, tags, tz, currency, week_start, controller, preset, goals, id_mode, keep_days or clear") }
+    if a.old_key is .Some(_) != (a.action is .BlockKey) { fail Error.bad("old_key and action block_key go together", "send both, with the key as sites shows it") }
+    if a.action is .TestGoals {
+        if edit.goals.is_empty() || edit != (SiteEdit { goals: edit.goals.clone(), ..no_edit() }) { fail Error.bad("test_goals takes goals and nothing else to change", "send goals such as signup=sign_up") }
+        return edit
+    }
+    let changes = edit != no_edit() || !a.add_tags.is_empty() || !a.drop_tags.is_empty()
+    if a.action is .Update && !changes { fail Error.bad("update changes nothing", "send at least one of name, domains, tags, add_tags, drop_tags, tz, currency, week_start, controller, preset, goals, id_mode, keep_days or clear") }
     if changes && !(a.action is .Create | .Update) { fail Error.bad("${wire_name(a.action)} takes no settings", "send only site, env, key and confirm, or use action update") }
     if a.action is .Link && a.link_with.is_empty() { fail Error.bad("link needs other sites", "name them in link_with, or use action unlink") }
     if !(a.action is .Link) && !a.link_with.is_empty() { fail Error.bad("link_with is only for action link", "send action link with link_with") }
     edit
 }
+
+/// The site as it is after `e`. Preset goals have to be in `e.goals` already.
+pub fn Site.edited(s: Site, e: SiteEdit) -> Site {
+    let goals = [g.clone() for g in s.goals if !e.drop_goals.contains(g.name) && !e.goals.any({ x => x.name == g.name })]
+    for i in 0..e.goals.len() {
+        // Of two with one name the last one counts.
+        if ![e.goals[k].name.clone() for k in i + 1..e.goals.len()].contains(e.goals[i].name) { goals.push(e.goals[i].clone()) }
+    }
+    goals.sort_by { a, b => a.name.cmp(b.name) }
+    Site {
+        slug: s.slug.clone(),
+        name: e.name.clone() ?? s.name.clone(),
+        tags: e.tags.clone() ?? s.tags.clone(),
+        domains: e.domains.clone() ?? s.domains.clone(),
+        zone: e.zone.clone() ?? s.zone.clone(),
+        currency: e.currency.clone() ?? s.currency.clone(),
+        week_start: e.week_start ?? s.week_start,
+        controller: e.controller.clone() ?? s.controller.clone(),
+        preset: e.preset.clone() ?? s.preset.clone(),
+        goals,
+        archived: s.archived,
+    }
+}
+
+pub fn Dataset.edited(d: Dataset, e: SiteEdit) -> Dataset { Dataset { id_mode: e.id_mode ?? d.id_mode, keep_days: e.keep_days ?? d.keep_days, ..d.clone() } }
 
 priv fn no_edit() -> SiteEdit {
     SiteEdit {

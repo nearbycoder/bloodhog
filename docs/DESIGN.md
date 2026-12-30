@@ -87,7 +87,7 @@ One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted,
 - A copy never takes the room that events need. It is made only when at least 256 MiB, or half the size of the database if that is more, stay free after it. Older copies go first if that makes the room; the newest one never does. Without room the log says how much is missing. On a disk that filled up all the same, every copy but the newest is deleted. Free space comes from `df`, once a minute, because Blood has no call for it. Where `df` cannot be read, a copy is made as before.
 - The database, its log, its copies and every other file of the store have mode 0600 from their first moment, and a start corrects files that are open to others. Folders that the server creates have mode 0700. A volume without modes is left as it is.
 - The salts of cookieless ids live in `bloodhog.db.salts`, are deleted with their day, and are never part of a backup. A backup would otherwise make old days linkable for good.
-- `dev` keeps 30 days unless told otherwise. Retention removes whole months, with their visits and the people nobody saw since.
+- `dev` keeps 30 days unless told otherwise. Retention removes whole months, with their visits and the people nobody saw since. It writes old events that are still in memory to segments first, because a small server can keep them there for weeks.
 - Deleting a site removes its events, people and settings. The id of a dataset is never given out again.
 - Schema migrations are numbered, run at start in a transaction, and refuse a database newer than the binary.
 
@@ -151,10 +151,13 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 - Tokens carry scopes and a site list. Person data needs `persons:read`, separate from every role. The default agent token can read reports and add annotations only.
 - A site that is linked to sites the caller may not see says only that there are some. A link group is named after one of its sites, so its name is hidden then, too.
 - Destructive operations return a preview and a confirm token first. Every write lands in the audit log with the token's name.
+- **Many sites in one step.** `update`, `archive` and `restore` of `sites_write` take several sites: `a,b`, `tag:x` or `*`. That always needs a preview and one token, which stands for these sites and their present values, so it is void when one of them changes meanwhile. Rights are checked for each site. One that may not be changed is named with the reason and does not keep the others. The rest changes in one transaction with an audit row for each site. A tag or `*` never means archived sites, except for `restore`.
+- **A shorter keep time asks first** when it deletes events that are there now, and says how many. It deletes nothing at once: retention does, after the next midnight UTC.
+- Only a key that was replaced can be blocked, so nobody silences a site with one call.
 
 ## Agent surface
 
-Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`, `flags`, `flags_write`. `ops.SERVED` lists those that have a handler; until the flags engine exists the last two are left out of the tool list, `/api/v1/ops` and the CLI, and `/flags/` answers like a project without flags. A caller sees only the tools its scopes allow. Same structs as `/api/v1/*` and the CLI. In `sites_write` and `flags_write` an empty list changes nothing and `clear` empties a setting by name, because a command line cannot tell an empty list from an absent one; goals are `NAME=EVENT` with optional conditions. MCP is stateless over `/mcp` (2025-06-18, 2025-11-25, 2026-07-28) with a bearer token; `bloodhog mcp` bridges stdio. Errors say what to send instead.
+Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`, `flags`, `flags_write`. `ops.SERVED` lists those that have a handler; until the flags engine exists the last two are left out of the tool list, `/api/v1/ops` and the CLI, and `/flags/` answers like a project without flags. A caller sees only the tools its scopes allow. Same structs as `/api/v1/*` and the CLI. In `sites_write` and `flags_write` an empty list changes nothing and `clear` empties a setting by name, because a command line cannot tell an empty list from an absent one; goals are `NAME=EVENT` with optional conditions. `sites_write` with `test_goals` counts goals before they are saved and names similar events when nothing fits; it reads only, so it needs `query:read`. MCP is stateless over `/mcp` (2025-06-18, 2025-11-25, 2026-07-28) with a bearer token; `bloodhog mcp` bridges stdio. Errors say what to send instead.
 
 ## Server
 

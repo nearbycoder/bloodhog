@@ -68,7 +68,7 @@ test "a blocked key and an archived site are unknown, a retired key still works"
         app.store.set_key_state("ann", id, .Blocked)?
         assert statuses(play(app, [post("/i", batch(k.public, 1, 1)), post("/i?k=${k.public}", "")])?) == [401, 401]
         app.store.set_key_state("ann", id, .Active)?
-        app.store.archive_site("ann", "shop", true)?
+        app.store.archive_sites("ann", ["shop"], true)?
         assert statuses(play(app, [post("/i", batch(k.public, 1, 1))])?) == [401]
     }
 }
