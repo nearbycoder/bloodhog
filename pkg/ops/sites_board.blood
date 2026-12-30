@@ -1,0 +1,301 @@
+/// Many sites side by side, for the pages that show all of them: each site by day, now and before, with where its
+/// visitors came from.
+namespace ops
+
+/// Sites in one board at most. Every one adds a line to the page.
+pub const MAX_BOARD_SITES: u64 = 500
+
+/// What a page can show for a site.
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    /// Everybody who was active. Sites that count views only have none.
+    Visitors
+    Views
+    /// Visitors who reached the goal `convert`, and page loads that led to it where the visitor is not known.
+    Conversions
+    /// The share of visitors, and of page loads without one, that reached it.
+    Rate
+}
+
+pub const METRICS: [(str, Metric); 4] = [("visitors", .Visitors), ("views", .Views), ("conversions", .Conversions), ("rate", .Rate)]
+
+/// Which sites, and when.
+@derive(Eq, Show)
+pub struct BoardArgs {
+    /// Slugs. Empty for every site the caller may see.
+    pub sites: Vec<str> = []
+    pub env: core.Env = .Prod
+    pub from: str = "28d"
+    pub to: str = "now"
+}
+
+/// The numbers of one site in one period or over the whole range.
+@derive(Copy, Eq, Show)
+pub struct Tile {
+    pub visitors: u64 = 0
+    pub views: u64 = 0
+    /// Page loads without a visitor.
+    pub loads: u64 = 0
+    pub conversions: u64 = 0
+}
+
+/// What brought visitors: a host such as `google.com`, or nothing that is known.
+@derive(Eq, Show)
+pub struct Origin {
+    pub name: core.Slice
+    pub visitors: u64
+}
+
+@derive(Eq, Show)
+pub struct BoardSite {
+    pub site: core.Site
+    pub mode: core.IdMode
+    /// The newest event.
+    pub last: Option<i64>
+    /// The oldest event that is still stored, whatever the range is.
+    pub first: Option<i64>
+    /// Views are counted here and not people: always, or because nobody could be told apart.
+    pub counts_views: bool
+    pub has_goal: bool
+    /// One for each of `Board.buckets`, and the same of the range before.
+    pub now: Vec<Tile>
+    pub before: Vec<Tile>
+    /// Over the whole range. A visitor counts once here, so it is less than the sum of `now`.
+    pub total: Tile
+    pub total_before: Tile
+    /// The first period with an event, when the site is newer than the range. Nothing before it is a zero.
+    pub since: Option<u64>
+    pub since_before: Option<u64>
+    /// Largest first. Page loads instead of visitors on a site that counts views.
+    pub origins: Vec<Origin>
+}
+
+@derive(Eq, Show)
+pub struct Board {
+    pub buckets: Vec<core.Bucket>
+    /// Hours, days or weeks.
+    pub interval: core.Interval
+    /// `2026-12-02 to 2026-12-29`, and the range before up to the same hour of its last day.
+    pub dates: str
+    pub before_dates: str
+    pub sites: Vec<BoardSite>
+    /// Visitors by country, added up over the sites that count visitors. Largest first.
+    pub countries: Vec<Origin>
+    /// What a reader has to know about the numbers.
+    pub notes: Vec<str>
+}
+
+priv struct Half { all: engine.Board, first: Vec<Option<i64>> }
+
+/// Reads the range and the one before it for each site. The rights are those of `query`.
+pub fn Desk.sites_board(d: view Desk, s: view store.Store, who: core.Access, a: BoardArgs) -> Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    let at = pick(s, who, core.parse_site_refs(a.sites)?, a.env)?
+    if at.sites.len() > MAX_BOARD_SITES { fail core.Error.new(.TooExpensive, "${at.sites.len()} sites on one page", "choose at most $MAX_BOARD_SITES, for example those with one tag") }
+    let goal = "@$MAIN_GOAL"
+    let some = at.sites.any({ x => has_main_goal(x) })
+    let q = core.Query { kind: .Sessions, env: a.env, from: a.from.clone(), to: a.to.clone(), events: if some { [goal] } else { [] } }
+    let plan = core.Plan { own_goals: true, ..q.check(now_ms())? }
+    let (now, before) = admitted<(Half, Half), core.Error>(d) { t =>
+        let later = half(s, t, at, plan, [.Column(.Referrer), .Column(.Country)])?
+        (later, half(s, t, at, core.Plan { earlier: true, ..plan.clone() }, [])?)
+    }?
+    let last: Vec<Option<i64>> = []
+    for x in at.datasets { last.push(s.health(x.id, 1)?.last_event) }
+    join_halves(at, plan.interval, now, before, last)
+}
+
+priv fn has_main_goal(x: core.Site) -> bool { x.goals.any({ g => g.name == MAIN_GOAL }) }
+
+priv fn half(s: view store.Store, t: Turn, at: Picked, plan: core.Plan, by: Vec<core.Field>) -> Half needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot(ids_of(at), t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, ids_of(at), plan, t.memory)?
+    // Weeks that start on different days would make two half-empty periods of each.
+    for p in mut ask.parts { p.site.week_start = at.sites[0].week_start }
+    Half { all: provide { store.StoredShelf(snap) } { engine.board(ask, by)? }, first: ask.first_events() }
+}
+
+priv fn join_halves(at: Picked, interval: core.Interval, now: Half, before: Half, last: Vec<Option<i64>>) -> Board {
+    let sites: Vec<BoardSite> = []
+    for i in 0..at.sites.len() {
+        let x = now.all.sites.view_of()[i]
+        let y = before.all.sites.view_of()[i]
+        let total = tile_of(x.all, x.people)
+        sites.push(BoardSite {
+            site: at.sites[i].clone(),
+            mode: at.datasets[i].id_mode,
+            last: last[i],
+            first: now.first[i],
+            counts_views: at.datasets[i].id_mode is .Views || (total.visitors == 0 && total.views > 0),
+            has_goal: has_main_goal(at.sites[i]),
+            now: [tile_of(x.points[b], x.active[b]) for b in 0..x.points.len()],
+            before: [if b < y.points.len() { tile_of(y.points[b], y.active[b]) } else { Tile {} } for b in 0..x.points.len()],
+            total,
+            total_before: tile_of(y.all, y.people),
+            since: since_of(now.all.buckets, now.first[i]),
+            since_before: since_of(before.all.buckets, now.first[i]),
+            origins: origins_of(x.splits[0]),
+        })
+    }
+    let countries: Vec<(core.Slice, core.Visit)> = []
+    for i in 0..sites.len() { if !sites[i].counts_views { add_values(mut countries, now.all.sites[i].splits[1]) } }
+    let notes = at.notes.clone()
+    for n in now.all.about.notes { notes.push(n.clone()) }
+    if now.all.about.mixed_zones { notes.push("each site uses its own days") }
+    if now.all.about.excluded.note() is .Some(n) { notes.push(n) }
+    if link_note(at.sites, [.Goal(MAIN_GOAL.clone())]) is .Some(n) { notes.push(n) }
+    Board { buckets: now.all.buckets.clone(), interval, dates: now.all.about.dates.clone(), before_dates: before.all.about.dates.clone(), sites, countries: origins_of(countries), notes }
+}
+
+priv fn tile_of(v: core.Visit, people: u64) -> Tile { Tile { visitors: people, views: v.views, loads: v.loads, conversions: v.converted } }
+
+/// The period of the first event, when it is not in the first one of the range or before it.
+priv fn since_of(buckets: Vec<core.Bucket>, first: Option<i64>) -> Option<u64> {
+    let .Some(ts) = first else { return .Some(buckets.len()) }
+    if buckets.is_empty() || ts < buckets[0].to { return .None }
+    .Some(buckets.find_index({ b => ts < b.to }) ?? buckets.len())
+}
+
+priv fn origins_of(list: Vec<(core.Slice, core.Visit)>) -> Vec<Origin> {
+    let out = [Origin { name: k.clone(), visitors: v.visitors + v.loads } for (k, v) in list if v.visitors + v.loads > 0]
+    out.sort_by { a, b => if a.visitors != b.visitors { b.visitors.cmp(a.visitors) } else { slice_text(a.name).cmp(slice_text(b.name)) } }
+    out
+}
+
+priv fn slice_text(x: core.Slice) -> str { if x is .Is(t) { t.clone() } else { "" } }
+
+priv fn add_values(mut out: Vec<(core.Slice, core.Visit)>, more: Vec<(core.Slice, core.Visit)>) {
+    for (k, v) in more {
+        match out.find_index({ x => x.0 == k }) {
+            .Some(i) => { out[i].1.visitors += v.visitors },
+            // Their page loads without a visitor are no people of that country.
+            .None => out.push((k.clone(), core.Visit { visitors: v.visitors })),
+        }
+    }
+}
+
+// ── Reading a board ──────────────────────────────────────────────────────────────────────────────────
+
+/// What the site has for `m`, or nothing: no visitors where views are counted, no conversions without a goal, and no
+/// rate of nobody.
+pub fn BoardSite.value(x: BoardSite, t: Tile, m: Metric) -> Option<f64> {
+    match m {
+        .Visitors => if x.counts_views { .None } else { .Some(t.visitors.to_f64()) },
+        .Views => .Some(t.views.to_f64()),
+        .Conversions => if x.has_goal { .Some(t.conversions.to_f64()) } else { .None },
+        .Rate => {
+            let of = x.rate_base(t)
+            if !x.has_goal || of == 0 { .None } else { .Some(std.num.min(t.conversions.to_f64() / of.to_f64(), 1.0)) }
+        }
+    }
+}
+
+/// How many a rate is a share of.
+pub fn BoardSite.rate_base(x: BoardSite, t: Tile) -> u64 { if x.counts_views { t.views } else { t.visitors + t.loads } }
+
+/// One for each period. Nothing before the first event of the site.
+pub fn BoardSite.points(x: BoardSite, m: Metric, before: bool = false) -> Vec<Option<f64>> {
+    let (list, since) = if before { (x.before.view_of(), x.since_before) } else { (x.now.view_of(), x.since) }
+    [if since is .Some(at) && i < at { .None } else { x.value(list[i], m) } for i in 0..list.len]
+}
+
+/// The whole range. Before the first event there is no number to compare with.
+pub fn BoardSite.of_range(x: BoardSite, m: Metric, before: bool = false) -> Option<f64> {
+    if before && x.since_before is .Some(at) && at >= x.before.len() { return .None }
+    x.value(if before { x.total_before } else { x.total }, m)
+}
+
+/// How many times more than before, less one: 0.5 is half as many again. Nothing when there was nothing before.
+pub fn BoardSite.change(x: BoardSite, m: Metric) -> Option<f64> {
+    let (.Some(a), .Some(b)) = (x.of_range(m), x.of_range(m, true)) else { return .None }
+    if b == 0.0 { .None } else { .Some(a / b - 1.0) }
+}
+
+/// The share of this site's visitors that `origin` sent, or nothing when it had none.
+pub fn BoardSite.share_from(x: BoardSite, origin: core.Slice) -> Option<f64> {
+    let all: u64 = 0
+    let some: u64 = 0
+    for o in x.origins {
+        all += o.visitors
+        if o.name == origin { some = o.visitors }
+    }
+    if all == 0 { .None } else { .Some(some.to_f64() / all.to_f64()) }
+}
+
+/// All sites together. Visitors are counted per site: who was on two sites counts on both. Sites without a number for `m`
+/// are not in it, and a rate is that of all sites with a goal together.
+pub fn Board.points(b: Board, m: Metric, before: bool = false) -> Vec<Option<f64>> {
+    [sum_of(b.sites, m, { x => if before { x.before[i] } else { x.now[i] } }) for i in 0..b.buckets.len()]
+}
+
+pub fn Board.of_range(b: Board, m: Metric, before: bool = false) -> Option<f64> { sum_of(b.sites, m, { x => if before { x.total_before } else { x.total } }) }
+
+priv fn sum_of(sites: Vec<BoardSite>, m: Metric, tile: (BoardSite) -> Tile) -> Option<f64> {
+    let out: Option<f64> = .None
+    let of: u64 = 0
+    for x in sites {
+        let t = tile(x)
+        if x.value(t, if m is .Rate { .Conversions } else { m }) is .Some(n) { out = .Some((out ?? 0.0) + n) }
+        if x.has_goal { of += x.rate_base(t) }
+    }
+    if m is .Rate { if of == 0 { .None } else { .Some(std.num.min((out ?? 0.0) / of.to_f64(), 1.0)) } } else { out }
+}
+
+/// The last period that is over, or the last one when none is.
+pub fn Board.last_full(b: Board) -> u64 {
+    let n = b.buckets.len()
+    for i in 0..n { if !b.buckets[n - 1 - i].partial { return n - 1 - i } }
+    if n == 0 { 0 } else { n - 1 }
+}
+
+/// Places in `sites` by `m`, the largest first and then by name. Sites that have no such number come last.
+pub fn Board.ranked(b: Board, m: Metric) -> Vec<u64> {
+    let out = [i for i in 0..b.sites.len()]
+    let size = [x.of_range(m) ?? -1.0 for x in b.sites]
+    out.sort_by { i, k =>
+        if size[i] != size[k] { return if size[i] > size[k] { .Less } else { .Greater } }
+        let (p, q) = (b.sites[i].total.views, b.sites[k].total.views)
+        if p != q { q.cmp(p) } else { b.sites[i].site.slug.cmp(b.sites[k].site.slug) }
+    }
+    out
+}
+
+/// What the goal of these sites is called: by its event when all mean the same one, as in `Play clicks` for
+/// `play_click`, and else `Conversions`.
+pub fn goal_label(sites: Vec<core.Site>) -> str {
+    let event = ""
+    for x in sites {
+        for g in x.goals {
+            if g.name != MAIN_GOAL { continue }
+            for m in g.any {
+                if !event.is_empty() && m.event != event { return "Conversions" }
+                event = m.event.clone()
+            }
+        }
+    }
+    event_label(event)
+}
+
+/// Last words of an event that can be counted. A plural of any other would often be no word.
+priv const COUNTABLE: [str; 24] = ["click", "view", "play", "sale", "order", "up", "signup", "trial", "lead", "download", "install", "purchase", "booking", "call", "visit", "start", "subscription", "donation", "registration", "message", "demo", "post", "upload", "game"]
+
+priv fn event_label(event: str) -> str {
+    let words = std.text.split(event.replace("-", "_"), "_")
+    if words.len() > 3 || !words.all({ w => is_word(w) }) || !is_countable(words[words.len() - 1]) { return "Conversions" }
+    let out = std.text.ascii_upper_str(words[0][..1].clone())
+    out.push(words[0][1..])
+    for i in 1..words.len() { out.push(" ${words[i]}") }
+    out.push("s")
+    out
+}
+
+priv fn is_word(w: str) -> bool {
+    for i in 0..w.len() { if !(w.byte(i) >= 'a' && w.byte(i) <= 'z') { return false } }
+    !w.is_empty()
+}
+
+priv fn is_countable(w: str) -> bool {
+    for x in COUNTABLE { if x == w { return true } }
+    false
+}

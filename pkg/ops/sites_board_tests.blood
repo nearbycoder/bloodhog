@@ -1,0 +1,86 @@
+/// Many sites side by side must say what `overview` says of each, and what is missing.
+namespace ops
+
+priv fn by_slug(b: Board, slug: str) -> BoardSite fails { core.Error } {
+    match b.sites.find({ x => x.site.slug == slug }) { .Some(x) => x.clone(), .None => fail core.Error.new(.NotFound, slug, "") }
+}
+
+priv fn show(list: Vec<Option<f64>>) -> str { std.text.join([match v { .Some(n) => "${n.to_i64()}", .None => "-" } for v in list], " ") }
+
+test "a board has the numbers of the overview, with a period for each day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        let b = d.sites_board(s, admin(), BoardArgs { from: "7d" })?
+        assert b.buckets.len() == 7 && b.interval is .Day && b.last_full() == 5
+        assert b.dates == "2026-09-29 to 2026-10-05 12:00" && b.before_dates == "2026-09-22 to 2026-09-28 12:00"
+        let shop = by_slug(b, "shop")?
+        assert shop.total == Tile { visitors: 3, views: 3, conversions: 2 } && shop.total_before == Tile { visitors: 1, views: 1 }
+        // The first event of the shop is in the range before, 8 days ago.
+        assert show(shop.points(.Visitors)) == "0 0 0 0 0 0 3" && show(shop.points(.Visitors, true)) == "- - - - - 1 0"
+        assert shop.change(.Visitors) == .Some(2.0) && shop.of_range(.Rate) == .Some(2.0 / 3.0)
+        let blog = by_slug(b, "blog")?
+        assert blog.of_range(.Conversions) is .None && blog.of_range(.Rate) is .None && blog.of_range(.Visitors, true) is .None
+        assert show(blog.points(.Visitors)) == "- - - - - - 1"
+        // Nobody is told apart there, so it has views and is no part of a number of visitors.
+        let kiosk = by_slug(b, "kiosk")?
+        assert kiosk.counts_views && kiosk.of_range(.Visitors) is .None && kiosk.of_range(.Views) == .Some(1.0)
+        assert b.of_range(.Visitors) == .Some(4.0) && b.of_range(.Views) == .Some(5.0) && b.of_range(.Rate) == .Some(2.0 / 3.0)
+        assert [b.sites[i].site.slug.clone() for i in b.ranked(.Visitors)] == ["shop", "blog", "kiosk"]
+        assert b.notes.any({ n => n.contains("kiosk counts views only") }) == false && b.notes.is_empty()
+        let a = d.overview(s, admin(), core.OverviewArgs { from: "7d" })?
+        for x in b.sites { assert core.Cell.count(x.total.views).text() == cell(a, x.site.slug, "views") }
+    }
+}
+
+test "a board is read with the rights of a query and only for sites the caller may see" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        assert [x.site.slug.clone() for x in d.sites_board(s, agent([.Tag("apps")]), BoardArgs {})?.sites] == ["kiosk", "shop"]
+        assert code_of(try { d.sites_board(s, agent([.Slug("blog")]), BoardArgs { sites: ["shop"] })? }) == "not_found"
+        let writer = core.Access { who: "x", scopes: core.Scopes.of([.ConfigRead]), sites: [.All] }
+        assert code_of(try { d.sites_board(s, writer, BoardArgs {})? }) == "forbidden"
+        // All of them count views only.
+        let b = d.sites_board(s, admin(), BoardArgs { sites: ["kiosk"], from: "today" })?
+        assert b.interval is .Hour && b.of_range(.Visitors) is .None && b.of_range(.Views) == .Some(1.0) && b.sites[0].total.loads == 1
+    }
+}
+
+priv fn from(n: u64, who: str, host: str, country: str) -> core.Event {
+    let e = event(n, "$$pageview", who, NOON - n.to_i64() * 1_000)
+    e.country = country.clone()
+    e.entry = .Some(core.Entry { channel: "", referrer: host.clone(), landing: "/" })
+    e
+}
+
+test "sources are shares of each site's own visitors, and countries add up over the sites" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        put(s, make(d, s, "app", "x", [])?, [from(1, "a", "search.example", "DE"), from(2, "b", "search.example", "US"), from(3, "c", "", "DE"), from(4, "d", "news.example", "DE")])?
+        put(s, make(d, s, "docs", "x", [])?, [from(5, "a", "search.example", "DE")])?
+        let _ = make(d, s, "empty", "x", [])?
+        let b = d.sites_board(s, admin(), BoardArgs {})?
+        let app = by_slug(b, "app")?
+        assert app.origins == [Origin { name: .Is("search.example"), visitors: 2 }, Origin { name: .Missing, visitors: 1 }, Origin { name: .Is("news.example"), visitors: 1 }]
+        assert app.share_from(.Is("search.example")) == .Some(0.5) && app.share_from(.Is("other.example")) == .Some(0.0)
+        assert by_slug(b, "empty")?.share_from(.Missing) is .None && by_slug(b, "empty")?.first is .None
+        assert b.countries == [Origin { name: .Is("DE"), visitors: 4 }, Origin { name: .Is("US"), visitors: 1 }]
+    }
+}
+
+priv fn site(goal: str) -> core.Site { core.Site { slug: "a", name: "", goals: [core.Goal { name: MAIN_GOAL, any: [core.Match { event: e.clone() } for e in std.text.split(goal, "|")] }] } }
+
+test "conversions are called what the sites call them, when they agree" {
+    assert goal_label([site("play_click"), site("play_click")]) == "Play clicks"
+    assert goal_label([site("sign_up")]) == "Sign ups"
+    assert goal_label([site("play_click"), site("order")]) == "Conversions"
+    for odd in ["order_paid", "$$pageview", "play|order", "Kauf", "a_b_c_click", "click_done"] { assert goal_label([site(odd)]) == "Conversions" }
+    assert goal_label([]) == "Conversions"
+}
