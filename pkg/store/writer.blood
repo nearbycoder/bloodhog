@@ -7,19 +7,17 @@
 namespace store
 
 /// Commits what `Store.ingest` is given until `Store.end_writing`. Run it as one task of its own. Without
-/// it the callers of `Store.ingest` commit themselves, one at a time.
+/// it the callers of `Store.ingest` commit themselves.
 pub fn Store.write_loop(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     s.load.with { mut q => q.served = true }
     loop {
         if (try s.wake.recv()).is_err() { break }
         loop {
             let .Ok(w) = try s.writer.recv() else { return }
-            store_group(s, mut w)
+            let more = store_group(s, mut w)
             give_writer(s, move w)
             step_aside(s)
-            let waiting: view std.sync.Channel<Waiting> = s.waiting
-            let ended = s.load.with { mut q => end_lead(mut q, waiting) }
-            if ended { break }
+            if end_lead(s, more) { break }
         }
     }
 }

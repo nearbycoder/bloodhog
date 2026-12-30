@@ -65,6 +65,12 @@ pub struct Dropped {
     pub reason: Drop
 }
 
+/// How far `Envelope.read_next` came.
+pub struct Progress {
+    next: u64 = 0
+    known: std.Map<std.Uuid, bool> = std.Map.new()
+}
+
 /// Every event of the request is in `accepted`, in `dropped`, or counted as `.Duplicate`.
 @derive(Eq, Show)
 pub struct Batch {
@@ -83,11 +89,20 @@ priv struct Reader {
 }
 
 pub fn Envelope.read(e: Envelope, request: Request, site: core.Site, target: Target) -> Batch {
+    let p = Progress {}
+    e.read_next(request, site, target, mut p, std.u64.MAX)
+}
+
+/// The next events, about `most` bytes of them. Two parts are read like one whole.
+pub fn Envelope.read_next(e: Envelope, request: Request, site: core.Site, target: Target, mut p: Progress, most: u64) -> Batch {
     let out = Batch { historical: e.historical }
     let reader = Reader { request: request.clone(), site: site.clone(), target: target.clone(), key: e.key.clone(), client_now: e.client_now }
-    let known: std.Map<std.Uuid, bool> = std.Map.new()
-    for i in 0..e.spans.len() {
+    let bytes: u64 = 0
+    while !e.is_done(p) && bytes < most {
+        let i = p.next
+        p.next += 1
         let (from, to) = e.spans[i]
+        bytes += to - from
         let label = Dropped { uuid: "", event: "", reason: .Malformed }
         let one = reader.one(e.json[from..to], i, mut label, mut out.warnings) catch {
             std.json.Bad { .. } => {
@@ -99,15 +114,17 @@ pub fn Envelope.read(e: Envelope, request: Request, site: core.Site, target: Tar
                 continue
             },
         }
-        if known.contains(one.event.uuid) {
+        if p.known.contains(one.event.uuid) {
             out.warnings.add(.Duplicate)
             continue
         }
-        known.insert(one.event.uuid, true)
+        p.known.insert(one.event.uuid, true)
         out.accepted.push(one)
     }
     out
 }
+
+pub fn Envelope.is_done(e: Envelope, p: Progress) -> bool { p.next >= e.spans.len() }
 
 /// `label` gets what a refusal has to name.
 priv fn Reader.one(r: Reader, raw: [u8], index: u64, mut label: Dropped, mut seen: Tally) -> Accepted fails { Drop, std.json.Bad } {

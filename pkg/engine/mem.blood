@@ -1,7 +1,8 @@
 /// Events that are not in a segment yet. The store keeps the same events in its durable log.
 namespace engine
 
-/// When a MemTable wants to be written out. It still takes four times as much while the flush runs.
+/// When a MemTable wants to be written out. While the flush runs it still takes four times as much of one dataset, and
+/// five times as much of all.
 @derive(Copy, Eq, Show)
 pub struct Limits {
     pub rows: u64 = 50_000
@@ -23,10 +24,16 @@ pub struct MemTable {
     ends: Vec<u64>
     text: std.bytes.Bytes
     bytes: u64
+    /// What each dataset has of all that.
+    of: Map<u32, Room>
 }
 
+/// How much more fits.
+@derive(Copy, Eq, Show)
+pub struct Room { pub rows: u64, pub bytes: u64 }
+
 pub fn MemTable.new(limits: Limits = Limits {}) -> MemTable {
-    MemTable { limits, dataset: [], ts: [], size: [], held: [], ends: [], text: std.bytes.Bytes.new(), bytes: 0 }
+    MemTable { limits, dataset: [], ts: [], size: [], held: [], ends: [], text: std.bytes.Bytes.new(), bytes: 0, of: Map.new() }
 }
 
 pub fn MemTable.rows(m: MemTable) -> u64 { m.ts.len() }
@@ -38,11 +45,18 @@ pub fn MemTable.bytes(m: MemTable) -> u64 { m.bytes }
 /// Time to flush.
 pub fn MemTable.is_full(m: MemTable) -> bool { m.rows() >= m.limits.rows || m.bytes >= m.limits.bytes }
 
-/// Whether `rows` more events of `bytes` together (`core.Event.size`) still fit. Ask before the commit, because an
-/// accepted event has to go in.
-pub fn MemTable.has_room(m: MemTable, rows: u64, bytes: u64) -> bool {
-    m.rows() + rows <= std.num.min(m.limits.rows * 4, MAX_MEM_ROWS) && m.bytes + bytes <= std.num.min(m.limits.bytes * 4, MAX_MEM_BYTES)
+/// How many more events of a dataset fit, and of how many bytes together (`core.Event.size`). Ask before the commit,
+/// because an accepted event has to go in. A dataset may have four times what stays free then: a site that sends
+/// more than can be written to segments is refused, and all others still have room.
+pub fn MemTable.room(m: MemTable, dataset: u32) -> Room {
+    let mine = m.of.lookup(dataset) ?? Room { rows: 0, bytes: 0 }
+    Room {
+        rows: fair_part(mine.rows, m.rows(), std.num.min(m.limits.rows * 5, MAX_MEM_ROWS)),
+        bytes: fair_part(mine.bytes, m.bytes, std.num.min(m.limits.bytes * 5, MAX_MEM_BYTES)),
+    }
 }
+
+priv fn fair_part(mine: u64, sum: u64, max: u64) -> u64 { (4 * max.saturating_sub(sum)).saturating_sub(mine) / 5 }
 
 /// Row numbers take 20 bits of a sort key.
 priv const MAX_MEM_ROWS: u64 = 1_048_576
@@ -86,6 +100,8 @@ pub fn MemTable.add(mut m: MemTable, row: core.Row) requires row.ids.props.len()
     let size = m.text.len() - text + (m.held.len() - held) * 4
     m.size.push(size.to_u32())
     m.bytes += size
+    let mine = m.of.lookup(row.dataset) ?? Room { rows: 0, bytes: 0 }
+    m.of.insert(row.dataset, Room { rows: mine.rows + 1, bytes: mine.bytes + size })
 }
 
 priv fn hold_event(mut m: MemTable, row: core.Row, e: core.Event) {

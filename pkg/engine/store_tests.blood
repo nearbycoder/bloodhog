@@ -187,11 +187,23 @@ test "segments close at the row limit and at the byte limit" {
     for e in made { assert e.segment.bytes <= SEGMENT_BYTES }
 }
 
+/// Adds as many as there is room for.
+priv fn fill_up(mut m: MemTable, r: core.Row) {
+    for _ in 0..1_000 { if m.room(r.dataset).rows > 0 { m.add(r) } }
+}
+
 test "a table that is being flushed still has room, but not without end" {
     let m = MemTable.new(Limits { rows: 10, bytes: 1_000_000 })
     let row = random_world(3, 1, 1, 1).rows[0].clone()
+    let other = row.clone()
+    other.dataset = 9_999
     for _ in 0..10 { m.add(row) }
-    assert m.is_full() && m.has_room(30, 100) && !m.has_room(31, 100) && !m.has_room(1, 4_000_000)
+    assert m.is_full() && m.room(row.dataset).rows == 30 && m.room(9_999).bytes < 4_000_000
+    // One site alone gets four times the limit. What is left is for the others, and there is always some for the next.
+    fill_up(mut m, row)
+    assert m.rows() == 40 && m.room(row.dataset).rows == 0 && m.room(9_999).rows == 8
+    fill_up(mut m, other)
+    assert m.rows() == 48 && m.room(row.dataset).rows == 0 && m.room(8_888).rows > 0
 }
 
 test "values are bounded by what core says an event measures" {

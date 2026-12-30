@@ -1,0 +1,57 @@
+namespace wire
+
+priv fn packed(text: str) -> Vec<u8> { std.compress.gzip.compress_level(std.bytes.of_str(text), 6) }
+
+test "a key is found where each SDK puts it, without reading the whole body" {
+    let filler = "{\"event\":\"a\",\"properties\":{\"text\":\"${"x".repeat(200)}\"}},".repeat(400)
+    let ours = "{\"api_key\":\"pk_1\",\"batch\":[$filler{\"event\":\"b\"}]}"
+    let last = "{\"batch\":[$filler{\"event\":\"b\"}], \"api_key\" : \"pk_2\"}"
+    let inner = "[{\"event\":\"a\",\"properties\":{\"$$lib\":\"web\",\"token\":\"pk_3\"}}]"
+    for text in [ours.clone(), last.clone(), inner.clone()] { assert text.len() < 100 || text.len() > PEEK_BYTES }
+    assert keys_in(std.bytes.of_str(ours)) == ["pk_1"] && keys_in(packed(ours)) == ["pk_1"]
+    assert keys_in(std.bytes.of_str(last)) == ["pk_2"]
+    assert keys_in(std.bytes.of_str(inner)) == ["pk_3"] && keys_in(packed(inner)) == ["pk_3"]
+    // Several candidates: the caller knows which one is a key.
+    assert keys_in(std.bytes.of_str("{\"token\":\"mine\",\"x\":{\"api_key\":\"pk_1\"},\"token\":7,\"token\":\"\"}")) == ["pk_1", "mine"]
+    for text in ["", "{", "[", "{\"api_key\"", "{\"api_key\":", "{\"api_key\":\"pk", "data=abc", "\u{1f}\u{8b}"] { assert keys_in(std.bytes.of_str(text)).is_empty() }
+}
+
+test "the size of a body is known before it is unpacked, and a limit holds for every packing" {
+    let text = "{\"api_key\":\"pk_1\",\"batch\":[{\"event\":\"a\",\"properties\":{\"p\":\"${"y".repeat(100_000)}\"}}]}"
+    assert likely_size(packed(text)) == text.len() && packed(text).len() < 1_000
+    assert likely_size(std.bytes.of_str(text)) == text.len()
+    let small: u64 = 50_000
+    let zstd = std.compress.zstd.compress(std.bytes.of_str(text))
+    let form = "data=${std.enc.base64_str(text, .Url)}"
+    for body in [packed(text), text.clone().into_bytes().into_vec(), zstd, form.clone().into_bytes().into_vec()] {
+        assert (try post("/i").open(body, small)) is .Err(.TooLarge)
+        assert post("/i").open(body)?.size() == text.len()
+    }
+}
+
+test "events read part by part are the same as read at once" {
+    let events: Vec<str> = []
+    for i in 0..60 {
+        let uuid = if i % 7 == 3 { "" } else { ",\"uuid\":\"01a2c44b-0000-7000-8000-0000000000${10 + i % 25}\"" }
+        events.push(if i % 11 == 5 { "{\"event\":\"\"}" } else { "{\"event\":\"e$i\",\"distinct_id\":\"u${i % 3}\"$uuid,\"properties\":{\"password\":\"x\"}}" })
+    }
+    let r = post("/i")
+    let e = r.open(std.bytes.of_str("{\"api_key\":\"pk_1\",\"batch\":[${std.text.join(events, ",")}]}"))?
+    let whole = e.read(r, shop(), target(.Persistent))
+    assert whole.warnings.count(.Duplicate) > 0 && !whole.dropped.is_empty()
+    for most in [1u64, 100, 1_000] {
+        let p = Progress {}
+        let accepted: Vec<Accepted> = []
+        let dropped: Vec<Dropped> = []
+        let twice: u64 = 0
+        let parts: u64 = 0
+        while !e.is_done(p) {
+            let b = e.read_next(r, shop(), target(.Persistent), mut p, most)
+            for x in b.accepted { accepted.push(x.clone()) }
+            for x in b.dropped { dropped.push(x.clone()) }
+            twice += b.warnings.count(.Duplicate)
+            parts += 1
+        }
+        assert parts > 1 && accepted == whole.accepted && dropped == whole.dropped && twice == whole.warnings.count(.Duplicate)
+    }
+}

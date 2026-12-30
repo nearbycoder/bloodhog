@@ -52,8 +52,8 @@ pub fn Refusal.about(r: Refusal) -> str {
 }
 
 /// The JSON in `raw`, with every layer of packing removed. `hint` is the `Content-Encoding` header,
-/// used only for formats that cannot be told from their bytes.
-pub fn unpack(raw: [u8], hint: str) -> Vec<u8> fails { Refusal } {
+/// used only for formats that cannot be told from their bytes. More than `most` bytes are `.TooLarge`.
+pub fn unpack(raw: [u8], hint: str, most: u64 = MAX_BODY_BYTES) -> Vec<u8> fails { Refusal } {
     if raw.len() > MAX_WIRE_BYTES { fail .TooLarge }
     let encoding = std.text.ascii_lower_str(hint.trim())
     let data = raw.to_vec()
@@ -62,17 +62,18 @@ pub fn unpack(raw: [u8], hint: str) -> Vec<u8> fails { Refusal } {
         let start = first_byte(data)
         if start == data.len() { fail .EmptyBody }
         let b = data[start]
+        if data.len() > most { fail .TooLarge }
         if b == '{' || b == '[' { return if b == data[0] { move data } else { data[start..].to_vec() } }
         if data.len() > 2 && data[0] == 0x1f && data[1] == 0x8b {
-            data = gunzip(data)?
+            data = gunzip(data, most)?
         } else if data.len() > 4 && std.bytes.load_u32_le(data, 0) == 0xfd2f_b528 {
-            data = unzstd(data)?
+            data = unzstd(data, most)?
         } else if !hinted && encoding == "deflate" {
             hinted = true
-            data = inflate(data)?
+            data = inflate(data, most)?
         } else if !hinted && encoding == "br" {
             hinted = true
-            data = unbrotli(data)?
+            data = unbrotli(data, most)?
         } else if form_field(data) is .Some(inner) {
             data = inner.into_bytes().into_vec()
         } else if !hinted && !is_known(encoding) {
@@ -94,29 +95,29 @@ priv fn first_byte(data: [u8]) -> u64 {
     i
 }
 
-priv fn gunzip(data: [u8]) -> Vec<u8> fails { Refusal } {
-    std.compress.gzip.decompress(data, MAX_BODY_BYTES) catch {
+priv fn gunzip(data: [u8], most: u64) -> Vec<u8> fails { Refusal } {
+    std.compress.gzip.decompress(data, most) catch {
         std.compress.gzip.Error.OutputTooLarge => fail Refusal.TooLarge,
         _ => fail Refusal.NotDecodable,
     }
 }
 
-priv fn unzstd(data: [u8]) -> Vec<u8> fails { Refusal } {
-    std.compress.zstd.decompress(data, MAX_BODY_BYTES) catch {
+priv fn unzstd(data: [u8], most: u64) -> Vec<u8> fails { Refusal } {
+    std.compress.zstd.decompress(data, most) catch {
         std.compress.zstd.Error.OutputTooLarge => fail Refusal.TooLarge,
         _ => fail Refusal.NotDecodable,
     }
 }
 
-priv fn inflate(data: [u8]) -> Vec<u8> fails { Refusal } {
-    std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: MAX_BODY_BYTES }) catch {
+priv fn inflate(data: [u8], most: u64) -> Vec<u8> fails { Refusal } {
+    std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: most }) catch {
         std.compress.deflate.Error.OutputTooLarge => fail Refusal.TooLarge,
         _ => fail Refusal.NotDecodable,
     }
 }
 
-priv fn unbrotli(data: [u8]) -> Vec<u8> fails { Refusal } {
-    brotli.decompress(data, MAX_BODY_BYTES) catch {
+priv fn unbrotli(data: [u8], most: u64) -> Vec<u8> fails { Refusal } {
+    brotli.decompress(data, most) catch {
         brotli.Error.OutputTooLarge => fail Refusal.TooLarge,
         _ => fail Refusal.NotDecodable,
     }

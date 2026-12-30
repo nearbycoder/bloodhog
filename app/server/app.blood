@@ -8,8 +8,7 @@ pub struct App {
     pub store: store.Store
     pub desk: ops.Desk
     priv mcp: Mcp
-    /// Room for unpacking and reading bodies, the part of ingest that needs memory.
-    priv parsers: std.sync.Semaphore
+    priv gate: Gate
     priv pulse: Pulse
     priv room: Room
 }
@@ -26,11 +25,12 @@ pub fn App.open(cfg: Config) -> App needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let mcp = Mcp.new()?
     let desk = ops.Desk.new(cfg.queries, cfg.origin)?
     let s = store.Store.open(store.Options { path: cfg.db_path(), max_waiting: cfg.max_waiting }, cfg.lock_wait_ms)?
-    App { cfg: cfg.clone(), store: move s, desk: move desk, mcp: move mcp, parsers: std.sync.Semaphore.new(cfg.parsers), pulse: Pulse.new(), room: Room.new() }
+    App { cfg: cfg.clone(), store: move s, desk: move desk, mcp: move mcp, gate: Gate.new(cfg.parsers, cfg.ingest_workers), pulse: Pulse.new(), room: Room.new() }
 }
 
 pub fn App.close(move a: App) needs { std.sys.Fs } {
-    let App { store: s, pulse, .. } = move a
+    let App { store: s, pulse, gate, .. } = move a
+    gate.close()
     pulse.close()
     store.Store.close(move s)
 }

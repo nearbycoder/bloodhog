@@ -1,7 +1,7 @@
 /// Turns accepted events into rows, inside one transaction.
 namespace store
 
-/// One event on its way in. `at` is its position in the batch of request `job`.
+/// One event on its way in. `at` is its position in the batch of `Queue.jobs[job]`.
 priv struct Item { job: u64, at: u64, row: core.Row }
 
 /// What became of an event.
@@ -97,14 +97,27 @@ priv fn forget_ids(mut e: core.Event) {
     e.id_kind = .None
 }
 
-/// Stores `items[from..to]`. The caller holds the transaction and gives up everything on a failure.
-priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u64, today: i64) -> Vec<Fate> needs { std.sys.Fs } fails { core.Error } {
+/// What became of the first events, and how many nanoseconds the events of each dataset took.
+priv struct Placed { fates: Vec<Fate>, spent: Map<u32, u64> }
+
+/// Stores `items[from..to]`, at least the first one and no further one after `until`. The caller holds the transaction
+/// and gives up everything on a failure.
+priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u64, today: i64, until: u64) -> Placed needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let fates: Vec<Fate> = []
     let touched = Set.new<u64>()
     let chunk = std.bytes.Bytes.new()
     let one = std.bytes.Bytes.new()
     let brought: u64 = 0
+    let spent: Map<u32, u64> = Map.new()
+    let clock = std.sys.Clock.now()
     for i in from..to {
+        if i > from {
+            let now = std.sys.Clock.now()
+            let before = items[i - 1].row.dataset
+            spent.insert(before, (spent.lookup(before) ?? 0) + now.saturating_sub(clock))
+            clock = now
+            if now >= until { break }
+        }
         let found = try book_of(mut c, mut s, items[i].row.dataset)
         if found is .Err(e) && e.code == .NotFound {
             fates.push(.Dropped("no such dataset"))
@@ -139,10 +152,13 @@ priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u6
     for at in touched.items_view() {
         save_actors(mut c, mut s.books[at], mut s.folk)?
         save_book(mut c, mut s.books[at])?
+        let now = std.sys.Clock.now()
+        spent.insert(s.books[at].dataset, (spent.lookup(s.books[at].dataset) ?? 0) + now.saturating_sub(clock))
+        clock = now
     }
     save_counts(mut c, s.folk.counts, today)?
     s.folk.counts.clear()
-    fates
+    Placed { fates, spent }
 }
 
 priv fn save_chunk(mut c: Conn, mut s: State, mut chunk: std.bytes.Bytes) needs { std.sys.Fs } fails { core.Error } {

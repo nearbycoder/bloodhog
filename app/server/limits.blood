@@ -1,5 +1,8 @@
-/// What keeps a flood cheap: token buckets per address and per key, and a cap on the bytes of bodies in
-/// flight. All of it is asked on the reactor, before a body is read.
+/// What keeps a flood cheap: how often and how much each address and each key may send, and a cap on the bytes of
+/// bodies in flight.
+///
+/// Requests are counted before they are read. How much work one is shows only when it is unpacked, so bytes are
+/// counted afterwards, and whoever is over the limit then has to wait with the next request.
 namespace server
 
 /// Which bucket a request draws from.
@@ -14,26 +17,55 @@ pub shareable service Limits {
     /// `.Some(seconds)` when the address has to wait. Without a known address ingest passes, and all
     /// sign-ins share one bucket.
     fn wait_for_ip(bucket: Bucket, ip: Option<std.sys.IpAddr>, now_ns: u64) -> Option<u64>;
-    /// `.Some(seconds)` when the key sent more than its share of requests.
-    fn wait_for_key(key: u32, now_ns: u64) -> Option<u64>;
-    /// Books `bytes` for the body that `conn` is about to send, unless too much is on its way already.
+    /// `.Some(seconds)` when the key sent more than its share. A key is public, so whoever abuses it does so to a site:
+    /// a body of `FEW_BYTES` still passes for as much again, and the site's own events with it.
+    fn wait_for_key(key: u32, bytes: u64, now_ns: u64) -> Option<u64>;
+    /// Counts the unpacked bytes of a body.
+    fn charge(ip: Option<std.sys.IpAddr>, key: Option<u32>, bytes: u64, now_ns: u64);
+    /// Books `bytes` for the body that `conn` is about to send, unless too much is on its way already. One address
+    /// may have as much on its way as stays free, so many large bodies of one never keep out the others.
     /// A connection has one booking: the next replaces it.
-    fn book(conn: u32, bytes: u64, now_ns: u64) -> bool;
+    fn book(conn: u32, ip: Option<std.sys.IpAddr>, bytes: u64, now_ns: u64) -> bool;
     fn unbook(conn: u32);
     /// Forgets full buckets and bookings of requests that broke off, which nobody reports.
     fn prune(now_ns: u64);
 }
 
+pub const FEW_BYTES: u64 = 65_536
+
 @derive(Copy)
-priv struct Booking { bytes: u64, at: u64 }
+priv struct Booking { bytes: u64, at: u64, of: u64 }
+
+/// Bytes a party may send: `rate` a second, and `burst` at once. `paid` is when all it sent so far is worked off.
+priv struct Budget { rate: u64, burst: u64, paid: Map<u64, u64> }
+
+priv fn ns_of(b: Budget, bytes: u64) -> u64 { bytes.saturating_mul(1_000) / std.num.max(b.rate / 1_000_000, 1) }
+
+priv fn spend_bytes(mut b: Budget, id: u64, bytes: u64, now_ns: u64) {
+    let from = std.num.max(b.paid.lookup(id) ?? 0, now_ns)
+    b.paid.insert(id, from.saturating_add(ns_of(b, bytes)))
+}
+
+/// Nanoseconds until the party is within `bursts` times its budget.
+priv fn debt(b: Budget, id: u64, bursts: u64, now_ns: u64) -> u64 {
+    let paid = b.paid.lookup(id) ?? return 0
+    paid.saturating_sub(now_ns).saturating_sub(ns_of(b, b.burst) * bursts)
+}
 
 priv struct LimitState {
     ingest: ratelimit.KeyedLimiter<u64>
     sign_in: ratelimit.KeyedLimiter<u64>
     keys: ratelimit.KeyedLimiter<u64>
+    ip_bytes: Budget
+    key_bytes: Budget
     bodies: Map<u32, Booking>
     booked: u64
+    /// The part of `booked` of each address.
+    booked_by: Map<u64, u64>
 }
+
+/// For bodies whose address is not known. They share only the limit of all.
+priv const NO_ADDRESS: u64 = 0
 
 /// The most addresses tracked at once, about 100 bytes each.
 priv const MAX_ADDRESSES: u64 = 100_000
@@ -44,8 +76,11 @@ priv fn new_limits(cfg: Config) -> std.sync.Mutex<LimitState> fails { ratelimit.
         ingest: ratelimit.KeyedLimiter.new<u64>(.{ rate: ratelimit.Rate.per_second(cfg.ip_per_sec), burst: cfg.ip_burst, max_keys: MAX_ADDRESSES })?,
         sign_in: ratelimit.KeyedLimiter.new<u64>(.{ rate: ratelimit.Rate.per_minute(10), burst: 10, max_keys: MAX_ADDRESSES })?,
         keys: ratelimit.KeyedLimiter.new<u64>(.{ rate: ratelimit.Rate.per_second(cfg.key_per_sec), burst: cfg.key_burst })?,
+        ip_bytes: Budget { rate: cfg.ip_bytes_per_sec, burst: cfg.ip_bytes_burst, paid: Map.new() },
+        key_bytes: Budget { rate: cfg.key_bytes_per_sec, burst: cfg.key_bytes_burst, paid: Map.new() },
         bodies: Map.new(),
         booked: 0,
+        booked_by: Map.new(),
     })
 }
 
@@ -58,9 +93,13 @@ priv fn wait_secs(d: ratelimit.Decision) -> Option<u64> {
     }
 }
 
+priv fn secs_of(ns: u64) -> Option<u64> { if ns == 0 { .None } else { .Some((ns - 1) / ratelimit.NS_PER_SEC + 1) } }
+
 priv fn drop_booking(mut st: LimitState, conn: u32) {
     if st.bodies.lookup(conn) is .Some(b) {
         st.booked -= b.bytes
+        let left = (st.booked_by.lookup(b.of) ?? b.bytes) - b.bytes
+        if left == 0 { let _ = st.booked_by.remove(b.of) } else { st.booked_by.insert(b.of, left) }
         let _ = st.bodies.remove(conn)
     }
 }
@@ -77,6 +116,7 @@ pub layer Limits.Memory(cfg: Config): Limits needs { std.sys.Random } fails { st
             .None => if bucket is .SignIn { 0 } else { return .None },
         }
         state.with { mut st =>
+            if bucket is .Ingest && secs_of(debt(st.ip_bytes, id, 1, now_ns)) is .Some(secs) { return .Some(secs) }
             // A full table means a flood of addresses. The limit of each key still holds then.
             wait_secs(match bucket {
                 .Ingest => st.ingest.check(id, now_ns) ?? .Allowed,
@@ -85,18 +125,33 @@ pub layer Limits.Memory(cfg: Config): Limits needs { std.sys.Random } fails { st
         }
     }
 
-    fn wait_for_key(id: u32, now_ns: u64) -> Option<u64> {
-        state.with { mut st => wait_secs(st.keys.check(id.to_u64(), now_ns) ?? .Allowed) }
+    fn wait_for_key(id: u32, bytes: u64, now_ns: u64) -> Option<u64> {
+        state.with { mut st =>
+            if secs_of(debt(st.key_bytes, id.to_u64(), if bytes <= FEW_BYTES { 2 } else { 1 }, now_ns)) is .Some(secs) { return .Some(secs) }
+            wait_secs(st.keys.check(id.to_u64(), now_ns) ?? .Allowed)
+        }
     }
 
-    fn book(conn: u32, bytes: u64, now_ns: u64) -> bool {
+    fn charge(ip: Option<std.sys.IpAddr>, id: Option<u32>, bytes: u64, now_ns: u64) {
+        let from: Option<u64> = match ip { .Some(addr) => .Some(key.hash13(ip_bucket(addr))), .None => .None }
+        state.with { mut st =>
+            if from is .Some(a) && (st.ip_bytes.paid.contains(a) || st.ip_bytes.paid.len() < MAX_ADDRESSES) { spend_bytes(mut st.ip_bytes, a, bytes, now_ns) }
+            if id is .Some(k) { spend_bytes(mut st.key_bytes, k.to_u64(), bytes, now_ns) }
+        }
+    }
+
+    fn book(conn: u32, ip: Option<std.sys.IpAddr>, bytes: u64, now_ns: u64) -> bool {
         let most = cfg.bytes_in_flight
+        let of = match ip { .Some(addr) => key.hash13(ip_bucket(addr)) | 1, .None => NO_ADDRESS }
         state.with { mut st =>
             drop_booking(mut st, conn)
-            let fits = st.booked == 0 || st.booked + bytes <= most
+            let mine = st.booked_by.lookup(of) ?? 0
+            let share = of == NO_ADDRESS || mine == 0 || mine + bytes <= most - std.num.min(most, st.booked + bytes)
+            let fits = st.booked == 0 || st.booked + bytes <= most && share
             if fits && bytes > 0 {
                 st.booked += bytes
-                st.bodies.insert(conn, Booking { bytes, at: now_ns })
+                st.booked_by.insert(of, mine + bytes)
+                st.bodies.insert(conn, Booking { bytes, at: now_ns, of })
             }
             fits
         }
@@ -109,6 +164,8 @@ pub layer Limits.Memory(cfg: Config): Limits needs { std.sys.Random } fails { st
             let _ = st.ingest.retain_recent(now_ns)
             let _ = st.sign_in.retain_recent(now_ns)
             let _ = st.keys.retain_recent(now_ns)
+            st.ip_bytes.paid.retain { _, paid => paid > now_ns }
+            st.key_bytes.paid.retain { _, paid => paid > now_ns }
             let old: Vec<u32> = []
             st.bodies.for_each { conn, b => if b.at + BOOKING_NS < now_ns { old.push(conn) } }
             for conn in old { drop_booking(mut st, conn) }

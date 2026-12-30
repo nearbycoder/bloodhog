@@ -1,12 +1,86 @@
 /// Two worker pools behind the one lane `pkg/http` knows: a slow report must not keep an event waiting,
 /// nor a flood of events the reports.
+///
+/// Within ingest no party has all workers. A worker waits for a turn and for the disk, so one key with many slow
+/// requests would hold every one of them, and the event of another site would not even be looked at. What a party
+/// sends beyond its part waits here, in order, and is not refused: a busy site is no attack.
 namespace server
 
 /// Which pool answers a route.
 priv fn is_ingest(route: u32) -> bool { route >= R_WIRE && route < R_API }
 
-/// Sends each request to its pool. The reactor sees one lane.
-pub layer WorkerLane.Two(ingest: http.WorkerPool, query: http.WorkerPool): http.WorkerLane needs { http.SseHub } {
+/// Requests of one party that wait for a worker, and of all.
+priv const PARKED_EACH: u64 = 512
+priv const PARKED_ALL: u64 = 2_048
+
+priv struct Parked { conn: http.ConnId, party: u64, meta: http.RequestMeta, req: http.Request }
+
+/// Who has a worker, or a place in the pool's queue, and who waits for one.
+priv struct Shares {
+    /// The most workers of one party.
+    most: u64
+    /// The most workers with large bodies. One party has half of these.
+    large: u64
+    running: Map<u64, u64>
+    running_large: u64
+    party_of: Map<u64, u64>
+    parked: Vec<Parked>
+}
+
+/// Marks the large bodies of a party, which count for themselves. They are read one at a time, so more workers would
+/// only wait, and the small requests of the same key would wait behind them.
+priv const LARGE: u64 = 1 << 63
+
+/// A quarter of the workers is always there for the others.
+priv fn shares_of(workers: u64) -> Shares {
+    Shares { most: std.num.max(workers * 3 / 4, 1), large: std.num.max(workers / 4, 1), running: Map.new(), running_large: 0, party_of: Map.new(), parked: [] }
+}
+
+priv fn new_shares(workers: u64) -> std.sync.Mutex<Shares> { std.sync.Mutex.new(shares_of(workers)) }
+
+priv enum Place { Run, Park, Refuse }
+
+priv fn may_start(s: Shares, party: u64) -> bool {
+    let has = s.running.lookup(party) ?? 0
+    if party < LARGE { has < s.most } else { s.running_large < s.large && has < (s.large + 1) / 2 }
+}
+
+priv fn place_for(s: Shares, party: u64) -> Place {
+    if may_start(s, party) { return .Run }
+    let mine: u64 = 0
+    for p in s.parked { if p.party == party { mine += 1 } }
+    if mine >= PARKED_EACH || s.parked.len() >= PARKED_ALL { .Refuse } else { .Park }
+}
+
+priv fn note_start(mut s: Shares, conn: http.ConnId, party: u64) {
+    s.running.insert(party, (s.running.lookup(party) ?? 0) + 1)
+    s.party_of.insert(conn.raw(), party)
+    if party >= LARGE { s.running_large += 1 }
+}
+
+priv fn note_end(mut s: Shares, conn: http.ConnId) {
+    let party = s.party_of.remove(conn.raw()) ?? return
+    if party >= LARGE { s.running_large -= 1 }
+    let left = (s.running.lookup(party) ?? 1) - 1
+    if left == 0 { let _ = s.running.remove(party) } else { s.running.insert(party, left) }
+}
+
+/// The oldest request that may start now.
+priv fn next_parked(mut s: Shares) -> Option<Parked> {
+    let at: Option<u64> = .None
+    for i in 0..s.parked.len() {
+        if may_start(s, s.parked[i].party) {
+            at = .Some(i)
+            break
+        }
+    }
+    match at { .Some(i) => s.parked.try_remove(i), .None => .None }
+}
+
+/// Sends each request to its pool. The reactor sees one lane. `workers` is how many the ingest pool has.
+pub layer WorkerLane.Two(app: view App, ingest: http.WorkerPool, query: http.WorkerPool, workers: u64): http.WorkerLane needs { http.SseHub } {
+    let shares: std.sync.Mutex<Shares> = new_shares(workers)
+
     fn is_active() -> bool { true }
 
     fn is_closed() -> bool {
@@ -27,24 +101,52 @@ pub layer WorkerLane.Two(ingest: http.WorkerPool, query: http.WorkerPool): http.
     }
 
     fn release_reactor(reactor_id: u64) {
+        shares.with { mut s => s.parked.clear() }
         provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.release_reactor(reactor_id) }
         provide { http.WorkerLane.FromPool(query) } { http.WorkerLane.release_reactor(reactor_id) }
     }
 
     fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
-        if is_ingest(meta.route_id) {
-            provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
-        } else {
-            provide { http.WorkerLane.FromPool(query) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+        if !is_ingest(meta.route_id) {
+            return provide { http.WorkerLane.FromPool(query) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+        }
+        let party = if meta.route_id == R_TRACKER { SCRIPT } else { party_of(app.store, wire_request(req, 0), req.body_bytes()) }
+        if wire.likely_size(req.body_bytes()) > wire.SMALL_BODY_BYTES { party |= LARGE }
+        match shares.with({ mut s => place_for(s, party) }) {
+            .Run => {
+                let r = provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+                if r.is_ok() { shares.with { mut s => note_start(mut s, conn, party) } }
+                move r
+            },
+            .Park => {
+                shares.with { mut s => s.parked.push(Parked { conn, party, meta, req: move req }) }
+                .Ok(())
+            },
+            .Refuse => .Err((http.Overloaded { in_flight: PARKED_EACH, max_in_flight: PARKED_EACH, retry_after_secs: .Some(2) }, move req)),
         }
     }
 
     fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
-        let first = provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.drain_into(reactor_id, mut out) }
-        first + provide { http.WorkerLane.FromPool(query) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        let before = out.len()
+        let _ = provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        shares.with { mut s => for i in before..out.len() { note_end(mut s, out[i].conn) } }
+        loop {
+            let .Some(p) = shares.with({ mut s => next_parked(mut s) }) else { break }
+            let Parked { conn, party, meta, req } = p
+            let body: http.CompletedBody = if req.body_bytes().is_empty() { .Empty } else { .Buffered }
+            let r = provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+            match move r {
+                .Ok(_) => shares.with { mut s => note_start(mut s, conn, party) },
+                // The pool ends. Whoever waited hears that and comes back.
+                .Err((no, _)) => out.push(http.OffloadResult { conn, value: .Reply(no.to_response()) }),
+            }
+        }
+        let _ = provide { http.WorkerLane.FromPool(query) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        out.len() - before
     }
 
     fn in_flight() -> u64 {
-        provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.in_flight() } + provide { http.WorkerLane.FromPool(query) } { http.WorkerLane.in_flight() }
+        let parked = shares.with { mut s => s.parked.len() }
+        parked + provide { http.WorkerLane.FromPool(ingest) } { http.WorkerLane.in_flight() } + provide { http.WorkerLane.FromPool(query) } { http.WorkerLane.in_flight() }
     }
 }

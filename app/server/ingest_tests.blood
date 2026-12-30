@@ -92,18 +92,80 @@ test "an eager address waits, its neighbour and a backend do not" {
 test "bodies in flight are capped, and a request that broke off is forgotten" {
     provide { std.sys.Random.Live } {
         provide { Limits.Memory(Config { bytes_in_flight: 100 }) } {
-            assert Limits.book(1, 60, 0)
-            assert !Limits.book(2, 60, 0)
-            assert Limits.book(2, 40, 0)
+            assert Limits.book(1, .None, 60, 0)
+            assert !Limits.book(2, .None, 60, 0)
+            assert Limits.book(2, .None, 40, 0)
             // The next request of connection 1 replaces its booking.
-            assert Limits.book(1, 10, 0) && Limits.book(3, 50, 0) && !Limits.book(4, 1, 0)
+            assert Limits.book(1, .None, 10, 0) && Limits.book(3, .None, 50, 0) && !Limits.book(4, .None, 1, 0)
             Limits.unbook(3)
-            assert Limits.book(4, 1, 0)
+            assert Limits.book(4, .None, 1, 0)
             Limits.prune(BOOKING_NS + 1)
             // One body may be larger than the cap when nothing else is on its way.
-            assert Limits.book(5, 1_000, 0) && !Limits.book(6, 1, 0)
+            assert Limits.book(5, .None, 1_000, 0) && !Limits.book(6, .None, 1, 0)
         }
     }
+}
+
+test "one address never has more bodies on their way than there is room for others" {
+    provide { std.sys.Random.Live } {
+        provide { Limits.Memory(Config { bytes_in_flight: 100 }) } {
+            let bad = client_ip("203.0.113.1", 1)
+            let good = client_ip("203.0.113.2", 1)
+            let mine: u64 = 0
+            for conn in 0u32..100 { if Limits.book(conn, bad, 10, 0) { mine += 1 } }
+            assert mine == 5 && Limits.book(200, good, 20, 0) && !Limits.book(100, bad, 10, 0)
+            // What ends makes room again, also for that address.
+            for conn in 0u32..100 { Limits.unbook(conn) }
+            assert Limits.book(100, bad, 40, 0) && !Limits.book(101, bad, 1, 0) && Limits.book(201, good, 5, 0)
+        }
+    }
+}
+
+test "whoever sent more bytes than its share waits, and for no longer than it takes to work them off" {
+    let second: u64 = 1_000_000_000
+    provide { std.sys.Random.Live } {
+        provide { Limits.Memory(Config { ip_bytes_per_sec: 10_000_000, ip_bytes_burst: 40_000_000, key_bytes_per_sec: 20_000_000, key_bytes_burst: 60_000_000 }) } {
+            let bad = client_ip("203.0.113.1", 1)
+            let good = client_ip("203.0.113.2", 1)
+            Limits.charge(bad, .Some(7), 40_000_000, second)
+            assert Limits.wait_for_ip(.Ingest, bad, second) is .None && Limits.wait_for_key(7, 100_000, second) is .None
+            Limits.charge(bad, .Some(7), 30_000_000, second)
+            assert Limits.wait_for_ip(.Ingest, bad, second) == .Some(3) && Limits.wait_for_key(7, 100_000, second) == .Some(1)
+            assert Limits.wait_for_ip(.Ingest, good, second) is .None && Limits.wait_for_key(8, 100_000, second) is .None
+            assert Limits.wait_for_ip(.SignIn, bad, second) is .None
+            // The site whose key it is still gets its own small requests through, for as much again.
+            assert Limits.wait_for_key(7, 5_000, second) is .None
+            Limits.charge(.None, .Some(7), 60_000_000, second)
+            assert Limits.wait_for_key(7, 5_000, second) == .Some(1) && Limits.wait_for_key(7, 100_000, second) == .Some(4)
+            Limits.prune(3 * second)
+            assert Limits.wait_for_ip(.Ingest, bad, 3 * second) == .Some(1) && Limits.wait_for_ip(.Ingest, bad, 4 * second) is .None && Limits.wait_for_key(7, 100_000, 5 * second) is .None
+        }
+    }
+}
+
+priv fn conn(slot: u32) -> http.ConnId { http.ConnId { slot, gen: 1 } }
+
+test "a party has most workers but never all, and gets one back when a request ends" {
+    let s = shares_of(3)
+    for slot in 0u32..2 {
+        assert place_for(s, 7) is .Run
+        note_start(mut s, conn(slot), 7)
+    }
+    assert place_for(s, 7) is .Park && place_for(s, 9) is .Run
+    // Large bodies are read one at a time, so few of them need a worker, whoever sends them.
+    assert place_for(s, LARGE | 7) is .Run
+    note_start(mut s, conn(9), LARGE | 7)
+    assert place_for(s, LARGE | 7) is .Park && place_for(s, LARGE | 9) is .Park
+    note_end(mut s, conn(9))
+    let wide = shares_of(32)
+    for slot in 0u32..4 { note_start(mut wide, conn(slot), LARGE | 7) }
+    assert place_for(wide, LARGE | 7) is .Park && place_for(wide, 7) is .Run && place_for(wide, LARGE | 9) is .Run
+    note_start(mut s, conn(5), 9)
+    note_end(mut s, conn(5))
+    note_end(mut s, conn(77))
+    assert s.running.len() == 1 && s.party_of.len() == 2 && next_parked(mut s) is .None
+    note_end(mut s, conn(0))
+    assert place_for(s, 7) is .Run
 }
 
 priv fn seen(key: str, ip: str, agent: str) -> http.TestReq {

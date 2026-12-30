@@ -3,7 +3,7 @@
 namespace server
 
 /// Everything that is answered on a worker. Without workers, as in tests, the reactor calls it too.
-priv fn answer(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn answer(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     if meta.route_id >= R_PAGE { answer_page(app, meta, req) } else if meta.route_id >= R_API { answer_api(app, meta, req) } else { answer_wire(app, meta, req) }
 }
 
@@ -15,7 +15,7 @@ pub fn Held.release(move h: Held) needs { std.sys.Fs } {
     std.sync.Shared.release_with<App>(move app) { move a => App.close(move a) }
 }
 
-pub layer WorkerHandler.OfApp(held: Held): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+pub layer WorkerHandler.OfApp(held: Held): http.WorkerHandler needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(std.sync.Shared.with<App, http.Response>(held.app) { app => answer(app, meta, req) })
     }

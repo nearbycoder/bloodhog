@@ -109,7 +109,7 @@ pub struct FlagCall {
 }
 
 pub fn Request.flag_call(r: Request, body: [u8]) -> FlagCall fails { Refusal } {
-    let json = read_json(r, body)?
+    let json = read_json(r, body, SMALL_BODY_BYTES)?
     let (inside, out) = read_flag_call(json) catch { std.json.Bad { .. } => fail Refusal.NotJson }
     out.key = one_key(r.key(), inside)?
     if !is_key(out.key) { fail .NoKey }

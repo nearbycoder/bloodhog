@@ -41,6 +41,9 @@ pub struct Envelope {
 
 pub fn Envelope.count(e: Envelope) -> u64 { e.spans.len() }
 
+/// Bytes of JSON.
+pub fn Envelope.size(e: Envelope) -> u64 { e.json.len() }
+
 /// The key when it stands outside the body: the header, then the query. The server can refuse an
 /// unknown one before it unpacks anything.
 pub fn Request.key(r: Request) -> str {
@@ -52,9 +55,9 @@ pub fn Request.key(r: Request) -> str {
     ""
 }
 
-/// Unpacks a body and finds its events and its key.
-pub fn Request.open(r: Request, body: [u8]) -> Envelope fails { Refusal } {
-    let json = read_json(r, body)?
+/// Unpacks a body of up to `most` bytes and finds its events and its key.
+pub fn Request.open(r: Request, body: [u8], most: u64 = MAX_BODY_BYTES) -> Envelope fails { Refusal } {
+    let json = read_json(r, body, most)?
     let found = find_events(json) catch { std.json.Bad { .. } => fail Refusal.NotJson }
     if found.spans.len() > MAX_EVENTS { fail .TooManyEvents }
     if found.spans.is_empty() { fail .NoEvents }
@@ -65,12 +68,12 @@ pub fn Request.open(r: Request, body: [u8]) -> Envelope fails { Refusal } {
 }
 
 /// The JSON of any client body.
-priv fn read_json(r: Request, body: [u8]) -> Vec<u8> fails { Refusal } {
+priv fn read_json(r: Request, body: [u8], most: u64) -> Vec<u8> fails { Refusal } {
     let packing = std.text.ascii_lower_str(query_value(r.query, "compression") ?? "")
     if packing == "lz64" || packing == "lz-string" { fail .OldEncoding }
     // Old SDKs put the payload into the query of a GET.
     let inline = if body.is_empty() { query_value(r.query, "data") ?? "" } else { "" }
-    let json = if inline.is_empty() { unpack(body, r.encoding)? } else { unpack(inline, "")? }
+    let json = if inline.is_empty() { unpack(body, r.encoding, most)? } else { unpack(inline, "", most)? }
     // One event with broken text would otherwise cost the whole batch.
     if !std.bytes.is_valid_utf8(json) { json = std.text.from_utf8_lossy(json).into_bytes().into_vec() }
     if is_json(json) { return json }

@@ -1,0 +1,47 @@
+namespace server
+
+priv fn take_turn(g: view Gate, order: view std.sync.Mutex<Vec<u64>>, party: u64) {
+    if !g.enter(.Large, party, std.time.seconds(20)) { return }
+    order.with { mut o => o.push(party) }
+    g.leave(.Large, party, 1_000_000, 5)
+}
+
+/// Until `n` stand in line.
+priv fn await_line(g: view Gate, n: u64) { while g.state.with({ mut st => st.large.waiting.len() }) < n {} }
+
+test "the party that used the least goes first, and small bodies do not wait for large ones" {
+    let g = Gate.new(1, 8)
+    let wait = std.time.seconds(20)
+    let order: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    assert g.enter(.Large, 7, wait) && g.enter(.Small, 7, wait)
+    // Nobody waits longer than asked, and then holds nothing.
+    assert !g.enter(.Large, 8, std.time.millis(1)) && !g.enter(.Small, 8, std.time.millis(1))
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let one = fork { take_turn(g, order, 7) }
+            await_line(g, 1)
+            let two = fork { take_turn(g, order, 7) }
+            await_line(g, 2)
+            let three = fork { take_turn(g, order, 7) }
+            await_line(g, 3)
+            let other = fork { take_turn(g, order, 9) }
+            await_line(g, 4)
+            g.leave(.Small, 7, 1_000, 5)
+            assert g.enter(.Small, 8, std.time.millis(0))
+            g.leave(.Small, 8, 1_000, 5)
+            g.leave(.Large, 7, 1_000_000, 5)
+            one.join_ok()
+            two.join_ok()
+            three.join_ok()
+            other.join_ok()
+        }
+    }
+    assert std.sync.Mutex.into_inner(move order) == [9, 7, 7, 7]
+    let (small, large, seats) = g.state.with { mut st => (st.small.free, st.large.free, st.seats.len()) }
+    assert small == 1 && large == 1 && seats == 8
+    // What a party used is forgotten with time.
+    assert g.enter(.Large, 7, wait)
+    g.leave(.Large, 7, 0, 60_000_000_000)
+    assert g.state.with { mut st => (st.used.lookup(7) ?? 0) + (st.used.lookup(9) ?? 0) } == 0
+    g.close()
+}

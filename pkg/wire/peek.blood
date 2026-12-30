@@ -1,0 +1,71 @@
+/// What a body says about itself before anybody pays for reading it: whose it is, and how large.
+///
+/// Both are only hints for sharing out the work. A client can lie about them, so nothing is refused or believed
+/// because of them: `Request.open` decides.
+namespace wire
+
+/// Up to this many bytes of JSON are little work, and many such bodies can be read while a large one is.
+pub const SMALL_BODY_BYTES: u64 = 1_048_576
+
+priv const PEEK_BYTES: u64 = 16_384
+/// How many texts that could be a key are worth a look.
+priv const MOST_KEYS: u64 = 4
+
+/// About how many bytes the body unpacks to. Gzip says it in its last four bytes; other packings are taken as they are.
+pub fn likely_size(body: [u8]) -> u64 {
+    if !is_gzip(body) || body.len() < 18 { return body.len() }
+    std.num.max(std.bytes.load_u32_le(body, body.len() - 4).to_u64(), body.len())
+}
+
+priv fn is_gzip(body: [u8]) -> bool { body.len() > 2 && body[0] == 0x1f && body[1] == 0x8b }
+
+/// What stands in the body where SDKs put their key, first the likely ones. Looks at the beginning, where most have
+/// it, and at the end, where posthog-python does, but not between them. Empty for packings only old SDKs use.
+pub fn keys_in(body: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_gzip(body) {
+        let head: Vec<u8> = []
+        let d = std.compress.gzip.Decoder.new()
+        // A broken body is refused later. What came before the fault is good enough here.
+        let _ = try d.push_bounded(body[..std.num.min(body.len(), PEEK_BYTES)], PEEK_BYTES, mut head)
+        find_keys(head, mut out)
+        return out
+    }
+    let i = first_byte(body)
+    if i == body.len() || (body[i] != '{' && body[i] != '[') { return out }
+    find_keys(body[..std.num.min(body.len(), PEEK_BYTES)], mut out)
+    if out.is_empty() && body.len() > PEEK_BYTES { find_keys(body[body.len() - 1_024..], mut out) }
+    out
+}
+
+priv fn find_keys(text: [u8], mut out: Vec<str>) {
+    for name in ["\"api_key\"", "\"token\"", "\"$$token\""] {
+        let at: u64 = 0
+        while out.len() < MOST_KEYS {
+            let i = std.bytes.find(text, at, text.len(), std.bytes.of_str(name))
+            if i >= text.len() { break }
+            at = i + name.len()
+            if text_after(text, at) is .Some(key) && !out.contains(key) { out.push(key) }
+        }
+    }
+}
+
+/// The plain text that follows a name and its colon.
+priv fn text_after(text: [u8], from: u64) -> Option<str> {
+    let i = skip_gap(text, from)
+    if i >= text.len() || text[i] != ':' { return .None }
+    i = skip_gap(text, i + 1)
+    if i >= text.len() || text[i] != '"' { return .None }
+    let start = i + 1
+    let end = start
+    while end < text.len() && text[end] != '"' && end - start <= MAX_KEY_LEN { end += 1 }
+    if end == text.len() || text[end] != '"' { return .None }
+    let key = std.text.from_utf8_lossy(text[start..end])
+    if is_key(key) { .Some(key) } else { .None }
+}
+
+priv fn skip_gap(text: [u8], from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\r' || text[i] == '\t') { i += 1 }
+    i
+}

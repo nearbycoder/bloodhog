@@ -1,50 +1,9 @@
 /// The way of events into the file.
 ///
-/// Requests that wait while another one is being written share the next commit. In the server one task,
-/// `Store.write_loop`, makes all commits. Without it one request at a time leads: it stores the events
-/// of all, answers them, and makes the oldest one still waiting the next leader. An answer without an error means the events are on disk.
+/// Requests that wait while others are being written share the next commit, see `Queue`. In the server one task,
+/// `Store.write_loop`, makes all commits. Without it the first request that comes makes them until nobody waits.
+/// An answer without an error means the events are on disk.
 namespace store
-
-/// Accepted events of one request.
-pub struct Batch {
-    pub dataset: u32
-    pub events: Vec<core.Event>
-}
-
-/// An event that will never be stored. Sending it again does not help.
-@derive(Eq, Show)
-pub struct Drop {
-    /// Its position in the batch.
-    pub at: u64
-    pub why: str
-    /// Nothing is wrong with the event as far as we know: the database refused it. Worth a line in the log.
-    pub failed: bool = false
-}
-
-@derive(Eq, Show)
-pub struct Receipt {
-    pub stored: u64 = 0
-    /// Events that were on disk before.
-    pub duplicates: u64 = 0
-    pub dropped: Vec<Drop> = []
-}
-
-priv linear struct Waiting { bytes: u64, batch: Batch, to: std.sync.Sink<Reply> }
-
-/// What a waiting request hears.
-priv enum Reply {
-    Answer(Result<Receipt, core.Error>)
-    /// Its turn to write what is waiting.
-    Lead
-}
-
-/// Batches waiting for the writer, in bytes, whether somebody writes them, and whether `write_loop` runs.
-@derive(Copy)
-priv struct Load { bytes: u64, led: bool, served: bool }
-
-/// One commit takes at most about this much.
-priv const GROUP_EVENTS: u64 = 5_000
-priv const GROUP_BYTES: u64 = 8_388_608
 
 /// Stores a batch. Blocks for the disk, so call it from a worker. On a failure nothing is promised
 /// and the client should retry: events that did reach the disk are recognised.
@@ -53,149 +12,129 @@ pub fn Store.ingest(s: view Store, move batch: Batch) -> Receipt needs { std.sys
     let size: u64 = 0
     for e in batch.events { size += e.size() }
     let max = s.options.max_waiting
-    let room = s.load.with { mut q => enter(mut q, size, max) }
+    let dataset = batch.dataset
+    let room = s.load.with { mut q => enter(mut q, dataset, size, max) }
     if !room { fail core.Error.new(.Busy, "too many events are waiting for the disk", "retry in a few seconds") }
-    let mine = std.sync.Channel.new<Reply>(2)
+    let mine = std.sync.Channel.new<Reply>(1)
     defer std.sync.Channel.release(move mine)
     push_waiting(s.waiting, Waiting { bytes: size, batch, to: mine.sink() })
     let first = s.load.with { mut q => take_lead(mut q) }
-    if first && !wake_writer(s) { lead(s, mine)? }
+    if first && !wake_writer(s) { lead(s)? }
+    match try mine.recv() {
+        .Ok(r) => r.got?,
+        .Err(_) => fail core.Error.new(.Internal, "the store is closed", "restart bloodhog"),
+    }
+}
+
+/// Commits until nobody waits, also for those who came later.
+priv fn lead(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     loop {
-        match try mine.recv() {
-            .Ok(.Answer(.Ok(r))) => break r,
-            .Ok(.Answer(.Err(e))) => fail e,
-            .Ok(.Lead) => lead(s, mine)?,
-            .Err(_) => fail core.Error.new(.Internal, "the store is closed", "restart bloodhog"),
+        let w = take_writer(s)?
+        let more = store_group(s, mut w)
+        give_writer(s, move w)
+        if end_lead(s, more) { return }
+    }
+}
+
+/// Ends the lead when nothing is left. A request is in the queue before it asks who leads, so none is overlooked.
+priv fn end_lead(s: view Store, more: bool) -> bool {
+    let waiting: view std.sync.Channel<Waiting> = s.waiting
+    s.load.with { mut q =>
+        if more || waiting.len() > 0 { false } else {
+            q.led = false
+            true
         }
     }
-}
-
-/// Whether there is room for `bytes` more.
-priv fn enter(mut q: Load, bytes: u64, max: u64) -> bool {
-    if q.bytes > 0 && q.bytes + bytes > max { return false }
-    q.bytes += bytes
-    true
-}
-
-priv fn take_lead(mut q: Load) -> bool {
-    let free = !q.led
-    q.led = true
-    free
-}
-
-priv fn push_waiting(to: std.sync.Channel<Waiting>, move one: Waiting) {
-    match move to.try_send(move one) {
-        .Ok(_) => {},
-        .Err(.Full { item }) | .Err(.Closed { item }) => drop_waiting(move item),
-    }
-}
-
-/// Its request then hears that the store is closed.
-priv fn drop_waiting(move one: Waiting) {
-    let Waiting { to, .. } = move one
-    std.sync.Sink.close(to)
-    std.sync.Sink.release(move to)
-}
-
-/// Writes until the caller's own events are answered, then lets the next one lead.
-priv fn lead(s: view Store, mine: view std.sync.Channel<Reply>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let w = take_writer(s)?
-    while mine.len() == 0 { store_group(s, mut w) }
-    give_writer(s, move w)
-    loop {
-        match move s.waiting.try_recv() {
-            .Ok(next) => {
-                let to = next.to.share()
-                push_waiting(s.first, move next)
-                let _ = to.try_send(Reply.Lead)
-                std.sync.Sink.release(move to)
-                return
-            },
-            .Err(_) => {},
-        }
-        // A request is in the queue before it asks who leads, so none is overlooked.
-        let waiting: view std.sync.Channel<Waiting> = s.waiting
-        let ended = s.load.with { mut q => end_lead(mut q, waiting) }
-        if ended { return }
-    }
-}
-
-priv fn end_lead(mut q: Load, waiting: view std.sync.Channel<Waiting>) -> bool {
-    if waiting.len() > 0 { return false }
-    q.led = false
-    true
 }
 
 /// Counts something about a dataset that no stored event shows, such as events refused before they
 /// got here. Written with the next commit, or by `Store.maintain`.
 pub fn Store.count(s: view Store, dataset: u32, what: str, n: u64) { s.counts.with { mut all => count_in(mut all, dataset, what, n) } }
 
-priv fn next_waiting(s: view Store) -> Option<Waiting> {
-    match move s.first.try_recv() {
-        .Ok(one) => .Some(move one),
-        .Err(_) => match move s.waiting.try_recv() { .Ok(one) => .Some(move one), .Err(_) => .None },
-    }
-}
-
-priv fn store_group(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let to: Vec<std.sync.Sink<Reply>> = Vec.new_linear()
-    let items: Vec<Item> = []
-    let bytes: u64 = 0
-    while items.len() < GROUP_EVENTS && bytes < GROUP_BYTES {
-        match move next_waiting(s) {
-            .Some(one) => {
-                let Waiting { bytes: size, batch, to: sink } = move one
-                bytes += size
-                let Batch { dataset, events } = batch
-                let at: u64 = 0
-                for e in move events {
-                    items.push(Item { job: to.len(), at, row: core.Row { dataset, ids: core.Ids { name: 0 }, event: e } })
-                    at += 1
-                }
-                to.push_linear(move sink)
-            },
-            .None => break,
-        }
-    }
-    s.load.with { mut q => q.bytes -= bytes }
+/// One commit. Answers whether something is left for the next.
+priv fn store_group(s: view Store, mut w: Writer) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    collect(mut w.queue, s.waiting)
+    let refused: Vec<bool> = Vec.filled<bool>(w.queue.jobs.len(), false)
+    let items = take_items(s, mut w.queue, mut refused)
     let fates: Vec<Fate> = [Fate.Open for _ in items]
-    let r = try store_items(s, mut w, mut items, mut fates)
-    let why = match r {
-        .Ok(_) => core.Error.new(.Internal, "the events were not stored", "retry"),
-        .Err(e) => e,
-    }
-    let receipts: Vec<Receipt> = [Receipt {} for _ in 0..to.len()]
-    let open: Vec<bool> = Vec.filled<bool>(to.len(), false)
-    for i in 0..items.len() {
-        let job = items[i].job
-        match fates[i] {
-            .Open => open[job] = true,
-            .Stored => receipts[job].stored += 1,
-            .Duplicate => receipts[job].duplicates += 1,
-            .Dropped(why) => receipts[job].dropped.push(Drop { at: items[i].at, why: why.clone() }),
-            .Failed(why) => receipts[job].dropped.push(Drop { at: items[i].at, why: why.clone(), failed: true }),
+    let failed: Option<core.Error> = if items.is_empty() { .None } else { (try store_items(s, mut w, mut items, mut fates)).err() }
+    let busy = core.Error.new(.Busy, "events arrive faster than they can be written to segments", "retry in a few seconds")
+    let open: Vec<bool> = Vec.filled<bool>(w.queue.jobs.len(), false)
+    // From the last one, so that what is not decided goes back in order.
+    for x in move reversed(items) {
+        let Item { job, at, row } = x
+        let core.Row { event, .. } = row
+        match move try fates.pop() {
+            .Ok(.Stored) => w.queue.jobs[job].receipt.stored += 1,
+            .Ok(.Duplicate) => w.queue.jobs[job].receipt.duplicates += 1,
+            .Ok(.Dropped(why)) => w.queue.jobs[job].receipt.dropped.push(Drop { at, why }),
+            .Ok(.Failed(why)) => w.queue.jobs[job].receipt.dropped.push(Drop { at, why, failed: true }),
+            .Ok(.Open) | .Err(_) => {
+                open[job] = true
+                w.queue.jobs[job].rest.push(Late { at, event })
+            },
         }
     }
+    let all = std.mem.replace<Vec<Job>>(mut w.queue.jobs, [])
     let i: u64 = 0
-    for sink in move to {
-        let answer: Result<Receipt, core.Error> = if open[i] { .Err(why.clone()) } else { .Ok(receipts[i].clone()) }
-        let _ = sink.try_send(Reply.Answer(answer))
-        std.sync.Sink.release(move sink)
+    for job in move all {
+        if failed is .Some(why) && open[i] {
+            answer(s, mut w.queue, job, .Err(why.clone()))
+        } else if refused[i] {
+            answer(s, mut w.queue, job, .Err(busy.clone()))
+        } else if job.rest.is_empty() {
+            let r = job.receipt.clone()
+            r.dropped.sort_by { a, b => a.at.cmp(b.at) }
+            answer(s, mut w.queue, job, .Ok(r))
+        } else {
+            w.queue.jobs.push(job)
+        }
         i += 1
     }
+    !w.queue.jobs.is_empty()
+}
+
+priv fn reversed(move items: Vec<Item>) -> Vec<Item> {
+    items.reverse()
+    items
+}
+
+/// The events of the next commit. `refused` marks batches for which the events in memory leave no room.
+priv fn take_items(s: view Store, mut q: Queue, mut refused: Vec<bool>) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let bytes: u64 = 0
+    // What each dataset may still add. Nothing else adds events before this commit is done.
+    let room: Map<u32, engine.Room> = Map.new()
+    for i in turns(q) {
+        let dataset = q.jobs[i].dataset
+        let mine = room.lookup(dataset) ?? s.live.with { mut l => l.mem.room(dataset) }
+        while items.len() < GROUP_EVENTS && bytes < GROUP_BYTES {
+            let .Ok(x) = try q.jobs[i].rest.pop() else { break }
+            let size = x.event.size()
+            if mine.rows == 0 || mine.bytes < size {
+                q.jobs[i].rest.push(x)
+                refused[i] = true
+                break
+            }
+            mine.rows -= 1
+            mine.bytes -= size
+            bytes += size
+            let Late { at, event } = x
+            items.push(Item { job: i, at, row: core.Row { dataset, ids: core.Ids { name: 0 }, event } })
+        }
+        room.insert(dataset, mine)
+    }
+    items
 }
 
 priv fn store_items(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if w.full { fail db_error(.Full) }
     if w.stale { revive(s, mut w)? }
-    let bytes: u64 = 0
-    for i in items { bytes += i.row.event.size() }
-    let room = s.live.with { mut l => l.mem.has_room(items.len(), bytes) }
-    if !room { fail core.Error.new(.Busy, "events arrive faster than they can be written to segments", "retry in a few seconds") }
     store_range(s, mut w, mut items, mut fates, 0, items.len())?
 }
 
-/// Stores `items[from..to]`. When they fail for a reason of their own they are split until the event
+/// Stores `items[from..to]`, or the first of them when their time is up; the others stay open. When they fail for a reason
+/// of their own they are split until the event
 /// at fault is alone and can be dropped.
 priv fn store_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>, from: u64, to: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let first = try commit_range(s, mut w, mut items, mut fates, from, to)
@@ -238,10 +177,12 @@ priv fn commit_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fat
     // They stay in `s.counts` until the commit that has them, because a failure throws `w.state` away.
     let counts = s.counts.with { mut all => all.entries() }
     for (key, n) in counts { count_in(mut w.state.folk.counts, key.0, key.1, n) }
-    let got = place_range(mut w.conn, mut w.state, mut items, from, to, core.floor_div(now_ms(), core.DAY_MS))?
+    let placed = place_range(mut w.conn, mut w.state, mut items, from, to, core.floor_div(now_ms(), core.DAY_MS), std.sys.Clock.now() + s.options.max_commit)?
+    let got = placed.fates
+    note_use(mut w.queue, placed.spent, std.sys.Clock.now())
     settle_counts(s, counts)
     s.live.with { mut l =>
-        for i in from..to {
+        for i in from..from + got.len() {
             if !(got[i - from] is .Stored) { continue }
             strip(mut items[i].row.event)
             l.mem.add(items[i].row)
@@ -250,7 +191,7 @@ priv fn commit_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fat
         for m in w.state.folk.moved { note_actor(mut l.crowds, m.dataset, m.aid, m.person, m.first) }
     }
     w.state.folk.moved.clear()
-    for i in from..to { fates[i] = got[i - from].clone() }
+    for i in 0..got.len() { fates[from + i] = got[i].clone() }
 }
 
 /// Takes away what is in the file now. More may have been counted meanwhile.
@@ -264,12 +205,12 @@ priv fn settle_counts(s: view Store, written: Vec<((u32, str), u64)>) {
     }
 }
 
-priv fn place_range(mut c: Conn, mut state: State, mut items: Vec<Item>, from: u64, to: u64, today: i64) -> Vec<Fate> needs { std.sys.Fs } fails { core.Error } {
+priv fn place_range(mut c: Conn, mut state: State, mut items: Vec<Item>, from: u64, to: u64, today: i64, until: u64) -> Placed needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     shed_books(mut state)
     if today > state.dedupe.day {
         conn_tx<(), core.Error>(mut c) { mut c => roll_dedupe(mut c, mut state.dedupe, today)? }?
     }
-    conn_tx<Vec<Fate>, core.Error>(mut c) { mut c => place(mut c, mut state, mut items, from, to, std.num.max(today, state.dedupe.day))? }?
+    conn_tx<Placed, core.Error>(mut c) { mut c => place(mut c, mut state, mut items, from, to, std.num.max(today, state.dedupe.day), until)? }?
 }
 
 /// After a failure nobody knows whether the last commit is on disk. Opens the file again and reads

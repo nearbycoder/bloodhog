@@ -1,0 +1,91 @@
+namespace store
+
+test "one site cannot fill the room of the others while they wait" {
+    let q = Load { bytes: 0, of: Map.new(), led: false, served: false }
+    let taken: u64 = 0
+    while enter(mut q, 1, 10, 1_000) { taken += 10 }
+    assert taken == 750 && enter(mut q, 2, 100, 1_000) && enter(mut q, 3, 10, 1_000)
+    assert !enter(mut q, 1, 10, 1_000)
+    for _ in 0..75 { leave(mut q, 1, 10) }
+    assert q.bytes == 110 && q.of.len() == 2 && enter(mut q, 1, 10, 1_000)
+    let empty = Load { bytes: 0, of: Map.new(), led: false, served: false }
+    assert enter(mut empty, 1, 5_000, 1_000) && !enter(mut empty, 2, 1, 1_000)
+}
+
+priv fn job(id: u64, dataset: u32) -> Job { Job { id, dataset, bytes: 1, rest: [], receipt: Receipt {} } }
+
+test "who used the thread least comes first, and use is forgotten" {
+    let q = empty_queue()
+    q.jobs = [job(0, 1), job(1, 1), job(2, 2), job(3, 3)]
+    let used: Map<u32, u64> = Map.new()
+    used.insert(1, 80_000_000)
+    used.insert(3, 10_000)
+    note_use(mut q, used, 5_000_000_000)
+    let order = turns(q)
+    note_use(mut q, Map.new(), 8_000_000_000)
+    let later = q.used.lookup(1)
+    note_use(mut q, Map.new(), 60_000_000_000)
+    let left = q.used.len()
+    end_queue(move q)
+    assert order == [2, 3, 0, 1] && later == .Some(10_000_000) && left == 0
+}
+
+/// What `n` events of a site wait for, and where they hear about it.
+priv fn bring(s: view Store, dataset: u32, first: u64, n: u64) -> std.sync.Channel<Reply> {
+    let to = std.sync.Channel.new<Reply>(1)
+    let events = [event(first + i, "click", "u$i", NOON - i.to_i64()) for i in 0..n]
+    let _ = s.load.with { mut q => enter(mut q, dataset, n, 1_000_000) }
+    push_waiting(s.waiting, Waiting { bytes: n, batch: Batch { dataset, events }, to: to.sink() })
+    move to
+}
+
+priv fn heard(from: view std.sync.Channel<Reply>) -> Option<Receipt> {
+    match move from.try_recv() { .Ok(r) => r.got.ok(), .Err(_) => .None }
+}
+
+test "a commit ends when its time is up, and the next one begins with another site" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_with(Options { path: "/bloodhog.db", reserve: 65_536, max_commit: 0 })?
+        defer Store.close(move s)
+        let loud = bring(s, 1, 0, 40)
+        defer std.sync.Channel.release(move loud)
+        let w = take_writer(s)?
+        let more = store_group(s, mut w)
+        w.queue.used.insert(1, 1_000_000)
+        let quiet = bring(s, 2, 1_000, 1)
+        let again = store_group(s, mut w)
+        let quiet_heard = heard(quiet)
+        let loud_waits = heard(loud).is_none()
+        std.sync.Channel.release(move quiet)
+        let commits: u64 = 2
+        while again {
+            again = store_group(s, mut w)
+            commits += 1
+        }
+        give_writer(s, move w)
+        assert more && quiet_heard == .Some(Receipt { stored: 1 }) && loud_waits
+        assert commits == 41 && heard(loud) == .Some(Receipt { stored: 40 })
+        assert visible(s, 1)? == 40 && visible(s, 2)? == 1
+        // The same through the front door.
+        assert s.ingest(Batch { dataset: 1, events: [event(n, "click", "ann", NOON) for n in 20..60] })? == Receipt { stored: 20, duplicates: 20 }
+    }
+}
+
+test "only the site without room in memory is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test(engine.Limits { rows: 10, bytes: 1_048_576 })?
+        defer Store.close(move s)
+        let loud = bring(s, 1, 0, 60)
+        defer std.sync.Channel.release(move loud)
+        let quiet = bring(s, 2, 1_000, 5)
+        defer std.sync.Channel.release(move quiet)
+        let w = take_writer(s)?
+        let more = store_group(s, mut w)
+        give_writer(s, move w)
+        let refused: Option<core.Error> = match move loud.try_recv() { .Ok(r) => r.got.err(), .Err(_) => .None }
+        assert !more && heard(quiet) == .Some(Receipt { stored: 5 })
+        assert refused is .Some(e) && e.code == .Busy
+        // What was stored of it is recognised when it comes again.
+        assert visible(s, 1)? == 40
+    }
+}

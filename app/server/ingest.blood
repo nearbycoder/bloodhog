@@ -43,15 +43,15 @@ priv fn wire_head(app: view App, meta: http.RequestMeta, req: http.Request) -> O
     let door: Option<store.Door> = if key.is_empty() { .None } else { open_door(app.store, key) }
     if !key.is_empty() && door is .None { return .Some(client_reply(wire.unknown_key())) }
     let trusted = door is .Some(d) && d.key.kind is .Secret
-    // The servers of an app all share one address.
-    if !trusted {
-        let wait = Limits.wait_for_ip(.Ingest, client_ip(forwarded_for(req), app.cfg.proxy_hops), now) ?? match door { .Some(d) => Limits.wait_for_key(d.key.id, now) ?? 0, .None => 0 }
-        if wait > 0 { return .Some(client_reply(slow_down(wait))) }
-    }
     let said: Option<u64> = try std.num.parse_u64((req.header("Content-Length") ?? "").trim())
     // Chunks do not say how much is coming.
     let size = said ?? if req.header("Transfer-Encoding") is .Some(_) { wire.MAX_WIRE_BYTES } else { 0 }
-    if !Limits.book(meta.conn_id.slot, size, now) { return .Some(client_reply(wire.busy(5))) }
+    // The servers of an app all share one address.
+    if !trusted {
+        let wait = Limits.wait_for_ip(.Ingest, client_ip(forwarded_for(req), app.cfg.proxy_hops), now) ?? match door { .Some(d) => Limits.wait_for_key(d.key.id, size, now) ?? 0, .None => 0 }
+        if wait > 0 { return .Some(client_reply(slow_down(wait))) }
+    }
+    if !Limits.book(meta.conn_id.slot, if trusted { .None } else { client_ip(forwarded_for(req), app.cfg.proxy_hops) }, size, now) { return .Some(client_reply(wire.busy(5))) }
     .None
 }
 
@@ -62,7 +62,7 @@ priv fn slow_down(secs: u64) -> wire.Reply {
 }
 
 /// Answers a client path. `route` is what `wire` calls it.
-priv fn answer_wire(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn answer_wire(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let r = wire_request(req, arrived_at(meta))
     let .Some(route) = wire.Route.of(r.path) else { return client_reply(wire.not_supported()) }
     if route is .Tracker { return send_tracker(app, req, r.key()) }
@@ -107,13 +107,75 @@ priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
     out
 }
 
+/// Whose turn it is with this request, as far as that shows before the body is read. A request with a key that
+/// nobody has, or one that stands where no SDK puts it, waits in the one line of all such requests.
+priv fn party_of(s: view store.Store, r: wire.Request, body: [u8]) -> u64 {
+    let key = r.key()
+    let names = wire.keys_in(body)
+    if !key.is_empty() { names = [key] }
+    for name in names {
+        if open_door(s, name) is .Some(d) { return party_of_key(d.key.id) }
+    }
+    NAMELESS
+}
+
+/// The longest a request waits for its turn. SDKs give up a little later.
+priv const TURN_WAIT: std.time.Duration = std.time.millis(10_000)
+
 /// Stores the events of a request. It answers 200 only when each one is on disk, was there before, or
 /// is named in the answer.
-priv fn take_events(app: view App, req: http.Request, r: wire.Request) -> wire.Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
-    let (batch, door) = match read_events(app, req, r) {
+priv fn take_events(app: view App, req: http.Request, r: wire.Request) -> wire.Reply needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let body = req.body_bytes()
+    let party = party_of(app.store, r, body)
+    if wire.likely_size(body) <= wire.SMALL_BODY_BYTES && store_small(app, req, r, party) is .Some(answer) { return answer }
+    store_large(app, req, r, party)
+}
+
+/// Reads the body in one of the places for small ones and waits for the disk after it left that. `.None` when it is
+/// larger than it says.
+priv fn store_small(app: view App, req: http.Request, r: wire.Request, party: u64) -> Option<wire.Reply> needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if !app.gate.enter(.Small, party, TURN_WAIT) { return .Some(wire.busy(5)) }
+    let began = std.sys.Clock.now()
+    let got = open_events(app, req, r, party, wire.SMALL_BODY_BYTES)
+    let batch = match got { .Ok(x) => x.envelope.read(r, x.door.site, x.target), .Err(_) => wire.Batch {} }
+    let now = std.sys.Clock.now()
+    app.gate.leave(.Small, party, now.saturating_sub(began), now)
+    let x = match got {
+        .Ok(x) => x,
+        .Err(no) => return if no.status == 413 && req.body_bytes().len() <= wire.SMALL_BODY_BYTES { .None } else { .Some(no) },
+    }
+    if store_part(app, req, x.door, mut batch) is .Some(no) { return .Some(no) }
+    .Some(batch.reply(r))
+}
+
+/// Bytes of events that a large body stores at once. Others get their turn at the disk in between.
+priv const PART_BYTES: u64 = 4_194_304
+
+/// The same for a large body. It keeps the only place for them until its last event is stored, so there is never
+/// more than one in memory.
+priv fn store_large(app: view App, req: http.Request, r: wire.Request, party: u64) -> wire.Reply needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if !app.gate.enter(.Large, party, TURN_WAIT) { return wire.busy(5) }
+    let began = std.sys.Clock.now()
+    defer {
+        let now = std.sys.Clock.now()
+        app.gate.leave(.Large, party, now.saturating_sub(began), now)
+    }
+    let x = match open_events(app, req, r, party, wire.MAX_BODY_BYTES) {
         .Ok(x) => x,
         .Err(no) => return no,
     }
+    let all = wire.Batch {}
+    let at = wire.Progress {}
+    while !x.envelope.is_done(at) {
+        let part = x.envelope.read_next(r, x.door.site, x.target, mut at, PART_BYTES)
+        if store_part(app, req, x.door, mut part) is .Some(no) { return no }
+        for d in part.dropped { all.dropped.push(d.clone()) }
+    }
+    all.reply(r)
+}
+
+/// Stores what is accepted. `.Some` when that failed, and then the client has to send everything again.
+priv fn store_part(app: view App, req: http.Request, door: store.Door, mut batch: wire.Batch) -> Option<wire.Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let main = door.main.id
     for d in batch.dropped { app.store.count(main, "dropped: ${core.wire_name(d.reason)}", 1) }
     for (what, n) in batch.warnings.counts { app.store.count(main, "warning: ${core.wire_name(what)}", n) }
@@ -122,15 +184,21 @@ priv fn take_events(app: view App, req: http.Request, r: wire.Request) -> wire.R
     }
     if door.key.state is .Retired { app.store.count(main, "warning: retired_key", batch.accepted.len()) }
 
-    let sets: Vec<u32> = []
-    for a in batch.accepted { if !sets.contains(a.dataset) { sets.push(a.dataset) } }
-    for id in sets {
-        let events = [a.event.clone() for a in batch.accepted if a.dataset == id]
-        let ids = [(e.uuid.text(), e.name.clone()) for e in events]
-        let got = app.store.ingest(store.Batch { dataset: id, events }) catch { e => return not_stored(app, e) }
+    let sets: Vec<store.Batch> = []
+    let accepted = std.mem.replace<Vec<wire.Accepted>>(mut batch.accepted, [])
+    for a in move accepted {
+        let wire.Accepted { dataset, event, .. } = a
+        match sets.find_index({ s => s.dataset == dataset }) {
+            .Some(i) => sets[i].events.push(event),
+            .None => sets.push(store.Batch { dataset, events: [event] }),
+        }
+    }
+    for set in move sets {
+        let ids = [(e.uuid.text(), e.name.clone()) for e in set.events]
+        let got = app.store.ingest(move set) catch { e => return .Some(not_stored(app, e)) }
         for d in got.dropped { batch.dropped.push(told(door.site.slug, d, ids[d.at].0, ids[d.at].1)) }
     }
-    batch.reply(r)
+    .None
 }
 
 /// An event the store did not take, as the client hears it. When nothing is wrong with the event, the log says why.
@@ -146,29 +214,38 @@ priv fn not_stored(app: view App, e: core.Error) -> wire.Reply needs { std.Log }
     wire.busy(if e.code is .DiskFull { 30 } else { 5 })
 }
 
-/// The part that needs memory rather than time.
-priv fn read_events(app: view App, req: http.Request, r: wire.Request) -> Result<(wire.Batch, store.Door), wire.Reply> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
-    if !app.parsers.acquire_timeout(1, std.time.millis(10_000)) { return .Err(wire.busy(5)) }
-    defer app.parsers.release(1)
-    let envelope = r.open(req.body_bytes()) catch { e => {
+priv struct Opened { envelope: wire.Envelope, door: store.Door, target: wire.Target }
+
+/// Unpacks a body of up to `most` bytes, counts it for whoever sent it, and finds out where its events go.
+priv fn open_events(app: view App, req: http.Request, r: wire.Request, party: u64, most: u64) -> Result<Opened, wire.Reply> needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
+    let named = !r.key().is_empty()
+    let size = wire.likely_size(req.body_bytes())
+    if !named && key_of_party(party) is .Some(id) && Limits.wait_for_key(id, size, std.sys.Clock.now()) is .Some(secs) { return .Err(slow_down(secs)) }
+    let envelope = r.open(req.body_bytes(), most) catch { e => {
+        // How much was unpacked before that showed is not known, so it counts as much as it may have been.
+        Limits.charge(ip, key_of_party(party), most, std.sys.Clock.now())
         let key = r.key()
         if !key.is_empty() && open_door(app.store, key) is .Some(d) { app.store.count(d.main.id, "dropped: request ${core.wire_name(e)}", 1) }
         return .Err(e.reply())
     } }
-    let .Some(door) = open_door(app.store, envelope.key) else { return .Err(wire.unknown_key()) }
-    let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
+    let found = open_door(app.store, envelope.key)
+    let trusted = found is .Some(d) && d.key.kind is .Secret
+    if !trusted { Limits.charge(ip, match found { .Some(d) => .Some(d.key.id), .None => .None }, envelope.size(), std.sys.Clock.now()) }
+    let .Some(door) = found else { return .Err(wire.unknown_key()) }
+    if !named && party == NAMELESS && !trusted && Limits.wait_for_key(door.key.id, size, std.sys.Clock.now()) is .Some(secs) { return .Err(slow_down(secs)) }
     let salts = salts_of(app.store, door.site.slug) catch { e => return .Err(not_stored(app, e)) }
     let fresh = seed() catch { _ => return .Err(wire.busy(5)) }
     let target = wire.Target {
         main: door.main.clone(),
         dev: door.dev.clone(),
-        trusted: door.key.kind is .Secret,
+        trusted,
         ip: match ip { .Some(a) => a.text(), .None => "" },
         country: if app.cfg.country_header.is_empty() { "" } else { req.header(app.cfg.country_header) ?? "" },
         salts,
         seed: fresh,
     }
-    .Ok((envelope.read(r, door.site, target), door))
+    .Ok(Opened { envelope, door, target })
 }
 
 priv fn salts_of(s: view store.Store, slug: str) -> Vec<wire.Salt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

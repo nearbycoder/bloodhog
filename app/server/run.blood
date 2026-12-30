@@ -81,7 +81,7 @@ priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
             let commits = fork { app.store.write_loop() }
             let writers = fork { ingest.run() }
             let readers = fork { query.run() }
-            let why = provide { WorkerLane.Two(ingest, query), Exchange.Main(app), Ticker.Main, http.PipeLane.None } { react(move server, signals) }
+            let why = provide { WorkerLane.Two(app, ingest, query, cfg.ingest_workers), Exchange.Main(app), Ticker.Main, http.PipeLane.None } { react(move server, signals) }
             ingest.close()
             query.close()
             writers.join_ok()

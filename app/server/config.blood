@@ -22,7 +22,7 @@ pub struct Config {
     pub setup_token: Option<str> = .None
     /// Workers wait for the disk most of the time, and those that wait together share a commit.
     pub ingest_workers: u64 = 32
-    /// Bodies unpacked and read at once. One can grow to 64 MiB.
+    /// Small bodies unpacked and read at once. One large body goes beside them, which can grow to 64 MiB.
     pub parsers: u64 = 2
     pub query_workers: u64 = 6
     pub queries: ops.Limits = ops.Limits {}
@@ -37,6 +37,12 @@ pub struct Config {
     /// Requests of one public key.
     pub key_per_sec: u64 = 2_000
     pub key_burst: u64 = 10_000
+    /// Bytes of JSON of one address and of one public key, unpacked. Reading a gigabyte takes about seven seconds of a
+    /// processor. The bursts let a phone send what it kept for weeks, and an app catch up after an outage.
+    pub ip_bytes_per_sec: u64 = 8_388_608
+    pub ip_bytes_burst: u64 = 268_435_456
+    pub key_bytes_per_sec: u64 = 33_554_432
+    pub key_bytes_burst: u64 = 536_870_912
     /// Daily copies kept in `data/backups`. 0 makes none.
     pub backups: u64 = 2
 }
