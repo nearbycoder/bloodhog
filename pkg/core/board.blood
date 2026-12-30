@@ -87,6 +87,8 @@ pub struct Board {
     pub buckets: Vec<Bucket>
     /// Hours, days or weeks.
     pub interval: Interval
+    /// The time zone that names the hours, when some site has another time. Else empty.
+    pub clock: str = ""
     /// `2026-12-02 to 2026-12-29`, and the range before up to the same hour of its last day.
     pub dates: str
     pub before_dates: str
@@ -173,14 +175,22 @@ pub fn BoardSite.share_from(x: BoardSite, origin: Slice) -> Option<f64> {
 
 /// All sites together. Visitors are counted per site: who was on two sites counts on both. Sites without a number for `m`
 /// are not in it, and a rate is that of all sites with a goal together. A sum of some sites would look like a loss, so a
-/// period that is outside the range of one of them has none.
+/// day that is outside the range of one of them has none. Hours are the sum of the sites that have them: midnight comes at
+/// another hour for each, and "today" could have no hour in common.
 pub fn Board.points(b: Board, m: Metric, before: bool = false) -> Vec<Option<f64>> {
     let since = earliest(b.sites, before) ?? 0
     [if i < since || !b.is_shared(i, m, before) { .None } else { sum_of(b.sites, m, { x => if before { x.before[i] } else { x.now[i] } }) } for i in 0..b.buckets.len()]
 }
 
-/// Whether period `i` is in the range of every site that has `m`, as far as it had begun.
-priv fn Board.is_shared(b: Board, i: u64, m: Metric, before: bool = false) -> bool { b.sites.all({ x => !x.has(m) || x.is_early(i, before) || !(x.covers[i] is .Outside) }) }
+/// Whether all sites together have period `i`: a day when it is in the range of every site that has `m`, as far as it had
+/// begun, and an hour when it is in that of one.
+fn Board.is_shared(b: Board, i: u64, m: Metric, before: bool = false) -> bool {
+    if b.interval is .Hour { return b.sites.any({ x => x.has(m) && !(x.covers[i] is .Outside) }) }
+    b.sites.all({ x => !x.has(m) || x.is_early(i, before) || !(x.covers[i] is .Outside) })
+}
+
+/// Whether the hours of the range are not the same for all sites, because midnight is not.
+pub fn Board.has_gaps(b: Board) -> bool { b.interval is .Hour && b.sites.any({ x => x.covers.any({ c => c is .Outside }) }) }
 
 /// The first period of all sites together.
 pub fn Board.start(b: Board, m: Metric) -> Option<u64> {

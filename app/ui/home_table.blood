@@ -131,11 +131,17 @@ priv fn event_line(p: HomePage, i: u64) -> str {
     charts.mini([charts.Mini { slot: s.slot(i) ?? charts.INK, values: own }], s.is_open(i), charts.FLOOR, true)
 }
 
-/// Whether a period of a report is in the range of site `i`. Days are the same when they have one name, and hours when they
-/// are one moment.
-priv fn Scene.has_period(s: Scene, i: u64, b: core.Bucket) -> bool {
-    let at = s.board.buckets.find_index({ x => x.label == b.label || x.from == b.from }) ?? return true
-    !(s.board.sites[i].covers[at] is .Outside)
+/// Whether a period of a report is in the range of site `i`. Days are the same when they have one name. Hours can have
+/// another clock there, so they are the same when they overlap.
+fn Scene.has_period(s: Scene, i: u64, b: core.Bucket) -> bool {
+    let covers = s.board.sites[i].covers.view_of()
+    let all = s.board.buckets.view_of()
+    if s.board.interval is .Hour {
+        for k in 0..all.len { if all[k].from < b.to && b.from < all[k].to && !(covers[k] is .Outside) { return true } }
+        return false
+    }
+    let at = s.board.buckets.find_index({ x => x.label == b.label }) ?? return true
+    !(covers[at] is .Outside)
 }
 
 /// Money as it is read, one line for each currency.

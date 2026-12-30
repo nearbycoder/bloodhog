@@ -396,16 +396,18 @@ pub struct Frame {
     pub buckets: Vec<Bucket>
 }
 
-/// Turns the plan's dates into moments. `zone` is `plan.zone`, or else the site's own.
-pub fn Plan.frame(p: Plan, zone: Zone, week: WeekStart, now: i64) -> Frame fails { Error } {
+/// Turns the plan's dates into moments. `zone` is `plan.zone`, or else the site's own. With `clock` the hours of the range
+/// are those of another zone, so that several sites have the same ones.
+pub fn Plan.frame(p: Plan, zone: Zone, week: WeekStart, now: i64, clock: Option<Zone> = .None) -> Frame fails { Error } {
     let range = p.span.resolve(zone, week, now)?
-    if p.earlier { return frame_before(range, buckets(range, zone, p.interval, week, now)?, zone) }
+    let list = buckets(range, if p.interval is .Hour { clock ?? zone } else { zone }, p.interval, week, now)?
+    if p.earlier { return frame_before(range, list, zone) }
     let before: Option<Range> = match p.compare {
         .None => .None,
         .Previous => .Some(range.previous(zone)),
         .Year => .Some(range.year_before(zone)),
     }
-    Frame { range, before, buckets: buckets(range, zone, p.interval, week, now)? }
+    Frame { range, before, buckets: list }
 }
 
 /// The range before `range` with the same periods moved back, so the first of both are comparable, and so on.

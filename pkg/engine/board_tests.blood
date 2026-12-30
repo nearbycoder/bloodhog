@@ -10,10 +10,12 @@ priv fn board_ask(c: Case, q: core.Query, views: Vec<u64>, earlier: bool, batch:
     ask
 }
 
-/// The same question to site `i` alone.
+/// The same question to site `i` alone. Its hours are those of the board's clock.
 priv fn one_site(c: Case, whole: Ask, i: u64, q: core.Query) -> core.Report fails { core.Error } {
     let plan = core.Query { events: if i == 2 || q.kind is .Trend { [] } else { q.events.clone() }, ..q.clone() }.check(whole.now)?
-    ask_engine(c, Ask { plan, parts: [whole.parts[i].clone()], ..whole.clone() })?
+    let part = whole.parts[i].clone()
+    if whole.plan.interval is .Hour { part.zone = whole.parts[common_zone(whole)].zone.clone() }
+    ask_engine(c, Ask { plan, parts: [part], ..whole.clone() })?
 }
 
 priv fn cut_text(rows: Vec<(core.Slice, core.Visit)>) -> Vec<str> {
@@ -68,14 +70,21 @@ test "a board is split only by what a visit has one value of" {
     assert r is .Err(e) && e.code is .BadArgument
 }
 
-test "hours of a zone that is half an hour off belong to those of the others, and what only some sites have is not complete" {
+test "sites of several zones have the hours of one clock, and what only some sites have is not complete" {
     let c = new_case(47, 100, 3, 10)?
     let two: Ask = board_ask(c, core.Query { kind: .Sessions, from: "24h", interval: .Hour }, [], false, 400_000)?
     // London and Kolkata.
     let ask = Ask { parts: [two.parts[1].clone(), two.parts[2].clone()], ..two.clone() }
-    assert new_axis(ask)?.buckets.len() > 45
-    let a = new_axis(ask, true)?
-    assert a.buckets.len() <= 26 && [b.partial for b in a.buckets.slice(2, 23)] == [false for _ in 2..23]
+    let a = new_axis(ask)?
+    assert a.buckets.len() <= 25 && a.places[0] == a.places[1] && [b.partial for b in a.buckets.slice(1, 24)] == [false for _ in 1..24]
+    // The clock is that of the first site, or of most of them.
+    assert a.buckets.all({ b => b.label.ends_with(":00+01:00") }) && has_other_clock(ask, a)
+    let more = Ask { parts: [ask.parts[0].clone(), ask.parts[1].clone(), ask.parts[1].clone()], ..ask.clone() }
+    assert new_axis(more)?.buckets.all({ b => b.label.ends_with(":00+05:30") }) && !has_other_clock(Ask { parts: [ask.parts[1].clone()], ..ask.clone() }, a)
+    // Midnight in Kolkata is half past seven in the evening in London.
+    let today = new_axis(Ask { plan: core.Query { kind: .Trend, from: "today", interval: .Hour }.check(ask.now)?, now: c.now - c.now % core.DAY_MS + 20 * core.HOUR_MS + 1, ..ask.clone() })?
+    assert today.buckets.len() == 22 && today.places[1] == [19, 20, 21] && today.frames[1].buckets[0].partial
+    assert [b.label[11..13].clone() for b in today.buckets.slice(18, 22)] == ["18", "19", "20", "21"]
     let days = Ask { plan: core.Query { kind: .Trend, from: "7d", interval: .Day }.check(ask.now)?, now: c.now - c.now % core.DAY_MS + 20 * core.HOUR_MS, ..ask.clone() }
     // At 20:00 it is the next day in Kolkata.
     let b = new_axis(days)?

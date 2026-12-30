@@ -69,7 +69,7 @@ priv fn true_points(t: Truth, c: Case, earlier: bool) -> Vec<Point> fails { core
             }
             let .Some(y) = x else { continue }
             let currency = if p.measure is .Of { stat: _, target: .Amount } { e.currency.clone() } else { "" }
-            let bucket = if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, h.ts)]) }
+            let bucket = if earlier { "" } else { frame.buckets[bucket_at(frame.buckets, h.ts)].label.clone() }
             for s in h.steps { out.push(Point { step: s, key: key.clone(), currency: currency.clone(), bucket: bucket.clone(), x: y, actor: if p.measure is .Conversions { true_convert(t, c, h.row) } else { true_actor(t, c, h.row, actor) } }) }
         }
     }
@@ -120,7 +120,7 @@ priv fn check_trend(c: Case, q: core.Query, views: Vec<u64>) fails { core.Error,
         if !(listed.insert("$step|$key|$currency")) { fail Wrong { what: "$q: series twice" } }
         if s.points.len() != trend.buckets.len() { fail Wrong { what: "$q: wrong number of points" } }
         for b in 0..trend.buckets.len() {
-            let want = measure_points(m, points, step, key, currency, period_key(t.ask.plan, trend.buckets[b]))
+            let want = measure_points(m, points, step, key, currency, trend.buckets[b].label.clone())
             if !is_near(s.points[b], want) { fail Wrong { what: "$q ${s.name} ${s.key} ${trend.buckets[b].label}: got ${s.points[b]}, want $want" } }
         }
         let want = measure_points(m, points, step, key, currency, "")
