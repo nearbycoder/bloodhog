@@ -38,6 +38,7 @@ h2 { font-size: 13px; font-weight: 620; }
 h3 { font-size: 12px; font-weight: 600; color: var(--soft); margin: 14px 0 4px; }
 a { color: inherit; text-decoration-color: var(--past); text-underline-offset: 3px; text-decoration-thickness: 1px; }
 a:hover { text-decoration-color: var(--thread); }
+.out { text-decoration-line: none; } .out:hover, .out:focus-visible { color: var(--ink); text-decoration-line: underline; } .out::after { content: "\2197" / ""; margin-left: 3px; font-size: .85em; color: var(--soft); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
 code, pre { font-family: var(--mono); font-size: 12.5px; }
 ul, ol { padding: 0; list-style: none; }
@@ -274,7 +275,7 @@ a.cut:focus-visible { outline-offset: -2px; }
 .sites tbody tr:last-child > * { border-bottom: 0; }
 .sites th:first-child { text-align: left; width: 26%; max-width: 0; min-width: 140px; padding-left: 14px; } .sites th:last-child, .sites td:last-child { padding-right: 14px; }
 .sites tbody th { white-space: normal; overflow-wrap: anywhere; }
-.sites tbody th .soft { display: block; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sites .out { overflow: hidden; text-overflow: ellipsis; } .sites .out:focus-visible { outline-offset: -2px; } .sites .out + .out { margin-left: 8px; } .sites tbody th .soft { display: flex; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sites thead a { text-decoration: none; } .sites thead a:hover { color: var(--ink); text-decoration: underline; }
 .sites thead .on { color: var(--ink); font-weight: 600; } .sites thead .on::after { content: " ↓"; } .sites thead [aria-sort="ascending"] .on::after { content: " ↑"; }
 .sites tbody tr { position: relative; } .sites tbody tr:hover { background: var(--sunk); }

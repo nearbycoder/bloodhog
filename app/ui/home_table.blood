@@ -93,7 +93,7 @@ priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, a: core.Answer, row: u
             v.attr("scope", "row")
             pick_box(mut v, s, i)
             v.link(s.lens.site_href(x.site.slug), class: "site") { v => v.text(x.site.name) }
-            v.span(class: "soft") { v => v.text(std.text.join([d.text() for d in x.site.domains], ", ")) }
+            v.span(class: "soft") { v => domains(mut v, x.site.domains) }
         }
         v.el("td", class: "line") { v =>
             let line = if quiet { event_line(p, i) } else if blind { view_scene.mini(i) } else { people_scene.mini(i) }

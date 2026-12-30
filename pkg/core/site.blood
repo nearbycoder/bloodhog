@@ -109,6 +109,12 @@ pub fn Domain.parse(text: str) -> Domain fails { Error } {
 
 pub fn Domain.text(d: Domain) -> str { "${d.host}${d.prefix}" }
 
+/// Where a browser opens it. `*.example.com` names no single place.
+pub fn Domain.address(d: Domain) -> Option<str> {
+    if d.host.starts_with("*.") { return .None }
+    .Some("${if is_local_host(d.host) { "http" } else { "https" }}://${d.text()}")
+}
+
 /// `/docs` takes `/docs` and `/docs/a`, not `/docsify`. A port in `host` is ignored.
 pub fn Domain.takes(d: Domain, host: str, path: str) -> bool {
     let name = bare_host(host)

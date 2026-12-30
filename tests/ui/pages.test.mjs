@@ -135,6 +135,15 @@ test('a table that goes on beyond its box fades out there, until its end is in v
   for (const x of await page.run(fades)) assert.ok(x.hidden <= 1 && x.right === 0, JSON.stringify(x))
 })
 
+test('the domain of a site opens it in a new tab, from its page and from the overview', async () => {
+  const link = `(e => e && [e.protocol, e.target, e.rel, e.firstChild.textContent === e.host + e.pathname.replace(/\\/$/, '')])`
+  for (const where of ['/sites/fieldnotes', '/?view=table']) {
+    await page.go(s.url + where)
+    assert.deepEqual(await page.run(`${link}(document.querySelector('main a.out'))`), ['https:', '_blank', 'noopener noreferrer', true], where)
+  }
+  clean(page)
+})
+
 test('retention of everybody is empty for periods that no group has finished', async () => {
   // Sixty days of traffic in a range of twelve months: most weeks are from before the first event.
   await page.go(`${s.url}/reports?kind=retention&site=fieldnotes&e=$pageview&interval=week&from=365d`)
