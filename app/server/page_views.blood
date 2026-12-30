@@ -156,12 +156,9 @@ priv fn public_key(f: ops.SiteFacts) -> str {
 priv fn install_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let f = app.desk.site_facts(app.store, user.access(), slug_in(req))?
     let added = query_of(req).get("ok") == .Some("site")
-    let i = ui.Install { site: f.site.clone(), mode: mode_in(f, .Prod), key: public_key(f), origin: origin_of(app, req), tracker: HAS_TRACKER, arrival: arrival_of(f), added, note: if added { .None } else { said(req) } }
+    let i = ui.Install { site: f.site.clone(), mode: mode_in(f, .Prod), key: public_key(f), origin: origin_of(app, req), arrival: arrival_of(f), added, note: if added { .None } else { said(req) } }
     html(req, 200, ui.install_page(frame(user.email, "sites"), i))
 }
-
-/// Whether this build serves the counter at `/t.js`.
-priv const HAS_TRACKER: bool = false
 
 priv fn wait_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     html(req, 200, std.bytes.of_str(ui.arrival_html(arrival_of(app.desk.site_facts(app.store, user.access(), slug_in(req))?))))

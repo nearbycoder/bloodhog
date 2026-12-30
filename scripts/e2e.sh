@@ -14,10 +14,11 @@ if [ -z "${BLOODHOG_BIN:-}" ]; then
 fi
 export BLOODHOG_BIN
 
+# Packages are fetched again when the list of them has changed.
 cd "$root/js"
-[ -d node_modules ] || npm ci --ignore-scripts --no-audit --no-fund
+[ node_modules/.package-lock.json -nt package-lock.json ] || npm ci --ignore-scripts --no-audit --no-fund
 node build.mjs --check
 
 cd "$root/tests/e2e"
-[ -d node_modules ] || npm ci --ignore-scripts --no-audit --no-fund
+[ node_modules/.package-lock.json -nt package-lock.json ] || npm ci --ignore-scripts --no-audit --no-fund
 node --test --test-timeout=300000 "$@"

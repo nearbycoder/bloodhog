@@ -64,12 +64,22 @@ jobs:
         run: deploy/smoke.sh image "bloodhog:$ARCH"
       - name: Smoke test of the compose files
         run: deploy/smoke-compose.sh "bloodhog:$ARCH"
+      # The runners for arm64 have no Chrome, so both take the one the tests were written with.
+      - name: Install a browser
+        working-directory: tests/e2e
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx playwright-core install --with-deps chromium
+          echo "CHROME=$(node -p "require('playwright-core').chromium.executablePath()")" >>"$GITHUB_ENV"
+          echo BROWSER=chromium >>"$GITHUB_ENV"
       - name: End to end, with the program of the image
         run: |
           id=$(docker create "bloodhog:$ARCH")
           docker cp "$id:/opt/bloodhog" "$RUNNER_TEMP/bloodhog"
           docker rm "$id"
-          BLOODHOG_BIN="$RUNNER_TEMP/bloodhog/bloodhog" scripts/e2e.sh
+          export BLOODHOG_BIN="$RUNNER_TEMP/bloodhog/bloodhog"
+          scripts/e2e.sh
+          scripts/ui.sh
       - name: Keep the image
         if: github.event_name == 'push'
         run: docker save "bloodhog:$ARCH" | gzip -1 >"$RUNNER_TEMP/$ARCH.tar.gz"

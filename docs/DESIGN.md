@@ -196,7 +196,7 @@ For sites that want to know where visits come from and what gets used, without f
 
 ## Release and deploy
 
-- `scripts/build.sh DIR` builds everything a release holds into one folder: the program, and `assets/` beside it with the module of the web pages and its compressed forms. The Dockerfile copies that folder to `/opt/bloodhog`, so what a page needs has to be in it.
+- `scripts/build.sh DIR` builds what a release holds into one folder. That is one program: the files of the pages and the browser counter are generated sources (`app/assets/files.blood`, `pkg/wire/tracker_js.blood`) and compiled in, so there is no folder of assets that could be missing or of another version. The Dockerfile copies the folder to `/opt/bloodhog`.
 - Images are built, smoke-tested and published to ghcr.io by GitHub Actions, on native amd64 and arm64 machines. Servers only pull; they never compile. The end-to-end tests run with the program taken out of the image, and the image that is published is the one that was tested, not a second build.
 - `BLOOD_CPU=generic`, because Blood's own default dies with SIGILL on servers without AVX2 or ARMv8.2. The compiler's archive is checked against a hash in `scripts/install-blood.sh`.
 - The image is `debian:trixie-slim`, runs as 10001:10001 and works on a read-only disk without capabilities. It has `sqlite3` for whoever has to look into the database; bloodhog itself does not use it.

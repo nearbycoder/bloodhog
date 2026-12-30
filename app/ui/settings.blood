@@ -118,8 +118,8 @@ priv fn privacy(mut v: web.View<web.Empty>, to: str, s: SiteSettings) {
 
 priv fn goal_form(mut v: web.View<web.Empty>, to: str, s: SiteSettings) {
     v.section(class: "step") { v =>
-        v.h2 { v => v.text("Goals") }
-        v.p { v => v.text("A goal gives one of your events a name every report understands. The goal “convert” is the one compared between sites.") }
+        v.h2(id: "goals") { v => v.text("Goals") }
+        v.p { v => v.text("A goal gives an event, or a link that somebody follows, a name every report understands. The goal “convert” is the one compared between sites.") }
         if s.site.goals.is_empty() {
             nothing(mut v, "No goals yet.")
         } else {
@@ -147,7 +147,7 @@ priv fn goal_form(mut v: web.View<web.Empty>, to: str, s: SiteSettings) {
         }
         act(mut v, to, "goal", "form row") { v =>
             input(mut v, "goal", "Goal", "", place: "signup", needed: true)
-            input(mut v, "event", "Event", "", place: "sign_up", needed: true, help: "One name, or several with | between them. A condition goes in braces: subscribed{props.plan=pro}")
+            input(mut v, "event", "Event or link", "", place: "sign_up", needed: true, help: "The name of an event, or where a link leads: /play, /docs/* or store.example/app/7. Several go with | between them. A condition goes in braces: subscribed{props.plan=pro}")
             v.submit("Add or replace", class: "button")
         }
         act(mut v, to, "preset", "form row") { v =>

@@ -38,7 +38,7 @@ test('both compose files keep the same limits, one volume at /data and an alias'
 })
 
 test('the repository names no owner: images, addresses and hosts are examples', () => {
-  const files = ['README.md', 'SECURITY.md', 'docs/self-hosting.md', 'deploy/Dockerfile', 'deploy/.env.example', '.github/workflows/ci.yml', ...COMPOSE]
+  const files = ['README.md', 'SECURITY.md', 'docs/self-hosting.md', 'docs/install.md', 'deploy/Dockerfile', 'deploy/.env.example', '.github/workflows/ci.yml', ...COMPOSE]
   for (const f of files) {
     const text = read(f)
     assert.doesNotMatch(text, /ghcr\.io\/(?!\$|OWNER)/, f)

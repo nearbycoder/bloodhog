@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# bloodhog: the server, the command line and the browser assets in one image.
+# bloodhog in one image: one program is the server, its web pages, the browser script and the command line.
 #
 #   docker build -f deploy/Dockerfile -t bloodhog:local .
 #   docker run -p 127.0.0.1:8080:8080 -v bloodhog-data:/data bloodhog:local
@@ -9,7 +9,7 @@
 # either: a release then has Debian's current security fixes, and the release itself is pinned.
 FROM debian:trixie-slim AS build
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends brotli ca-certificates clang curl git gzip libc6-dev lld \
+    && apt-get install -y --no-install-recommends ca-certificates clang curl git libc6-dev lld \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY workspace.blood ./

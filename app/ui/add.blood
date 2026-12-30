@@ -117,8 +117,6 @@ pub struct Install {
     pub key: str
     /// Where the server is, such as `https://stats.example.com`.
     pub origin: str
-    /// Whether this server hands out its own counter at `/t.js`.
-    pub tracker: bool
     pub arrival: Arrival
     pub added: bool = false
     pub note: Option<Note> = .None
@@ -151,16 +149,18 @@ pub fn install_page(f: Frame, i: Install) -> Vec<u8> {
             let src = f.module()
             v.island(live_part().with(LiveProps { url: "/ui/wait/${i.site.slug}", every_s: 4, html: arrival_html(i.arrival) }), src: src)
             v.el("noscript") { v => go(mut v, "/sites/${i.site.slug}/install", "Check again", "button") }
-            if i.tracker {
-                v.section(class: "step") { v =>
-                    v.h2 { v => v.text("Any website") }
-                    v.p { v => v.text("Put this before </head> on every page. It counts views, also when a single-page app changes the page.") }
-                    copyable(mut v, tracker_tag(i.origin, i.key), "Script tag")
+            v.section(class: "step") { v =>
+                v.h2 { v => v.text("Any website") }
+                v.p { v => v.text("Put this before </head> on every page. It counts views, also when a single-page app changes the page.") }
+                copyable(mut v, tracker_tag(i.origin, i.key), "Script tag")
+                v.p(class: "hint") { v =>
+                    v.text("To count who follows a link to your app or a shop, name its address as a goal. The place it leads to needs no tag. ")
+                    go(mut v, "/sites/${i.site.slug}/settings#goals", "Set a goal", "")
                 }
             }
             v.section(class: "step") { v =>
                 v.h2 { v => v.text("An app that uses posthog-js") }
-                v.p { v => v.text("Change its key and its host, and nothing else.${if i.mode is .Persistent { "" } else { " The memory setting keeps the library from storing an id in the browser, which it does by default." }}") }
+                v.p { v => v.text("Change its key and its host, and nothing else.${if i.mode is .Persistent { "" } else { " The memory setting keeps the library from storing an id in the browser, which it does by default." }}${if i.mode is .Views { " Ids that it sends anyway are dropped by the server." } else { "" }}") }
                 copyable(mut v, if i.mode is .Persistent { posthog_full(i.origin, i.key) } else { posthog_tag(i.origin, i.key) }, "posthog-js")
                 v.p(class: "hint") { v => v.text("Every other PostHog library works the same way: set the host to ${i.origin} and the key to the one above.") }
             }
@@ -169,7 +169,6 @@ pub fn install_page(f: Frame, i: Install) -> Vec<u8> {
                 v.p { v => v.text("Send JSON over HTTP. An answer of 200 means the event is stored.") }
                 copyable(mut v, curl_text(i.origin, i.key), "curl")
             }
-            if i.mode is .Views { v.p(class: "hint") { v => v.text("This site counts views only. Ids that a library sends anyway are dropped by the server.") } }
         }
     }
 }

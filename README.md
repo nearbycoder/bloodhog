@@ -2,7 +2,8 @@
 
 Product analytics that you run yourself, for any web app or application: a SaaS, a shop, a blog, a game, a phone app, a backend or a command line. One container holds many sites. People and AI agents ask it the same questions and get the same answers.
 
-- **Works with PostHog's SDKs.** Change their host, keep your code.
+- **One line for a website.** The script is 2.5 to 3.7 KB and needs no configuration. PostHog's SDKs work too: change their host, keep your code.
+- **Web pages** for all sites and each one, a report builder, settings and tokens. They work without JavaScript.
 - **Reports** over one site or all: trends, breakdowns, funnels, retention, visits and their sources, revenue, errors, lifecycle, and people who use several of your sites.
 - **Made for agents.** An MCP server, a REST API and a command line run the same operations, and answer in short tables.
 - **Honest numbers.** An answer says what was left out, capped or still incomplete. Unique visitors are never added up.
@@ -21,13 +22,12 @@ What is missing or limited:
 
 | | |
 |---|---|
-| Web pages | Not in this version. Use an agent, the command line or the API |
-| Our own browser script | Not in this version. Use posthog-js |
 | Feature flags | None. SDKs that ask get no flags |
 | Session replay, surveys, heatmaps | None. Replay data is accepted and thrown away |
 | SQL | None |
 | Countries | Only from a header of your proxy or CDN |
 | Tested SDKs | posthog-js and posthog-node. Others speak the same protocol but were not tried |
+| Tested browsers | The script in Chrome and WebKit, the web pages in Chrome |
 | MCP sign-in | A token. No OAuth, so clients that insist on it cannot connect |
 | Size | One server, one copy. Measured on a laptop: 5 million events take about 105 MB, and a report over them well under a second. We expect it to stay comfortable to about 25 million events on a small server, but have not measured that |
 
@@ -40,23 +40,32 @@ git clone --branch production --single-branch REPOSITORY-URL bloodhog
 cd bloodhog
 docker compose up -d
 docker compose logs bloodhog | grep 'setup token'
+```
+
+Open <http://127.0.0.1:8080> in Chrome and enter the setup token. The pages lead you through the first user and the first site, show the line to put into it, and say when the first event is there.
+
+The command line does the same:
+
+```sh
 docker compose exec bloodhog bloodhog login http://127.0.0.1:8080 --setup --email you@example.com
 docker compose exec bloodhog bloodhog sites-write create my-app --preset saas --domains example.com
 ```
 
-The last command prints the public key of the site. `--preset` takes `saas`, `content`, `commerce`, `game`, `mobile`, `desktop`, `backend` or `cli`: it sets which events count as a sign-up, a conversion or a purchase, and you can change that.
+`--preset` takes `saas`, `content`, `commerce`, `game`, `mobile`, `desktop`, `backend` or `cli`: it sets which events count as a sign-up, a conversion or a purchase, and you can change that.
 
 To receive events from the internet, put a proxy with TLS in front: [docs/self-hosting.md](docs/self-hosting.md) has examples, the steps for Coolify, backups and upgrades.
 
 ## Send events
 
-From a browser, with [posthog-js](https://github.com/PostHog/posthog-js):
+From a website:
 
-```js
-posthog.init('THE-PUBLIC-KEY', { api_host: 'https://stats.example.com' })
+```html
+<script async src="https://stats.example.com/t.js?k=THE-PUBLIC-KEY"></script>
 ```
 
-From anywhere else, with another PostHog SDK or plain HTTP:
+It counts views, also in single-page apps, and links that people follow to your app or a shop. A site chooses whether it only counts views, tells visitors apart for one day, asks for consent, or remembers visitors. [docs/install.md](docs/install.md) has the four modes, frameworks, events of your own, servers and [posthog-js](https://github.com/PostHog/posthog-js).
+
+From anywhere else, with a PostHog SDK or plain HTTP:
 
 ```sh
 curl https://stats.example.com/v1/events \
@@ -68,7 +77,7 @@ curl https://stats.example.com/v1/events \
 
 ## Connect an agent
 
-Make a token. Without other options it can read reports and settings and add notes, and it cannot see single people:
+Make a token under **Settings** in the web pages, which then show the finished command for Claude Code, or on the command line. Without other options it can read reports and settings and add notes, and it cannot see single people:
 
 ```sh
 docker compose exec bloodhog bloodhog tokens create my-agent --as you@example.com
@@ -102,11 +111,12 @@ Event names, addresses and error messages were written by strangers. Give an age
 
 ## Develop
 
-You need the Blood release named in `workspace.blood`, Clang, LLD and Node 22.
+You need the Blood release named in `workspace.blood`, Clang, LLD, Node 22.13 or newer, and Google Chrome.
 
 ```sh
 scripts/check.sh                        # types, lint and tests
-scripts/e2e.sh                          # the built program, driven by real SDKs and MCP clients
+scripts/e2e.sh                          # the built program, driven by real SDKs, MCP clients and a browser
+scripts/ui.sh                           # its web pages in Chrome
 scripts/build.sh out                    # what a release holds
 deploy/smoke.sh program out/bloodhog    # start, first login, hand-over, kill, backup, restore
 ```

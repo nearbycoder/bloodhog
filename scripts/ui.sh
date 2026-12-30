@@ -14,4 +14,4 @@ fi
 export BLOODHOG_BIN
 
 cd "$root/tests/ui"
-node --test --test-timeout=120000 "$@" pages.test.mjs
+node --test --test-timeout=120000 "$@" ./*.test.mjs

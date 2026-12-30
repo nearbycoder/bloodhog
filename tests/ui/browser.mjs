@@ -15,7 +15,8 @@ const PLACES = [
 export const wait = ms => new Promise(r => setTimeout(r, ms))
 
 export class Browser {
-  static async start() {
+  /** `hosts` are names that lead to this machine, for pages that must not look like tests on localhost. */
+  static async start({ hosts = [] } = {}) {
     const bin = PLACES.find(p => p && fs.existsSync(p))
     if (!bin) throw new Error('no Chrome found: set CHROME to its program')
     const b = new Browser()
@@ -24,6 +25,7 @@ export class Browser {
     b.process = spawn(bin, [
       '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${b.dir}`, '--no-first-run', '--no-default-browser-check',
       '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions', '--hide-scrollbars', '--mute-audio',
+      ...(hosts.length ? [`--host-resolver-rules=${hosts.map(h => `MAP ${h} 127.0.0.1`).join(',')}`] : []),
       ...(process.env.CI ? ['--no-sandbox'] : []), 'about:blank',
     ], { stdio: 'ignore' })
     const file = path.join(b.dir, 'DevToolsActivePort')
@@ -94,8 +96,10 @@ export class Page {
     })
   }
 
-  async look({ width = 1440, height = 900, dark = false, script = true } = {}) {
+  /** A headless Chrome says so in its name and counts as a bot. `person` leaves that out. */
+  async look({ width = 1440, height = 900, dark = false, script = true, person = false } = {}) {
     this.width = width
+    if (person) await this.send('Network.setUserAgentOverride', { userAgent: (await this.run('navigator.userAgent')).replace('Headless', '') })
     await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: width < 600 ? 2 : 1, mobile: width < 600 })
     await this.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }] })
     await this.send('Emulation.setScriptExecutionDisabled', { value: !script })
@@ -107,7 +111,9 @@ export class Page {
     await action()
     for (let i = 0; i < 200 && this.loads === before; i++) await wait(25)
     if (this.loads === before) throw new Error('no page came')
-    await wait(120)
+    // While one page fades into the next, the browser gives clicks to neither.
+    await wait(60)
+    await this.until(`!document.getAnimations().some(a => a.effect.pseudoElement?.startsWith('::view-transition'))`)
   }
 
   go(url) { return this.after(() => this.send('Page.navigate', { url })) }

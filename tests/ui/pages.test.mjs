@@ -56,9 +56,10 @@ test('from the setup token to the first event of a new site', async () => {
     await p.click('input[value=cookieless]')
     await p.after(() => p.click('main form .button'))
     assert.match(await p.text('h1'), /^My <b>app<\/b> is ready/)
-    const snippet = await p.text('.copy pre')
-    const key = /bhp_[\w-]+/.exec(snippet)[0]
-    assert.ok(snippet.includes(`api_host: '${fresh.url}'`), snippet)
+    const [tag, snippet] = await p.run(`[...document.querySelectorAll('.copy pre')].map(e => e.innerText.trim())`)
+    const key = /bhp_[\w-]+/.exec(tag)[0]
+    assert.equal(tag, `<script async src="${fresh.url}/t.js?k=${key}"></script>`)
+    assert.ok(snippet.includes(`posthog.init('${key}'`) && snippet.includes(`api_host: '${fresh.url}'`), snippet)
     assert.match(await p.text('.wait'), /Waiting for the first event/)
 
     const sent = await fresh.post('/i', { api_key: key, event: 'job_finished', distinct_id: 'user-1' })

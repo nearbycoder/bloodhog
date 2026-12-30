@@ -191,7 +191,7 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
 /// What a form did, told on the page after it. The address holds only a word of this list.
 priv const DONE: [(str, str); 12] = [
     ("saved", "Saved."),
-    ("goal", "The goal is saved. Reports count it for all events, also earlier ones."),
+    ("goal", "The goal is saved. Reports count it for all events, also earlier ones. For a new link, open pages have to load again, and a browser may use the old script for up to 10 minutes."),
     ("goal-off", "The goal is removed. Its events are still there."),
     ("archived", "The site is archived and takes no more events."),
     ("restored", "The site takes events again."),

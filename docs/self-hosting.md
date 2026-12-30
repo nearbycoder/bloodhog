@@ -2,7 +2,7 @@
 
 One container, one volume, no other service. Exactly one copy may run on a volume: a second one waits for the first to end.
 
-You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is enough to start; big reports take up to 256 MB each, two at a time. The disk holds the database, two copies of it, and 64 MB in reserve.
+You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is enough to start; big reports take up to 256 MB each, two at a time. The disk holds the database, two copies of it, and 128 MB in reserve.
 
 - [Start](#start)
 - [First login](#first-login)
@@ -38,7 +38,9 @@ There is no default password. While there is no user, each start writes a new se
 docker compose logs bloodhog | grep 'setup token'
 ```
 
-Use it once to make the first user, who owns the installation. The command asks for the token and for a new password:
+Use it once to make the first user, who owns the installation. Open the address of the server in a browser: it asks for the token, your email address and a new password, then helps you to add the first site. Without a proxy yet, `http://127.0.0.1:8080` on the machine itself works in Chrome; other browsers may refuse the sign-in cookie without HTTPS.
+
+The same from the command line, which asks for the token and the password:
 
 ```sh
 docker compose exec bloodhog bloodhog login http://127.0.0.1:8080 --setup --email you@example.com
@@ -109,7 +111,7 @@ Use a **Docker Compose application from this Git repository**, not a pasted comp
 1. New resource from the Git repository, branch `production`, build strategy **Compose**, base directory `/`, Docker Compose location `/docker-compose.coolify.yml`.
 2. In **Environment Variables**, set `BLOODHOG_URL` to `https://stats.example.com`. Every other setting of `.env.example` works here too.
 3. In **Domains**, give the service `bloodhog` the address `https://stats.example.com:8080`. The port is that of the container; visitors use 443.
-4. Deploy, and read the setup token in the logs. For the first login, open a terminal in the container and run `bloodhog login http://127.0.0.1:8080 --setup --email you@example.com`.
+4. Deploy, and read the setup token in the logs. Then open `https://stats.example.com` and sign up with it.
 
 The container joins the network `coolify` under the name `bloodhog`. If your own proxy handles the traffic instead, leave Domains empty and set `BLOODHOG_NETWORK` to the network of that proxy. It must exist before the deployment.
 

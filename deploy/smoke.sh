@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs bloodhog the way an operator does, and fails if one of the promises in docs/self-hosting.md
-# does not hold: first login, events in and counted, handing over to a new container, a kill, a copy
-# and putting that copy back.
+# does not hold: first login, events in and counted, pages and browser script there, handing over to a
+# new container, a kill, a copy and putting that copy back.
 #   deploy/smoke.sh image NAME       an image, with the limits the compose files set. Needs docker
 #   deploy/smoke.sh program PATH     a program built for this machine
 set -euo pipefail
@@ -128,6 +128,16 @@ key=$(cli a sites-write create smoke | sed -n 's/^prod public key|//p')
 send a 25
 expect a 25 "after sending"
 ok "events are stored and counted"
+
+# What a browser gets is compiled into the program.
+page=$(curl -fsS -m 5 "$(address a)/login") || fail "there is no page to sign in"
+for name in style.css ui.wasm; do
+    file=$(grep -o "/assets/[0-9a-f]*/" <<<"$page" | head -n 1)$name
+    [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$(address a)$file")" = 200 ] || fail "the page's file $file is missing"
+done
+script=$(curl -fsS -m 5 "$(address a)/t.js?k=$key") || fail "there is no counter for the site"
+[[ $script == *'"m":"consent"'* ]] || fail "the counter does not know the mode of its site"
+ok "the pages, their files and the browser script are there"
 
 start b
 sleep 1

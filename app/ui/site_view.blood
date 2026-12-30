@@ -414,12 +414,15 @@ priv fn condition(field: str, key: core.Slice) -> str {
     }
 }
 
+/// What no referrer means. A site that counts views has no visits, so a view of its second page has none either.
+priv fn no_source(p: SitePage) -> str { if p.blind() { "Direct, or from within the site" } else { "Direct, or not known" } }
+
 priv fn sources(mut v: web.View<web.Empty>, p: SitePage) {
     let inside = "From within the site, or not known"
     panel(mut v, "Where they come from", "") { v =>
         tabs(mut v, p, "from", [
             Split { ask: .Channels, tab: "Channel", field: "channel", missing: if p.blind() { inside.clone() } else { "Not known" } },
-            Split { ask: .Sources, tab: "Source", field: "referrer", missing: if p.blind() { inside.clone() } else { "Direct, or not known" } },
+            Split { ask: .Sources, tab: "Source", field: "referrer", missing: no_source(p) },
             Split { ask: .Campaigns, tab: "Campaign", field: "utm_campaign", missing: "No campaign" },
         ])
     }
@@ -523,7 +526,7 @@ priv fn goal_sources(mut v: web.View<web.Empty>, p: SitePage, goal: str) {
         return
     }
     let most = rows[0].hits
-    let s = Split { ask: .Sources, tab: "Source", field: "referrer", missing: if p.blind() { "From within the site, or not known" } else { "Direct, or not known" } }
+    let s = Split { ask: .Sources, tab: "Source", field: "referrer", missing: no_source(p) }
     v.el("table", class: "list") { v =>
         v.el("tbody") { v =>
             for r in rows {
