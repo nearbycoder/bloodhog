@@ -24,31 +24,55 @@ priv fn last_due(z: core.Zone, now: i64) -> str {
     std.time.format_date(if now >= send_time(z, monday) { monday } else { std.time.add_days(monday, -7) })
 }
 
-/// Puts the summaries that are due into the outbox and says how many. Each user gets one for a week, however often
-/// this runs: the week is marked in the same step.
-pub fn Desk.send_weeks(d: view Desk, s: view store.Store) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    if !d.mail.is_on() { return 0 }
-    let sent: u64 = 0
+/// What one look at everybody, or at every site, came to.
+@derive(Eq, Show)
+pub struct Round {
+    /// Put into the outbox.
+    pub mails: u64 = 0
+    /// Those it did not work for. The others got theirs.
+    pub failed: Vec<Failed> = []
+}
+
+/// The number of the user or data set, a name for the log, and the reason.
+@derive(Eq, Show)
+pub struct Failed { pub id: u32, pub what: str, pub why: core.Error }
+
+/// Puts the summaries that are due into the outbox. Each user gets one for a week, however often this runs: the week is
+/// marked in the same step. Whose report fails keeps nobody else waiting and is due again next time, unless `skip`
+/// names them. Fails only when the server can make no reports at the moment.
+pub fn Desk.send_weeks(d: view Desk, s: view store.Store, skip: Vec<u32> = []) -> Round needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out = Round {}
+    if !d.mail.is_on() { return out }
     for (user, c) in s.mail_readers()? {
-        if !c.weekly { continue }
-        let zone = core.Zone.named(c.zone) ?? core.Zone.utc()
-        let now = now_ms()
-        let monday = monday_of(zone.date(now))
-        let week = std.time.format_date(monday)
-        let end = zone.day_start(std.time.add_days(monday, LATE_DAYS))
-        if c.week >= week || now < send_time(zone, monday) || now >= end { continue }
-        let mail: Option<store.NewMail> = match week_of(d, s, user.access(), zone, monday)? {
-            .Some(w) => {
-                let stop = stop_url(d, s, user.id, .Weekly)
-                let m = mail_of(letter.weekly(d.mail.base, w, stop), .Weekly, user.email, end)
-                m.stop = stop
-                .Some(m)
-            }
-            .None => .None,
+        if !c.weekly || skip.contains(user.id) { continue }
+        let r = try send_week(d, s, user, c)
+        if r is .Err(e) {
+            if e.code is .Busy { fail e.clone() }
+            out.failed.push(Failed { id: user.id, what: "user ${user.id}", why: e.clone() })
         }
-        if s.put_week(user.id, week, mail)? && mail is .Some(_) { sent += 1 }
+        if r == .Ok(true) { out.mails += 1 }
     }
-    sent
+    out
+}
+
+/// Whether there was one to send.
+priv fn send_week(d: view Desk, s: view store.Store, user: store.User, c: store.MailChoice) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let zone = core.Zone.named(c.zone) ?? core.Zone.utc()
+    let now = now_ms()
+    let monday = monday_of(zone.date(now))
+    let week = std.time.format_date(monday)
+    let end = zone.day_start(std.time.add_days(monday, LATE_DAYS))
+    if c.week >= week || now < send_time(zone, monday) || now >= end { return false }
+    let mail: Option<store.NewMail> = match week_of(d, s, user.access(), zone, monday)? {
+        .Some(w) => {
+            let stop = stop_url(d, s, user.id, .Weekly)
+            let m = mail_of(letter.weekly(d.mail.base, w, stop), .Weekly, user.email, end)
+            m.stop = stop
+            .Some(m)
+        }
+        .None => .None,
+    }
+    s.put_week(user.id, week, mail)? && mail is .Some(_)
 }
 
 /// The seven days before `monday`, over the sites `who` may see. `.None` when there is nothing to tell.

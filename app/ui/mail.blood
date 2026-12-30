@@ -38,7 +38,7 @@ pub fn choose_page(f: Frame, c: Choose) -> Vec<u8> {
     page(f, title) { v =>
         v.div(class: "gate") { v =>
             v.h1 { v => v.text(title) }
-            v.p(class: "sub") { v => v.text(if c.first { "You sign in with ${c.email} and this password." } else { "For ${c.email}. You are signed out everywhere, and sign in again with it." }) }
+            v.p(class: "sub") { v => v.text(if c.first { "You sign in with ${c.email} and this password." } else { "For ${c.email}. You are signed out everywhere, and sign in again with it. API tokens go on working: revoke those you do not know, under Settings." }) }
             notice(mut v, c.note)
             act(mut v, "/password", "", "form") { v =>
                 hidden(mut v, "t", c.secret)

@@ -29,7 +29,7 @@ pub fn new_password(base: str) -> Letter {
         blocks: [
             .Say("Somebody asked for a new password for your account on ${host_of(base)}."),
             .Button { text: "Choose a new password", url: password_url(base) },
-            .Say("The link works once and for one hour. When you use it, you are signed out everywhere."),
+            .Say("The link works once and for one hour. When you use it, you are signed out everywhere. API tokens go on working."),
         ],
         base: base.clone(),
         why: "If this was not you, ignore this mail. Your password stays as it is.",
@@ -42,11 +42,12 @@ pub fn password_changed(base: str) -> Letter {
         title: "Your password was changed",
         blocks: [
             .Say("The password of your account on ${host_of(base)} was just changed. Everybody who was signed in with it before is signed out."),
-            .Say("If this was not you, choose a new password now and tell the owner of the server."),
+            .Say("If neither you nor an owner of the server did this, choose a new password now and tell the owner."),
             .Button { text: "Choose a new password", url: "$base/forgot" },
+            .Say("API tokens go on working. If somebody else knew your password, revoke the tokens you do not know: $base/settings"),
         ],
         base: base.clone(),
-        why: "You get this mail after every change of your password.",
+        why: "You get this mail whenever a new password takes the place of yours.",
     }.letter()
 }
 
