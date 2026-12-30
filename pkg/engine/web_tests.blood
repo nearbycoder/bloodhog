@@ -64,7 +64,7 @@ priv fn web_visit(t: Truth, c: Case, i: u64, range: core.Range) -> Option<u64> {
 }
 
 /// What the visits of one row add up to. `key` is empty text for a missing value and `.None` for all.
-priv fn true_sum(t: Truth, c: Case, rounds: Vec<Round>, key: Option<str>, period: Option<str>) -> core.Visit fails { core.Error } {
+priv fn true_sum(t: Truth, c: Case, rounds: Vec<Round>, key: Option<str>, period: Option<str>) -> core.Visit {
     let p = t.ask.plan
     let out = core.Visit {}
     let people = Set.new<str>()
@@ -106,21 +106,21 @@ priv fn check_web(c: Case, q: core.Query) fails { core.Error, Wrong } {
     let .Visits(visits) = got.data else { fail Wrong { what: "not visits" } }
     let now = true_rounds(t, c, false)?
     let old: Vec<Round> = if q.compare is .None { [] } else { true_rounds(t, c, true)? }
-    let whole = true_sum(t, c, now, .None, .None)?
+    let whole = true_sum(t, c, now, .None, .None)
     if visits.total.now != whole { fail Wrong { what: "$q total: got ${visits.total.now}, want $whole" } }
     if visits.total.before is .Some(b) {
-        let past = true_sum(t, c, old, .None, .None)?
+        let past = true_sum(t, c, old, .None, .None)
         if b != past { fail Wrong { what: "$q total before: got $b, want $past" } }
     }
     let listed = Set.new<str>()
     for row in visits.rows {
         let key: Option<str> = match row.key { .Is(x) => .Some(x.clone()), .Missing => .Some(""), _ => .None }
         let period: Option<str> = match row.key { .Period(i) => .Some(period_key(t.ask.plan, visits.buckets[i])), _ => .None }
-        let want = true_sum(t, c, now, key, period)?
+        let want = true_sum(t, c, now, key, period)
         if row.now != want { fail Wrong { what: "$q ${row.key}: got ${row.now}, want $want" } }
         if key is .Some(k) { let _ = listed.insert(k.clone()) }
         if key is .Some(_) && row.before is .Some(b) {
-            let past = true_sum(t, c, old, key, period)?
+            let past = true_sum(t, c, old, key, period)
             if b != past { fail Wrong { what: "$q ${row.key} before: got $b, want $past" } }
         }
     }

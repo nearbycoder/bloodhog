@@ -359,7 +359,7 @@ priv fn cells_of(ask: Ask, names: Names, t: Tally, slots: Vec<u32>, places: u64,
             if money { for s in 0..slots.len() { if slots[s] != NOWHERE { codes[slots[s].to_u64()] = names.currencies[names.keys[s] & 255].clone() } } }
             if stat is .Percentile(p) {
                 let whole: Vec<bool> = Vec.filled<bool>(size, true)
-                let xs = percentiles(t, slots, periods, size, p, mut whole)
+                let xs = percentiles(t.samples, t.periods, slots, periods, size, p, mut whole)
                 return [stat_cell(xs[i], whole[i], money, codes[i / periods]) for i in 0..size]
             }
             let out: Vec<Sum> = Vec.filled<Sum>(size, NO_SUM)
@@ -421,14 +421,14 @@ priv fn stat_cell(x: f64, whole: bool, money: bool, currency: str) -> core.Cell 
 }
 
 /// Percentile `p` of each place, between the two nearest samples when it falls between them. NaN without samples.
-priv fn percentiles(t: Tally, slots: Vec<u32>, periods: u64, size: u64, p: u8, mut whole: Vec<bool>) -> Vec<f64> {
+priv fn percentiles(samples: Vec<Sample>, stored: u64, slots: Vec<u32>, periods: u64, size: u64, p: u8, mut whole: Vec<bool>) -> Vec<f64> {
     let ends: Vec<u64> = Vec.filled<u64>(size + 1, 0)
-    for s in t.samples { if place_of(slots, t.periods, periods, s.cell.to_u64()) is .Some(at) { ends[at + 1] += 1 } }
+    for s in samples { if place_of(slots, stored, periods, s.cell.to_u64()) is .Some(at) { ends[at + 1] += 1 } }
     for i in 1..ends.len() { ends[i] += ends[i - 1] }
     let keys: Vec<u64> = Vec.filled<u64>(ends[size], 0)
     let next = ends.clone()
-    for s in t.samples {
-        let .Some(at) = place_of(slots, t.periods, periods, s.cell.to_u64()) else { continue }
+    for s in samples {
+        let .Some(at) = place_of(slots, stored, periods, s.cell.to_u64()) else { continue }
         keys[next[at]] = sort_key(s.x)
         next[at] += 1
         if !is_whole(s.x) { whole[at] = false }

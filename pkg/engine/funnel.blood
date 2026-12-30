@@ -1,0 +1,250 @@
+/// How far each actor gets through some events in order, all within a window that begins at the first.
+///
+/// The rules are those of PostHog's ordered funnel (`funnel-udf/src/steps.rs`, MIT): a later first event
+/// starts the clock again, one event is one step of a path, and events of the same millisecond may follow
+/// each other in any order.
+namespace engine
+
+@derive(Copy)
+priv struct StepHit { ts: i64, who: u32, code: u32, mask: u32 }
+
+/// The best path to one step: the one that began last, and of those the one that got here first.
+priv struct Path {
+    start: i64
+    code: u32
+    /// When each step up to this one happened.
+    times: Vec<i64>
+}
+
+priv const NO_START: i64 = std.i64.MIN
+
+/// The paths of one actor, one for each step.
+priv struct Walk {
+    steps: u64
+    window: i64
+    paths: Vec<Path>
+    /// The first path to the furthest step.
+    best: Option<Path>
+}
+
+priv fn new_walk(steps: u64, window: i64) -> Walk { Walk { steps, window, paths: [Path { start: NO_START, code: 0, times: [] } for _ in 0..steps], best: .None } }
+
+priv fn restart(mut w: Walk) {
+    for p in mut w.paths { p.start = NO_START }
+    w.best = .None
+}
+
+/// Step `k` at `ts`, coming from path `from`, or from nowhere when `k` is the first.
+priv fn arrive(mut w: Walk, k: u64, from: Path, ts: i64, more: u64) {
+    if from.start <= w.paths[k].start { return }
+    let next = from.clone()
+    for _ in 0..more { next.times.push(ts) }
+    let further = match w.best { .Some(b) => next.times.len() > b.times.len(), .None => true }
+    if further { w.best = .Some(next.clone()) }
+    w.paths[k] = move next
+}
+
+priv fn is_open(w: Walk, k: u64, ts: i64) -> bool { w.paths[k].start != NO_START && ts.saturating_sub(w.paths[k].start) <= w.window }
+
+/// One event on its own in its millisecond. The last step goes first, so that it is not used twice.
+priv fn step_one(mut w: Walk, hit: StepHit) {
+    for i in 0..w.steps {
+        let k = w.steps - 1 - i
+        if hit.mask >> k.to_u32() & 1 == 0 { continue }
+        if k == 0 {
+            arrive(mut w, 0, Path { start: hit.ts, code: hit.code, times: [] }, hit.ts, 1)
+        } else if is_open(w, k - 1, hit.ts) {
+            let from = w.paths[k - 1].clone()
+            arrive(mut w, k, from, hit.ts, 1)
+        }
+    }
+}
+
+/// Several events of one millisecond. Step `k` is reached from step `a` when each step between them can have
+/// an event of its own.
+priv fn step_many(mut w: Walk, hits: Vec<StepHit>) {
+    let ts = hits[0].ts
+    let some = few_of_each(hits)
+    let before = w.paths.clone()
+    for i in 0..w.steps {
+        let k = w.steps - 1 - i
+        if !some.any({ h => h.mask >> k.to_u32() & 1 == 1 }) { continue }
+        if match_steps(some, 0, k) is .Some(first) {
+            arrive(mut w, k, Path { start: ts, code: some[first].code, times: [] }, ts, k + 1)
+            continue
+        }
+        // The latest start, and with the same start the path that was further before now.
+        let from: Option<u64> = .None
+        for a in 0..k {
+            if before[a].start == NO_START || ts.saturating_sub(before[a].start) > w.window { continue }
+            if from is .Some(b) && before[b].start > before[a].start { break }
+            if match_steps(some, a + 1, k) is .Some(_) { from = .Some(a) }
+        }
+        if from is .Some(a) { arrive(mut w, k, before[a], ts, k - a) }
+    }
+}
+
+/// More events with the same mask than there are steps change nothing.
+priv fn few_of_each(hits: Vec<StepHit>) -> Vec<StepHit> {
+    if hits.len() <= core.MAX_STEPS { return hits.clone() }
+    let seen = Map.new<u32, u64>()
+    let out: Vec<StepHit> = []
+    for h in hits {
+        let n = seen.get(h.mask) ?? 0
+        if n < core.MAX_STEPS { out.push(h) }
+        seen.insert(h.mask, n + 1)
+    }
+    out
+}
+
+/// Gives each step from `low` to `high` a hit of its own. Returns the one for `low`, or `.None` when there are
+/// not enough.
+priv fn match_steps(hits: Vec<StepHit>, low: u64, high: u64) -> Option<u64> {
+    let owner: Vec<u64> = Vec.filled<u64>(hits.len(), NO_LANE)
+    for step in low..high + 1 {
+        let tried: Vec<bool> = Vec.filled<bool>(hits.len(), false)
+        if !give(hits, step, mut owner, mut tried) { return .None }
+    }
+    owner.find_index({ s => s == low })
+}
+
+priv fn give(hits: Vec<StepHit>, step: u64, mut owner: Vec<u64>, mut tried: Vec<bool>) -> bool {
+    for i in 0..hits.len() {
+        if tried[i] || hits[i].mask >> step.to_u32() & 1 == 0 { continue }
+        tried[i] = true
+        if owner[i] == NO_LANE || give(hits, owner[i], mut owner, mut tried) {
+            owner[i] = step
+            return true
+        }
+    }
+    false
+}
+
+priv fn walk(mut w: Walk, hits: Vec<StepHit>) {
+    restart(mut w)
+    let i: u64 = 0
+    while i < hits.len() {
+        let end = i + 1
+        while end < hits.len() && hits[end].ts == hits[i].ts { end += 1 }
+        if end == i + 1 { step_one(mut w, hits[i]) } else { step_many(mut w, hits.slice(i, end)) }
+        i = end
+    }
+}
+
+/// Actors by the value of `by` at their first step.
+priv struct Funneled {
+    /// `value * steps + step`
+    counts: Vec<u64>
+    waits: Vec<Sample>
+    open: u64
+}
+
+priv fn funnel(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core.Funnel needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let use = with_actors(ask, "a funnel", mut notes)?
+    let steps = p.events.len()
+    let words = Words.new(ask.seed)
+    if splits_sites(p) { for i in 0..ask.parts.len() { if use[i] { let _ = words.add(ask.parts[i].site.slug) } } }
+    let out = Funneled { counts: [], waits: [], open: 0 }
+    let crowd = new_crowd(p.actor)
+    for i in 0..ask.parts.len() {
+        if !use[i] { continue }
+        let part = ask.parts[i]
+        let hits = step_hits(mut r, ask, part, axis.frames[i].range, mut crowd, mut words)?
+        spend(r, hits.len() * 52 + out.waits.len() * 16 + words.size())?
+        walk_all(hits, crowd, steps, p.window_ms, ask.now, mut out)
+    }
+    grow_to(mut out.counts, (words.len() + 1) * steps, 0)
+    core.Funnel { groups: funnel_groups(p, out, words, steps), values: if p.by is .Some(_) { [c for c in 0..words.len() + 1 if out.counts[c * steps] > 0].len() } else { 0 }, open: out.open }
+}
+
+priv fn step_hits(mut r: Reader, ask: Ask, part: Part, range: core.Range, mut crowd: Crowd, mut words: Words) -> Vec<StepHit> needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let facts = plan_facts(p, part)?
+    let visits = if facts.is_empty() { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
+    let s = plain_scan(part, range.from, range.to, p.traffic)
+    s.tell = .Some(range)
+    add_steps(mut s, part, part.site.steps(p.events)?, facts)?
+    add_filters(mut s, part, p.where, facts)?
+    let by: Option<Look> = match p.by { .Some(f) => .Some(look_for(part, f, facts)?), .None => .None }
+    enter(mut crowd, part)
+    let out: Vec<StepHit> = []
+    for piece in pieces(ask, part, range.from, range.to) {
+        select(mut r, ask, part, visits, s, piece)?
+        if r.pick.is_empty() { continue }
+        read_who(mut r, ask, part, mut crowd)?
+        split_by(mut r, ask, part, visits, by, mut words)?
+        load(mut r, ask, part, [C_TS])?
+        let ts = r.lanes[lane_of(r, C_TS)].wide.view_of()
+        for i in 0..r.pick.len() {
+            if r.who[i] != NOBODY { out.push(StepHit { ts: ts[r.pick[i].to_u64()], who: r.who[i], code: r.codes[i], mask: r.mask[i] }) }
+        }
+        spend(r, out.len() * 24 + visits.size() + words.size())?
+    }
+    out
+}
+
+/// Sorts the hits by actor and time and walks each actor's.
+priv fn walk_all(hits: Vec<StepHit>, crowd: Crowd, steps: u64, window: i64, now: i64, mut out: Funneled) {
+    let base = crowd.base
+    let ends: Vec<u32> = Vec.filled<u32>(crowd.top - base + 1, 0)
+    for h in hits { ends[h.who.to_u64() - base + 1] += 1 }
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let order: Vec<u32> = Vec.filled<u32>(hits.len(), 0)
+    let next = ends.clone()
+    for i in 0..hits.len() {
+        let who = hits[i].who.to_u64() - base
+        order[next[who].to_u64()] = i.to_u32()
+        next[who] += 1
+    }
+    let w = new_walk(steps, window)
+    let mine: Vec<StepHit> = []
+    for who in 0..ends.len() - 1 {
+        mine.clear()
+        let sorted = true
+        for i in ends[who].to_u64()..ends[who + 1].to_u64() {
+            let h = hits[order[i].to_u64()]
+            if !mine.is_empty() && mine[mine.len() - 1].ts > h.ts { sorted = false }
+            mine.push(h)
+        }
+        if mine.is_empty() { continue }
+        if !sorted { mine.sort_by { a, b => a.ts.cmp(b.ts) } }
+        walk(mut w, mine)
+        let .Some(best) = w.best else { continue }
+        let first = best.code.to_u64() * steps
+        grow_to(mut out.counts, first + steps, 0)
+        for k in 0..best.times.len() {
+            out.counts[first + k] += 1
+            if k > 0 { out.waits.push(Sample { cell: (first + k).to_u32(), x: (best.times[k] - best.times[k - 1]).to_f64() }) }
+        }
+        if best.times.len() < steps && now.saturating_sub(w.paths[0].start) < window { out.open += 1 }
+    }
+}
+
+priv fn funnel_groups(p: core.Plan, x: Funneled, words: Words, steps: u64) -> Vec<core.FunnelGroup> {
+    let count = words.len() + 1
+    let texts = [if c == 0 { "" } else { words.text(c) } for c in 0..count]
+    let by_site = splits_sites(p)
+    let list = [c for c in 0..count if p.by is .None || (by_site && c > 0) || x.counts[c * steps] > 0]
+    list.sort_by { a, b => if x.counts[a * steps] != x.counts[b * steps] { x.counts[b * steps].cmp(x.counts[a * steps]) } else { texts[a].cmp(texts[b]) } }
+    let kept = std.num.min(list.len(), core.MAX_GROUPS)
+    let size = std.num.min(list.len(), kept + 1)
+    let slots: Vec<u32> = Vec.filled<u32>(count, NOWHERE)
+    for i in 0..list.len() { slots[list[i]] = std.num.min(i, kept).to_u32() }
+    let whole: Vec<bool> = Vec.filled<bool>(size * steps, true)
+    let medians = percentiles(x.waits, steps, slots, steps, size * steps, 50, mut whole)
+    // An actor has one first step, so groups can be added up.
+    let actors: Vec<u64> = Vec.filled<u64>(size * steps, 0)
+    for c in list { for k in 0..steps { actors[slots[c].to_u64() * steps + k] += x.counts[c * steps + k] } }
+    let out: Vec<core.FunnelGroup> = []
+    for i in 0..size {
+        let key: core.Slice = if p.by is .None { .All } else if i == kept { .Other } else if list[i] == 0 { .Missing } else { .Is(texts[list[i]].clone()) }
+        out.push(core.FunnelGroup {
+            key,
+            steps: [core.FunnelStep { name: p.events[k].text(), actors: actors[i * steps + k], median_ms: whole_ms(medians[i * steps + k]) } for k in 0..steps],
+        })
+    }
+    out
+}
+
+priv fn whole_ms(x: f64) -> Option<i64> { if x.is_nan() { .None } else { .Some((x + 0.5).floor().to_i64()) } }
