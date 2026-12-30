@@ -10,6 +10,7 @@ pub fn run(ask: Ask) -> core.Report needs { Shelf } fails { core.Error } {
     let notes: Vec<str> = []
     let data: core.Data = match ask.plan.kind {
         .Trend => .Trend(trend(mut r, ask, axis, mut notes)?),
+        .Sessions | .Web => .Visits(web(mut r, ask, axis, mut notes)?),
         _ => fail core.Error.new(.Internal, "not yet", ""),
     }
     let zone = ask.parts[0].zone

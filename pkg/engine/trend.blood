@@ -82,7 +82,7 @@ priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool
         let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
         let s = plain_scan(part, range.from, range.to, p.traffic)
         s.active = p.measure is .Users | .Sessions
-        s.tell = !earlier
+        if !earlier { s.tell = .Some(range) }
         add_steps(mut s, part, part.site.steps(p.events)?, facts)?
         if p.measure is .Of { .. } || (s.named && p.measure is .Events) { find_twice(mut r, ask, part, mut s)? }
         add_filters(mut s, part, p.where, facts)?

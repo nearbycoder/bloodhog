@@ -1,0 +1,150 @@
+namespace engine
+
+priv const WEB_SPLITS: [str; 14] = ["site", "channel", "landing", "exit", "country", "os", "source", "utm_source", "page", "event", "props.plan", "props.rare", "person.tier", "group.company"]
+
+/// One visit of the truth that a query counts.
+priv struct Round { visit: u64, period: str, keys: Vec<str>, goal: bool }
+
+priv fn web_field(t: Truth, c: Case, v: TrueVisit, f: core.Field) -> core.Value {
+    match f { .Column(col) => v.seen.column(col), _ => .Null }
+}
+
+priv fn row_passes(t: Truth, c: Case, i: u64, from: i64) -> bool {
+    t.ask.plan.where.all({ f => is_visit_field(f.field) || f.accepts(true_value(t, c, i, f.field, from)) })
+}
+
+priv fn true_rounds(t: Truth, c: Case, earlier: bool) -> Vec<Round> fails { core.Error } {
+    let p = t.ask.plan
+    let out: Vec<Round> = []
+    for i in 0..t.visits.len() {
+        let v = t.visits[i]
+        let frame = frame_for(t, v.part)?
+        let range = if earlier { frame.before ?? frame.range } else { frame.range }
+        if v.seen.start < range.from || v.seen.start >= range.to { continue }
+        if !p.where.all({ f => !is_visit_field(f.field) || f.accepts(web_field(t, c, v, f.field)) }) { continue }
+        let rows = [k for k in v.rows if row_passes(t, c, k, range.from)]
+        if rows.is_empty() { continue }
+        let keys: Vec<str> = []
+        if p.by is .Some(f) {
+            if is_visit_field(f) {
+                keys.push(web_field(t, c, v, f).text())
+            } else {
+                for k in rows {
+                    let key = true_value(t, c, k, f, range.from).text()
+                    if !key.is_empty() && !keys.contains(key) { keys.push(key) }
+                }
+                if keys.is_empty() { keys.push("") }
+            }
+        }
+        let goal = false
+        if !p.events.is_empty() {
+            for k in 0..c.world.rows.len() {
+                let x = c.world.rows[k]
+                if (x.dataset - 1).to_u64() != v.part || x.event.ts < range.from || x.event.ts >= range.to + core.DAY_MS || !takes_row(t.ask, c, k) { continue }
+                if matched_steps(t, c, k, range.from)?.is_empty() { continue }
+                if web_visit(t, c, k, range) is .Some(at) && at == i { goal = true }
+            }
+        }
+        out.push(Round { visit: i, period: if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, v.seen.start)]) }, keys, goal })
+    }
+    out
+}
+
+/// The visit an event is credited to, among those that began in the range.
+priv fn web_visit(t: Truth, c: Case, i: u64, range: core.Range) -> Option<u64> {
+    let x = c.world.rows[i]
+    let part = (x.dataset - 1).to_u64()
+    if x.ids.session != 0 && t.visits.find_index({ v => v.part == part && v.session == x.ids.session }) is .Some(at) { return .Some(at) }
+    let last: Option<u64> = .None
+    for k in 0..t.visits.len() {
+        let v = t.visits[k]
+        if aid_of(x) != 0 && v.part == part && v.person == person_for(x.ids.aid) && v.seen.start >= range.from && v.seen.start <= x.event.ts { last = .Some(k) }
+    }
+    last
+}
+
+/// What the visits of one row add up to. `key` is empty text for a missing value and `.None` for all.
+priv fn true_sum(t: Truth, c: Case, rounds: Vec<Round>, key: Option<str>, period: Option<str>) -> core.Visit fails { core.Error } {
+    let p = t.ask.plan
+    let out = core.Visit {}
+    let people = Set.new<str>()
+    let goals = Set.new<str>()
+    for x in rounds {
+        if key is .Some(k) && !x.keys.contains(k) { continue }
+        if period is .Some(b) && b != x.period { continue }
+        let v = t.visits[x.visit]
+        out.sessions += 1
+        out.duration_ms += v.seen.duration_ms().to_u64()
+        if v.seen.bounced() { out.bounced += 1 }
+        let who = "${v.part}:${v.person}"
+        if v.person != NOBODY {
+            if people.insert(who.clone()) { out.visitors += 1 }
+            if x.goal && goals.insert(who) { out.converted += 1 }
+        }
+        for i in v.rows {
+            if !row_passes(t, c, i, 0) { continue }
+            if key is .Some(k) && p.by is .Some(f) && !is_visit_field(f) && true_value(t, c, i, f, 0).text() != k { continue }
+            let e = c.world.rows[i].event
+            if core.is_view(e.name) { out.views += 1 }
+            if e.prop(core.P_ENGAGED_MS) is .Int(ms) { out.engaged_ms += ms.to_u64() }
+        }
+    }
+    out
+}
+
+priv fn web_problem(c: Case, q: core.Query) -> str {
+    try { check_web(c, q)? } catch {
+        Wrong { what } => return what.clone(),
+        core.Error { message, fix, .. } => return "$q failed: $message. $fix",
+    }
+    ""
+}
+
+priv fn check_web(c: Case, q: core.Query) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, q)?)
+    let got = ask_engine(c, t.ask)?
+    let .Visits(visits) = got.data else { fail Wrong { what: "not visits" } }
+    let now = true_rounds(t, c, false)?
+    let old: Vec<Round> = if q.compare is .None { [] } else { true_rounds(t, c, true)? }
+    let whole = true_sum(t, c, now, .None, .None)?
+    if visits.total.now != whole { fail Wrong { what: "$q total: got ${visits.total.now}, want $whole" } }
+    if visits.total.before is .Some(b) {
+        let past = true_sum(t, c, old, .None, .None)?
+        if b != past { fail Wrong { what: "$q total before: got $b, want $past" } }
+    }
+    let listed = Set.new<str>()
+    for row in visits.rows {
+        let key: Option<str> = match row.key { .Is(x) => .Some(x.clone()), .Missing => .Some(""), _ => .None }
+        let period: Option<str> = match row.key { .Period(i) => .Some(period_key(t.ask.plan, visits.buckets[i])), _ => .None }
+        let want = true_sum(t, c, now, key, period)?
+        if row.now != want { fail Wrong { what: "$q ${row.key}: got ${row.now}, want $want" } }
+        if key is .Some(k) { let _ = listed.insert(k.clone()) }
+        if key is .Some(_) && row.before is .Some(b) {
+            let past = true_sum(t, c, old, key, period)?
+            if b != past { fail Wrong { what: "$q ${row.key} before: got $b, want $past" } }
+        }
+    }
+    for x in now { for k in x.keys { if !(q.by is .Some("site")) && !listed.contains(k) { fail Wrong { what: "$q: no row for '$k'" } } } }
+}
+
+test "visits equal those read one by one, for any filter, split and goal" {
+    for seed in 11..15 {
+        let c = new_case(seed, 1200, 3, 45)?
+        let r = std.rand.seeded(seed + 200)
+        for _ in 0..30 {
+            let (from, to) = random_dates(mut r, 45)
+            let split = chance(mut r, 60)
+            let problem = web_problem(c, core.Query {
+                kind: if split { .Web } else { .Sessions },
+                events: match r.below(5) { 0 => ["@buy"], 1 => ["@mix"], 2 => ["play"], 3 => ["@mail"], _ => [] },
+                where: random_filters(mut r),
+                by: if split { .Some(pick(mut r, WEB_SPLITS)) } else { .None },
+                from,
+                to,
+                compare: if chance(mut r, 30) { .Previous } else { .None },
+                traffic: if chance(mut r, 80) { .Normal } else { .All },
+            })
+            std.test.assert_eq_str("seed $seed", problem, "")
+        }
+    }
+}

@@ -110,9 +110,10 @@ priv fn visit_of(v: Visits, part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u
 
 /// Reads the visits that began in `[from, to)`. Their events may lie a day further out on both sides, the
 /// longest a visit can last. Visits that began earlier are there too but may be cut short.
-priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>) -> Visits needs { Shelf } fails { core.Error } {
+priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>, tell: Option<core.Range> = .None) -> Visits needs { Shelf } fails { core.Error } {
     let v = new_visits(facts, ask.seed)
     let s = plain_scan(part, from - core.SESSION_MAX_MS, to + core.SESSION_MAX_MS, ask.plan.traffic)
+    s.tell = tell
     let engaged = part.keys.find_index({ k => k == core.P_ENGAGED_MS }) ?? 0
     let views = part.dataset.id_mode is .Views
     let rows: Vec<u32> = []

@@ -1,0 +1,312 @@
+/// Visits by period or by value: visitors, bounces, length, engaged time, and how many reached a goal.
+///
+/// A visit belongs to the period it began in. Fields a visit has one value of, such as channel or country,
+/// are read from the visit. Any other field, such as page, puts a visit under each value its events have,
+/// and then views and engaged time are those of the events with that value.
+namespace engine
+
+/// What the rows need of one visit. Visits are numbered over all parts.
+@derive(Copy)
+priv struct Brief {
+    /// Numbered over all parts, or `NOBODY`.
+    person: u32
+    bounced: bool
+    /// Did the goal.
+    goal: bool
+    /// From a site that does not tell visitors apart: a page load and not a visit.
+    blind: bool
+    /// Some event of it passed the filters.
+    counted: bool
+    /// Some event of it has a value for `by`.
+    valued: bool
+    ms: u64
+    /// Of events without a value for `by`, as long as no row has them.
+    views: u64
+    engaged: u64
+}
+
+priv struct Rounds {
+    all: Vec<Brief>
+    /// (value or period, visit)
+    pairs: Uniq
+    /// By value or period.
+    views: Vec<u64>
+    engaged: Vec<u64>
+    people: u64
+}
+
+/// The visit has one value for it. Everything else is asked of its events.
+priv fn is_visit_field(f: core.Field) -> bool {
+    f is .Column(c) && (c.is_session() || c is .Host | .Country | .Region | .Browser | .Os | .DeviceType | .Release | .Source | .Traffic)
+}
+
+priv fn is_site(f: core.Field) -> bool { f is .Column(.Site) }
+
+priv fn web(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core.Visits needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let words = Words.new(ask.seed)
+    if splits_sites(p) { for x in ask.parts { let _ = words.add(x.site.slug) } }
+    let blind = [x.site.slug.clone() for x in ask.parts if x.dataset.id_mode is .Views]
+    if !blind.is_empty() {
+        notes.push("${std.text.join(blind, " ")} ${if blind.len() == 1 { "counts" } else { "count" }} views only: no visitors or visits, and converted is page loads")
+    }
+    let now = rounds(mut r, ask, axis, false, mut words)?
+    let before: Option<Rounds> = if p.compare is .None { .None } else { .Some(rounds(mut r, ask, axis, true, mut words)?) }
+    let total = core.VisitRow { key: .All, now: total_of(now), before: match before { .Some(b) => .Some(total_of(b)), .None => .None } }
+    let goal: Option<str> = if p.events.is_empty() { .None } else { .Some(p.events[0].text()) }
+    let out = core.Visits { buckets: axis.buckets.clone(), rows: [], total, goal }
+    if p.by is .Some(_) {
+        add_values(mut out, words, now, before, splits_sites(p))
+    } else if p.interval is .Total {
+        out.rows.push(out.total.clone())
+    } else {
+        let size = axis.buckets.len()
+        let rows = sums_of(now, [i.to_u32() for i in 0..size], size)
+        for i in 0..size { out.rows.push(core.VisitRow { key: .Period(i), now: rows[i] }) }
+    }
+    out
+}
+
+priv fn splits_sites(p: core.Plan) -> bool { p.by is .Some(f) && is_site(f) }
+
+/// One row for each value, most visitors first.
+priv fn add_values(mut out: core.Visits, words: Words, now: Rounds, before: Option<Rounds>, by_site: bool) {
+    let count = words.len() + 1
+    let found = sums_of(now, [i.to_u32() for i in 0..count], count)
+    let texts = [if c == 0 { "" } else { words.text(c) } for c in 0..count]
+    let list = [c for c in 0..count if (by_site && c > 0) || found[c] != core.Visit {}]
+    list.sort_by { a, b =>
+        if found[a].visitors != found[b].visitors { return found[b].visitors.cmp(found[a].visitors) }
+        if found[a].views != found[b].views { found[b].views.cmp(found[a].views) } else { texts[a].cmp(texts[b]) }
+    }
+    out.values = list.len()
+    let kept = std.num.min(list.len(), core.MAX_GROUPS)
+    let more = list.len() > kept
+    let slots: Vec<u32> = Vec.filled<u32>(count, if more { kept.to_u32() } else { NOWHERE })
+    for i in 0..kept { slots[list[i]] = i.to_u32() }
+    let size = kept + if more { 1 } else { 0 }
+    let rows = sums_of(now, slots, size)
+    let old: Vec<core.Visit> = match before { .Some(b) => sums_of(b, slots, size), .None => [] }
+    for i in 0..size {
+        let key: core.Slice = if i == kept { .Other } else if list[i] == 0 { .Missing } else { .Is(texts[list[i]].clone()) }
+        out.rows.push(core.VisitRow { key, now: rows[i], before: if old.is_empty() { .None } else { .Some(old[i]) } })
+    }
+}
+
+priv fn rounds(mut r: Reader, ask: Ask, axis: Axis, earlier: bool, mut words: Words) -> Rounds needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let out = Rounds { all: [], pairs: Uniq.new(), views: [], engaged: [], people: 0 }
+    let loose = [f.clone() for f in p.where if !is_visit_field(f.field) && !is_site(f.field)]
+    let by_event = p.by is .Some(f) && !is_visit_field(f) && !is_site(f)
+    for i in 0..ask.parts.len() {
+        let part = ask.parts[i]
+        let slug: core.Value = .Str(part.site.slug.clone())
+        if p.where.any({ f => is_site(f.field) && !f.accepts(slug) }) { continue }
+        let range = if earlier && axis.frames[i].before is .Some(b) { b } else { axis.frames[i].range }
+        let facts = round_facts(p, part)?
+        let visits = read_visits(mut r, ask, part, range.from, range.to, facts, if earlier { .None } else { .Some(range) })?
+        let inside = visits_inside(visits, range, p.where, facts)
+        let base = out.all.len()
+        add_briefs(visits, part, mut out)?
+        if p.events.len() > 0 { mark_goals(mut r, ask, part, visits, range, facts, base, mut out)? }
+        let periods = if earlier { single_ruler(range) } else { ruler(axis, i) }
+        // The one value or period of each visit.
+        let own: Vec<u32> = if by_event {
+            Vec.filled<u32>(visits.stays.len(), 0)
+        } else if p.by is .Some(f) {
+            if is_site(f) { Vec.filled<u32>(visits.stays.len(), words.find(part.site.slug)) } else { fact_codes(visits, facts, f, mut words) }
+        } else {
+            [place_in(periods, x.start) for x in visits.stays]
+        }
+        if by_event || !loose.is_empty() {
+            let look: Option<Look> = if by_event && p.by is .Some(f) { .Some(look_for(part, f, facts)?) } else { .None }
+            read_rounds(mut r, ask, part, visits, inside, own, range, loose, look, base, mut out, mut words)?
+        } else {
+            for v in 0..inside.len() { if inside[v] { count_events_of(mut out, own[v].to_u64(), base + v, visits.stays[v].views, visits.stays[v].engaged) } }
+        }
+        spend(r, visits.size() + rounds_size(out) + words.size())?
+    }
+    out
+}
+
+priv fn rounds_size(x: Rounds) -> u64 { x.all.len() * 40 + x.pairs.size() + x.views.len() * 16 }
+
+/// The visit columns the filters, the split and the goal read.
+priv fn round_facts(p: core.Plan, part: Part) -> Vec<core.Column> fails { core.Error } {
+    let out: Vec<core.Column> = []
+    for f in p.where { if is_visit_field(f.field) && f.field is .Column(c) && !out.contains(c) { out.push(c) } }
+    if p.by is .Some(f) && is_visit_field(f) && f is .Column(c) && !out.contains(c) { out.push(c) }
+    for c in plan_facts(p, part)? { if !out.contains(c) { out.push(c) } }
+    out
+}
+
+priv fn add_briefs(visits: Visits, part: Part, mut out: Rounds) fails { core.Error } {
+    let blind = part.dataset.id_mode is .Views
+    check_actors(out.all.len() + visits.stays.len())?
+    check_actors(out.people + part.people.len())?
+    for x in visits.stays {
+        let ms = if x.start == NEVER { 0 } else { x.end - x.start }
+        out.all.push(Brief {
+            person: if x.person == NOBODY || blind { NOBODY } else { (out.people + x.person.to_u64()).to_u32() },
+            bounced: x.views == 1 && x.actions == 0 && ms < core.BOUNCE_MS,
+            goal: false,
+            blind,
+            counted: false,
+            valued: false,
+            ms: ms.to_u64(),
+            views: 0,
+            engaged: 0,
+        })
+    }
+    out.people += part.people.len()
+}
+
+/// The visits that began in `range` and pass the filters a visit can answer.
+priv fn visits_inside(v: Visits, range: core.Range, where: Vec<core.Filter>, facts: Vec<core.Column>) -> Vec<bool> {
+    let out = [x.start != NEVER && x.start >= range.from && x.start < range.to for x in v.stays]
+    for f in where {
+        if !is_visit_field(f.field) { continue }
+        let at = facts.find_index({ c => f.field == core.Field.Column(c) }) ?? 0
+        let passes = [f.accepts(if code == 0 { .Null } else { .Str(v.words.text(code)) }) for code in 0..v.words.len() + 1]
+        for i in 0..out.len() { if !passes[v.facts[at].codes[i].to_u64()] { out[i] = false } }
+    }
+    out
+}
+
+/// The value of `by` of each visit, as a code of `words`.
+priv fn fact_codes(v: Visits, facts: Vec<core.Column>, by: core.Field, mut words: Words) -> Vec<u32> {
+    let at = facts.find_index({ c => by == core.Field.Column(c) }) ?? 0
+    let known: Vec<u32> = Vec.filled<u32>(v.words.len() + 1, 0)
+    let out: Vec<u32> = Vec.with_capacity<u32>(v.stays.len())
+    for code32 in v.facts[at].codes {
+        let code = code32.to_u64()
+        if code != 0 && known[code] == 0 { known[code] = words.add(v.words.at(code)) }
+        out.push(known[code])
+    }
+    out
+}
+
+/// The period that holds `ts`. 0 for a time outside, which no visit that counts has.
+priv fn place_in(ruler: Ruler, ts: i64) -> u32 {
+    let after = first_row(ruler.edges, ts.saturating_add(1))
+    if after == 0 || after > ruler.places.len() { 0 } else { ruler.places[after - 1] }
+}
+
+priv fn mark_goals(mut r: Reader, ask: Ask, part: Part, visits: Visits, range: core.Range, facts: Vec<core.Column>, base: u64, mut out: Rounds) needs { Shelf } fails { core.Error } {
+    let s = plain_scan(part, range.from, range.to + core.SESSION_MAX_MS, ask.plan.traffic)
+    add_steps(mut s, part, part.site.steps(ask.plan.events)?, facts)?
+    for piece in pieces(ask, part, s.from, s.to) {
+        select(mut r, ask, part, visits, s, piece)?
+        if r.pick.is_empty() { continue }
+        load_visit_columns(mut r, ask, part)?
+        let of = visit_lanes(r)
+        for row in r.pick { if visit_of(visits, part, r.lanes, of, row.to_u64())? is .Some(v) { out.all[base + v].goal = true } }
+    }
+}
+
+/// Goes through the events of the visits in `inside`. Those that pass `loose` count, each under its own value
+/// when there is a `look`, else under that of the visit.
+priv fn read_rounds(mut r: Reader, ask: Ask, part: Part, visits: Visits, inside: Vec<bool>, own: Vec<u32>, range: core.Range, loose: Vec<core.Filter>, look: Option<Look>, base: u64, mut out: Rounds, mut words: Words) needs { Shelf } fails { core.Error } {
+    let s = plain_scan(part, range.from, range.to + core.SESSION_MAX_MS, ask.plan.traffic)
+    add_filters(mut s, part, loose, [])?
+    let by_event = look is .Some(_)
+    let engaged = part.keys.find_index({ k => k == core.P_ENGAGED_MS }) ?? 0
+    for piece in pieces(ask, part, s.from, s.to) {
+        select(mut r, ask, part, visits, s, piece)?
+        if r.pick.is_empty() { continue }
+        load_visit_columns(mut r, ask, part)?
+        load(mut r, ask, part, [C_NAME])?
+        if engaged != 0 { load(mut r, ask, part, [C_PROPS + engaged.to_u32()])? }
+        split_by(mut r, ask, part, visits, look, mut words)?
+        let of = visit_lanes(r)
+        let name = lane_of(r, C_NAME)
+        let time = if engaged == 0 { NO_LANE } else { lane_of(r, C_PROPS + engaged.to_u32()) }
+        for i in 0..r.pick.len() {
+            let row = r.pick[i].to_u64()
+            let id = visit_id(part, r.lanes, of, row)
+            if id == 0 { continue }
+            let .Some(v) = visits.index.find(id) else { continue }
+            if !inside[v] { continue }
+            let code = if by_event { r.codes[i] } else { own[v] }
+            let views: u64 = if s.kinds[id_at(r.lanes[name], row)] is .View { 1 } else { 0 }
+            let ms = if time == NO_LANE { 0 } else { positive(r.lanes[time], row) }
+            if by_event && code == 0 {
+                out.all[base + v].counted = true
+                out.all[base + v].views += views
+                out.all[base + v].engaged += ms
+            } else {
+                count_events_of(mut out, code.to_u64(), base + v, views, ms)
+            }
+        }
+        spend(r, visits.size() + rounds_size(out) + words.size())?
+    }
+    if !by_event { return }
+    // A visit is without a value only when none of its events has one: most clicks have no page of their own.
+    for v in base..out.all.len() {
+        if !out.all[v].counted || out.all[v].valued { continue }
+        count_events_of(mut out, 0, v, out.all[v].views, out.all[v].engaged)
+        out.all[v].views = 0
+        out.all[v].engaged = 0
+    }
+}
+
+priv fn count_events_of(mut out: Rounds, code: u64, visit: u64, views: u64, ms: u64) {
+    grow_to(mut out.views, code + 1, 0)
+    grow_to(mut out.engaged, code + 1, 0)
+    let _ = out.pairs.add(code, visit)
+    out.views[code] += views
+    out.engaged[code] += ms
+    out.all[visit].counted = true
+    out.all[visit].valued = true
+}
+
+/// Adds up the values that share a slot. A visit or person with several of them counts once.
+priv fn sums_of(x: Rounds, slots: Vec<u32>, size: u64) -> Vec<core.Visit> {
+    let out: Vec<core.Visit> = Vec.filled<core.Visit>(size, core.Visit {})
+    let shared: Vec<u32> = Vec.filled<u32>(size, 0)
+    for s in slots { if s != NOWHERE { shared[s.to_u64()] += 1 } }
+    let seen = Uniq.new()
+    let people = Uniq.new()
+    let goals = Uniq.new()
+    x.pairs.each { code, visit =>
+        if code >= slots.len() || slots[code] == NOWHERE { return }
+        let at = slots[code].to_u64()
+        if shared[at] > 1 && !seen.add(at, visit) { return }
+        add_brief(mut out[at], x.all[visit], at, mut people, mut goals)
+    }
+    for code in 0..std.num.min(x.views.len(), slots.len()) {
+        if slots[code] == NOWHERE { continue }
+        out[slots[code].to_u64()].views += x.views[code]
+        out[slots[code].to_u64()].engaged_ms += x.engaged[code]
+    }
+    out
+}
+
+priv fn add_brief(mut sum: core.Visit, b: Brief, at: u64, mut people: Uniq, mut goals: Uniq) {
+    if b.blind {
+        if b.goal { sum.converted += 1 }
+        return
+    }
+    sum.sessions += 1
+    sum.duration_ms += b.ms
+    if b.bounced { sum.bounced += 1 }
+    if b.person == NOBODY { return }
+    if people.add(at, b.person.to_u64()) { sum.visitors += 1 }
+    if b.goal && goals.add(at, b.person.to_u64()) { sum.converted += 1 }
+}
+
+priv fn total_of(x: Rounds) -> core.Visit {
+    let out = core.Visit {}
+    let people = Uniq.new()
+    let goals = Uniq.new()
+    for b in x.all {
+        if !b.counted { continue }
+        add_brief(mut out, b, 0, mut people, mut goals)
+        // Views without a value, of visits that have one elsewhere, are in no row but do count here.
+        out.views += b.views
+        out.engaged_ms += b.engaged
+    }
+    for n in x.views { out.views += n }
+    for ms in x.engaged { out.engaged_ms += ms }
+    out
+}

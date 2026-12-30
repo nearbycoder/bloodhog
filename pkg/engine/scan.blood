@@ -17,8 +17,8 @@ priv struct Scan {
     traffic: core.TrafficSet
     /// Some person of the part is deleted.
     hidden: bool
-    /// Whether to add to `Reader.excluded`.
-    tell: bool
+    /// Where events left out for their traffic are added to `Reader.excluded`.
+    tell: Option<core.Range>
     /// Rows, as `row_key`, of payments that count under another row.
     twice: Index
     kinds: Vec<Kind>
@@ -44,7 +44,7 @@ priv fn plain_scan(part: Part, from: i64, to: i64, traffic: core.TrafficSet) -> 
         tests: [],
         traffic,
         hidden: part.people.contains(HIDDEN),
-        tell: false,
+        tell: .None,
         twice: Index.new(),
         kinds: kinds_of(part),
     }
@@ -195,12 +195,13 @@ priv fn keep_traffic(mut r: Reader, ask: Ask, part: Part, s: Scan) needs { Shelf
     let l = lane_of(r, C_TRAFFIC)
     // No code is normal traffic.
     if r.lanes[l].shape is .Empty && s.traffic is .Normal { return }
-    let tell = s.tell && s.traffic is .Normal
+    let tell: Option<core.Range> = if s.traffic is .Normal { s.tell } else { .None }
+    if tell is .Some(range) && (r.piece.first < range.from || r.piece.last >= range.to) { load(mut r, ask, part, [C_TS])? }
     let kept: u64 = 0
     for i in 0..r.pick.len() {
         let t = core.Traffic.from_code(id_at(r.lanes[l], r.pick[i].to_u64()).to_u8()) ?? .Normal
         if !s.traffic.takes(t) {
-            if tell { match t { .Bot => r.excluded.bot += 1, .Internal => r.excluded.internal += 1, .Ci => r.excluded.ci += 1, .Normal => {} } }
+            if tell is .Some(range) { tell_excluded(mut r, range, r.pick[i].to_u64(), t) }
             continue
         }
         r.pick[kept] = r.pick[i]
@@ -209,6 +210,14 @@ priv fn keep_traffic(mut r: Reader, ask: Ask, part: Part, s: Scan) needs { Shelf
     }
     r.pick.truncate(kept)
     r.mask.truncate(kept)
+}
+
+priv fn tell_excluded(mut r: Reader, range: core.Range, row: u64, t: core.Traffic) {
+    if r.piece.first < range.from || r.piece.last >= range.to {
+        let ts = r.lanes[lane_of(r, C_TS)].wide[row]
+        if ts < range.from || ts >= range.to { return }
+    }
+    match t { .Bot => r.excluded.bot += 1, .Internal => r.excluded.internal += 1, .Ci => r.excluded.ci += 1, .Normal => {} }
 }
 
 priv fn drop_hidden(mut r: Reader, ask: Ask, part: Part) needs { Shelf } fails { core.Error } {
