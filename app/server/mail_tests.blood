@@ -147,6 +147,17 @@ test "a mail that can never be sent is given up at once, one that is no longer u
         }
         let line = app.store.mails(1)?[0].clone()
         assert line.kind is .NewPassword && line.state is .GivenUp && line.error.contains("later it is of no use") && line.tries >= 5 && line.tries <= 8
+        // An early try may have arrived with its answer lost, so its link works until its own end and not longer.
+        app.desk.forgot_password(app.store, "ann@example.com")?
+        Tape.answer([later(.None), later(.Some(2 * core.HOUR_MS))])
+        for _ in 0..2 {
+            mail_round(app, mut t)
+            std.sys.Clock.Test.advance(std.time.millis(60_000))
+        }
+        let link = link_in(Tape.given()[Tape.given().len() - 1].text)
+        assert app.store.mails(1)?[0].state is .GivenUp && app.store.link_user(link)?.email == "ann@example.com"
+        std.sys.Clock.Test.advance(std.time.millis(core.HOUR_MS))
+        assert (try app.store.link_user(link)).is_err()
         assert app.store.due_mail()? is .None
     }
 }

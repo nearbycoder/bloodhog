@@ -39,7 +39,7 @@ pub struct Failed { pub id: u32, pub what: str, pub why: core.Error }
 
 /// Puts the summaries that are due into the outbox. Each user gets one for a week, however often this runs: the week is
 /// marked in the same step. Whose report fails keeps nobody else waiting and is due again next time, unless `skip`
-/// names them. Fails only when the server can make no reports at the moment.
+/// names them. Fails, or stops early, when the server can make no reports at the moment.
 pub fn Desk.send_weeks(d: view Desk, s: view store.Store, skip: Vec<u32> = []) -> Round needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let out = Round {}
     if !d.mail.is_on() { return out }
@@ -47,7 +47,11 @@ pub fn Desk.send_weeks(d: view Desk, s: view store.Store, skip: Vec<u32> = []) -
         if !c.weekly || skip.contains(user.id) { continue }
         let r = try send_week(d, s, user, c)
         if r is .Err(e) {
-            if e.code is .Busy { fail e.clone() }
+            // The next one would be told the same. What failed before is still told.
+            if e.code is .Busy {
+                if out.failed.is_empty() { fail e.clone() }
+                return out
+            }
             out.failed.push(Failed { id: user.id, what: "user ${user.id}", why: e.clone() })
         }
         if r == .Ok(true) { out.mails += 1 }

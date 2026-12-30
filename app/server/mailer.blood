@@ -21,7 +21,8 @@ priv fn send_next(app: view App) -> Option<i64> needs { Courier, std.sys.Fs, std
     let .Some(m) = app.store.due_mail()? else { return .None }
     let name = "mail ${m.id} (${m.kind.text()})"
     if now_ms() >= m.until {
-        app.store.end_mail(m.id, "it could not be sent in time")?
+        // An earlier try may have arrived with its answer lost, so the link lives as long as it says.
+        app.store.end_mail(m.id, "it could not be sent in time", true)?
         std.Log.warn("$name was given up: it could not be sent in time")
         return .Some(0)
     }
@@ -38,7 +39,7 @@ priv fn send_next(app: view App) -> Option<i64> needs { Courier, std.sys.Fs, std
         .Later { why, wait_ms } => {
             let next = now_ms() + wait_after(m.tries, wait_ms)
             if next >= m.until {
-                app.store.end_mail(m.id, "${why.message}, and later it is of no use. ${why.fix}")?
+                app.store.end_mail(m.id, "${why.message}, and later it is of no use. ${why.fix}", true)?
                 std.Log.error("$name was given up: ${why.message}, and later it is of no use. ${why.fix}")
             } else {
                 app.store.retry_mail(m.id, next, "${why.message}. ${why.fix}")?
