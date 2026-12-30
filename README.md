@@ -36,7 +36,7 @@ What is missing or limited:
 You need Docker with Compose. The branch `production` names the newest tested image:
 
 ```sh
-git clone --branch production --single-branch REPOSITORY-URL bloodhog
+git clone --branch production --single-branch https://github.com/nearbycoder/bloodhog.git
 cd bloodhog
 docker compose up -d
 docker compose logs bloodhog | grep 'setup token'

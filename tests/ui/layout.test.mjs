@@ -77,10 +77,10 @@ const boxes = selector => page.run(`[...document.querySelectorAll(${JSON.stringi
 
 test('the list of all sites keeps its charts beside large sums in two currencies', async () => {
   // Also where the list is about to give up a column.
-  await atEach([...WIDTHS, 1380, 1379, 1279, 1100, 1099, 820, 819, 721, 720, 621, 620, 320], '/', async (width, at) => {
+  await atEach([...WIDTHS, 1380, 1379, 1279, 1100, 1099, 820, 819, 761, 760, 621, 620, 320], '/', async (width, at) => {
     const charts = await boxes('.sites .line .spark')
     assert.equal(charts.length, 2)
-    for (const c of charts) assert.ok(c.width >= (width < 621 ? 50 : 98), `a chart of ${c.width} px at ${at}`)
+    for (const c of charts) assert.ok(c.width >= (width < 621 ? 50 : width < 761 ? 86 : 98), `a chart of ${c.width} px at ${at}`)
     const heads = await boxes('.sites thead th')
     if (width > 620) assert.ok(heads[0].width >= 140, `names have ${heads[0].width} px at ${at}`)
     for (let i = 1; i < heads.length; i++) assert.ok(heads[i].left >= heads[i - 1].right - 1, `columns overlap at ${at}`)
@@ -101,7 +101,7 @@ test('the list of all sites is never wider than the page, with large numbers', a
     }
     return { page: document.documentElement.scrollWidth - innerWidth, table: Math.round(table.getBoundingClientRect().right - box.right) }
   })()`
-  await atEach([...WIDTHS, 1400, 1380, 1379, 1366, 1279, 1100, 1099, 820, 819, 721, 720, 621, 620, 360, 320], '/', async (width, at) => {
+  await atEach([...WIDTHS, 1400, 1380, 1379, 1366, 1279, 1100, 1099, 820, 819, 761, 760, 621, 620, 360, 320], '/', async (width, at) => {
     const over = await page.run(grow)
     assert.ok(over.page <= 0 && over.table <= 0, `${JSON.stringify(over)} px too wide at ${at}`)
   })

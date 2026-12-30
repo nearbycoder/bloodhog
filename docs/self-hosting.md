@@ -19,7 +19,7 @@ You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is
 The branch `production` holds the compose files with the newest image that passed every check, named by its digest:
 
 ```sh
-git clone --branch production --single-branch REPOSITORY-URL bloodhog
+git clone --branch production --single-branch https://github.com/nearbycoder/bloodhog.git
 cd bloodhog
 docker compose up -d
 ```
