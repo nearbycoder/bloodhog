@@ -1,0 +1,136 @@
+/// One request to the server, over Blood's own TLS or the system `curl`.
+namespace cli_app
+
+@derive(Copy, Eq, cli.Value)
+pub enum Transport {
+    Native
+    Curl
+}
+
+@derive(Eq, Show)
+priv struct Reply {
+    status: u16
+    body: str
+    /// `Set-Cookie`, after a sign-in.
+    cookie: str = ""
+}
+
+priv const MAX_REPLY: u64 = 16_777_216
+
+/// What to send, and how to prove who we are.
+priv struct Ask {
+    path: str
+    /// JSON. Without it the request is a GET.
+    body: Option<str> = .None
+    accept: str = "application/json"
+    /// Instead of the token: the name and value of a session cookie.
+    cookie: str = ""
+    /// Sending it twice does no harm.
+    again: bool = false
+}
+
+priv fn send(c: Remote, via: Transport, a: Ask) -> Reply needs { http.Client, std.sys.Process } fails { CliError } {
+    let first = try send_once(c, via, a)
+    // A kept connection may have been closed by a restart of the server.
+    if first is .Err(_) && a.again { return send_once(c, via, a)? }
+    first?
+}
+
+priv fn send_once(c: Remote, via: Transport, a: Ask) -> Reply needs { http.Client, std.sys.Process } fails { CliError } {
+    match via {
+        .Native => send_native(c, a)?,
+        .Curl => send_curl(c, a)?,
+    }
+}
+
+/// The headers of a request besides those of its body.
+priv fn headers_of(c: Remote, a: Ask) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("Accept", a.accept.clone()), ("User-Agent", "bloodhog-cli/${server.VERSION}")]
+    if !a.cookie.is_empty() {
+        // The server takes a cookie only from its own pages. This says which page we stand in for.
+        out.push(("Cookie", a.cookie.clone()))
+        out.push(("Origin", c.url.clone()))
+    } else if !c.token.is_empty() {
+        out.push(("Authorization", "Bearer ${c.token}"))
+    }
+    out
+}
+
+priv fn send_native(c: Remote, a: Ask) -> Reply needs { http.Client } fails { CliError } {
+    let url = "${c.url}${a.path}"
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, idle_ms: 30_000, total_ms: 90_000 }
+    let base = if a.body is .Some(b) { http.ClientRequest.post(url).with_json_body(b) } else { http.ClientRequest.get(url) }
+    let req = base.with_timeout(timeout).with_max_response_bytes(MAX_REPLY)
+    for (name, value) in headers_of(c, a) {
+        req = req.with_header(name, value) catch { _ => fail failed(.BadArgument, "the header $name cannot be sent", "run bloodhog login again") }
+    }
+    let r = http.Client.execute(req) catch { e => fail failed(.Internal, "$e", "check the address and your network, or try --transport curl") }
+    Reply { status: r.status, body: std.text.from_utf8_lossy(r.body.view_of()), cookie: r.headers.get("Set-Cookie") ?? "" }
+}
+
+/// A quoted value of curl's config syntax.
+priv fn curl_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.into_str_lossy()
+}
+
+/// The token and the body go to curl on stdin, so `ps` shows only `curl -q --config -`.
+priv fn send_curl(c: Remote, a: Ask) -> Reply needs { std.sys.Process } fails { CliError } {
+    let lines: Vec<str> = [
+        "url = ${curl_quote("${c.url}${a.path}")}",
+        if is_loopback(c.url) { "proto = \"=http\"" } else { "proto = \"=https\"" },
+        "tlsv1.2",
+        "silent",
+        "show-error",
+        "connect-timeout = 10",
+        "max-time = 90",
+        "max-filesize = $MAX_REPLY",
+        "write-out = \"\\n%header{set-cookie}\\n%{http_code}\"",
+    ]
+    for (name, value) in headers_of(c, a) { lines.push("header = ${curl_quote("$name: $value")}") }
+    if a.body is .Some(b) {
+        lines.push("header = \"Content-Type: application/json\"")
+        // Not `data`, which would read a file when the value starts with @.
+        lines.push("data-raw = ${curl_quote(b)}")
+    }
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    cmd.timeout_ns = 100_000_000_000
+    let out = try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // curl can quit before it reads everything. Its exit code and stderr then say why.
+        let _ = try child.write_all(std.bytes.of_str(std.text.join(lines, "\n")))
+        child.close_stdin()
+        std.sys.IoChild.close(move child)?
+    } catch { e => fail failed(.Internal, "cannot run curl: $e", "install curl, or drop --transport curl") }
+    if !(out.status is .Code { code: 0 }) {
+        fail failed(.Internal, out.stderr.trim(), "check the address and your network")
+    }
+    let cut = out.stdout.rfind("\n") catch { _ => fail failed(.Internal, "curl gave no status", "try again") }
+    let code: Option<u64> = try std.num.parse_u64(out.stdout[cut + 1..])
+    let status = code ?? 0
+    let rest = out.stdout[..cut].clone()
+    let end = rest.rfind("\n") catch { _ => fail failed(.Internal, "curl gave no headers", "try again") }
+    let body = rest[..end].clone()
+    let cookie = rest[end + 1..].clone()
+    Reply { status: if status < 1000 { status.to_u16() } else { 0 }, body, cookie }
+}

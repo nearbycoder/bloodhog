@@ -11,17 +11,19 @@ pub struct App {
     /// Room for unpacking and reading bodies, the part of ingest that needs memory.
     priv parsers: std.sync.Semaphore
     priv pulse: Pulse
-    /// Set once, when the background tasks shall end.
-    priv stopping: std.sync.Atomic<bool>
 }
 
 /// Opens the store and all that hangs on it. Close it with `App.close`.
 pub fn App.open(cfg: Config) -> App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(cfg.data)?
+    if !std.sys.Fs.exists(cfg.data)? {
+        let up = std.path.parent(cfg.data) ?? ""
+        if !up.is_empty() { std.sys.Fs.make_dir_all(up)? }
+        std.sys.Fs.create_dir_mode(cfg.data, 0o700)?
+    }
     let mcp = Mcp.new()?
     let desk = ops.Desk.new(cfg.queries, cfg.origin)?
     let s = store.Store.open(store.Options { path: cfg.db_path(), max_waiting: cfg.max_waiting }, cfg.lock_wait_ms)?
-    App { cfg: cfg.clone(), store: move s, desk: move desk, mcp: move mcp, parsers: std.sync.Semaphore.new(cfg.parsers), pulse: Pulse.new(), stopping: std.sync.Atomic.new(false) }
+    App { cfg: cfg.clone(), store: move s, desk: move desk, mcp: move mcp, parsers: std.sync.Semaphore.new(cfg.parsers), pulse: Pulse.new() }
 }
 
 pub fn App.close(move a: App) needs { std.sys.Fs } {

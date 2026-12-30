@@ -1,0 +1,173 @@
+/// Signing in, API tokens and users. These need a password, because no token may make another one.
+namespace cli_app
+
+@derive(cli.Command)
+pub struct LoginArgs {
+    @cli.Command(positional: true, help: "Such as https://stats.example.com")
+    url: str
+    @cli.Command(help: "Sign in with this address and a password, and make a token for this machine. Without it, paste a token")
+    email: Option<str>
+    @cli.Command(help: "Create the first user, with --email and the setup token from the server's log")
+    setup: bool
+    @cli.Command(help: "Name of the new token", default: "cli")
+    name: str
+    @cli.Command(help: "Scopes of the new token. Without it, all you have", delimiter: ",")
+    scopes: Vec<str>
+}
+
+priv fn login(common: Common, a: LoginArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    let url = check_url(a.url)?
+    let c = Remote { url: url.clone(), token: "" }
+    match a.email {
+        .Some(email) => c.token = new_token(c, common, a, email)?,
+        .None => {
+            if a.setup { fail CliError { code: 1, why: core.Error.bad("--setup needs --email", "write bloodhog login URL --setup --email you@example.com") } }
+            c.token = check_token(read_secrets(["Token"])?[0])?
+        }
+    }
+    let r = send(c, common.transport, Ask { path: "/api/v1/ops", again: true })?
+    if r.status != 200 { return show(common, r)? }
+    // Some servers answer 200 to any path, so the status alone does not prove this is bloodhog.
+    let known: Option<Vec<server.OpInfo>> = try std.json.decode<Vec<server.OpInfo>>(r.body)
+    if known is .None { fail failed(.Internal, "$url is not a bloodhog server", "check the address") }
+    std.sys.Stdio.write_out("saved ${save_config(c)?}\n")?
+    0
+}
+
+priv fn new_token(c: Remote, common: Common, a: LoginArgs, email: str) -> str needs { http.Client, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { CliError } {
+    let me = if a.setup {
+        let typed = read_secrets(["Setup token", "New password"])?
+        sign_in(c, common, email, typed[1], typed[0])?
+    } else {
+        sign_in(c, common, email, read_secrets(["Password"])?[0], "")?
+    }
+    let scopes = if a.scopes.is_empty() { me.scopes } else { a.scopes.clone() }
+    let r = send(c, common.transport, Ask { path: "/api/v1/tokens", body: .Some(std.json.encode(ops.TokenArgs { name: a.name.clone(), scopes })), cookie: me.cookie })?
+    if r.status != 200 { fail refused(r) }
+    let made: Option<TokenAnswer> = try std.json.decode<TokenAnswer>(r.body)
+    let .Some(t) = made else { fail failed(.Internal, "the server gave no token", "update bloodhog") }
+    check_token(t.rows[0][0].as_str() ?? "")?
+}
+
+@derive(std.Json)
+priv struct TokenAnswer { rows: Vec<Vec<std.json.Value>> }
+
+@derive(std.Json)
+priv struct MeAnswer { scopes: Vec<str> }
+
+priv struct SignedIn { cookie: str, scopes: Vec<str> }
+
+@derive(std.Json)
+priv struct ErrorAnswer { error: core.Error }
+
+/// The server's own words.
+priv fn refused(r: Reply) -> CliError {
+    let said: Option<ErrorAnswer> = try std.json.decode<ErrorAnswer>(r.body)
+    match said { .Some(e) => CliError { code: 1, why: e.error }, .None => failed(.Internal, "the server answered ${r.status}", "check the address") }
+}
+
+/// With a setup token it creates the first user on the way.
+priv fn sign_in(c: Remote, common: Common, email: str, password: str, setup: str) -> SignedIn needs { http.Client, std.sys.Process } fails { CliError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("email", email)
+    w.field_str("password", password)
+    if !setup.is_empty() { w.field_str("setup_token", setup) }
+    w.end_object()
+    let r = send(c, common.transport, Ask { path: if setup.is_empty() { "/api/v1/login" } else { "/api/v1/setup" }, body: .Some(w.finish()) })?
+    if r.status != 200 { fail refused(r) }
+    let me: Option<MeAnswer> = try std.json.decode<MeAnswer>(r.body)
+    let pair = r.cookie.split(";")[0].trim()
+    let .Some(m) = me else { fail failed(.Internal, "${c.url} is not a bloodhog server", "check the address") }
+    if pair.is_empty() { fail failed(.Internal, "the server set no cookie", "update bloodhog") }
+    SignedIn { cookie: pair, scopes: m.scopes }
+}
+
+@derive(Copy, Eq, cli.Value)
+pub enum TokenAction { List, Create, Revoke }
+
+@derive(cli.Command)
+pub struct TokensArgs {
+    @cli.Command(positional: true, help: "list, create or revoke")
+    action: TokenAction
+    @cli.Command(positional: true, help: "create: a name. revoke: the number of the token")
+    token: Option<str>
+    @cli.Command(long: "as", help: "Your email address. The password is read from a prompt or stdin")
+    email: str
+    @cli.Command(help: "Without it: query:read, config:read and annotations:write", delimiter: ",")
+    scopes: Vec<str>
+    @cli.Command(help: "Site ids, tag:NAME or *. Without it, every site you may see", delimiter: ",")
+    sites: Vec<str>
+    @cli.Command(help: "Days until it stops working")
+    days: Option<u32>
+}
+
+priv fn tokens(common: Common, a: TokensArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    let named = a.token ?? ""
+    if named.is_empty() && a.action != .List { fail CliError { code: 1, why: core.Error.bad("which token?", "write tokens create NAME, or tokens revoke NUMBER. tokens list shows the numbers") } }
+    let (path, body): (str, Option<str>) = match a.action {
+        .List => ("/api/v1/tokens", .None),
+        .Create => ("/api/v1/tokens", .Some(std.json.encode(ops.TokenArgs { name: named.clone(), scopes: a.scopes.clone(), sites: a.sites.clone(), days: a.days }))),
+        .Revoke => {
+            let id: Option<u32> = try std.num.parse_u32(named)
+            let .Some(n) = id else { fail CliError { code: 1, why: core.Error.bad("'$named' is not the number of a token", "tokens list shows the numbers") } }
+            ("/api/v1/tokens/revoke", .Some("{\"id\":$n}"))
+        }
+    }
+    as_user(common, a.email, path, body, [])?
+}
+
+/// Signs in as `email`, does one thing and signs out again. `more` are secrets the caller needs too.
+priv fn as_user(common: Common, email: str, path: str, body: Option<str>, password: Vec<str>) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    let c = Remote { url: saved_url()?, token: "" }
+    let mine = if password.is_empty() { read_secrets(["Your password"])?[0].clone() } else { password[0].clone() }
+    let me = sign_in(c, common, email, mine, "")?
+    let r = send(c, common.transport, Ask { path: path.clone(), body: body.clone(), accept: accept_of(common), cookie: me.cookie.clone() })?
+    let _ = send(c, common.transport, Ask { path: "/api/v1/logout", body: .Some("{}"), cookie: me.cookie })?
+    show(common, r)?
+}
+
+@derive(Copy, Eq, cli.Value)
+pub enum MemberAction { List, Set }
+
+@derive(cli.Command)
+pub struct MembersArgs {
+    @cli.Command(positional: true, help: "list or set")
+    action: MemberAction
+    @cli.Command(positional: true, help: "set: email address of the user to add or change")
+    member: Option<str>
+    @cli.Command(long: "as", help: "Your email address. The password is read from a prompt or stdin")
+    email: str
+    @cli.Command(help: "Read a password for the user, after yours. A new user needs one")
+    password: bool
+    name: Option<str>
+    role: Option<core.Role>
+    @cli.Command(help: "Scopes on top of the role, such as persons:read. Replaces the list", delimiter: ",")
+    grant: Vec<str>
+    @cli.Command(help: "Site ids, tag:NAME or *. Replaces the list", delimiter: ",")
+    sites: Vec<str>
+    @cli.Command(help: "true signs the user out and keeps them out")
+    disabled: Option<bool>
+}
+
+priv fn list_or_none(xs: Vec<str>) -> Option<Vec<str>> { if xs.is_empty() { .None } else { .Some(xs.clone()) } }
+
+priv fn members(common: Common, a: MembersArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    if a.action is .List { return as_user(common, a.email, "/api/v1/members", .None, [])? }
+    let .Some(member) = a.member else { fail CliError { code: 1, why: core.Error.bad("which user?", "write members set EMAIL") } }
+    let typed = read_secrets(if a.password { ["Your password", "Password of $member"] } else { ["Your password"] })?
+    let args = ops.MemberArgs { email: member.clone(), password: if a.password { .Some(typed[1].clone()) } else { .None }, name: a.name.clone(), role: a.role, grant: list_or_none(a.grant), sites: list_or_none(a.sites), disabled: a.disabled }
+    as_user(common, a.email, "/api/v1/members", .Some(std.json.encode(args)), [typed[0].clone()])?
+}

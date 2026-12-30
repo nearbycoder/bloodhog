@@ -1,0 +1,159 @@
+/// The one `bloodhog` program: the server, every operation as a command, the MCP bridge for stdio, and
+/// the tools of whoever runs the server. The options of an operation come from the same struct as its
+/// MCP schema.
+namespace cli_app
+
+@derive(Copy, cli.Command)
+pub struct Common {
+    @cli.Command(help: "Print JSON instead of a table")
+    json: bool
+    @cli.Command(help: "How to reach the server", default: "native")
+    transport: Transport
+}
+
+@derive(cli.Command)
+pub enum Cmd {
+    @cli.Command(help: "Run the server. BLOODHOG_* variables set everything, these options win")
+    Serve(ServeArgs)
+    @cli.Command(help: "Save a server address and an API token. Secrets are read from a prompt or stdin")
+    Login(LoginArgs)
+    @cli.Command(help: "Compare all sites")
+    Overview(core.OverviewArgs)
+    @cli.Command(help: "Trend, breakdown, funnel, retention and other reports")
+    Query(core.Query)
+    @cli.Command(help: "Newest events of a site, or one user's timeline")
+    Events(core.EventsArgs)
+    @cli.Command(help: "Event names, or the properties of one event")
+    Schema(core.SchemaArgs)
+    @cli.Command(help: "List sites, or show one")
+    Sites(core.SitesArgs)
+    @cli.Command(help: "Create, change or delete a site, or replace its key")
+    SitesWrite(core.SitesWriteArgs)
+    @cli.Command(help: "Call any operation with JSON arguments")
+    Call {
+        @cli.Command(positional: true, help: "Name of the operation")
+        op: str
+        @cli.Command(positional: true, help: "JSON object, or - for stdin")
+        args: Option<str>
+    }
+    @cli.Command(help: "Serve MCP on stdin and stdout")
+    Mcp
+    @cli.Command(help: "Send one event with a site's key")
+    Capture(CaptureArgs)
+    @cli.Command(help: "List, create or revoke API tokens")
+    Tokens(TokensArgs)
+    @cli.Command(help: "List, add or change users")
+    Members(MembersArgs)
+    @cli.Command(help: "Copy the database, or check a copy")
+    Backup(BackupArgs)
+    @cli.Command(help: "Exit with 0 when the server on this machine answers")
+    Healthcheck(HealthArgs)
+}
+
+@derive(cli.Command)
+@cli.Command(name: "bloodhog", version: "0.1.0", about: "Product analytics for every app you run")
+pub struct App {
+    common: Common
+    cmd: Cmd
+}
+
+priv fn call_op(c: Remote, common: Common, op: str, args: str) -> u8 needs { http.Client, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    show(common, send(c, common.transport, Ask { path: "/api/v1/$op", body: .Some(args.clone()), accept: accept_of(common), again: op != "sites_write" })?)?
+}
+
+priv fn accept_of(common: Common) -> str { if common.json { "application/json" } else { "text/plain" } }
+
+/// Prints an answer, or what the server says to do instead.
+priv fn show(common: Common, r: Reply) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if r.status == 200 {
+        std.sys.Stdio.write_out("${r.body}\n")?
+        return 0
+    }
+    if r.body.is_empty() { report(common.json, core.Error.new(.Internal, "the server answered ${r.status}", "check the address")) } else { std.sys.Stdio.eprintln(r.body) }
+    if r.status == 401 || r.status >= 500 { 3 } else { 1 }
+}
+
+priv fn dispatch(app: App) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError, mcp.Error, mcp.stdio.Error }
+{
+    let common = app.common
+    match app.cmd {
+        .Login(a) => return login(common, a)?,
+        .Healthcheck(a) => return healthcheck(a)?,
+        .Capture(a) => return capture(common, a)?,
+        .Tokens(a) => return tokens(common, a)?,
+        .Members(a) => return members(common, a)?,
+        .Backup(a) => return backup(common, a)?,
+        _ => {},
+    }
+    let c = load_config()?
+    match app.cmd {
+        .Overview(a) => call_op(c, common, "overview", std.json.encode(a))?,
+        .Query(a) => call_op(c, common, "query", std.json.encode(a))?,
+        .Events(a) => call_op(c, common, "events", std.json.encode(a))?,
+        .Schema(a) => call_op(c, common, "schema", std.json.encode(a))?,
+        .Sites(a) => call_op(c, common, "sites", std.json.encode(a))?,
+        .SitesWrite(a) => call_op(c, common, "sites_write", std.json.encode(a))?,
+        .Call { op, args } => {
+            let raw = args ?? "{}"
+            let json = if raw == "-" { std.sys.Stdio.read_all_bytes(1_048_576)?.into_str_lossy() } else { raw }
+            let known = core.Op.parse(op) catch { e => fail CliError { code: 1, why: e } }
+            call_op(c, common, known.name(), json)?
+        }
+        .Mcp => serve_stdio(c, common.transport)?,
+        _ => 0,
+    }
+}
+
+priv fn report(json: bool, e: core.Error) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(if json { e.to_json() } else { e.to_text() }) }
+
+/// The commands that talk to a server.
+priv fn run_client(app: App) -> u8
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.sys.Tty,
+        std.sys.TlsRoots, std.tasks.Tasks,
+    }
+{
+    let json = app.common.json
+    try {
+        let local = is_loopback(target_url(app))
+        provide { http.DnsLookup, tls.Unaudited, http.Client.Reactor(http.ClientReactorConfig { allow_http: local, allow_private_ips: local }) } { dispatch(app)? }
+    } catch {
+        CliError { code, why } => {
+            report(json, why)
+            code
+        }
+        std.sys.IoError { path, .. } => {
+            report(json, core.Error.new(.Internal, "cannot use $path", "check that you can read and write it"))
+            3
+        }
+        mcp.Error { message, .. } | mcp.stdio.Error { message, .. } => {
+            report(json, core.Error.new(.Internal, message, "restart the client"))
+            3
+        }
+    }
+}
+
+/// The address this run will talk to. What is wrong with it is told later, by the command itself.
+priv fn target_url(app: App) -> str needs { std.sys.Env, std.sys.Fs } {
+    match app.cmd {
+        .Login(a) => a.url.trim(),
+        .Healthcheck(_) => LOOPBACK.clone(),
+        .Capture(a) => a.url.clone() ?? saved_or_none(),
+        _ => saved_or_none(),
+    }
+}
+
+priv fn saved_or_none() -> str needs { std.sys.Env, std.sys.Fs } { match try saved_url() { .Ok(u) => u, .Err(_) => "" } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        cli.run<App> { app =>
+            match app.cmd {
+                .Serve(a) => serve(a),
+                _ => run_client(app),
+            }
+        }
+    }
+}

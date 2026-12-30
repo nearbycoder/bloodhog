@@ -1,0 +1,40 @@
+/// `bloodhog mcp`: a local stdio MCP server that forwards each call to the remote one.
+namespace cli_app
+
+/// The server's own tools, so an old CLI offers what a newer server has.
+priv fn remote_tools(c: Remote, via: Transport) -> Vec<mcp.Tool> needs { http.Client, std.sys.Process } fails { CliError, mcp.Error } {
+    let r = send(c, via, Ask { path: "/api/v1/ops", again: true })?
+    if r.status != 200 { fail refused(r) }
+    let raw = std.json.decode<Vec<server.OpInfo>>(r.body) catch { e => fail failed(.Internal, e.format(), "update bloodhog") }
+    [server.tool_of(t.name, t.description, t.write, t.schema)? for t in raw]
+}
+
+/// Runs until the client closes stdin. stdout carries only protocol frames.
+priv fn serve_stdio(c: Remote, via: Transport) -> u8 needs { http.Client, std.sys.Process, std.sys.Stdio } fails { mcp.Error, mcp.stdio.Error } {
+    // A client gives up on a server that exits at start, so an unreachable host is reported by the
+    // calls instead, and the tools are the ones this build knows.
+    let tools = try { remote_tools(c, via)? } catch {
+        CliError { why, .. } => {
+            std.sys.Stdio.eprintln("bloodhog mcp: ${why.message}. Using the built-in tool list")
+            [t.1.clone() for t in server.served_tools()?]
+        }
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("bloodhog mcp: $message. Using the built-in tool list")
+            [t.1.clone() for t in server.served_tools()?]
+        }
+    }
+    let session = mcp.Session.new(server.session_config(), mcp.Catalog.new(tools: move tools)?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if move event is .CallTool { call } {
+            let ask = Ask { path: "/api/v1/${call.name}", body: .Some(call.arguments_raw), accept: "text/plain", again: !call.name.ends_with("_write") }
+            let result = match try send(c, via, ask) {
+                .Ok(r) => if r.status == 200 { mcp.Tool.Result.text(r.body) } else { mcp.Tool.Result.error(r.body) },
+                .Err(e) => mcp.Tool.Result.error(e.why.to_text()),
+            }
+            let _ = session.reply_tool(call.id, move result)
+        }
+    }
+    let _ = runner.flush(mut session)?
+    0
+}

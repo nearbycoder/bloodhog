@@ -92,4 +92,4 @@ priv fn one_site(d: view Desk, s: view store.Store, all: store.Catalog, x: core.
 priv fn add(mut rows: Vec<Vec<core.Cell>>, name: str, value: str) { if !value.is_empty() { rows.push([.Text(name.clone()), .Text(value.clone())]) } }
 
 /// posthog-js, or any other PostHog SDK, pointed at this server.
-priv fn snippet(origin: str, key: str) -> str { "posthog.init('$key', { api_host: '$origin' })" }
+priv fn snippet(origin: str, key: str) -> str { "posthog.init('$key', { api_host: '${if origin.is_empty() { "https://ADDRESS-OF-THIS-SERVER" } else { origin }}' })" }

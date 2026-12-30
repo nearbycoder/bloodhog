@@ -14,14 +14,22 @@ pub struct Health {
     pub waiting_bytes: u64 = 0
 }
 
-pub struct Pulse { health: std.sync.Mutex<Health>, at: std.sync.Atomic<i64> }
+pub struct Pulse {
+    health: std.sync.Mutex<Health>
+    at: std.sync.Atomic<i64>
+    /// Set once, when the background tasks shall end.
+    ending: std.sync.Atomic<bool>
+}
 
-pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0) } }
+pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0), ending: std.sync.Atomic.new(false) } }
 
 pub fn Pulse.close(move p: Pulse) {
     let Pulse { health, .. } = move p
     let _ = std.sync.Mutex.into_inner(move health)
 }
+
+pub fn Pulse.end(p: Pulse) { p.ending.store(true, .Release) }
+pub fn Pulse.is_ending(p: Pulse) -> bool { p.ending.load(.Acquire) }
 
 /// A round of upkeep can take a while when it merges.
 priv const STALE_MS: i64 = 120_000

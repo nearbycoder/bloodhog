@@ -1,0 +1,32 @@
+namespace cli_app
+
+priv fn url_or_none(raw: str) -> str { match try check_url(raw) { .Ok(u) => u, .Err(_) => "refused" } }
+
+priv fn token_ok(raw: str) -> bool { (try check_token(raw)).is_ok() }
+
+test "a token goes in clear text only to this machine" {
+    assert url_or_none("https://stats.example.com/") == "https://stats.example.com"
+    assert url_or_none(" http://127.0.0.1:8080 ") == "http://127.0.0.1:8080"
+    assert url_or_none("http://localhost:8080/") == "http://localhost:8080"
+    for bad in ["http://stats.example.com", "stats.example.com", "https://", "", "http://127.0.0.1.example.com", "http://localhost:80@example.com", "https://a.example/?x=1", "https://a.example\nX: y", "ftp://a.example"] {
+        assert url_or_none(bad) == "refused"
+    }
+}
+
+test "a token that could end a header early is refused" {
+    assert token_ok("bh_abc-123\n")
+    for bad in ["", "  ", "a b", "a\nb", "a\"b", "a\\b", "\u{e9}"] { assert !token_ok(bad) }
+}
+
+test "a property keeps the type its text has" {
+    let pairs: Vec<str> = ["plan=pro", "seats=3", "paid=true", "zip=007", "note=a=b", "tags=[1,2]", "empty=", "quote=say \"hi\""]
+    assert props_json(pairs)? == "{\"plan\":\"pro\",\"seats\":3,\"paid\":true,\"zip\":\"007\",\"note\":\"a=b\",\"tags\":[1,2],\"empty\":\"\",\"quote\":\"say \\\"hi\\\"\"}"
+}
+
+test "a property without a value is refused" {
+    let pairs: Vec<str> = ["plan"]
+    match try props_json(pairs) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.code == 1,
+    }
+}

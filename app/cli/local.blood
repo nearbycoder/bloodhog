@@ -1,0 +1,161 @@
+/// The commands of whoever runs the server: starting it, asking whether it lives, and copies of its data.
+namespace cli_app
+
+priv const LOOPBACK: str = "http://127.0.0.1"
+
+@derive(cli.Command)
+pub struct ServeArgs {
+    @cli.Command(help: "Port to listen on [BLOODHOG_PORT, PORT, 8080]")
+    port: Option<u16>
+    @cli.Command(help: "Folder of the database [BLOODHOG_DATA, ./data]")
+    data: Option<str>
+    @cli.Command(help: "Address clients use, such as https://stats.example.com [BLOODHOG_URL]")
+    url: Option<str>
+    @cli.Command(help: "Proxies in front that append to X-Forwarded-For [BLOODHOG_PROXY_HOPS, 1]")
+    proxy_hops: Option<u64>
+    @cli.Command(help: "Listen on 127.0.0.1 only")
+    local: bool
+}
+
+/// 127.0.0.1 as `pkg/http` wants it.
+priv const LOCAL_ADDR: u32 = 0x7f00_0001
+
+priv fn serve(a: ServeArgs) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log }
+{
+    std.sys.Process.ignore_sigpipe()
+    provide { log.Stderr(.{}) } {
+        try {
+            let cfg = server.Config.from_env()?
+            if a.port is .Some(x) { cfg.port = x }
+            if a.data is .Some(x) { cfg.data = x.clone() }
+            if a.url is .Some(x) { cfg.origin = x.clone() }
+            if a.proxy_hops is .Some(x) { cfg.proxy_hops = x }
+            if a.local { cfg.addr = LOCAL_ADDR }
+            server.run(cfg)?
+            0
+        } catch {
+            server.BadConfig { name, value } => {
+                std.Log.error("$name cannot be '$value'")
+                1
+            }
+            server.Stop { message } => {
+                std.Log.error(message)
+                1
+            }
+        }
+    }
+}
+
+@derive(Copy, cli.Command)
+pub struct HealthArgs {
+    @cli.Command(help: "[BLOODHOG_PORT, PORT, 8080]")
+    port: Option<u16>
+    @cli.Command(help: "Ask whether it can also store events")
+    ready: bool
+}
+
+priv fn healthcheck(a: HealthArgs) -> u8 needs { http.Client, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
+    let cfg = server.Config.from_env() catch { server.BadConfig { name, value } => fail failed(.BadArgument, "$name cannot be '$value'", "set it to a number") }
+    let c = Remote { url: "$LOOPBACK:${a.port ?? cfg.port}", token: "" }
+    let r = send(c, .Native, Ask { path: if a.ready { "/readyz" } else { "/healthz" } })?
+    std.sys.Stdio.write_out("${r.body}\n")?
+    if r.status == 200 { 0 } else { 1 }
+}
+
+@derive(cli.Command)
+pub struct BackupArgs {
+    @cli.Command(help: "Read a whole copy and say whether it is good")
+    check: Option<str>
+    @cli.Command(help: "Data folder of a server that is stopped. Without it, the running server makes the copy")
+    data: Option<str>
+}
+
+priv fn backup(common: Common, a: BackupArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { CliError, std.sys.IoError }
+{
+    if a.check is .Some(path) {
+        let found = store.check_file(path) catch { e => fail CliError { code: 1, why: e } }
+        return show_answer(common, core.Answer { head: "$path is good", cols: ["bytes", "segments", "events"], rows: [[core.Cell.count(found.bytes), core.Cell.count(found.segments), core.Cell.count(found.events)]] })?
+    }
+    if a.data is .Some(data) {
+        let cfg = server.Config { data: data.clone() }
+        let answer = copy_offline(cfg) catch { e => fail CliError { code: 1, why: e } }
+        return show_answer(common, answer)?
+    }
+    show(common, send(load_config()?, common.transport, Ask { path: "/api/v1/backup", body: .Some("{}"), accept: accept_of(common) })?)?
+}
+
+priv fn copy_offline(cfg: server.Config) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let here: Option<bool> = try std.sys.Fs.exists(cfg.db_path())
+    if here != .Some(true) { fail core.Error.new(.NotFound, "there is no ${cfg.db_path()}", "name the folder the server uses as BLOODHOG_DATA") }
+    let s = store.Store.open(store.Options { path: cfg.db_path() })?
+    defer store.Store.close(move s)
+    server.make_backup(s, cfg)?
+}
+
+priv fn show_answer(common: Common, a: core.Answer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${if common.json { a.to_json() } else { a.to_text() }}\n")?
+    0
+}
+
+@derive(cli.Command)
+pub struct CaptureArgs {
+    @cli.Command(positional: true, help: "Name of the event")
+    event: str
+    @cli.Command(help: "Key of the site [BLOODHOG_KEY]")
+    key: Option<str>
+    @cli.Command(help: "Server address [BLOODHOG_URL, or the one saved by login]")
+    url: Option<str>
+    @cli.Command(help: "Who did it")
+    user: Option<str>
+    @cli.Command(long: "prop", help: "NAME=VALUE. A number, true, false or JSON stays what it is. Can be repeated")
+    props: Vec<str>
+    @cli.Command(help: "When it happened, such as 2026-12-01T10:00:00Z. Now, if left out")
+    time: Option<str>
+}
+
+/// The JSON of `NAME=VALUE` pairs.
+priv fn props_json(pairs: Vec<str>) -> str fails { CliError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for pair in pairs {
+        let at: Option<u64> = try pair.find("=")
+        let .Some(i) = at else { fail CliError { code: 1, why: core.Error.bad("'$pair' is not NAME=VALUE", "write --prop plan=pro") } }
+        let value = pair[i + 1..]
+        let plain = std.json.Cursor.new(value)
+        if (try plain.skip_value()).is_ok() && plain.at_end() { w.field_raw(pair[..i], value) catch { std.json.Bad { .. } => w.field_str(pair[..i], value) } } else { w.field_str(pair[..i], value) }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn capture(common: Common, a: CaptureArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
+    fails { CliError, std.sys.IoError }
+{
+    let url = match a.url { .Some(u) => check_url(u)?, .None => saved_url()? }
+    let key = a.key ?? std.sys.Env.var("BLOODHOG_KEY") ?? ""
+    if key.is_empty() { fail failed(.BadArgument, "there is no key", "send --key, or set BLOODHOG_KEY. bloodhog sites SITE shows it") }
+    let id = std.Uuid.v7() catch { _ => fail failed(.Internal, "the system gives no random numbers", "check the host") }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("event", a.event)
+    w.field_str("uuid", id.text())
+    w.field_str("source", "cli")
+    if a.user is .Some(u) { w.field_str("distinct_id", u) }
+    if a.time is .Some(t) { w.field_str("timestamp", t) }
+    let props = props_json(a.props)?
+    w.field_raw("properties", props) catch { std.json.Bad { .. } => fail failed(.Internal, "the properties are not JSON", "report this") }
+    w.end_object()
+    // The id makes a second try harmless.
+    let r = send(Remote { url, token: check_token(key)? }, common.transport, Ask { path: "/v1/events", body: .Some("{\"batch\":[${w.finish()}]}"), again: true })?
+    if r.status != 200 { return show(common, r)? }
+    if r.body.contains("\"drop\"") {
+        std.sys.Stdio.eprintln("not stored: ${r.body}")
+        return 1
+    }
+    std.sys.Stdio.write_out("stored ${id.text()}\n")?
+    0
+}

@@ -1,0 +1,128 @@
+/// Where the server address and token live, and how a token gets in: never through argv.
+namespace cli_app
+
+/// A failure to print, with the exit code. 1: the server refused. 3: no usable answer.
+pub struct CliError {
+    pub code: u8
+    pub why: core.Error
+}
+
+/// No usable answer.
+priv fn failed(code: core.Code, message: str, fix: str) -> CliError { CliError { code: 3, why: core.Error.new(code, message, fix) } }
+
+@derive(std.Json)
+pub struct Remote {
+    pub url: str
+    pub token: str
+}
+
+priv const MODE_FILE: u32 = 0o600
+priv const MODE_DIR: u32 = 0o700
+priv const MAX_TOKEN: u64 = 512
+priv const MAX_SECRET: u64 = 1_024
+
+priv fn config_dir() -> str needs { std.sys.Env } fails { CliError } {
+    if std.sys.Env.var("BLOODHOG_CONFIG_DIR") is .Some(d) && !d.is_empty() { return d }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) && !x.is_empty() { return "$x/bloodhog" }
+    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() { return "$h/.config/bloodhog" }
+    fail failed(.BadArgument, "HOME is not set", "set BLOODHOG_CONFIG_DIR")
+}
+
+/// Rejects what could end an HTTP header or a curl config line early.
+priv fn check_token(raw: str) -> str fails { CliError } {
+    let token = raw.trim()
+    let ok = !token.is_empty() && token.len() <= MAX_TOKEN
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b <= ' ' || b >= 127 || b == '"' || b == '\\' { ok = false }
+    }
+    if !ok { fail failed(.BadArgument, "the token is empty or has characters a token cannot have", "copy it again from Settings, Tokens") }
+    token.clone()
+}
+
+/// Cleartext only to this machine, so a typed `http://` never leaks the token.
+priv fn check_url(raw: str) -> str fails { CliError } {
+    let given = raw.trim()
+    let url = if given.ends_with("/") { given[..given.len() - 1].clone() } else { given.clone() }
+    let bad = failed(.BadArgument, "'$url' is not a server address", "use https://HOST, or http://127.0.0.1:PORT for a local server")
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b >= 127 || b == '"' || b == '\\' || b == '@' || b == '?' || b == '#' { fail bad }
+    }
+    if url.starts_with("https://") && url.len() > 8 { return url }
+    if is_loopback(url) { return url }
+    fail bad
+}
+
+priv fn is_loopback(url: str) -> bool {
+    if url == "http://127.0.0.1" || url == "http://localhost" { return true }
+    url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+}
+
+/// Environment first, so CI needs no file. The file must be private.
+priv fn load_config() -> Remote needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let env_url = std.sys.Env.var("BLOODHOG_URL")
+    let env_token = std.sys.Env.var("BLOODHOG_TOKEN")
+    if env_url is .Some(u) && env_token is .Some(t) {
+        return Remote { url: check_url(u)?, token: check_token(t)? }
+    }
+    let path = "${config_dir()?}/config.json"
+    let login = "run bloodhog login URL, or set BLOODHOG_URL and BLOODHOG_TOKEN"
+    let stat = std.sys.Fs.stat(path) catch { _ => fail failed(.BadArgument, "no $path", login) }
+    if (stat.mode & 0o077) != 0 {
+        fail failed(.BadArgument, "$path can be read by other users", "run chmod 600 $path, then replace the token")
+    }
+    let raw = std.sys.Fs.read(path) catch { e => fail failed(.BadArgument, "$e", login) }
+    let c = std.json.decode<Remote>(std.text.from_utf8_lossy(raw)) catch {
+        _ => fail failed(.BadArgument, "$path is not valid", login),
+    }
+    Remote { url: check_url(env_url ?? c.url)?, token: check_token(env_token ?? c.token)? }
+}
+
+/// The address without the token, for commands that need no token.
+priv fn saved_url() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    match std.sys.Env.var("BLOODHOG_URL") {
+        .Some(u) if !u.is_empty() => check_url(u)?,
+        _ => load_config()?.url,
+    }
+}
+
+/// Creates the file with its final mode, so it is never readable by others, even briefly.
+priv fn save_config(c: Remote) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError, std.sys.IoError } {
+    let dir = config_dir()?
+    if !std.sys.Fs.exists(dir)? {
+        let parent = std.path.parent(dir) ?? ""
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.create_dir_mode(dir, MODE_DIR)?
+    }
+    let path = "$dir/config.json"
+    let f = std.sys.AtomicFile.create(path, MODE_FILE)?
+    f.write_all(std.bytes.of_str(std.json.encode(c))) catch {
+        e => {
+            f.abort()
+            fail e
+        }
+    }
+    f.commit()?
+    path
+}
+
+/// Secrets, one for each prompt: hidden on a terminal, else one line of stdin each. Never from argv,
+/// where every user of the machine can read them.
+priv fn read_secrets(prompts: Vec<str>) -> Vec<str> needs { std.sys.Stdio, std.sys.Tty } fails { CliError } {
+    let out: Vec<str> = []
+    for p in prompts {
+        let typed: Option<std.bytes.Bytes> = try std.sys.Tty.prompt_no_echo("$p: ", MAX_SECRET)
+        let .Some(b) = typed else { return read_lines(prompts)? }
+        out.push(b.into_str_lossy().trim())
+    }
+    out
+}
+
+priv fn read_lines(prompts: Vec<str>) -> Vec<str> needs { std.sys.Stdio } fails { CliError } {
+    let wanted = "write one line each to stdin: ${std.text.join(prompts, ", ")}"
+    let all = std.sys.Stdio.read_all_bytes(prompts.len() * (MAX_SECRET + 2)) catch { _ => fail failed(.BadArgument, "cannot read stdin", wanted) }
+    let lines = [l.trim() for l in all.into_str_lossy().split("\n")]
+    if lines.len() < prompts.len() || lines[prompts.len() - 1].is_empty() { fail failed(.BadArgument, "stdin has too few lines", wanted) }
+    [lines[i].clone() for i in 0..prompts.len()]
+}

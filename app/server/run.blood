@@ -85,7 +85,7 @@ priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
             query.close()
             writers.join_ok()
             readers.join_ok()
-            app.stopping.store(true, .Release)
+            app.pulse.end()
             upkeep.join_ok()
             backups.join_ok()
             why

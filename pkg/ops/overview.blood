@@ -1,4 +1,4 @@
-/// `overview`: one row for each site, put together from four reports.
+/// `overview`: one row for each site, put together from several reports.
 namespace ops
 
 /// The goal every site can map its most wanted event to.
@@ -12,6 +12,11 @@ priv struct Line {
     has_goal: bool
     now: core.Visit = core.Visit {}
     before: core.Visit = core.Visit {}
+    /// Everybody who was active, also in an app that has no pages and no sessions.
+    people: u64 = 0
+    people_before: u64 = 0
+    /// How many of them did the goal, or how often where nobody is told apart.
+    converted: u64 = 0
     events: u64 = 0
     errors: u64 = 0
     /// One for each currency.
@@ -51,21 +56,29 @@ priv fn fill_lines(s: view store.Store, t: Turn, a: core.OverviewArgs, mut lines
     let now = now_ms()
     let base = core.Query { kind: .Web, env: a.env, from: a.from.clone(), to: a.to.clone(), by: .Some("site") }
     let all = [l.dataset for l in lines]
-    // The goal is a different event on each site and missing on some, so those are asked without it.
-    for with_goal in [true, false] {
-        let ids = [l.dataset for l in lines if l.has_goal == with_goal]
-        if ids.is_empty() { continue }
-        let events: Vec<str> = if with_goal { ["@$MAIN_GOAL"] } else { [] }
-        let r = report(s, t, ids, core.Query { compare: .Previous, events, ..base.clone() }.check(now)?)?
-        for n in r.about.notes { if !notes.contains(n) { notes.push(n.clone()) } }
-        if r.data is .Visits(v) {
-            for row in v.rows {
-                if line_at(lines, row.key) is .Some(i) {
-                    lines[i].now = row.now
-                    lines[i].before = row.before ?? core.Visit {}
-                }
+    let visits = report(s, t, all, core.Query { compare: .Previous, ..base.clone() }.check(now)?)?
+    for n in visits.about.notes { notes.push(n.clone()) }
+    if visits.data is .Visits(v) {
+        for row in v.rows {
+            if line_at(lines, row.key) is .Some(i) {
+                lines[i].now = row.now
+                lines[i].before = row.before ?? core.Visit {}
             }
         }
+    }
+    for blind in [false, true] {
+        let ids = [l.dataset for l in lines if l.blind == blind]
+        let measure = if blind { "events" } else { "users" }
+        if !blind && !ids.is_empty() {
+            let people = report(s, t, ids, core.Query { kind: .Trend, compare: .Previous, ..base.clone() }.check(now)?)?
+            for (i, n) in site_counts(people, lines) { lines[i].people = n }
+            for (i, n) in counts_before(people, lines) { lines[i].people_before = n }
+        }
+        // Sites without the goal would refuse the question.
+        let asked = [l.dataset for l in lines if l.blind == blind && l.has_goal]
+        if asked.is_empty() { continue }
+        let done = report(s, t, asked, core.Query { kind: .Trend, measure, events: ["@$MAIN_GOAL"], ..base.clone() }.check(now)?)?
+        for (i, n) in site_counts(done, lines) { lines[i].converted = n }
     }
     let events = report(s, t, all, core.Query { kind: .Trend, measure: "events", compare: .Previous, ..base.clone() }.check(now)?)?
     for (i, n) in site_counts(events, lines) { lines[i].events = n }
@@ -92,22 +105,29 @@ priv fn site_counts(r: core.Report, lines: Vec<Line>) -> Vec<(u64, u64)> {
     out
 }
 
-/// Who came, or how many views there were where nobody is told apart.
-priv fn crowd(l: Line, v: core.Visit) -> u64 { if l.blind { v.views } else { v.visitors } }
+priv fn counts_before(r: core.Report, lines: Vec<Line>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Trend(t) = r.data else { return out }
+    for x in t.series { if line_at(lines, x.key) is .Some(i) && x.before is .Some(.Int(n)) { out.push((i, n.to_u64())) } }
+    out
+}
 
-priv fn change_of(l: Line) -> core.Cell { core.Cell.count(crowd(l, l.now)).change(core.Cell.count(crowd(l, l.before))) }
+/// Who came, or how many views there were where nobody is told apart.
+priv fn crowd(l: Line) -> u64 { if l.blind { l.now.views } else { l.people } }
+
+priv fn change_of(l: Line) -> core.Cell { core.Cell.count(crowd(l)).change(core.Cell.count(if l.blind { l.before.views } else { l.people_before })) }
 
 priv fn line_cells(l: Line, zone: core.Zone) -> Vec<core.Cell> {
     let seen: core.Cell = match l.last { .Some(ts) => .Text(core.clock_text(zone, ts)), .None => .Empty }
     let cash: core.Cell = if l.cash.is_empty() { .Empty } else if l.cash.len() == 1 { .Cash(l.cash[0].clone()) } else { .Text(std.text.join([m.to_text() for m in l.cash], " + ")) }
     [
         .Text(l.slug.clone()),
-        if l.blind { .Empty } else { core.Cell.count(l.now.visitors) },
+        if l.blind { .Empty } else { core.Cell.count(l.people) },
         change_of(l),
         if l.blind { .Empty } else { core.Cell.count(l.now.sessions) },
         core.Cell.count(l.now.views),
-        if l.has_goal { core.Cell.count(l.now.converted) } else { .Empty },
-        if l.has_goal { core.Cell.share(l.now.converted, crowd(l, l.now)) } else { .Empty },
+        if l.has_goal { core.Cell.count(l.converted) } else { .Empty },
+        if l.has_goal { core.Cell.share(l.converted, crowd(l)) } else { .Empty },
         cash,
         core.Cell.count(l.events),
         core.Cell.count(l.errors),
@@ -120,14 +140,14 @@ priv fn sort_lines(mut lines: Vec<Line>, by: core.SiteSort) {
     lines.sort_by { a, b =>
         let order: std.Ordering = match by {
             .Name => .Equal,
-            .Visitors => crowd(b, b.now).cmp(crowd(a, a.now)),
+            .Visitors => crowd(b).cmp(crowd(a)),
             .Change => {
                 let (x, y) = (share_of(change_of(a)), share_of(change_of(b)))
                 if x > y { .Less } else if x < y { .Greater } else { .Equal }
             }
             .Sessions => b.now.sessions.cmp(a.now.sessions),
             .Events => b.events.cmp(a.events),
-            .Conversions => b.now.converted.cmp(a.now.converted),
+            .Conversions => b.converted.cmp(a.converted),
             .Errors => b.errors.cmp(a.errors),
             .Revenue => {
                 let (x, y) = (first_cash(a), first_cash(b))
