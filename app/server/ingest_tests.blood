@@ -2,7 +2,8 @@
 namespace server
 
 test "every registered client path means something to wire" {
-    for path in CLIENT_PATHS { assert wire.Route.of(path) is .Some(r) && !(r is .Config { .. }) }
+    for path in CLIENT_PATHS { assert wire.Route.of(path) is .Some(r) && !(r is .Config { .. } | .Tracker) }
+    assert wire.Route.of(TRACKER_PATH) is .Some(.Tracker)
     for path in LIGHT_PATHS { assert wire.Route.of(path.replace("{key}", "pk")) is .Some(.Config { .. }) }
 }
 
@@ -125,5 +126,28 @@ test "a visitor without consent is one person for each address and browser, and 
         assert statuses(res) == [200, 200, 200, 200, 200, 200]
         assert body_of(res[4]).ends_with("|3")
         assert !body_of(res[5]).contains("203.0.113") && !body_of(res[5]).contains("AppleWebKit")
+    }
+}
+
+test "the counter is made for the site of its key, and changes with it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let get = http.TestReq.get("/t.js?k=${k.public}").host(HOST)
+        let first = play(app, [get.clone(), http.TestReq.get("/t.js?k=nope").host(HOST), http.TestReq.get("/t.js").host(HOST), get.clone().header("Accept-Encoding", "gzip")])?
+        assert statuses(first) == [200, 401, 401, 200]
+        assert body_of(first[0]).ends_with("\"m\":\"persistent\",\"g\":[]});\n")
+        assert first[0].header("Cache-Control") == .Some("public, max-age=600") && first[0].header("Set-Cookie") is .None
+        assert first[3].header("Content-Encoding") == .Some("gzip") && first[3].body.len() < 4_500
+        let tag = "${first[0].header("ETag") ?? ""}"
+        assert !tag.is_empty() && first[3].header("ETag") == .Some(tag.clone())
+
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Update, site: "shop", id_mode: .Some(.Views), goals: ["convert=/play"] })?
+        let second = play(app, [get.clone().header("If-None-Match", tag)])?
+        assert statuses(second) == [200] && body_of(second[0]).ends_with("\"m\":\"views\",\"g\":[\"/play\"]});\n")
+        let now = "${second[0].header("ETag") ?? ""}"
+        let same = play(app, [get.header("If-None-Match", now)])?
+        assert statuses(same) == [304] && same[0].body.is_empty()
     }
 }

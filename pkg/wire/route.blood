@@ -9,6 +9,8 @@ pub enum Route {
     Engage
     /// Settings a PostHog SDK asks for at start.
     Config { key: str, script: bool }
+    /// The browser counter, made for the site whose key is in the query.
+    Tracker
     Flags
     /// Session recordings, which are accepted and thrown away: an error would be retried for ever.
     Replay
@@ -26,6 +28,7 @@ pub fn Route.of(path: str) -> Option<Route> {
         "/engage" => .Some(.Engage),
         "/flags" | "/decide" => .Some(.Flags),
         "/s" => .Some(.Replay),
+        "/t.js" => .Some(.Tracker),
         "/flags/definitions" | "/api/surveys" | "/api/early_access_features" | "/api/web_experiments" | "/api/push_subscriptions" | "/api/feature_flag/local_evaluation" => .Some(.NotSupported),
         "/i/v1/logs" | "/i/v1/metrics" | "/i/v1/traces" | "/i/v0/ai/otel" => .Some(.NotSupported),
         _ => config_route(p),

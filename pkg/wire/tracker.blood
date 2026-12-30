@@ -1,0 +1,21 @@
+/// The browser counter as one site gets it.
+namespace wire
+
+/// How the counter names itself in `$lib`.
+priv const TRACKER_LIB: str = "bloodhog"
+
+/// The program for the site's id mode, called with its settings. The page therefore knows its mode from
+/// the first line on, and a site that counts views only gets a program that cannot store anything.
+pub fn tracker_reply(key: str, site: core.Site, mode: core.IdMode) -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('(')
+    out.push_str(if mode is .Views { TRACKER_VIEWS } else { TRACKER_FULL })
+    out.push_str(")({\"k\":")
+    std.json.push_str(mut out, key)
+    out.push_str(",\"m\":")
+    out.push_str(std.json.encode(mode))
+    out.push_str(",\"g\":")
+    out.push_str(std.json.encode(site.link_targets()))
+    out.push_str("});\n")
+    Reply { status: 200, content_type: "text/javascript; charset=utf-8", body: out.into_str_lossy() }
+}

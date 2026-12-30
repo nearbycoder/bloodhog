@@ -37,3 +37,11 @@ test "steps replace goals by the site's own events" {
     assert EventRef.parse("@signup")? == EventRef.Goal("signup")
     for bad in ["", "@", "@Sign up"] { assert (try EventRef.parse(bad)).is_err() }
 }
+
+test "a goal that is a place is told apart from the name of an event" {
+    for place in ["/play", "/docs/*", "store.example/app/7?id=1", "https://store.example/", "steam://run/7"] { assert is_link_target(place) }
+    for name in ["signup", "order.paid", "$$pageview", "Order placed/paid", "level/done", "a b.example/c", ".x/y", ""] { assert !is_link_target(name) }
+    let s = Site { slug: "shop", name: "Shop", goals: [Goal.parse("convert=/play|joined|/play")?, Goal.parse("store=store.example/app|/play")?] }
+    assert s.link_targets() == ["/play", "store.example/app"]
+    assert Site { slug: "shop", name: "Shop" }.link_targets().is_empty()
+}

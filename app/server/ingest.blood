@@ -65,6 +65,7 @@ priv fn slow_down(secs: u64) -> wire.Reply {
 priv fn answer_wire(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let r = wire_request(req, arrived_at(meta))
     let .Some(route) = wire.Route.of(r.path) else { return client_reply(wire.not_supported()) }
+    if route is .Tracker { return send_tracker(app, req, r.key()) }
     client_reply(match route {
         .Events | .Engage => take_events(app, req, r),
         .Flags => take_flag_call(app, req, r),
@@ -72,8 +73,19 @@ priv fn answer_wire(app: view App, meta: http.RequestMeta, req: http.Request) ->
         .Config { key, script } => {
             if open_door(app.store, key) is .None { wire.unknown_key() } else if script { wire.config_script(key, false) } else { wire.config_reply(false) }
         }
-        .NotSupported => wire.not_supported(),
+        .NotSupported | .Tracker => wire.not_supported(),
     })
+}
+
+/// How long a browser uses the counter it has. A new id mode or goal reaches every page after that.
+priv const TRACKER_AGE_S: u64 = 600
+
+priv fn send_tracker(app: view App, req: http.Request, key: str) -> http.Response {
+    let .Some(door) = open_door(app.store, key) else { return client_reply(wire.unknown_key()) }
+    let made = wire.tracker_reply(key, door.site, door.main.id_mode)
+    let tag = "W/\"${std.enc.hex_32(std.hash.blake3(made.body))[..32]}\""
+    let base = if req.header("If-None-Match") == .Some(tag.clone()) { http.Response.empty(304) } else { packed(req, made.status, made.body.clone()).with_content_type(made.content_type) }
+    base.with_header("ETag", tag).with_header("Vary", "Accept-Encoding").with_header("Cache-Control", "public, max-age=$TRACKER_AGE_S")
 }
 
 /// No flag can be made yet, so every flag is off.

@@ -157,6 +157,8 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
     // The address of a backend, and the user agent of an app's HTTP library, say nothing about a person.
     let agent_text = if !f.agent.is_empty() || source is .Web || (source is .Desktop && sent_agent.starts_with("Mozilla/")) { sent_agent } else { "" }
     let agent = Agent.parse(agent_text)
+    // Our own counter sends what is after # only where the page asks for it.
+    let hash_routes = to.hash_routes || f.lib == TRACKER_LIB
     let actor = if views {
         Actor { privacy: core.Privacy { consent: consent_of(f.consent), opt_out: r.request.opt_out } }
     } else {
@@ -165,11 +167,11 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
     }
     let change = change_of(f, actor, to.trusted, mut seen)?
 
-    let path = match url { .Some(u) => u.page(rules.keep, to.hash_routes), .None => if f.path.is_empty() { "" } else { path_of(f.path) } }
+    let path = match url { .Some(u) => u.page(rules.keep, hash_routes), .None => if f.path.is_empty() { "" } else { path_of(f.path) } }
     if source is .Web && !local && !is_listed(host, path, r.site) { seen.add(.UnknownHost) }
     let screen = core.one_line(cut(f.screen, core.MAX_NAME_BYTES))
     let no_click = r.request.opt_out && !(actor.privacy.consent is .Granted)
-    let entry = entry_of(f, url, host, screen, source, r.site, rules, to.hash_routes, views, no_click)
+    let entry = entry_of(f, url, host, screen, source, r.site, rules, hash_routes, views, no_click)
     let uuid = r.uuid_of(f.uuid, moment.ts, index, mut seen)
     let country = country_code(f.country)
     let geo_ip = if !is_client && country.is_empty() && f.ip.len() <= 45 { f.ip.clone() } else { "" }

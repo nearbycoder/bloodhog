@@ -7,6 +7,7 @@ priv const R_READY: u32 = 2
 /// Client paths that need no worker: they touch neither the disk nor a body.
 priv const R_LIGHT: u32 = 10
 priv const R_WIRE: u32 = 100
+priv const R_TRACKER: u32 = 290
 priv const R_API: u32 = 300
 priv const R_OP: u32 = 300
 priv const R_OPS: u32 = 320
@@ -27,6 +28,7 @@ priv const CLIENT_PATHS: [str; 25] = [
     "/i", "/v1/events", "/i/v1/analytics/events", "/i/v1/ai/events", "/batch", "/e", "/i/v0/e", "/capture", "/track", "/i/v0/ai", "/i/v0/ai/batch", "/engage", "/flags", "/decide", "/s",
     "/flags/definitions", "/api/surveys", "/api/early_access_features", "/api/web_experiments", "/api/push_subscriptions", "/api/feature_flag/local_evaluation", "/i/v1/logs", "/i/v1/metrics", "/i/v1/traces", "/i/v0/ai/otel",
 ]
+priv const TRACKER_PATH: str = "/t.js"
 priv const LIGHT_PATHS: [str; 2] = ["/array/{key}/config", "/array/{key}/config.js"]
 
 /// Bodies outside ingest are small.
@@ -43,6 +45,8 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
             id += 2
         }
     }
+    // A worker packs it.
+    b.add_with_plan(.Get, TRACKER_PATH, R_TRACKER, .Worker { max_bytes: .Some(0) })?
     id = R_LIGHT
     for path in LIGHT_PATHS {
         for form in [path.clone(), "$path/"] {
