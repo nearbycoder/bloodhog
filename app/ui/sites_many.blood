@@ -5,14 +5,14 @@ priv const MANY: str = "/settings/sites/change"
 
 /// Word of the form, name in the list, and title of the page.
 priv const CHANGES: [(str, str, str); 9] = [
-    ("tags", "Tags", "Tags"),
-    ("mode", "Telling visitors apart", "Telling visitors apart"),
-    ("keep", "When old events are deleted", "When old events are deleted"),
-    ("tz", "Time zone", "Time zone"),
-    ("week", "Start of the week", "Start of the week"),
-    ("currency", "Currency", "Currency"),
+    ("tags", "Change tags", "Tags"),
+    ("mode", "Change how visitors are told apart", "Telling visitors apart"),
+    ("keep", "Change when old events are deleted", "When old events are deleted"),
+    ("tz", "Change the time zone", "Time zone"),
+    ("week", "Change the start of the week", "Start of the week"),
+    ("currency", "Change the currency", "Currency"),
     ("preset", "Add the usual goals", "The usual goals"),
-    ("archive", "Archive", "Archive"),
+    ("archive", "Archive them", "Archive"),
     ("restore", "Take events again", "Take events again"),
 ]
 
@@ -81,7 +81,7 @@ pub fn many_page(f: Frame, r: Rail, p: ManyPage) -> Vec<u8> {
                     many_fields(mut v, p)
                     v.div(class: "btns") { v =>
                         press(mut v, if p.seen { "Look again" } else { "See what changes" }, if p.seen { "button quiet" } else { "button" }, "do", "look")
-                        press(mut v, "Back to the list", "textual", "do", "back", true)
+                        to_list(mut v)
                     }
                 }
             }
@@ -90,6 +90,18 @@ pub fn many_page(f: Frame, r: Rail, p: ManyPage) -> Vec<u8> {
         }
         suggestions(mut v, "zones", core.zone_names())
         suggestions(mut v, "known-tags", p.tags)
+    }
+}
+
+/// Goes back with the ticks. The fragment brings the list into view.
+priv fn to_list(mut v: web.View<web.Empty>) {
+    v.el("button", class: "textual") { v =>
+        v.attr("type", "submit")
+        v.attr("name", "do")
+        v.attr("value", "back")
+        v.attr("formaction", "$MANY#list")
+        v.attr("formnovalidate", "")
+        v.text("Back to the list")
     }
 }
 
@@ -143,7 +155,7 @@ priv fn many_question(mut v: web.View<web.Empty>, p: ManyPage) {
             if n == 0 {
                 v.div(class: "quest") { v =>
                     v.p { v => v.el("strong") { v => v.text(if p.sites.any({ x => !x.refused.is_empty() }) { "None of these sites can be changed like this." } else { "All of these sites have this already. Nothing changes." }) } }
-                    if !has_fields(p.what) { v.div(class: "btns") { v => press(mut v, "Back to the list", "textual", "do", "back", true) } }
+                    if !has_fields(p.what) { v.div(class: "btns") { v => to_list(mut v) } }
                 }
                 return
             }
@@ -153,7 +165,7 @@ priv fn many_question(mut v: web.View<web.Empty>, p: ManyPage) {
                 v.div(class: "btns") { v =>
                     let class = if gone > 0 { "button strong go-on" } else { "button go-on" }
                     press(mut v, many_verb(p, n, gone), class, "do", "apply")
-                    press(mut v, if has_fields(p.what) { "Cancel" } else { "Back to the list" }, "textual", "do", "back", true)
+                    if !has_fields(p.what) { to_list(mut v) }
                 }
             }
         }
@@ -185,6 +197,7 @@ priv fn many_points(p: ManyPage, gone: u64) -> Vec<str> {
                 _ => {},
             }
         }
+        "keep" => if gone == 0 && !(p.at.typed.get("keep") ?? "").is_empty() { out.push("No event is that old today. From now on every month goes once its last day is.") },
         "archive" => {
             out.push("They take no events from now on. What visitors do in the meantime is not counted later.")
             out.push("Their data stays, and each can be brought back: the filter “Archived” shows them.")
@@ -258,7 +271,7 @@ priv fn now_cell(mut v: web.View<web.Empty>, what: str, x: SiteBoth) {
 priv fn after_cell(mut v: web.View<web.Empty>, what: str, x: SiteBoth) {
     match what {
         "tags" => {
-            for t in x.site.tags { say(mut v, "span", if x.after.tags.contains(t) { "tg" } else { "tg off" }, t) }
+            for t in x.site.tags { say(mut v, "span", if x.after.tags.contains(t) { "tg" } else { "tg out" }, t) }
             for t in x.after.tags { if !x.site.tags.contains(t) { say(mut v, "span", "tg new", "+ $t") } }
         }
         "preset" => goal_names(mut v, x.after.goals, .Some([g.name.clone() for g in x.site.goals])),

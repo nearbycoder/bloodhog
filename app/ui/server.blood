@@ -114,7 +114,7 @@ pub fn server_page(f: Frame, r: Rail, p: ServerPage) -> Vec<u8> {
             fact_row(mut v, "disk", "Disk", s.disk())
             backup_row(mut v, p)
             fixed(mut v, "address", "Address") { v =>
-                or_none(mut v, s.origin, "Not set")
+                or_none(mut v, s.origin, "Not set.")
                 v.span(class: "soft too") { v => v.text("The server takes it from "); say(mut v, "code", "", "BLOODHOG_URL") }
             }
             fixed(mut v, "version", "Version") { v =>
@@ -192,6 +192,7 @@ priv fn disk_bar(mut v: web.View<web.Empty>, used: u64, copies: u64, free: u64) 
         drawing(mut v, "<svg viewBox=\"0 0 1000 8\" preserveAspectRatio=\"none\" aria-hidden=\"true\"><rect class=\"room-left\" width=\"1000\" height=\"8\"/><rect class=\"taken\" width=\"$a\" height=\"8\"/><rect class=\"copied\" x=\"$a\" width=\"$b\" height=\"8\"/></svg>", "disk-bar")
         v.ul(class: "disk-key") { v =>
             for (kind, name, n) in [("taken", "Database", used), ("copied", "Copies", copies), ("room-left", "Free", free)] {
+                if n == 0 { continue }
                 let class = "key $kind"
                 v.li { v =>
                     v.span(class: class) { _ => }

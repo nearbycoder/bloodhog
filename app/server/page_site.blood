@@ -275,7 +275,7 @@ priv fn try_goal(app: view App, req: http.Request, user: store.User, f: web.Form
     let t = app.desk.test_goal(app.store, user.access(), slug_in(req), .Prod, goal, field(f, "link"))?
     let parts = [ui.TriedPart { rule: p.rule.clone(), events: p.events, all: p.all, last: p.last, link: p.link, similar: p.similar.clone(), values: p.values.clone() } for p in t.parts]
     let (by, near): (Option<str>, Option<str>) = match t.tried { .Some(x) => (x.by.clone(), x.near.clone()), .None => (.None, .None) }
-    let tried = ui.GoalTried { events: t.events, parts, known: t.known.clone(), others: t.others, days: ops.GOAL_DAYS, link: field(f, "link"), by, near }
+    let tried = ui.GoalTried { events: t.events, parts, known: t.known.clone(), others: t.others, days: ops.GOAL_DAYS, link: field(f, "link"), by, near, no_domain: app.store.catalog().sites.any({ x => x.slug == slug_in(req) && !x.domains.any({ d => !d.host.starts_with("*") }) }) }
     site_settings_view(app, req, user, SiteSay { at: ui.At { open: field(f, "row"), kept: true, typed: form_of(req), ..ui.At.new() }, tried: .Some(tried) }, 200)?
 }
 

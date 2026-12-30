@@ -1,6 +1,10 @@
 /// The same answers as `fits` in js/tracker.js gives on a page.
 namespace core
 
+test "the host of a whole address" {
+    assert [host_of(x) ?? "-" for x in ["https://shop.example/a?b", "HTTP://shop.example", "https://shop.example?x=1", "/play", "steam://run/7", "shop.example/a"]] == ["shop.example", "shop.example", "shop.example", "-", "-", "-"]
+}
+
 test "a link counts for a place by its host, path and the query the goal names" {
     let yes: [(str, str); 12] = [
         ("/play", "/play"), ("/play", "https://shop.example/play/?from=menu#top"), ("/play", "http://www.shop.example/play"),

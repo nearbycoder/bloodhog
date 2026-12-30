@@ -210,7 +210,7 @@ priv fn keep_row(mut v: web.View<web.Empty>, s: SiteRows) {
     }
 }
 
-priv fn keep_entry(mut v: web.View<web.Empty>, s: SiteRows, row: str, keep: u32) { entry(mut v, s.at, row, "keep", "After this many days", if keep == 0 { "" } else { "$keep" }, Entry { kind: "number", more: "empty is never", place: "never", size: "m" }) }
+priv fn keep_entry(mut v: web.View<web.Empty>, s: SiteRows, row: str, keep: u32) { entry(mut v, s.at, row, "keep", if row == "keep" { "After this many days" } else { "Delete events after this many days" }, if keep == 0 { "" } else { "$keep" }, Entry { kind: "number", more: "empty is never", place: "never", size: if row == "keep" { "m" } else { "" } }) }
 
 priv fn keep_question(mut v: web.View<web.Empty>, s: SiteRows, row: str, c: Confirm) {
     let days = s.at.typed.get("keep") ?? ""
@@ -237,7 +237,7 @@ priv fn env_row(mut v: web.View<web.Empty>, s: SiteRows, env: core.Env) {
             hidden(mut v, "env", core.wire_name(env))
             if s.asks(id) is .Some(c) { keep_question(mut v, s, id, c); return }
             line(mut v, "Save") { v =>
-                entry(mut v, s.at, id, "id_mode", "Telling visitors apart", core.wire_name(mode), Entry { size: "m", pick: [(core.wire_name(w.mode), w.name.clone()) for w in ways()] })
+                entry(mut v, s.at, id, "id_mode", "Telling visitors apart", core.wire_name(mode), Entry { pick: [(core.wire_name(w.mode), w.name.clone()) for w in ways()] })
                 keep_entry(mut v, s, id, keep)
             }
         }

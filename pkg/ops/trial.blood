@@ -78,7 +78,8 @@ pub fn Desk.test_goal(d: view Desk, s: view store.Store, who: core.Access, slug:
 
 /// Whether a click on a link to `address` would count.
 priv fn try_link(x: core.Site, goal: core.Goal, address: str) -> LinkTry {
-    let page = match x.domains.find({ d => !d.host.starts_with("*") }) { .Some(d) => d.host.clone(), .None => "this-site.invalid" }
+    // Without a domain of the site the link counts as one between pages of the same host.
+    let page = match x.domains.find({ d => !d.host.starts_with("*") }) { .Some(d) => d.host.clone(), .None => core.host_of(address) ?? "this-site.invalid" }
     let out = LinkTry { address: address.trim(), by: .None, near: .None }
     for m in goal.any {
         if !core.is_link_target(m.event) { continue }

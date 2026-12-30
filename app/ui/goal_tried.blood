@@ -31,6 +31,8 @@ pub struct GoalTried {
     pub link: str = ""
     pub by: Option<str> = .None
     pub near: Option<str> = .None
+    /// The site names no domain, so a path was looked at as if the link stood on the host it leads to.
+    pub no_domain: bool = false
 }
 
 pub fn GoalTried.links(t: GoalTried) -> bool { t.parts.any({ p => p.link }) }
@@ -155,6 +157,7 @@ priv fn try_link(mut v: web.View<web.Empty>, id: str, t: GoalTried) {
             saved_text(mut v, "Yes, a click on it counts")
             v.text(" through ")
             say(mut v, "code", "", part)
+            if t.no_domain && part.starts_with("/") { v.text(", when it is on a page of the same domain") }
         },
         .None => v.p { v =>
             v.el("strong", class: "warn") { v => v.text("No, a click on it does not count.") }

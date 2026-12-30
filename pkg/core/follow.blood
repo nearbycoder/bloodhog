@@ -48,6 +48,15 @@ priv fn plain(s: str, form: bool) -> str {
     out
 }
 
+/// The host of a whole address of the web, or nothing.
+pub fn host_of(address: str) -> Option<str> {
+    let (scheme, rest) = halves(address.trim(), "://")
+    let low = std.text.ascii_lower_str(scheme)
+    if low != "http" && low != "https" { return .None }
+    let host = halves(halves(halves(rest, "/").0, "?").0, "#").0
+    if host.is_empty() { .None } else { .Some(host) }
+}
+
 /// Whether a click on a link to `address` counts for `target`. `page` is the host the link is on.
 pub fn takes_link(target: str, address: str, page: str) -> bool {
     let (want, here) = (place_of(target, page), place_of(address, page))
