@@ -53,6 +53,7 @@ pub fn Scene.metric_choices(s: Scene) -> Vec<Choice> {
 pub fn Scene.notes_shown(s: Scene) -> Vec<str> {
     let out = [n.replace("@convert", "the goal @convert") for n in s.board.notes if !n.contains("sites_write") && !n.contains("count views only") && !n.contains("counts views only")]
     out.push("somebody who used two sites counts on both, also in the number for all sites")
+    out.push(TWO_PLACES.clone())
     out
 }
 
@@ -224,8 +225,9 @@ priv fn same_scale(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
 
 /// Whether the range is longer than the week that growth starts from.
 pub fn Scene.can_grow(s: Scene) -> bool {
-    let n = s.board.buckets.len()
-    (s.board.interval is .Day && n > 8) || (s.board.interval is .Week && n > 2)
+    let most: u64 = 0
+    for i in s.picked() { most = std.num.max(most, s.board.sites[i].covers.count({ c => !(c is .Outside) })) }
+    (s.board.interval is .Day && most > 8) || (s.board.interval is .Week && most > 2)
 }
 
 priv fn growth(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
@@ -241,7 +243,7 @@ priv fn growth(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
         nothing(mut v, "None of these sites had enough visitors at the start to show growth.", "It takes ${core.GROWTH_FLOOR} in the first week.")
         ways_out(mut v, s, false)
     } else {
-        many_chart(mut v, f, m, "", ManyOptions { main: true })
+        many_chart(mut v, f, s.fit(m, s.picked()), "", ManyOptions { main: true })
         if !few.is_empty() { say(mut v, "p", "hint", "Too new, or too few visitors in the first week: ${std.text.join(few, ", ")}.") }
     }
     without_number(mut v, s)
@@ -250,9 +252,7 @@ priv fn growth(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
 /// An average that reaches back before the first week of the range is no growth. Without those all lines begin at 0%.
 priv fn from_first_week(mut m: charts.Many, s: Scene) {
     for t in mut m.tracks {
-        let since = match s.picked().find({ i => s.slot(i) == .Some(t.slot) }) { .Some(i) => s.board.sites[i].since, .None => Option<u64>.None }
-        // The day of the first event is no full day.
-        let first = match since { .Some(i) => i + 1, .None => 0 }
+        let first = match s.picked().find({ i => s.slot(i) == .Some(t.slot) }) { .Some(i) => s.board.sites[i].first_full() ?? 0, .None => 0 }
         for i in 0..std.num.min(first + 6, t.values.len()) { t.values[i] = .None }
     }
 }
@@ -268,14 +268,17 @@ priv fn ways_out(mut v: web.View<web.Empty>, s: Scene, longer: bool) {
 priv fn side_by_side(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
     let all = s.only_known(s.site_lines(.Low))
     let shown = s.with_number()
+    let plain = s.plot(.Low)
     let class = "plots n${shown.len()}"
     v.ul(class: class) { v =>
         for i in shown {
             let x = s.board.sites[i]
             let slot = s.slot(i) ?? 1
-            let m = charts.Many { tracks: [], since: x.since, title: "${x.site.name}: ${s.about()}", ..all.clone() }
-            m.tracks.push(charts.Track { name: x.site.name.clone(), slot, values: s.points(i), mark: .Some(s.ranks[i]) })
-            if (x.of_range(s.metric, true) ?? 0.0) > 0.0 { m.tracks.push(charts.Track { name: "Before", slot: charts.BEFORE, values: s.points(i, true) }) }
+            let m = charts.Many { since: x.since, title: "${x.site.name}: ${s.about()}", ..plain.clone() }
+            m.tracks.push(charts.Track { name: x.site.name.clone(), slot, values: s.points(i), mark: .Some(s.ranks[i]), end: s.end_of(i) })
+            if (x.of_range(s.metric, true) ?? 0.0) > 0.0 { m.tracks.push(charts.Track { name: "Before", slot: charts.BEFORE, values: s.points(i, true), end: s.end_of(i) }) }
+            // All of them show the same days, so that one can be read beside another.
+            m = s.fit(m, s.picked())
             v.li { v =>
                 let key = "key c$slot ${s.mark(i)}"
                 v.h3(class: key) { v => v.text(x.site.name) }

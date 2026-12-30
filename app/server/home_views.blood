@@ -7,8 +7,8 @@ priv fn home_of(app: view App, req: http.Request, user: store.User) -> Option<ui
     let all = app.desk.site_lines(app.store, who, false)?
     if all.is_empty() { return .None }
     let asked = ui.Lens.read(query_of(req))
-    let (some, cut) = if asked.tag.is_empty() { busiest(all) } else { busiest([]) }
-    let (b, l, note) = board_or_usual(app, who, asked, some)?
+    let p = board_or_usual(app, who, asked, all)?
+    let (b, l) = (p.board.clone(), p.lens.clone())
     l.metric = ui.metric_for(b, l.metric)
     let sites = [(x.site.clone(), x.last) for x in all]
     let start = if b.buckets.is_empty() { 0 } else { b.buckets[0].from }
@@ -17,22 +17,13 @@ priv fn home_of(app: view App, req: http.Request, user: store.User) -> Option<ui
         all: all.len(),
         now: now_ms(),
         may_add: who.scopes.has(.SitesWrite),
-        note: if note is .Some(_) { note.clone() } else if said(req) is .Some(x) { .Some(x) } else { cut.clone() },
+        note: if p.wrong is .Some(_) { p.wrong.clone() } else if said(req) is .Some(x) { .Some(x) } else { p.cut.clone() },
         scene: ui.Scene.new(b.clone(), l, "/", ui.usual_picks(b, ui.metric_named(l.metric))),
     }
     let here = [(x.site.clone(), x.last) for x in b.sites]
     out.stopped = stopped_of(app, who, here, out.now)?
     if out.is_table() { fill_table(app, who, mut out)? }
     .Some(out)
-}
-
-/// With more sites than a page can hold, those with the newest events, and a word about it.
-priv fn busiest(all: Vec<ops.SiteLine>) -> (Vec<str>, Option<ui.Note>) {
-    if all.len() <= ops.MAX_BOARD_SITES { return ([], .None) }
-    let list = [(x.last ?? 0, x.site.slug.clone()) for x in all]
-    list.sort_by { a, b => b.0.cmp(a.0) }
-    let note = ui.Note { good: true, text: "This page shows ${ops.MAX_BOARD_SITES} of ${all.len()} sites, those with the newest events.", fix: "Choose a tag to see others." }
-    ([list[i].1.clone() for i in 0..ops.MAX_BOARD_SITES], .Some(note))
 }
 
 /// Only sites that were silent for a day are looked at. Mostly there are none, and then nothing is asked.

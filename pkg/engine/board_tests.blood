@@ -22,9 +22,6 @@ priv fn cut_text(rows: Vec<(core.Slice, core.Visit)>) -> Vec<str> {
     out
 }
 
-/// Hours are the same when they are the same moment, and days when they have the same date.
-priv fn has_period(own: Vec<core.Bucket>, b: core.Bucket, from: str) -> bool { own.any({ x => if from == "24h" { x.from == b.from } else { x.label == b.label } }) }
-
 test "each site of a board has the numbers of its own reports, now and before" {
     for seed in 41..45 {
         let c = new_case(seed, 1500, 3, 45)?
@@ -44,9 +41,10 @@ test "each site of a board has the numbers of its own reports, now and before" {
             for i in 0..3 {
                 let .Visits(alone) = one_site(c, ask, i, core.Query { compare: .Previous, ..q.clone() })?.data else { assert false; return }
                 assert now.sites[i].all == alone.total.now && before.sites[i].all == (alone.total.before ?? core.Visit {})
-                // Sites in other zones can have days this one does not.
-                let own = [now.sites[i].points[b] for b in 0..now.buckets.len() if has_period(alone.buckets, now.buckets[b], from)]
-                assert own == [x.now for x in alone.rows]
+                // Sites in other zones can have days this one does not. Both ranges have the same places.
+                assert now.sites[i].own == alone.buckets && now.sites[i].places == before.sites[i].places
+                assert [now.sites[i].points[b.to_u64()] for b in now.sites[i].places] == [x.now for x in alone.rows]
+                for b in 0..now.buckets.len() { if !now.sites[i].places.contains(b.to_u32()) { assert now.sites[i].points[b] == core.Visit {} && now.buckets[b].partial } }
                 for k in 0..2 {
                     let .Visits(split) = one_site(c, ask, i, core.Query { by: .Some(["referrer", "country"][k].clone()), interval: .Auto, ..q.clone() })?.data else { assert false; return }
                     assert cut_text(now.sites[i].splits[k]) == cut_text([(x.key.clone(), x.now) for x in split.rows])
@@ -57,7 +55,7 @@ test "each site of a board has the numbers of its own reports, now and before" {
                 }
                 let .Trend(t) = one_site(c, ask, i, core.Query { kind: .Trend, compare: .Previous, ..q.clone() })?.data else { assert false; return }
                 assert core.Cell.count(now.sites[i].people) == t.series[0].total && t.series[0].before == .Some(core.Cell.count(before.sites[i].people))
-                assert [core.Cell.count(now.sites[i].active[b]) for b in 0..now.buckets.len() if has_period(t.buckets, now.buckets[b], from)] == t.series[0].points
+                assert [core.Cell.count(now.sites[i].active[b.to_u64()]) for b in now.sites[i].places] == t.series[0].points
             }
         }
     }
@@ -68,4 +66,19 @@ test "a board is split only by what a visit has one value of" {
     let ask = board_ask(c, core.Query { kind: .Web, from: "7d" }, [], false, 400_000)?
     let r = provide { Shelf.Memory(c.stored.blobs) } { try { board(ask, [core.Field.parse("page")?])? } }
     assert r is .Err(e) && e.code is .BadArgument
+}
+
+test "hours of a zone that is half an hour off belong to those of the others, and what only some sites have is not complete" {
+    let c = new_case(47, 100, 3, 10)?
+    let two: Ask = board_ask(c, core.Query { kind: .Sessions, from: "24h", interval: .Hour }, [], false, 400_000)?
+    // London and Kolkata.
+    let ask = Ask { parts: [two.parts[1].clone(), two.parts[2].clone()], ..two.clone() }
+    assert new_axis(ask)?.buckets.len() > 45
+    let a = new_axis(ask, true)?
+    assert a.buckets.len() <= 26 && [b.partial for b in a.buckets.slice(2, 23)] == [false for _ in 2..23]
+    let days = Ask { plan: core.Query { kind: .Trend, from: "7d", interval: .Day }.check(ask.now)?, now: c.now - c.now % core.DAY_MS + 20 * core.HOUR_MS, ..ask.clone() }
+    // At 20:00 it is the next day in Kolkata.
+    let b = new_axis(days)?
+    assert b.buckets.len() == 8 && b.places == [[0, 1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7]]
+    assert [x.partial for x in b.buckets] == [true, false, false, false, false, false, true, true]
 }

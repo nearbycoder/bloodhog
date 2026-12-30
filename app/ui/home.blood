@@ -205,6 +205,7 @@ priv fn home_notes(mut v: web.View<web.Empty>, p: HomePage) {
     let all = [n.clone() for n in p.scene.board.notes if !is_told(n)]
     if p.table is .Some(.Ok(a)) { for n in a.notes { if !is_told(n) && !all.contains(n) { all.push(n.replace("@convert", "the goal @convert")) } } }
     all.push("somebody who used two sites counts on both: visitors are counted for each site and added up")
+    all.push(TWO_PLACES.clone())
     if p.scene.metric is .Rate { all.push("the rate of a day is that of its visitors. Over a longer time a visitor of several days counts once, so the rate of all days together is higher") }
     if p.scene.board.is_open() { all.push("a dotted line is a time that is not over. The time before ends at the same hour, so both are as long") }
     v.div(class: "home-notes") { v => footnotes(mut v, all) }

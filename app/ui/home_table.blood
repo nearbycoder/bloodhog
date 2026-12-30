@@ -126,7 +126,16 @@ priv fn event_line(p: HomePage, i: u64) -> str {
     let s = p.scene
     let .Some(t) = trend_of(p.events) else { return charts.mini([], false) }
     let .Some(one) = t.series.find({ r => r.key == core.Slice.Is(s.board.sites[i].site.slug.clone()) }) else { return charts.mini([], false) }
-    charts.mini([charts.Mini { slot: s.slot(i) ?? charts.INK, values: [c.number() for c in one.points] }], s.board.is_open(), charts.FLOOR, true)
+    // The answer has a period for each day of any site. This site has some of them.
+    let own = [one.points[k].number() for k in 0..one.points.len() if s.has_period(i, t.buckets[k])]
+    charts.mini([charts.Mini { slot: s.slot(i) ?? charts.INK, values: own }], s.is_open(i), charts.FLOOR, true)
+}
+
+/// Whether a period of a report is in the range of site `i`. Days are the same when they have one name, and hours when they
+/// are one moment.
+priv fn Scene.has_period(s: Scene, i: u64, b: core.Bucket) -> bool {
+    let at = s.board.buckets.find_index({ x => x.label == b.label || x.from == b.from }) ?? return true
+    !(s.board.sites[i].covers[at] is .Outside)
 }
 
 /// Money as it is read, one line for each currency.

@@ -10,7 +10,10 @@ pub struct BoardSite {
     pub slug: str
     /// Visits of the whole range. A visitor counts once here, so it is less than the sum of `points`.
     pub all: core.Visit
-    /// One for each bucket.
+    /// The periods of this site alone, and the bucket of the board that each belongs to.
+    pub own: Vec<core.Bucket>
+    pub places: Vec<u32>
+    /// One for each bucket of the board.
     pub points: Vec<core.Visit>
     /// Everybody who was active, over the whole range and in each bucket. 0 on sites that count views only.
     pub people: u64
@@ -30,7 +33,7 @@ pub struct Board {
 /// goal of the plan may be missing on some sites when it says `own_goals`.
 pub fn board(ask: Ask, by: Vec<core.Field>) -> Board needs { Shelf } fails { core.Error } {
     if by.any({ f => !is_visit_field(f) }) { fail core.Error.bad("a board is split by fields of visits only", "use one such as referrer, channel, country or landing") }
-    let (axis, r) = open(ask)?
+    let (axis, r) = open(ask, true)?
     let notes: Vec<str> = []
     let sites: Vec<BoardSite> = []
     for i in 0..ask.parts.len() {
@@ -42,6 +45,8 @@ pub fn board(ask: Ask, by: Vec<core.Field>) -> Board needs { Shelf } fails { cor
         sites.push(BoardSite {
             slug: ask.parts[i].site.slug.clone(),
             all: sums.all,
+            own: axis.frames[i].buckets.clone(),
+            places: axis.places[i].clone(),
             points: [row_at(cuts[0].sums.list, b) for b in 0..axis.buckets.len()],
             people: 0,
             active: Vec.filled<u64>(axis.buckets.len(), 0),

@@ -198,16 +198,13 @@ priv const MIX_ROWS: u64 = 10
 /// One column of shares.
 priv struct Mix {
     list: Vec<core.Origin>
+    /// Everybody that a share is of. Who came from two places is in both rows and once here.
     total: u64
 }
 
-priv fn mix_of(list: Vec<core.Origin>) -> Mix {
-    let total: u64 = 0
-    for o in list { total += o.visitors }
-    Mix { list: list.clone(), total }
-}
-
 priv fn Mix.count(m: Mix, name: core.Slice) -> u64 { match m.list.find({ o => o.name == name }) { .Some(o) => o.visitors, .None => 0 } }
+
+priv fn Mix.of_all(all: (Vec<core.Origin>, u64)) -> Mix { Mix { list: all.0.clone(), total: all.1 } }
 
 /// The names that matter to the picked sites: those with the largest shares, each site counting as much as any other.
 /// Sites with a few visitors have no say, unless there are only such.
@@ -217,7 +214,7 @@ priv fn mix_rows(all: Vec<Mix>) -> Vec<core.Slice> {
     let sums: Vec<(core.Slice, f64)> = []
     for m in from {
         for o in m.list {
-            let part = o.visitors.to_f64() / m.total.to_f64()
+            let part = share(o.visitors, m.total)
             match sums.find_index({ x => x.0 == o.name }) { .Some(i) => sums[i].1 += part, .None => sums.push((o.name.clone(), part)) }
         }
     }
@@ -245,33 +242,25 @@ priv fn share_of(n: u64, total: u64) -> str {
 }
 
 priv fn sources_by_site(mut v: web.View<web.Empty>, s: Scene) {
-    let mine = [mix_of(s.board.sites[i].origins) for i in s.picked()]
-    let rows = mix_rows(mine)
-    // Only the rows of the table are looked up on every site.
-    let all: Vec<core.Origin> = [core.Origin { name: r.clone(), visitors: 0 } for r in rows]
-    let rest: u64 = 0
-    for x in s.board.sites {
-        if x.counts_views { continue }
-        for o in x.origins { match rows.find_index({ r => r == o.name }) { .Some(i) => all[i].visitors += o.visitors, .None => rest += o.visitors } }
-    }
-    all.push(core.Origin { name: .Other, visitors: rest })
-    mix_panel(mut v, s, "Where people come from", "from", mine, rows, mix_of(all), { r => if r is .Is(t) { t.clone() } else { "Direct" } })
+    let mine = [Mix { list: s.board.sites[i].origins.clone(), total: s.board.sites[i].crowd } for i in s.picked()]
+    mix_panel(mut v, s, "Where people come from", "from", mine, mix_rows(mine), Mix.of_all(s.board.sources()), { r => if r is .Is(t) { t.clone() } else { "Direct" } })
 }
 
 priv fn countries_by_site(mut v: web.View<web.Empty>, s: Scene) {
-    let mine = [mix_of(s.board.sites[i].countries) for i in s.picked()]
+    let mine = [Mix { list: s.board.sites[i].countries.clone(), total: s.board.sites[i].crowd } for i in s.picked()]
     // Nothing is known of anybody, as on a server that does not look: then there is nothing to compare.
     if !mine.any({ m => m.list.any({ o => o.name is .Is(_) }) }) { return }
     // Who is nowhere comes last, however many they are.
     let rows = mix_rows(mine)
     let known = [r.clone() for r in rows if r is .Is(_)]
     if known.len() < rows.len() { known.push(.Missing) }
-    mix_panel(mut v, s, "Where they are", "in", mine, known, mix_of(s.board.countries), { r => if r is .Is(t) { country_name(t) } else { "Not known" } })
+    mix_panel(mut v, s, "Where they are", "in", mine, known, Mix.of_all(s.board.countries()), { r => if r is .Is(t) { country_name(t) } else { "Not known" } })
 }
 
 /// Shares of each picked site beside those of all sites. A site with a few visitors has counts, because 1 of 1 is not 100%.
 priv fn mix_panel(mut v: web.View<web.Empty>, s: Scene, title: str, class: str, mine: Vec<Mix>, rows: Vec<core.Slice>, all: Mix, name: (core.Slice) -> str) {
     let picked = s.picked()
+    let blind = picked.all({ i => s.board.sites[i].counts_views })
     let which = "panel wide mix $class"
     v.section(class: which, label: title) { v =>
         v.div(class: "chart-head") { v =>
@@ -279,10 +268,9 @@ priv fn mix_panel(mut v: web.View<web.Empty>, s: Scene, title: str, class: str, 
             if rows.is_empty() { return }
             // Shares only where there are enough visitors for one.
             if !mine.any({ m => m.total >= FEW }) {
-                say(mut v, "p", "soft", "Number of visitors")
+                say(mut v, "p", "soft", if blind { "Number of views" } else { "Number of visitors" })
                 return
             }
-            let blind = picked.all({ i => s.board.sites[i].counts_views })
             say(mut v, "p", "soft", if blind { "Share of each site's views" } else { "Share of each site's visitors" })
             v.p(class: "tones", decorative: true) { v => for i in 0..TONES.len() { let tone = "w$i"; v.span { v => v.span(class: tone) { _ => }; v.text(TONES[i].1) } } }
         }
@@ -307,23 +295,26 @@ priv fn mix_panel(mut v: web.View<web.Empty>, s: Scene, title: str, class: str, 
                         v.el("th", class: "all") { v =>
                             v.attr("scope", "col")
                             say(mut v, "span", "", "All sites")
+                            if blind && s.board.counts_people() { say(mut v, "small", "", "of visitors") }
                         }
                     }
                 }
                 v.el("tbody") { v =>
                     for r in rows { mix_row(mut v, name(r), mine, all, { m => m.count(r) }) }
-                    if mine.any({ m => outside(m, rows) > 0 }) { mix_row(mut v, "All others", mine, all, { m => outside(m, rows) }) }
                 }
             }
         }
+        // They have no share of their own: who came from two of them would count twice in a sum.
+        let more = names_outside(mine, rows)
+        if more > 0 { say(mut v, "p", "more", "and ${charts.grouped(more)} more") }
     }
 }
 
-/// How many are in no row.
-priv fn outside(m: Mix, rows: Vec<core.Slice>) -> u64 {
-    let out = m.total
-    for r in rows { out = out.saturating_sub(m.count(r)) }
-    out
+/// How many names of these sites are in no row.
+priv fn names_outside(mine: Vec<Mix>, rows: Vec<core.Slice>) -> u64 {
+    let out: Map<str, bool> = Map.new()
+    for m in mine { for o in m.list { if !rows.contains(o.name) { out.insert(slice_text(o.name, ""), true) } } }
+    out.len()
 }
 
 priv fn mix_row(mut v: web.View<web.Empty>, name: str, mine: Vec<Mix>, all: Mix, count: (Mix) -> u64) {

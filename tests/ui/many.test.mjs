@@ -177,6 +177,24 @@ test('names never cover each other, with eight sites on the chart too', async ()
   await ready(page)
   assert.equal(await page.run(`document.querySelectorAll('.jump-in a.box:not(.on)').length`), 0, 'a full chart takes no more')
   assert.ok(await page.run(`document.querySelectorAll('.jump-in .box.on').length`) > 0)
+  await page.type('grove quiz')
+  await page.until(`document.querySelectorAll('.jump-in li').length === 1`)
+  assert.doesNotMatch(await page.text('.jump-keys'), /chart/)
+  await page.key('Escape')
+
+  // The field that only adds says so while somebody types, leads nowhere, and Enter says it again.
+  const full = await where(page)
+  await page.click('.adds input')
+  await ready(page)
+  await page.type('grove quiz')
+  await page.until(`document.querySelectorAll('.jump-in li').length === 1`)
+  assert.equal(await page.text('.jump-say'), '8 sites are on the chart. Take one off first.')
+  assert.doesNotMatch(await page.text('.jump-keys'), /adds it/)
+  assert.equal(await page.run(`document.querySelectorAll('.jump-in li a').length`), 0)
+  await page.after(() => page.key('Enter'))
+  assert.match(await page.text('main'), /8 sites are on the chart\. Take one off first\./)
+  await page.after(() => page.click('main a.button'))
+  assert.equal(await where(page), full)
   clean(page)
 })
 
@@ -206,6 +224,31 @@ test('few sites and almost no visitors are shown as what they are', async () => 
   // One visitor a day is not a peak: the axis goes to ten at least.
   assert.ok(parseInt(await p.text('.main .my span'), 10) >= 10)
   p.close()
+})
+
+test('every page about many sites works with more of them than it can hold', async () => {
+  const s = await Server.start()
+  const p = await b.page()
+  try {
+    await s.login()
+    const add = i => s.site(`s${i}`, { name: `Site ${i}`, tags: ['many'] })
+    for (let i = 0; i < 503; i += 20) await Promise.all(Array.from({ length: Math.min(20, 503 - i) }, (_, k) => add(i + k)))
+    const key = await s.site('shop', { name: 'Shop', id_mode: 'persistent' })
+    const batch = [{ event: '$pageview', distinct_id: 'ada', source: 'web', timestamp: new Date(Date.now() - 60_000).toISOString(), properties: { $current_url: 'https://shop.example/' } }]
+    assert.equal((await s.post('/v1/events', { batch }, { authorization: `Bearer ${key}` })).status, 200)
+    await signIn(p, s.url, OWNER, PASSWORD)
+    for (const [at, n] of [['/', 504], ['/?tag=many', 503], ['/compare', 504], ['/compare?s=shop.1~s7.3', 504]]) {
+      await p.go(s.url + at)
+      assert.match(await p.text('main'), new RegExp(`This page shows 500 of ${n} sites`), at)
+    }
+    // What is asked for by name is always there.
+    assert.deepEqual(await on(p), { Shop: 'c1', 'Site 7': 'c3' })
+    assert.match(await p.run(`fetch('/ui/find?numbers=1').then(r => r.text())`), /^shop\t1\t/)
+    clean(p)
+  } finally {
+    p.close()
+    await s.remove()
+  }
 })
 
 test('the page of a link is loaded while the pointer rests on it', async () => {

@@ -25,6 +25,11 @@ pub fn Atlas.greet(a: view Atlas, cfg: Config) needs { std.Log } {
     }
 }
 
+/// Where countries come from, for a page that has none.
+pub fn Atlas.origin(a: view Atlas, cfg: Config) -> ui.Lands {
+    if a.table is .Some(_) { .Table } else if !cfg.country_header.is_empty() { .Header(cfg.country_header.clone()) } else if a.damaged { .Damaged } else { .Off }
+}
+
 pub fn Atlas.country(a: view Atlas, ip: std.sys.IpAddr) -> str { if a.table is .Some(t) { t.country(ip) } else { "" } }
 
 /// The country of an address that a backend sent as text, or nothing when it is none.

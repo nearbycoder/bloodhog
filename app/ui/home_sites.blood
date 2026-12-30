@@ -203,8 +203,8 @@ priv fn dock(mut v: web.View<web.Empty>, s: Scene) {
     v.div(class: if rich { "dock rich" } else { "dock" }, role: "region", label: "On the chart") { v =>
         if rich { dock_rows(mut v, s, all) } else { pick_chips(mut v, s) }
         if rich {
-            let lines = [charts.Mini { slot: s.slot(i) ?? charts.INK, values: s.points(i) } for i in all]
-            markup(mut v, "spark", charts.mini(lines, s.board.is_open() && !s.weeks, if s.metric is .Rate { 0.0 } else { charts.FLOOR }))
+            let lines = [charts.Mini { slot: s.slot(i) ?? charts.INK, values: s.points(i), end: if s.weeks { .None } else { s.end_of(i) } } for i in all]
+            markup(mut v, "spark", charts.mini(lines, false, if s.metric is .Rate { 0.0 } else { charts.FLOOR }))
         }
         v.div(class: "dock-do") { v =>
             v.link(s.with(Picks {}), class: "clear") { v => v.text("Clear") }

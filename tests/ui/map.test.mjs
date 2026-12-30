@@ -82,6 +82,19 @@ test('a country tells its number to a pointer and to the keyboard, one at a time
   clean()
 })
 
+test('one key press goes past the map to the list, however many countries there are', async () => {
+  await page.go(`${s.url}/sites/everywhere`)
+  // The last thing before the map.
+  await page.run(`{ const all = [...document.querySelectorAll('a[href], button, input, select, [tabindex="0"]')].filter(e => e.getClientRects().length); all[all.indexOf(document.querySelector('.places .skip-map')) - 1].focus() }`)
+  await page.key('Tab')
+  assert.equal(await page.run('document.activeElement.innerText'), 'Skip the map')
+  assert.ok(await page.run(`(r => r.width > 40 && r.top >= document.querySelector('.places').getBoundingClientRect().top)(document.activeElement.getBoundingClientRect())`), 'it is in view while it has the focus')
+  await page.key('Enter')
+  await page.key('Tab')
+  assert.equal(await page.run(`!!document.activeElement.closest('.places .list')`), true)
+  clean()
+})
+
 test('colours go from one visitor to nine tenths of all, and the numbers of each are below the map', async () => {
   await page.go(`${s.url}/sites/shop`)
   await wait(900)
@@ -139,7 +152,7 @@ test('every country fits on the map, and its box stays in the window', async () 
 
 test('where no country is known the page says why, and shows no empty map', async () => {
   await page.go(`${s.url}/sites/nowhere`)
-  assert.match(await page.text('.places'), /No country is known for these 3 visitors\.\s+The country is worked out when an event arrives\. Events from before/)
+  assert.match(await page.text('.places'), /No country is known for these 3 visitors\.\s+The addresses that events come from do not reach this server\. The proxy in front of it has to send X-Forwarded-For/)
   assert.equal(await page.run(`document.querySelectorAll('.world').length`), 0)
 })
 

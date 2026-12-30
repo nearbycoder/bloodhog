@@ -90,7 +90,7 @@ priv fn pick(s: view store.Store, who: core.Access, want: Vec<core.SiteRef>, env
         out.sites.push(all.sites[i].clone())
         out.datasets.push(dataset_of(all, all.sites[i].slug, env)?)
     }
-    if chosen.hidden > 0 { out.notes.push("${chosen.hidden} more ${if chosen.hidden == 1 { "site matches" } else { "sites match" }}, which this token cannot see") }
+    if chosen.partial { out.notes.push("these are the sites this token can see, and not all that match") }
     if out.sites.is_empty() { fail core.Error.new(.NotFound, "there is no site to answer about", if sees_all(who) { "create one: sites_write create my-app" } else { "ask an owner for a token that sees a site" }) }
     out
 }

@@ -137,7 +137,7 @@ priv fn is_few(m: Moved) -> bool { m.up.len() + m.down.len() < FEW_ROWS }
 
 /// Who moved, where people come from and where they are.
 priv fn home_cards(mut v: web.View<web.Empty>, s: Scene, moved: Moved) {
-    let from = sources_of(s.board)
+    let from = s.board.sources()
     let lists = [x for x in [moved.up.len(), moved.down.len()] if x > 0].len()
     // Without the lists of sites the sources stand beside the map.
     if lists == 0 {
@@ -147,7 +147,7 @@ priv fn home_cards(mut v: web.View<web.Empty>, s: Scene, moved: Moved) {
         }
         return
     }
-    let class = "home-cards n${lists + (if from.is_empty() { 0 } else { 1 })}"
+    let class = "home-cards n${lists + (if from.0.is_empty() { 0 } else { 1 })}"
     v.div(class: class) { v =>
         mover_card(mut v, s, "Rising", moved.up)
         mover_card(mut v, s, "Falling", moved.down)
@@ -205,27 +205,6 @@ priv fn gain_text(m: core.Metric, by: f64) -> str {
 
 // ── Sources and countries ────────────────────────────────────────────────────────────────────────────
 
-/// Sources over all sites that count visitors, the largest first. Where nobody does, those of page loads.
-priv fn sources_of(b: core.Board) -> Vec<core.Origin> {
-    let people = b.of_range(.Visitors) is .Some(_)
-    let sums: Map<str, u64> = Map.new()
-    let missing: u64 = 0
-    for x in b.sites {
-        if people && x.counts_views { continue }
-        for o in x.origins { if o.name is .Is(host) { sums.insert(host.clone(), (sums.lookup(host) ?? 0) + o.visitors) } else { missing += o.visitors } }
-    }
-    let out = [core.Origin { name: .Is(host.clone()), visitors: n } for (host, n) in sums.entries()]
-    if missing > 0 { out.push(core.Origin { name: .Missing, visitors: missing }) }
-    out.sort_by { a, b => if a.visitors != b.visitors { b.visitors.cmp(a.visitors) } else { slice_text(a.name, "").cmp(slice_text(b.name, "")) } }
-    out
-}
-
-priv fn sum_of_origins(list: Vec<core.Origin>) -> u64 {
-    let n: u64 = 0
-    for o in list { n += o.visitors }
-    n
-}
-
 /// Rows of names with their number, and their share where that means something.
 priv fn origin_rows(mut v: web.View<web.Empty>, list: Vec<(str, u64)>, whole: u64, rows: u64) {
     v.ul(class: if whole >= FEW { "tally plain-rows" } else { "tally plain-rows bare" }) { v =>
@@ -240,16 +219,19 @@ priv fn origin_rows(mut v: web.View<web.Empty>, list: Vec<(str, u64)>, whole: u6
     }
 }
 
-priv fn counted(b: core.Board) -> str { if b.of_range(.Visitors) is .Some(_) { "Visitors" } else { "Views" } }
+/// What `core.Board.origins` counts.
+priv fn counted(b: core.Board) -> str { if b.counts_people() { "Visitors" } else { "Views" } }
 
-priv fn source_card(mut v: web.View<web.Empty>, b: core.Board, list: Vec<core.Origin>) {
+/// `from` are the sources, and everybody they are shares of.
+priv fn source_card(mut v: web.View<web.Empty>, b: core.Board, from: (Vec<core.Origin>, u64)) {
+    let (list, whole) = from
     if list.is_empty() { return }
     v.section(class: "panel", id: "sources", label: "Where people come from") { v =>
         v.div(class: "row-head") { v =>
             v.h2 { v => v.text("Where people come from") }
             say(mut v, "span", "soft", counted(b))
         }
-        origin_rows(mut v, [(slice_text(o.name, "Direct, or not known"), o.visitors) for o in list], sum_of_origins(list), CARD_ROWS)
+        origin_rows(mut v, [(slice_text(o.name, "Direct, or not known"), o.visitors) for o in list], whole, CARD_ROWS)
         if list.len() > CARD_ROWS { say(mut v, "p", "more", "and ${charts.grouped(list.len() - CARD_ROWS)} more") }
     }
 }
@@ -258,22 +240,23 @@ priv const COUNTRY_ROWS: u64 = 10
 
 /// The world over all sites. Countries lead nowhere: no page shows one country of all sites.
 priv fn where_card(mut v: web.View<web.Empty>, b: core.Board) {
-    if b.countries.is_empty() { return }
-    let whole = sum_of_origins(b.countries)
-    let known = [(slice_text(o.name, ""), o.visitors) for o in b.countries if o.name is .Is(_)]
+    let (all, whole) = b.countries()
+    if all.is_empty() { return }
+    let known = [(slice_text(o.name, ""), o.visitors) for o in all if o.name is .Is(_)]
+    let one = if b.counts_people() { "visitor" } else { "view" }
     v.section(class: "panel places home-where", id: "where", label: "Where they are") { v =>
         v.div(class: "row-head") { v =>
             v.h2 { v => v.text("Where they are") }
-            say(mut v, "span", "soft", "Visitors")
+            say(mut v, "span", "soft", counted(b))
         }
         if known.is_empty() {
-            nothing(mut v, "No country is known for ${if whole == 1 { "this visitor" } else { "these ${charts.grouped(whole)} visitors" }}.", "The page of a site says why.")
+            nothing(mut v, "No country is known for ${if whole == 1 { "this $one" } else { "these ${charts.grouped(whole)} ${one}s" }}.", "The page of a site says why.")
             return
         }
         v.div(class: "where") { v =>
             v.div { v =>
-                markup(mut v, "map", charts.world(charts.World { title: "Visitors by country", places: country_places(known, { _ => "" }), total: if whole >= FEW { whole } else { 0 } }))
-                if b.countries.find({ o => o.name is .Missing }) is .Some(o) { say(mut v, "p", "scale unknown", "Country not known: ${core.plural(o.visitors, "visitor")}${if whole >= FEW { ", ${part_text(o.visitors.to_f64(), whole.to_f64())}" } else { "" }}") }
+                markup(mut v, "map", charts.world(charts.World { title: "${counted(b)} by country", places: country_places(known, { _ => "" }), total: if whole >= FEW { whole } else { 0 }, one: one.clone(), many: "${one}s" }))
+                if all.find({ o => o.name is .Missing }) is .Some(o) { say(mut v, "p", "scale unknown", "Country not known: ${core.plural(o.visitors, one)}${if whole >= FEW { ", ${part_text(o.visitors.to_f64(), whole.to_f64())}" } else { "" }}") }
             }
             v.div { v =>
                 origin_rows(mut v, [(country_name(code), n) for (code, n) in known], whole, COUNTRY_ROWS)

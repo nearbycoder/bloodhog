@@ -2,12 +2,16 @@
 namespace server
 
 test "with more sites than a page can hold, those with the newest events are shown and the page says so" {
-    let all: Vec<ops.SiteLine> = [ops.SiteLine { site: core.Site { slug: "s$i", name: "S" }, mode: .Persistent, last: if i == 0 { .None } else { .Some(i.to_i64()) } } for i in 0..ops.MAX_BOARD_SITES + 1]
-    let (some, note) = busiest(all)
+    let all: Vec<ops.SiteLine> = [ops.SiteLine { site: core.Site { slug: "s$i", name: "S", tags: if i < 3 { ["few", "many"] } else { ["many"] } }, mode: .Persistent, last: if i == 0 { .None } else { .Some(i.to_i64()) } } for i in 0..ops.MAX_BOARD_SITES + 1]
+    let (some, note) = busiest(all, ui.Lens {})
     assert some.len() == ops.MAX_BOARD_SITES && some[0] == "s${ops.MAX_BOARD_SITES}" && !some.contains("s0")
     assert note is .Some(n) && n.text.contains("500 of 501 sites")
-    let (rest, none) = busiest(all.slice(0, 3))
+    let (rest, none) = busiest(all.slice(0, 3), ui.Lens {})
     assert rest.is_empty() && none is .None
+    // A picked site is always among them, and a tag is no way around the limit.
+    let (with, _) = busiest(all, ui.Lens { picks: ui.Picks.read("s0.1") })
+    assert with.len() == ops.MAX_BOARD_SITES && with[0] == "s0" && !with.contains("s1")
+    assert busiest(all, ui.Lens { tag: "many" }).0.len() == ops.MAX_BOARD_SITES && busiest(all, ui.Lens { tag: "few" }).0.is_empty()
 }
 
 test "the overview keeps to what its reader may see, in the page and in the list for the search" {
@@ -23,6 +27,8 @@ test "the overview keeps to what its reader may see, in the page and in the list
         assert statuses(res) == [200, 200, 200, 200, 401, 200]
         assert body_of(res[0]).contains("/sites/shop") && body_of(res[1]).contains("No site matches")
         for r in res.slice(1, 4) { assert !body_of(r).contains("/sites/shop") }
+        // Nor that there are other sites at all.
+        for r in play(app, [page_get("/", bob), page_get("/compare", bob), page_get("/?view=table", bob), page_get("/sites/blog", bob)])? { assert r.status == 200 && !body_of(r).contains("token") && !body_of(r).contains("more site") }
         assert body_of(res[5]).contains("3<small> views</small>")
     }
 }
