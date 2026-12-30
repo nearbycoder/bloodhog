@@ -43,7 +43,7 @@ priv fn Spread.place(s: Spread, x: f64) -> f64 {
 }
 
 /// Where `x` is, in percent of the width. A dot at an end of the line is not cut in half.
-priv fn Among.at(a: Among, x: f64, low: f64, high: f64) -> f64 {
+pub fn Among.at(a: Among, x: f64, low: f64, high: f64) -> f64 {
     let (from, to) = (a.spread.place(low), a.spread.place(high))
     1.5 + 97.0 * std.num.clamp((a.spread.place(x) - from) / (to - from), 0.0, 1.0)
 }
@@ -52,7 +52,7 @@ priv fn Among.at(a: Among, x: f64, low: f64, high: f64) -> f64 {
 priv const LEAST_GAP: f64 = 13.0
 
 /// Round numbers that a reader of the line can hold on to, with their places.
-priv fn Among.steps(a: Among, low: f64, high: f64) -> Vec<(f64, f64)> {
+pub fn Among.steps(a: Among, low: f64, high: f64) -> Vec<(f64, f64)> {
     let list: Vec<f64> = match a.spread {
         // The first ones win where there is no room for all: the powers of ten.
         .Times => {

@@ -3,7 +3,7 @@ namespace ui
 
 /// Some sites with a reason to look at them together.
 @derive(Eq, Show)
-priv struct Bunch {
+pub struct Bunch {
     name: str
     /// How they were chosen.
     how: str
@@ -38,7 +38,7 @@ pub fn largest_sites(b: core.Board) -> Vec<str> {
 }
 
 /// Every set with two sites or more that had visitors. Two sets with the same sites are one.
-priv fn Scene.bunches(s: Scene) -> Vec<Bunch> {
+pub fn Scene.bunches(s: Scene) -> Vec<Bunch> {
     let busy = busy_sites(s.board)
     let m = crowd_metric(s.board)
     let by = if m is .Views { "by views" } else { "by visitors" }
@@ -49,9 +49,8 @@ priv fn Scene.bunches(s: Scene) -> Vec<Bunch> {
     moved.sort_by { a, b => if a.1 != b.1 { if a.1 > b.1 { .Less } else { .Greater } } else { s.ranks[a.0].cmp(s.ranks[b.0]) } }
     let more = if m is .Views { "most views gained" } else { "most visitors gained" }
     all.push(Bunch { name: "Rising", how: more, sites: [i for (i, by) in moved if by >= MOVED], metric: m })
-    let less = [i for (i, by) in moved if by <= 0.0 - MOVED]
-    less.reverse()
-    all.push(Bunch { name: "Falling", how: if m is .Views { "most views lost" } else { "most visitors lost" }, sites: less, metric: m })
+    moved.sort_by { a, b => if a.1 != b.1 { if a.1 < b.1 { .Less } else { .Greater } } else { s.ranks[a.0].cmp(s.ranks[b.0]) } }
+    all.push(Bunch { name: "Falling", how: if m is .Views { "most views lost" } else { "most visitors lost" }, sites: [i for (i, by) in moved if by <= 0.0 - MOVED], metric: m })
     let rated = [i for i in s.board.ranked(.Rate) if s.board.sites[i].of_range(.Rate) is .Some(_) && s.board.sites[i].rate_base(s.board.sites[i].total) >= RATE_FLOOR]
     all.push(Bunch { name: "Highest ${small_start(s.label(.Rate))}", how: "$RATE_FLOOR visitors or more", sites: rated, metric: .Rate })
     for b in s.tagged(busy, by) { all.push(b.clone()) }
@@ -84,9 +83,9 @@ priv fn Scene.tagged(s: Scene, busy: Vec<u64>, by: str) -> Vec<Bunch> {
 /// `Play clicks` within a sentence.
 priv fn small_start(t: str) -> str { if t.is_empty() { "" } else { "${std.text.ascii_lower_str(t[..1].clone())}${t[1..]}" } }
 
-priv fn Scene.slugs_of(s: Scene, sites: Vec<u64>) -> Vec<str> { [s.board.sites[i].site.slug.clone() for i in sites] }
+pub fn Scene.slugs_of(s: Scene, sites: Vec<u64>) -> Vec<str> { [s.board.sites[i].site.slug.clone() for i in sites] }
 
-priv fn Bunch.title(b: Bunch) -> str { if b.is_tag { "Tag: ${b.name}" } else { b.name.clone() } }
+pub fn Bunch.title(b: Bunch) -> str { if b.is_tag { "Tag: ${b.name}" } else { b.name.clone() } }
 
 /// Tags beside the other sets, before the rest goes behind a button.
 priv const TAGS_SHOWN: u64 = 3

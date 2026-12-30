@@ -195,14 +195,14 @@ pub fn Scene.names_of(s: Scene, sites: Vec<u64>) -> str {
 pub fn Scene.with_number(s: Scene) -> Vec<u64> { [i for i in s.picked() if s.board.sites[i].of_range(s.metric) is .Some(_)] }
 
 /// The lines without those of sites that have no such number: an empty one says that nobody came.
-priv fn Scene.only_known(s: Scene, m: charts.Many) -> charts.Many {
+pub fn Scene.only_known(s: Scene, m: charts.Many) -> charts.Many {
     let known = s.with_number()
     let kept = [t.clone() for t in m.tracks if known.any({ i => s.slot(i) == .Some(t.slot) })]
     charts.Many { tracks: kept, ..m.clone() }
 }
 
 /// The same without those that had nobody at all, for the rows of days.
-priv fn Scene.only_busy(s: Scene, m: charts.Many) -> charts.Many {
+pub fn Scene.only_busy(s: Scene, m: charts.Many) -> charts.Many {
     let kept = [t.clone() for t in m.tracks if s.with_number().any({ i => s.slot(i) == .Some(t.slot) && (s.board.sites[i].of_range(s.metric) ?? 0.0) > 0.0 })]
     charts.Many { tracks: kept, ..m.clone() }
 }
@@ -223,7 +223,7 @@ priv fn same_scale(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
 }
 
 /// Whether the range is longer than the week that growth starts from.
-priv fn Scene.can_grow(s: Scene) -> bool {
+pub fn Scene.can_grow(s: Scene) -> bool {
     let n = s.board.buckets.len()
     (s.board.interval is .Day && n > 8) || (s.board.interval is .Week && n > 2)
 }

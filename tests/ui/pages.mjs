@@ -3,6 +3,8 @@ export const PAGES = [
   ['sites', '/'],
   ['compare', '/compare'],
   ['compare-none', '/compare?s=none'],
+  ['compare-growth', '/compare?view=growth'],
+  ['compare-side-by-side', '/compare?view=apart'],
   ['find-a-site', '/go?q=o'],
   ['site', '/sites/fieldnotes'],
   ['site-views', '/sites/ferry-times'],
