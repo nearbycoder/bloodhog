@@ -40,7 +40,7 @@ There is no default password. While there is no user, each start writes a new se
 docker compose logs bloodhog | grep 'setup token'
 ```
 
-Use it once to make the first user, who owns the installation. Open the address of the server in a browser: it asks for the token, your email address and a new password, then helps you to add the first site. Without a proxy yet, `http://127.0.0.1:8080` on the machine itself works in Chrome; other browsers may refuse the sign-in cookie without HTTPS.
+Use it once to make the first user, who owns the installation. Open the address of the server in a browser: it asks for the token, your email address and a new password, then helps you to add the first site. Without a proxy yet, `http://127.0.0.1:8080` on the machine itself works in Chrome. Safari refuses the sign-in cookie without HTTPS and shows the sign-in page again; put `BLOODHOG_SECURE_COOKIES=0` into `.env` to try it there, run `docker compose up -d`, and take the line out once a proxy is in front.
 
 The same from the command line, which asks for the token and the password:
 
