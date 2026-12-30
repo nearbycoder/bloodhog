@@ -42,6 +42,7 @@ pub fn login_page(f: Frame, g: Gate) -> Vec<u8> {
                 input(mut v, "password", "Password", "", kind: "password", needed: true, fill: "current-password", focus: !g.email.is_empty())
                 v.submit("Sign in", class: "button")
             }
+            v.p { v => v.link("/forgot") { v => v.text("Forgot your password?") } }
         }
     }
 }

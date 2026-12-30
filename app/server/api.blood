@@ -14,6 +14,14 @@ priv struct LoginBody { email: str, password: str }
 priv struct RevokeBody { id: u32 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TestBody { to: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PasswordBody { current: str, password: str }
+
+@derive(std.Json)
 priv struct Me { who: str, scopes: Vec<str>, sites: Vec<str>, user: bool }
 
 /// One operation, as the CLI and the MCP bridge read it.
@@ -35,14 +43,14 @@ priv fn read_body<T: std.Json>(req: http.Request, shape: str) -> T fails { core.
 }
 
 /// Answers a route of the API or `/mcp`.
-priv fn answer_api(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn answer_api(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     route_api(app, meta.route_id, req) catch { e => {
         if e.code is .Internal | .Corrupt | .DiskFull { std.Log.error("${text_of(req.path())}: ${e.message}. ${e.fix}") }
         refusal(req, e)
     } }
 }
 
-priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
+priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
     match route {
         R_SETUP => {
             let b = read_body<SetupBody>(req, "{\"setup_token\":\"..\",\"email\":\"..\",\"password\":\"..\"}")?
@@ -75,7 +83,16 @@ priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response
         R_TOKEN_NEW => answered(req, ops.create_token(app.store, need_user(c)?, core.decode_args<ops.TokenArgs>(text_of(req.body_bytes()))?)?),
         R_TOKEN_REVOKE => answered(req, ops.revoke_token(app.store, need_user(c)?, read_body<RevokeBody>(req, "{\"id\":1}")?.id)?),
         R_MEMBERS => answered(req, ops.list_members(app.store, need_user(c)?)?),
-        R_MEMBER_SET => answered(req, ops.set_member(app.store, need_user(c)?, core.decode_args<ops.MemberArgs>(text_of(req.body_bytes()))?)?),
+        R_MEMBER_SET => answered(req, app.desk.set_member(app.store, need_user(c)?, core.decode_args<ops.MemberArgs>(text_of(req.body_bytes()))?)?),
+        R_MAILS => answered(req, app.desk.mail_status(app.store, need_user(c)?)?),
+        R_MAIL_TEST => answered(req, send_test(app, need_user(c)?, read_body<TestBody>(req, "{\"to\":\"..\"}")?.to)?),
+        R_MAIL_CHOICE => answered(req, app.desk.show_mail_choice(app.store, need_user(c)?)?),
+        R_MAIL_CHOOSE => answered(req, app.desk.set_mail_choice(app.store, need_user(c)?, core.decode_args<ops.MailArgs>(text_of(req.body_bytes()))?)?),
+        R_PASSWORD => {
+            let b = read_body<PasswordBody>(req, "{\"current\":\"..\",\"password\":\"..\"}")?
+            let l = app.desk.change_password(app.store, need_user(c)?, b.current, b.password)?
+            answered(req, core.Answer { head: "the password of ${l.user.email} is changed", notes: ["every other session is signed out. API tokens go on working"] }).with_header("Set-Cookie", session_cookie(l.token, app.cfg.secure_cookies))
+        }
         R_BACKUP => {
             c.access.need(.Export)?
             let answer = make_backup(app.store, app.cfg, app.room.last())?

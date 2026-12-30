@@ -1,0 +1,118 @@
+/// The weekly summary: when it is due, and its numbers. They come from the same reports the pages show.
+namespace ops
+
+/// Local time from which it is sent on a Monday.
+priv const SEND_HOUR: std.time.Hour = 8
+/// A server that was down on Monday still sends it until Wednesday night. Later it would be old news.
+priv const LATE_DAYS: i64 = 3
+priv const SOURCES: u64 = 5
+
+priv fn monday_of(d: std.time.Date) -> std.time.Date {
+    let day: i64 = match std.time.weekday(d) { .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6 }
+    std.time.add_days(d, 0 - day)
+}
+
+priv fn send_time(z: core.Zone, monday: std.time.Date) -> i64 {
+    let at = core.at_midnight(monday)
+    at.time.hour = SEND_HOUR
+    z.instant(at)
+}
+
+/// The Monday of the last summary that was due by now, such as `2026-10-05`.
+priv fn last_due(z: core.Zone, now: i64) -> str {
+    let monday = monday_of(z.date(now))
+    std.time.format_date(if now >= send_time(z, monday) { monday } else { std.time.add_days(monday, -7) })
+}
+
+/// Puts the summaries that are due into the outbox and says how many. Each user gets one for a week, however often
+/// this runs: the week is marked in the same step.
+pub fn Desk.send_weeks(d: view Desk, s: view store.Store) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !d.mail.is_on() { return 0 }
+    let sent: u64 = 0
+    for (user, c) in s.mail_readers()? {
+        if !c.weekly { continue }
+        let zone = core.Zone.named(c.zone) ?? core.Zone.utc()
+        let now = now_ms()
+        let monday = monday_of(zone.date(now))
+        let week = std.time.format_date(monday)
+        let end = zone.day_start(std.time.add_days(monday, LATE_DAYS))
+        if c.week >= week || now < send_time(zone, monday) || now >= end { continue }
+        let mail: Option<store.NewMail> = match week_of(d, s, user.access(), zone, monday)? {
+            .Some(w) => {
+                let stop = stop_url(d, s, user.id, .Weekly)
+                let m = mail_of(letter.weekly(d.mail.base, w, stop), .Weekly, user.email, end)
+                m.stop = stop
+                .Some(m)
+            }
+            .None => .None,
+        }
+        if s.put_week(user.id, week, mail)? && mail is .Some(_) { sent += 1 }
+    }
+    sent
+}
+
+/// The seven days before `monday`, over the sites `who` may see. `.None` when there is nothing to tell.
+priv fn week_of(d: view Desk, s: view store.Store, who: core.Access, zone: core.Zone, monday: std.time.Date) -> Option<letter.Week> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let all = s.catalog()
+    let sites = [x.clone() for x in all.sites if !x.archived && who.sees(x)]
+    if sites.is_empty() || !who.scopes.has(.QueryRead) { return .None }
+    let from = std.time.format_date(std.time.add_days(monday, -7))
+    let to = std.time.format_date(std.time.add_days(monday, -1))
+    let base = core.Query { kind: .Web, by: .Some("site"), from: from.clone(), to: to.clone(), tz: .Some(zone.name.clone()), limit: core.MAX_LIMIT }
+    let list: Vec<core.Query> = [
+        core.Query { compare: .Previous, ..base.clone() },
+        // Apps without pages have people too.
+        core.Query { kind: .Trend, compare: .Previous, ..base.clone() },
+        core.Query { by: .Some("referrer"), ..base.clone() },
+    ]
+    let got = d.query_reports(s, who, list)?
+    let lines = [Line { slug: x.slug.clone(), dataset: 0, blind: dataset_of(all, x.slug, .Prod)?.id_mode is .Views, has_goal: false } for x in sites]
+    match got[0] { .Ok(r) => fill_visits(r, mut lines), .Err(e) => fail e.clone() }
+    match got[1] {
+        .Ok(r) => {
+            for (i, n) in site_counts(r, lines) { lines[i].people = n }
+            for (i, n) in counts_before(r, lines) { lines[i].people_before = n }
+        }
+        .Err(e) => fail e.clone(),
+    }
+    let weeks: Vec<letter.SiteWeek> = []
+    let still: u64 = 0
+    for i in 0..lines.len() {
+        let l = lines[i].clone()
+        if l.people == 0 && l.now.views > 0 { l.blind = true }
+        let before = if l.blind { l.before.views } else { l.people_before }
+        if crowd(l) == 0 && before == 0 {
+            still += 1
+            continue
+        }
+        weeks.push(letter.SiteWeek { name: sites[i].name.clone(), now: crowd(l), before, views: l.blind })
+    }
+    if weeks.is_empty() { return .None }
+    let notes: Vec<str> = []
+    if still > 0 { notes.push("${core.plural(still, "site")} had nobody in either week and ${if still == 1 { "is" } else { "are" }} not listed.") }
+    let sources = match got[2] { .Ok(r) => sources_of(r), .Err(e) => fail e.clone() }
+    .Some(letter.Week { dates: "$from to $to", zone: zone.name.clone(), sites: weeks, sources, notes })
+}
+
+priv fn fill_visits(r: core.Report, mut lines: Vec<Line>) {
+    let .Visits(v) = r.data else { return }
+    for row in v.rows {
+        if line_at(lines, row.key) is .Some(i) {
+            lines[i].now = row.now
+            lines[i].before = row.before ?? core.Visit {}
+        }
+    }
+}
+
+/// The largest sources by visitors. Views without a visitor are not among them.
+priv fn sources_of(r: core.Report) -> Vec<(str, u64)> {
+    let .Visits(v) = r.data else { return [] }
+    let out: Vec<(str, u64)> = []
+    for row in v.rows {
+        if row.now.visitors == 0 { continue }
+        match row.key { .Is(name) => out.push((name.clone(), row.now.visitors)), .Missing => out.push(("no source known", row.now.visitors)), _ => {} }
+    }
+    out.sort_by { a, b => b.1.cmp(a.1) }
+    out.truncate(SOURCES)
+    out
+}

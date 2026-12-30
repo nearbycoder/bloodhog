@@ -147,8 +147,10 @@ pub struct MembersArgs {
     member: Option<str>
     @cli.Command(long: "as", help: "Your email address. The password is read from a prompt or stdin")
     email: str
-    @cli.Command(help: "Read a password for the user, after yours. A new user needs one")
+    @cli.Command(help: "Read a password for the user, after yours. A new user needs one, or --invite")
     password: bool
+    @cli.Command(help: "Send the user an email with a link to choose a password. Again when the link was lost or is too old")
+    invite: bool
     name: Option<str>
     role: Option<core.Role>
     @cli.Command(help: "Scopes on top of the role, such as persons:read. Replaces the list", delimiter: ",")
@@ -168,6 +170,6 @@ priv fn members(common: Common, a: MembersArgs) -> u8
     if a.action is .List { return as_user(common, a.email, "/api/v1/members", .None, [])? }
     let .Some(member) = a.member else { fail CliError { code: 1, why: core.Error.bad("which user?", "write members set EMAIL") } }
     let typed = read_secrets(if a.password { ["Your password", "Password of $member"] } else { ["Your password"] })?
-    let args = ops.MemberArgs { email: member.clone(), password: if a.password { .Some(typed[1].clone()) } else { .None }, name: a.name.clone(), role: a.role, grant: list_or_none(a.grant), sites: list_or_none(a.sites), disabled: a.disabled }
+    let args = ops.MemberArgs { email: member.clone(), password: if a.password { .Some(typed[1].clone()) } else { .None }, name: a.name.clone(), role: a.role, grant: list_or_none(a.grant), sites: list_or_none(a.sites), disabled: a.disabled, invite: a.invite }
     as_user(common, a.email, "/api/v1/members", .Some(std.json.encode(args)), [typed[0].clone()])?
 }

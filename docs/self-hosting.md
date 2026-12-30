@@ -1,6 +1,6 @@
 # Running bloodhog
 
-One container, one volume, no other service. Exactly one copy may run on a volume: a second one waits for the first to end.
+One container, one volume, no other service unless you turn on [email](#email). Exactly one copy may run on a volume: a second one waits for the first to end.
 
 You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is enough to start; big reports take up to 256 MB each, two at a time. The disk holds the database, two copies of it, and 128 MB in reserve.
 
@@ -8,6 +8,7 @@ You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is
 - [First login](#first-login)
 - [A proxy in front](#a-proxy-in-front)
 - [Coolify](#coolify)
+- [Email](#email)
 - [Backup](#backup)
 - [Restore](#restore)
 - [Upgrade and going back](#upgrade-and-going-back)
@@ -121,6 +122,38 @@ Coolify pulls the new image first, then stops the old container and starts the n
 
 If a deployment stops with `error from registry: denied`, the server has a saved login for ghcr.io that GitHub no longer accepts. It is sent for public images too. Renew it with `docker login ghcr.io`, or remove it with `docker logout ghcr.io` if nothing else on the server needs it.
 
+## Email
+
+The [README](../README.md#email) has the steps for Nightmail. You need `BLOODHOG_NIGHTMAIL_KEY`, `BLOODHOG_MAIL_FROM` and `BLOODHOG_URL`. While one is missing, no email is sent, and **Settings, Email** and `bloodhog mail status` name the one.
+
+**Compose:** put them into `.env` beside the compose file and run `docker compose up -d`. A sender with a name needs no quotes: `BLOODHOG_MAIL_FROM=bloodhog <hello@example.com>`. **Coolify:** the fields are under **Environment Variables**. Fill them in, lock the key so that nobody can read it there again, and deploy.
+
+```sh
+docker compose exec bloodhog bloodhog mail test you@example.com --as you@example.com
+docker compose exec bloodhog bloodhog mail status --as you@example.com
+docker compose exec bloodhog bloodhog members set eve@example.com --invite --as you@example.com
+docker compose exec bloodhog bloodhog mail mine --weekly on --alerts on --tz Europe/London --as you@example.com
+```
+
+**Links.** An invitation works once, for 7 days, and a link for a new password once, for one hour. The sign-in page answers the same whether or not somebody has the address. One address gets at most 3 links an hour, and one client can ask 5 times at once and then once a minute. A new password ends every session of that user. API tokens go on working. When the owner has lost the password and email is off, another owner has to set a new one.
+
+**The summary** covers Monday to Sunday in the time zone the user chose, and is sent on Monday from 8:00. If the server was off then, it is sent until Wednesday, and after that not at all. It lists only sites that the user may see, and none is sent for a week in which nothing happened. The first one comes on the Monday after it was turned on.
+
+**An alert** is sent when all of this is true:
+
+- For two hours or more no event came to `prod`, and the server was running all that time.
+- On each of the last seven days, 20 events or more came in the same hours. The most recent hour is left out, because a day can begin a little later.
+
+So it does not ask how long a site is quiet, but whether it is quiet when it never is. A shop that sleeps at night raises no alarm at night, and a site with two visits a day never raises one. The price: such a small site can break without an alert. A busy site is noticed after 2 to 3 hours, a slower one later. Sites that stop together come in one mail, and each comes once more when events arrive again. After that a site is watched again when it was steady for seven days.
+
+**When a mail cannot be sent** it waits in the database and is tried again after 30 seconds, then after twice that, up to an hour, and not before Nightmail allows it. It keeps its `Idempotency-Key`, so that a mail whose answer was lost is not sent twice. An error that will not go away, such as a wrong key or an address that bounced, ends it at once. A mail also ends when it is no longer useful: a link for a new password after an hour. **Settings, Email** shows the mails of the last 30 days with the reason. "Handed over" means that Nightmail took it, not that it arrived.
+
+**What is stored.** Of a link only a hash. The mail with the link in it stays in the database until it was handed over or given up, then its texts are deleted. A backup made while it waits holds it too; the link in it is good for as long as said above. The key is only in the environment of the server. It is never shown, logged or returned.
+
+**The connection** uses Blood's own TLS 1.3 with the certificates of the system. It refuses a certificate that is unknown, too old or for another name, follows no redirect, and nothing turns this off. The authors of Blood say that this code has not been audited. If that is not enough for you, leave email off.
+
+`BLOODHOG_NIGHTMAIL_URL` is for a Nightmail that you run yourself. Plain HTTP works only to the same machine, for tests.
+
 ## Backup
 
 The server copies its database once a day to `/data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`). Each copy gets its name only after everything in it was read back. A copy is as large as the database, and it is skipped unless another 256 MiB, or half the size of the database if that is more, stay free for new events. The log then says `no copy was made` and how much is missing, so with two copies plan for a disk of about four times the database. To make one now, and to check any copy:
@@ -197,6 +230,8 @@ The next push to main releases again.
 | `/readyz` answers 503, `/healthz` 200 | The disk is full. Reading and deleting still work. Ingest goes on by itself once there is room |
 | Many `429` answers | `BLOODHOG_PROXY_HOPS` is too low, so all visitors share the address of your CDN and with it one limit |
 | `counts visitors, but their address does not arrive` in the log | The proxy does not set `X-Forwarded-For`. Views, pages and sources are right, but visitors and countries stay unknown for what arrives until it does |
+| `BLOODHOG_MAIL_FROM` or `BLOODHOG_NIGHTMAIL_KEY` in the log, and the server does not start | The value cannot be used. The line says how to write it |
+| No email arrives | **Settings, Email** or `bloodhog mail status` shows why. `handed over` there means: look into the spam folder, then at the list of emails in Nightmail |
 | The container stops at once with exit code 132 | An image built with another `BLOOD_CPU` than `generic` on an older processor |
 
 The image has `sqlite3` for looking into the database. Only read with it: `docker compose exec bloodhog sqlite3 -readonly /data/bloodhog.db`.

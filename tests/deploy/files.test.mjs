@@ -37,11 +37,24 @@ test('both compose files keep the same limits, one volume at /data and an alias'
   }
 })
 
+test('the settings of email reach the server on both, and the image has the certificates that sending needs', () => {
+  const own = read(COMPOSE[0])
+  assert.match(own, /^ {4}env_file:\n {6}- path: \.env$/m, 'the whole file of settings is handed on')
+  for (const name of ['BLOODHOG_NIGHTMAIL_KEY', 'BLOODHOG_MAIL_FROM', 'BLOODHOG_NIGHTMAIL_URL']) {
+    assert.ok(read(COMPOSE[1]).includes(`\n      ${name}: \${${name}:-}\n`), name)
+    // Written here it would win over the file with an empty value.
+    assert.ok(!own.includes(name), name)
+    assert.match(read('deploy/.env.example'), new RegExp(`^#${name}=`, 'm'))
+  }
+  assert.match(read('deploy/.env.example'), /^#BLOODHOG_NIGHTMAIL_KEY=$/m, 'an example of a key would be used by somebody')
+  assert.match(read('deploy/Dockerfile').split(/^FROM /m).at(-1), /apt-get install .*\bca-certificates\b/)
+})
+
 test('the repository names no owner: images, addresses and hosts are examples', () => {
   const files = ['README.md', 'SECURITY.md', 'docs/self-hosting.md', 'docs/install.md', 'deploy/Dockerfile', 'deploy/.env.example', '.github/workflows/ci.yml', ...COMPOSE]
   for (const f of files) {
     const text = read(f)
     assert.doesNotMatch(text, /ghcr\.io\/(?!\$|OWNER)/, f)
-    for (const [host] of text.matchAll(/https?:\/\/[\w.-]+/g)) assert.match(host, /example\.com$|\/\/(github\.com|posthog\.com|127\.0\.0\.1|localhost|bloodhog|ghcr\.io)$/, `${f}: ${host}`)
+    for (const [host] of text.matchAll(/https?:\/\/[\w.-]+/g)) assert.match(host, /example\.com$|\/\/(github\.com|posthog\.com|nightmail\.dev|127\.0\.0\.1|localhost|bloodhog|ghcr\.io)$/, `${f}: ${host}`)
   }
 })

@@ -17,6 +17,9 @@ export const PAGES = [
   ['site-settings', '/sites/fieldnotes/settings'],
   ['tokens', '/settings'],
   ['people', '/settings/people'],
+  ['email', '/settings/email'],
+  ['your-account', '/settings/account'],
+  ['forgot', '/forgot'],
   ['not-found', '/sites/nothing-here'],
 ]
 

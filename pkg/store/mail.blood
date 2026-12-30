@@ -1,0 +1,213 @@
+/// The outbox: mails that wait to be sent, and what became of the others.
+///
+/// A mail is written in the same transaction as what it tells about, so neither exists without the other. It keeps its
+/// name (`mark`) through every try, which lets the receiving service recognise it when an answer was lost. Once it is
+/// sent or given up its texts are removed.
+namespace store
+
+@derive(Copy, Eq, Show)
+pub enum MailKind {
+    Invitation
+    /// A link to choose a new password.
+    NewPassword
+    /// Says that the password was changed.
+    Changed
+    Weekly
+    Alert
+}
+
+/// Stands in the texts for the secret of a link, which is kept apart so that it can be wiped.
+pub const SECRET_MARK: str = "SECRET-OF-THIS-LINK"
+
+@derive(Eq, Show)
+pub struct NewMail {
+    pub kind: MailKind
+    pub to: str
+    pub subject: str
+    pub html: str
+    pub text: str
+    /// What goes in the place of `SECRET_MARK`.
+    pub secret: str = ""
+    /// The address that ends mails of this kind with one click.
+    pub stop: str = ""
+    /// After this it is of no use and given up.
+    pub until: i64
+}
+
+/// A mail that is due, complete with its secret. Never print it.
+pub struct DueMail {
+    pub id: i64
+    /// The same at each try.
+    pub mark: str
+    pub kind: MailKind
+    pub to: str
+    pub subject: str
+    pub html: str
+    pub text: str
+    pub stop: str
+    /// Tries before this one.
+    pub tries: u64
+    pub until: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum MailState { Waiting, Sent, GivenUp }
+
+/// What an owner may know of a mail: not its texts.
+@derive(Eq, Show)
+pub struct MailLine {
+    pub id: i64
+    pub kind: MailKind
+    pub to: str
+    pub state: MailState
+    pub tries: u64
+    /// Why the last try failed.
+    pub error: str
+    pub created: i64
+    /// When it was sent or given up, or the next try.
+    pub at: i64
+}
+
+priv const KINDS: [MailKind; 5] = [.Invitation, .NewPassword, .Changed, .Weekly, .Alert]
+priv fn mail_code(k: MailKind) -> i64 { match k { .Invitation => 0, .NewPassword => 1, .Changed => 2, .Weekly => 3, .Alert => 4 } }
+priv fn mail_from(code: i64) -> MailKind { if code >= 0 && code < 5 { KINDS[code.to_u64()] } else { .Alert } }
+
+pub fn MailKind.text(k: MailKind) -> str { match k { .Invitation => "invitation", .NewPassword => "new password", .Changed => "password changed", .Weekly => "weekly summary", .Alert => "alert" } }
+
+/// A name no other mail has. The service takes letters, digits and a few signs, without spaces.
+pub fn new_mail_mark() -> str needs { std.sys.Random } fails { core.Error } { new_token("bloodhog-")? }
+
+/// Puts a mail into the outbox, within the transaction of the caller.
+priv fn put_mail(mut c: Conn, user: u32, m: NewMail) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    let mark = new_mail_mark()?
+    let _ = conn_run(mut c, "INSERT INTO mail(mark,kind,user,address,subject,html,text,stop,state,tries,next,until,error,created,ended) VALUES(?,?,?,?,?,?,?,?,0,0,?,?,'',?,0)", [text(mark), int(mail_code(m.kind)), int(user.to_i64()), text(m.to), text(core.one_line(m.subject)), text(m.html), text(m.text), text(m.stop), int(now), int(m.until), int(now)])?
+    if !m.secret.is_empty() { let _ = conn_run(mut c, "INSERT INTO mail_secret(mail,secret) VALUES(last_insert_rowid(),?)", [text(m.secret)])? }
+}
+
+/// Removes the texts. The secret is overwritten first: a deleted row leaves its bytes in the page.
+priv fn wipe_mail(mut c: Conn, id: i64) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "UPDATE mail_secret SET secret=zeroblob(length(secret)) WHERE mail=?", [int(id)])?
+    let _ = conn_run(mut c, "DELETE FROM mail_secret WHERE mail=?", [int(id)])?
+    let _ = conn_run(mut c, "UPDATE mail SET html='', text='', stop='' WHERE id=?", [int(id)])?
+}
+
+/// Mails to somebody who is gone, or may not sign in, are not sent any more.
+priv fn drop_mails(mut c: Conn, user: u32) needs { std.sys.Fs } fails { core.Error } {
+    for r in conn_rows(mut c, "SELECT id FROM mail WHERE user=? AND state=0", [int(user.to_i64())])? { wipe_mail(mut c, as_int(r[0]))? }
+    let _ = conn_run(mut c, "DELETE FROM mail WHERE user=? AND state=0", [int(user.to_i64())])?
+}
+
+/// The mail that waited longest of those that are due.
+pub fn Store.due_mail(s: view Store) -> Option<DueMail> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "SELECT id, mark, kind, address, subject, html, text, coalesce((SELECT secret FROM mail_secret WHERE mail_secret.mail=mail.id), ''), stop, tries, until FROM mail WHERE state=0 AND next<=? ORDER BY next, id LIMIT 1", [int(now_ms())])? }?
+    let .Some(r) = row else { return .None }
+    let secret = as_text(r[7])
+    .Some(DueMail { id: as_int(r[0]), mark: as_text(r[1]), kind: mail_from(as_int(r[2])), to: as_text(r[3]), subject: as_text(r[4]), html: as_text(r[5]).replace(SECRET_MARK, secret), text: as_text(r[6]).replace(SECRET_MARK, secret), stop: as_text(r[8]), tries: as_uint(r[9]), until: as_int(r[10]) })
+}
+
+priv const MAX_MAIL_ERROR: u64 = 500
+
+/// Writes down that a mail was sent, or, with a reason, that it was given up. Its texts go, also from the log of the
+/// database, unless a backup or a query needs that at this moment. Then the next upkeep empties it.
+pub fn Store.end_mail(s: view Store, id: i64, error: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let state: i64 = if error.is_empty() { 1 } else { 2 }
+    with_writer<(), core.Error>(s) { mut w =>
+        conn_tx<(), core.Error>(mut w.conn) { mut c =>
+            let _ = conn_run(mut c, "UPDATE mail SET state=?, tries=tries+1, error=?, ended=? WHERE id=? AND state=0", [int(state), text(core.clip(core.one_line(error), MAX_MAIL_ERROR)), int(now_ms()), int(id)])?
+            wipe_mail(mut c, id)?
+        }?
+        tidy_log(mut w)?
+    }?
+}
+
+/// The mail stays and is tried again at `next`.
+pub fn Store.retry_mail(s: view Store, id: i64, next: i64, error: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w =>
+        let _ = conn_run(mut w.conn, "UPDATE mail SET tries=tries+1, next=?, error=? WHERE id=? AND state=0", [int(next), text(core.clip(core.one_line(error), MAX_MAIL_ERROR)), int(id)])?
+    }?
+}
+
+/// The newest mails of the last 30 days first.
+pub fn Store.mails(s: view Store, limit: u64) -> Vec<MailLine> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT id, kind, address, state, tries, error, created, next, ended FROM mail ORDER BY id DESC LIMIT ?", [uint(limit)])? }?
+    [MailLine { id: as_int(r[0]), kind: mail_from(as_int(r[1])), to: as_text(r[2]), state: match as_int(r[3]) { 0 => .Waiting, 1 => .Sent, _ => .GivenUp }, tries: as_uint(r[4]), error: as_text(r[5]), created: as_int(r[6]), at: if as_int(r[3]) == 0 { as_int(r[7]) } else { as_int(r[8]) } } for r in rows]
+}
+
+// ── What a user wants to get ─────────────────────────────────────────────────────────────────────────
+
+/// Mails somebody asked for. Without a choice there are none.
+@derive(Eq, Show)
+pub struct MailChoice {
+    pub weekly: bool = false
+    pub alerts: bool = false
+    /// Whose days and times the mails use, such as `Europe/London`.
+    pub zone: str = "UTC"
+    /// The Monday of the last week that was dealt with, such as `2026-10-05`. No earlier one is sent any more.
+    pub week: str = ""
+}
+
+priv const CHOICE_COLUMNS: str = "SELECT weekly, alerts, zone, week, user FROM mail_choice"
+
+priv fn choice_from(r: Vec<bsqlite.OwnedVal>) -> MailChoice { MailChoice { weekly: as_int(r[0]) != 0, alerts: as_int(r[1]) != 0, zone: as_text(r[2]), week: as_text(r[3]) } }
+
+/// `.None` when the user never chose.
+pub fn Store.mail_choice(s: view Store, user: u32) -> Option<MailChoice> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$CHOICE_COLUMNS WHERE user=?", [int(user.to_i64())])? }?
+    match row { .Some(r) => .Some(choice_from(r)), .None => .None }
+}
+
+/// Everybody who gets any of these mails and may sign in.
+pub fn Store.mail_readers(s: view Store) -> Vec<(User, MailChoice)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "$CHOICE_COLUMNS WHERE weekly=1 OR alerts=1 ORDER BY user", [])? }?
+    if rows.is_empty() { return [] }
+    let users = s.users()?
+    let out: Vec<(User, MailChoice)> = []
+    for r in rows { if users.find({ u => u.id == as_u32(r[4]) && !u.disabled }) is .Some(u) { out.push((u.clone(), choice_from(r))) } }
+    out
+}
+
+pub fn Store.set_mail_choice(s: view Store, who: str, user: u32, m: MailChoice) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let detail = "weekly=${m.weekly} alerts=${m.alerts} zone=${m.zone}"
+    change<()>(s, log_of(who, "user.mail", "user $user", detail), false) { mut c, mut _ => try {
+        let _ = user_row(mut c, user)?
+        let _ = conn_run(mut c, "INSERT INTO mail_choice(user,weekly,alerts,zone,week) VALUES(?,?,?,?,?) ON CONFLICT(user) DO UPDATE SET weekly=excluded.weekly, alerts=excluded.alerts, zone=excluded.zone, week=max(week, excluded.week)", [int(user.to_i64()), flag(m.weekly), flag(m.alerts), text(m.zone), text(m.week)])?
+    } }?
+}
+
+/// Marks a week as dealt with and puts its summary into the outbox, in one step. False when it was dealt with already:
+/// then nothing is sent, whoever asks and however often.
+pub fn Store.put_week(s: view Store, user: u32, week: str, mail: Option<NewMail>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<bool, core.Error>(s) { mut w => conn_tx<bool, core.Error>(mut w.conn) { mut c =>
+        if conn_run(mut c, "UPDATE mail_choice SET week=? WHERE user=? AND weekly=1 AND week<?", [text(week), int(user.to_i64()), text(week)])? == 0 { return false }
+        if mail is .Some(m) { put_mail(mut c, user, m)? }
+        true
+    }? }?
+}
+
+// ── Sites that stopped sending ───────────────────────────────────────────────────────────────────────
+
+/// A data set whose silence was told, with the times of its last event and of the alert.
+@derive(Copy, Eq, Show)
+pub struct Quiet { pub dataset: u32, pub since: i64, pub told: i64 }
+
+pub fn Store.quiet(s: view Store) -> Vec<Quiet> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT dataset, since, told FROM quiet ORDER BY dataset", [])? }?
+    [Quiet { dataset: as_u32(r[0]), since: as_int(r[1]), told: as_int(r[2]) } for r in rows]
+}
+
+/// Remembers who is silent now and who no longer is, together with the mails that say so.
+pub fn Store.note_quiet(s: view Store, stopped: Vec<Quiet>, back: Vec<u32>, mails: Vec<(u32, NewMail)>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w => conn_tx<(), core.Error>(mut w.conn) { mut c =>
+        for q in stopped { let _ = conn_run(mut c, "INSERT INTO quiet(dataset,since,told) VALUES(?,?,?)", [int(q.dataset.to_i64()), int(q.since), int(q.told)])? }
+        for d in back { let _ = conn_run(mut c, "DELETE FROM quiet WHERE dataset=?", [int(d.to_i64())])? }
+        for (user, m) in mails { put_mail(mut c, user, m)? }
+    }? }?
+}
+
+/// A short proof that this server made `what`, such as the link that ends mails to somebody. It holds across restarts
+/// and cannot be turned back into the key.
+pub fn Store.seal(s: view Store, what: str) -> str {
+    let whole = std.enc.hex_32(std.hash.blake3_keyed(s.secret, std.bytes.of_str("seal\n$what")))
+    whole[..32].clone()
+}

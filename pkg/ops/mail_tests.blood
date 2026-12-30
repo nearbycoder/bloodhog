@@ -1,0 +1,191 @@
+/// Who gets which mail, when, and what no answer tells.
+namespace ops
+
+priv const HOUR: i64 = 3_600_000
+
+priv fn mail_desk() -> Desk needs { std.sys.Random } fails { core.Error } {
+    Desk.with_mail(Desk.new(Limits {}, "https://stats.example.com")?, MailSetup { base: "https://stats.example.com", from: "bloodhog <hello@example.com>", missing: [] })
+}
+
+priv fn go_to(ms: i64) needs { std.sys.Clock, std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms - now_ms())) }
+
+/// The first user, who owns everything.
+priv fn owner_of(s: view store.Store) -> store.User needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    s.setup(s.setup_token(.None)? ?? "", "ann@example.com", "Ann", "a long password")?.user
+}
+
+priv fn person(s: view store.Store, email: str) -> store.User needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let .Some(u) = s.users()?.find({ u => u.email == email }) else { fail core.Error.new(.NotFound, "no $email", "") }
+    u.clone()
+}
+
+/// Everything that waits, in the order it would leave.
+priv fn sent(s: view store.Store) -> Vec<store.DueMail> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out: Vec<store.DueMail> = []
+    while s.due_mail()? is .Some(m) {
+        s.end_mail(m.id)?
+        out.push(m)
+    }
+    out
+}
+
+/// The part of a mail after `mark`, up to the end of its line.
+priv fn after(text: str, mark: str) -> str {
+    let parts = text.split(mark)
+    if parts.len() < 2 { "" } else { parts[1].split("\n")[0].clone() }
+}
+
+test "the texts and the store agree on where the secret of a link goes" { assert letter.SECRET_MARK == store.SECRET_MARK }
+
+test "without its settings email is off everywhere and says which are missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let ann = owner_of(s)?
+        assert d.mail_setup().text().contains("BLOODHOG_NIGHTMAIL_KEY and BLOODHOG_MAIL_FROM and BLOODHOG_URL")
+        for r in [try d.set_member(s, ann, MemberArgs { email: "eve@example.com", invite: true }), try d.set_mail_choice(s, ann, MailArgs { weekly: .Some(true) })] {
+            assert r is .Err(e) && e.code is .Conflict && e.message == "email is off" && e.fix.contains("BLOODHOG_NIGHTMAIL_KEY")
+        }
+        assert code_of(try d.forgot_password(s, "ann@example.com")) == "conflict"
+        // The way without email works as before.
+        let _ = d.set_member(s, ann, MemberArgs { email: "bob@example.com", password: .Some("another long one") })?
+        let new = d.change_password(s, ann, "a long password", "another long one")?
+        assert s.signed_in(new.token)? is .Some(_)
+        assert note(d.mail_status(s, ann)?, "Email is off") && s.mails(9)?.is_empty()
+        assert d.send_weeks(s)? == 0 && d.watch_sites(s, 0)? == 0
+    }
+}
+
+test "an invitation carries the link that no answer shows, and only an owner sends one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let ann = owner_of(s)?
+        let said = d.set_member(s, ann, MemberArgs { email: "Eve@example.com", sites: .Some(["blog"]), invite: true })?
+        assert note(said, "eve@example.com is on its way") && cell(said, "eve@example.com", "invited") == "yes" && cell(said, "ann@example.com", "invited") == ""
+        assert !said.to_json().contains("bh_link_")
+        assert code_of(try d.set_member(s, person(s, "eve@example.com")?, MemberArgs { email: "x@example.com", invite: true })) == "forbidden"
+        let mails = sent(s)?
+        assert mails.len() == 1 && mails[0].to == "eve@example.com" && mails[0].text.contains("ann@example.com gave you access")
+        let secret = after(mails[0].text, "https://stats.example.com/password?t=")
+        assert secret.starts_with("bh_link_") && mails[0].html.contains(secret)
+        for a in [d.mail_status(s, ann)?, list_members(s, ann)?] { assert !a.to_json().contains(secret) }
+        for x in s.audit(0, 50)? { assert !"${x.target} ${x.detail}".contains(secret) }
+        // Asked again, the new link replaces the first one, and what else was asked is changed.
+        let _ = d.set_member(s, ann, MemberArgs { email: "eve@example.com", role: .Some(.Editor), invite: true })?
+        assert code_of(try d.use_link(s, secret, "my own password")) == "not_found"
+        let again = after(sent(s)?[0].text, "/password?t=")
+        assert d.use_link(s, again, "my own password")?.email == "eve@example.com"
+        assert person(s, "eve@example.com")?.role is .Editor && s.login("eve@example.com", "my own password")?.user.sites == [core.SiteRef.Slug("blog")]
+        assert code_of(try d.set_member(s, ann, MemberArgs { email: "eve@example.com", invite: true })) == "conflict"
+        assert code_of(try d.set_member(s, ann, MemberArgs { email: "new@example.com", invite: true, password: .Some("a long password") })) == "bad_argument"
+    }
+}
+
+test "a forgotten password is asked for alike for every address, and a change is told" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        d.forgot_password(s, "nobody@example.com")?
+        d.forgot_password(s, "ANN@example.com")?
+        // Nothing is known yet at this point, for either.
+        assert s.mails(9)?.is_empty()
+        d.send_resets(s)?
+        let mails = sent(s)?
+        assert mails.len() == 1 && mails[0].to == "ann@example.com" && mails[0].until == now_ms() + HOUR
+        let _ = d.use_link(s, after(mails[0].text, "/password?t="), "another password")?
+        let told = sent(s)?
+        assert told.len() == 1 && told[0].kind is .Changed && told[0].text.contains("https://stats.example.com/forgot")
+        let _ = d.change_password(s, ann, "another password", "a third password")?
+        assert sent(s)?.len() == 1
+    }
+}
+
+test "the weekly summary comes once, on Monday morning of its reader, with the sites that reader may see" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let shop = make(d, s, "shop", "apps", [])?
+        let blog = make(d, s, "blog", "docs", [])?
+        let kiosk = make(d, s, "kiosk", "apps", [], .Views)?
+        let ann = owner_of(s)?
+        let _ = set_member(s, ann, MemberArgs { email: "bob@example.com", password: .Some("another long one"), sites: .Some(["blog"]) })?
+        let bob = person(s, "bob@example.com")?
+        // NOON is a Monday, and the week that ended the day before is over for whoever asks only now.
+        let _ = d.set_mail_choice(s, ann, MailArgs { weekly: .Some(true), tz: .Some("America/New_York") })?
+        let _ = d.set_mail_choice(s, bob, MailArgs { weekly: .Some(true), tz: .Some("Asia/Tokyo") })?
+        assert d.send_weeks(s)? == 0
+        let week = NOON - 2 * DAY
+        put(s, shop, [event(1, "$$pageview", "u1", week), event(2, "$$pageview", "u2", week), event(3, "$$pageview", "u1", week - 7 * DAY)])?
+        put(s, blog, [event(5, "$$pageview", "u5", week)])?
+        let seen = event(6, "$$pageview", "", week)
+        seen.id_kind = .None
+        seen.view = "v1"
+        put(s, kiosk, [seen])?
+        // The next Monday, in Tokyo at 07:59 and at 08:00.
+        go_to(NOON + 7 * DAY - 13 * HOUR - 60_000)
+        for id in [shop, blog] {
+            let one = event(20 + id.to_u64(), "$$pageview", "u9", now_ms() - 3 * DAY)
+            one.entry = .Some(core.Entry { referrer: "news.example" })
+            put(s, id, [one])?
+        }
+        assert d.send_weeks(s)? == 0
+        go_to(NOON + 7 * DAY - 13 * HOUR)
+        assert d.send_weeks(s)? == 1 && d.send_weeks(s)? == 0
+        let his = sent(s)?
+        assert his.len() == 1 && his[0].to == "bob@example.com" && his[0].subject.starts_with("blog: 1 visitor last week")
+        assert !his[0].text.contains("shop") && his[0].text.contains("2026-10-05 to 2026-10-11") && his[0].text.contains("Asia/Tokyo")
+        go_to(NOON + 7 * DAY)
+        assert d.send_weeks(s)? == 1 && d.send_weeks(s)? == 0
+        let hers = sent(s)?[0].text.clone()
+        assert hers.contains("- shop: 1 visitor, -50%") && hers.contains("- news.example: 2 visitors") && hers.contains("- blog: 1 visitor") && hers.contains("- kiosk: 0 views, -100%")
+        // A week later nothing happened in either week, and nobody gets an empty mail.
+        go_to(NOON + 21 * DAY)
+        assert d.send_weeks(s)? == 0 && s.mail_choice(ann.id)? is .Some(c) && c.week == "2026-10-26"
+    }
+}
+
+test "a summary that could not be sent by Wednesday is not sent any more" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let shop = make(d, s, "shop", "apps", [])?
+        let ann = owner_of(s)?
+        let _ = d.set_mail_choice(s, ann, MailArgs { weekly: .Some(true) })?
+        go_to(NOON + 6 * DAY)
+        put(s, shop, [event(1, "$$pageview", "u1", NOON + 5 * DAY)])?
+        // Thursday
+        go_to(NOON + 10 * DAY)
+        assert d.send_weeks(s)? == 0
+        put(s, shop, [event(2, "$$pageview", "u1", NOON + 10 * DAY)])?
+        // Wednesday of the week after
+        go_to(NOON + 16 * DAY)
+        assert d.send_weeks(s)? == 1
+    }
+}
+
+test "one click ends a kind of mail without a sign-in, and a made-up link ends nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        let _ = d.set_mail_choice(s, ann, MailArgs { weekly: .Some(true), alerts: .Some(true), tz: .Some("Europe/London") })?
+        let url = stop_url(d, s, ann.id, .Weekly)
+        let code = after(url, "https://stats.example.com/unsubscribe?u=")
+        for bad in ["", "weekly-1-00", code.replace("weekly", "alerts"), code.replace("-1-", "-2-"), "${code}0"] { assert code_of(try stop_mails(s, bad)) == "not_found" }
+        assert stop_kind(s, code)? is .Weekly && mail_choice(s, ann)?.weekly
+        assert stop_mails(s, code)? is .Weekly && stop_mails(s, code)? is .Weekly
+        let c = mail_choice(s, ann)?
+        assert !c.weekly && c.alerts && c.zone == "Europe/London"
+        assert code_of(try d.set_mail_choice(s, ann, MailArgs { tz: .Some("Moon/Base") })) == "bad_argument"
+    }
+}

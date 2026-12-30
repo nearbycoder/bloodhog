@@ -23,6 +23,16 @@ priv const R_PEOPLE: u32 = 415
 priv const R_PEOPLE_FORM: u32 = 416
 priv const R_COMPARE: u32 = 417
 priv const R_GO: u32 = 418
+priv const R_FORGOT_PAGE: u32 = 419
+priv const R_FORGOT_FORM: u32 = 420
+priv const R_CHOOSE_PAGE: u32 = 421
+priv const R_CHOOSE_FORM: u32 = 422
+priv const R_STOP_PAGE: u32 = 423
+priv const R_STOP_FORM: u32 = 424
+priv const R_YOU: u32 = 425
+priv const R_YOU_FORM: u32 = 426
+priv const R_MAILBOX: u32 = 427
+priv const R_MAILBOX_FORM: u32 = 428
 /// Parts of a page, asked for by its script.
 priv const R_PIECE: u32 = 430
 priv const R_LIVE: u32 = 430
@@ -31,7 +41,7 @@ priv const R_ROWS: u32 = 432
 priv const R_FIND: u32 = 433
 priv const R_ASSET: u32 = 440
 
-priv const PAGE_PATHS: [(http.Method, str, u32); 24] = [
+priv const PAGE_PATHS: [(http.Method, str, u32); 34] = [
     (.Get, "/", R_HOME),
     (.Get, "/login", R_LOGIN_PAGE),
     (.Post, "/login", R_LOGIN_FORM),
@@ -51,6 +61,16 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 24] = [
     (.Post, "/settings", R_ACCOUNT_FORM),
     (.Get, "/settings/people", R_PEOPLE),
     (.Post, "/settings/people", R_PEOPLE_FORM),
+    (.Get, "/settings/account", R_YOU),
+    (.Post, "/settings/account", R_YOU_FORM),
+    (.Get, "/settings/email", R_MAILBOX),
+    (.Post, "/settings/email", R_MAILBOX_FORM),
+    (.Get, "/forgot", R_FORGOT_PAGE),
+    (.Post, "/forgot", R_FORGOT_FORM),
+    (.Get, "/password", R_CHOOSE_PAGE),
+    (.Post, "/password", R_CHOOSE_FORM),
+    (.Get, "/unsubscribe", R_STOP_PAGE),
+    (.Post, "/unsubscribe", R_STOP_FORM),
     (.Get, "/ui/live/{site}", R_LIVE),
     (.Get, "/ui/wait/{site}", R_WAIT),
     (.Get, "/ui/sites", R_ROWS),
@@ -103,10 +123,14 @@ priv fn lost_page(_app: view App, req: http.Request) -> http.Response {
 
 /// What is refused before a worker is taken.
 priv fn page_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
-    if meta.route_id != R_LOGIN_FORM && meta.route_id != R_SETUP_FORM { return .None }
+    let (bucket, what): (Bucket, str) = match meta.route_id {
+        R_LOGIN_FORM | R_SETUP_FORM | R_CHOOSE_FORM | R_YOU_FORM => (.SignIn, "too many tries to sign in"),
+        R_FORGOT_FORM => (.Forgot, "too many requests for a new password"),
+        _ => return .None,
+    }
     let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
-    let .Some(secs) = Limits.wait_for_ip(.SignIn, ip, std.sys.Clock.now()) else { return .None }
-    .Some(html(req, 429, ui.trouble_page(frame(req, "", ""), core.Error.new(.Busy, "too many tries to sign in", "wait ${core.plural(secs, "second")}, then go back and try again"))).with_header("Retry-After", "$secs"))
+    let .Some(secs) = Limits.wait_for_ip(bucket, ip, std.sys.Clock.now()) else { return .None }
+    .Some(html(req, 429, ui.trouble_page(frame(req, "", ""), core.Error.new(.Busy, what, "wait ${core.plural(secs, "second")}, then go back and try again"))).with_header("Retry-After", "$secs"))
 }
 
 priv fn query_of(req: http.Request) -> web.Form { web.Form.from_urlencoded(text_of(req.query())) }
@@ -144,7 +168,7 @@ priv fn asked_for(req: http.Request) -> str {
 }
 
 /// Answers a page, a part of one, a form or a file.
-priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     if meta.route_id == R_ASSET { return asset(req) }
     let piece = meta.route_id >= R_PIECE
     route_page(app, meta.route_id, req) catch {
@@ -165,7 +189,9 @@ priv fn name_of(app: view App, req: http.Request) -> str needs { std.sys.Fs, std
     match user { .Some(u) => u.email.clone(), .None => "" }
 }
 
-priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
+priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
+    // The button of a mail program, which comes from anywhere and proves with its address what it may do.
+    if route == R_STOP_FORM { return stop_form(app, req)? }
     // A form must come from one of our own pages, also before anybody is signed in.
     if req.method() is .Post && !same_origin(req) { fail cross_site() }
     match route {
@@ -173,6 +199,11 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
         R_LOGIN_FORM => return login_form(app, req)?,
         R_SETUP_PAGE => return setup_view(app, req)?,
         R_SETUP_FORM => return setup_form(app, req)?,
+        R_FORGOT_PAGE => return forgot_view(app, req)?,
+        R_FORGOT_FORM => return forgot_form(app, req)?,
+        R_CHOOSE_PAGE => return choose_view(app, req, (query_of(req).get("t") ?? ""), .None, 200)?,
+        R_CHOOSE_FORM => return choose_form(app, req)?,
+        R_STOP_PAGE => return stop_view(app, req)?,
         R_LOGOUT_FORM => {
             if cookie_token(req, app.cfg.secure_cookies) is .Some(t) { app.store.logout(t)? }
             return see("/login").with_header("Set-Cookie", session_cookie("", app.cfg.secure_cookies))
@@ -199,12 +230,16 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
         R_ACCOUNT_FORM => tokens_form(app, req, user)?,
         R_PEOPLE => people_view(app, req, user, said(req), 200)?,
         R_PEOPLE_FORM => people_form(app, req, user)?,
+        R_YOU => you_view(app, req, user, said(req), 200)?,
+        R_YOU_FORM => you_form(app, req, user)?,
+        R_MAILBOX => mailbox_view(app, req, user, .None, "", 200)?,
+        R_MAILBOX_FORM => mailbox_form(app, req, user)?,
         _ => fail core.Error.new(.NotFound, "there is no page at this address", "go to all sites"),
     }
 }
 
 /// What a form did, told on the page after it. The address holds only a word of this list.
-priv const DONE: [(str, str); 12] = [
+priv const DONE: [(str, str); 16] = [
     ("saved", "Saved."),
     ("goal", "The goal is saved. Reports count it for all events, also earlier ones. For a new link, open pages have to load again, and a browser may use the old script for up to 10 minutes."),
     ("goal-off", "The goal is removed. Its events are still there."),
@@ -213,6 +248,10 @@ priv const DONE: [(str, str); 12] = [
     ("deleted", "The site and all its data are deleted."),
     ("revoked", "The token is revoked and stops working now."),
     ("added", "They can sign in now."),
+    ("invited", "They get an email with a link to choose a password. It works once, for 7 days."),
+    ("asked", "If somebody with this address has an account, an email with a link is on its way. The link works once, for one hour."),
+    ("password", "Your password is saved. Sign in with it."),
+    ("changed", "Your password is changed, and every other session is signed out."),
     ("person", "Saved. It applies from their next click."),
     ("key", "The new key works. Put it into your site; the old one is still accepted until then."),
     ("site", "The site is added."),

@@ -1,0 +1,165 @@
+/// Hands one mail to Nightmail and says what to do next. The outbox decides when; this knows the API.
+///
+/// The connection is Blood's own TLS 1.3, which checks the certificate against the roots of the system, the name of
+/// the host and the dates. No setting turns that off.
+namespace server
+
+/// A mail as the service gets it.
+pub struct Outgoing {
+    /// The `Idempotency-Key`: a mail that is sent again with the same one is not delivered twice.
+    pub mark: str
+    pub to: str
+    pub subject: str
+    pub html: str
+    pub text: str
+    /// The address that ends such mails with one click, or empty.
+    pub stop: str = ""
+}
+
+/// What became of one try.
+@derive(Eq, Show)
+pub enum Verdict {
+    /// The service has it. Whether it arrives, only the service knows.
+    Taken
+    /// Try the same mail again. `wait_ms` is what the service asked for, and holds for every mail.
+    Later { why: core.Error, wait_ms: Option<i64> }
+    /// Another try would end the same.
+    Never { why: core.Error }
+}
+
+pub shareable service Courier {
+    fn send(m: Outgoing) -> Verdict;
+}
+
+@derive(std.Json)
+priv struct Unsubscribe { url: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SendBody {
+    from: str
+    to: str
+    subject: str
+    html: str
+    text: str
+    kind: str = "transactional"
+    tracking: bool = false
+    auto_submitted: str = "auto-generated"
+    @std.Json(omit_empty)
+    unsubscribe: Option<Unsubscribe> = .None
+}
+
+priv fn send_body(m: Outgoing, from: str) -> str {
+    // The service takes only HTTPS here. Over HTTP the link in the text is still there.
+    let stop: Option<Unsubscribe> = if m.stop.starts_with("https://") { .Some(Unsubscribe { url: m.stop.clone() }) } else { .None }
+    std.json.encode(SendBody { from: from.clone(), to: m.to.clone(), subject: m.subject.clone(), html: m.html.clone(), text: m.text.clone(), unsubscribe: stop })
+}
+
+@derive(std.Json)
+priv struct Fault { code: str = "", message: str = "", retryable: bool = false }
+
+@derive(std.Json)
+priv struct FaultBody { error: Fault }
+
+/// What the owner can do about an error of the service.
+priv fn advice(status: u16, code: str) -> str {
+    match code {
+        "KEY_REVOKED" => return "the key was revoked: make a new one in Nightmail under API keys, set BLOODHOG_NIGHTMAIL_KEY and restart",
+        "SENDER_NOT_OWNED" => return "the domain of BLOODHOG_MAIL_FROM is not verified in the workspace of this key: add it in Nightmail under Domains and publish its DNS records",
+        "PERMISSION_DENIED" => return "the key needs the permission Send, for the domain of BLOODHOG_MAIL_FROM or a parent of it",
+        "RECIPIENT_INELIGIBLE" => return "this address bounced or refused mails before. Use another one, or look at the suppressions in Nightmail",
+        "BUILTIN_DOMAIN_RECIPIENT" => return "the domain Nightmail gives you reaches only members of your workspace: add a domain of your own",
+        "IDEMPOTENCY_OUTCOME_UNKNOWN" => return "it may have been sent, so it is not sent again. Look at the list of emails in Nightmail",
+        "IDEMPOTENCY_CONFLICT" => return "an earlier try with other settings was taken, so it was most likely sent. Look at the list of emails in Nightmail",
+        _ => {}
+    }
+    if code.starts_with("CONTENT_") && status == 422 { return "Nightmail refused the text of this mail. Its list of emails says why" }
+    match status {
+        401 => "the key is wrong: copy it again from Nightmail, API keys, set BLOODHOG_NIGHTMAIL_KEY and restart",
+        402 => "the balance of your Nightmail workspace is used up: add to it",
+        403 => "the key may not do this: it needs the permission Send, for the domain of BLOODHOG_MAIL_FROM",
+        429 => "a limit of your Nightmail workspace is reached: wait, or raise it there",
+        404 => "check BLOODHOG_NIGHTMAIL_URL: there is no such API at this address",
+        _ => if status >= 500 { "the mail service has trouble: wait, or look at its status page" } else { "look the code up on https://nightmail.dev/docs" },
+    }
+}
+
+/// Whether the same request may succeed later. The service says so, and a proxy in front of it by its status.
+priv fn may_pass(status: u16, f: Fault) -> bool {
+    match f.code {
+        "IDEMPOTENCY_IN_PROGRESS" => return true,
+        "IDEMPOTENCY_OUTCOME_UNKNOWN" | "IDEMPOTENCY_CONFLICT" => return false,
+        _ => {}
+    }
+    f.retryable || status == 408 || status == 425 || status == 429 || status >= 500
+}
+
+/// Text of the service, for a log and a page. It should never repeat the key, and here it cannot.
+priv fn said_by(raw: str, key: str) -> str {
+    let line = core.one_line(core.clip(raw, 300))
+    if key.is_empty() { line } else { line.replace(key, "(key)") }
+}
+
+/// Reads an answer. `retry_after` is the header as it came.
+priv fn read_answer(status: u16, retry_after: Option<str>, body: str, key: str) -> Verdict {
+    if status == 200 || status == 202 { return .Taken }
+    let given: Option<FaultBody> = try std.json.decode<FaultBody>(body)
+    let f = match given { .Some(b) => b.error, .None => Fault {} }
+    let what = if f.message.is_empty() { "the mail service answered $status" } else { "the mail service said: ${said_by(f.message, key)}" }
+    let code = if f.code.is_empty() { "" } else { " (${said_by(f.code, key)}, $status)" }
+    let why = core.Error.new(.Conflict, "$what$code", advice(status, f.code))
+    if !may_pass(status, f) { return .Never { why } }
+    let secs: Option<u64> = match retry_after { .Some(raw) => http.parse_retry_after_secs(raw.trim()), .None => .None }
+    .Later { why, wait_ms: match secs { .Some(n) => .Some(std.num.min(n, 30 * 86_400).to_i64() * 1_000), .None => .None } }
+}
+
+/// Reads why there was no answer. The mail may have arrived, which its mark sorts out at the next try.
+priv fn read_failure(e: http.ClientError, api: str) -> Verdict {
+    let kind = match e { .Request { kind, .. } => kind, .Response { .. } => return .Later { why: core.Error.new(.Conflict, "the answer of the mail service could not be read", "it is asked again"), wait_ms: .None } }
+    let reach = "check that this server can reach $api, and that a firewall lets it out"
+    let (what, fix): (str, str) = match kind {
+        .Tls { kind: .UnknownCa, .. } => ("the certificate of $api was signed by nobody this system trusts, so nothing was sent", "check BLOODHOG_NIGHTMAIL_URL and the clock, and install the package ca-certificates. A program that opens TLS connections on the way needs its own root there"),
+        .Tls { kind: .HostnameMismatch, .. } => ("the certificate of $api is for another name, so nothing was sent", "check BLOODHOG_NIGHTMAIL_URL"),
+        .Tls { kind: .Expired, .. } => ("the certificate of $api is not valid today, so nothing was sent", "check the clock of this server"),
+        .Tls { kind: .BadCert, .. } => ("the certificate of $api is not a valid one for a server, so nothing was sent", "check BLOODHOG_NIGHTMAIL_URL"),
+        .Tls { .. } => ("no safe connection to $api was possible", "the mail service has to speak TLS 1.3"),
+        .Dns { .. } => ("the name in $api was not found", "check BLOODHOG_NIGHTMAIL_URL and the DNS of this server"),
+        .Timeout { .. } => ("$api did not answer in time", reach.clone()),
+        .PrivateAddress { .. } => ("$api leads to a private address", "set BLOODHOG_NIGHTMAIL_URL when you run Nightmail yourself"),
+        _ => ("the connection to $api failed", reach.clone()),
+    }
+    .Later { why: core.Error.new(.Conflict, what, fix), wait_ms: .None }
+}
+
+/// A stop of the server waits for a try, and `docker stop` for the server.
+priv const PATIENCE: http.ClientTimeout = http.ClientTimeout { connect_ms: 5_000, headers_ms: 12_000, idle_ms: 5_000, total_ms: 15_000 }
+
+/// A request with `Idempotency-Key`, or `.None` when a header cannot be written.
+priv fn send_request(cfg: MailConfig, m: Outgoing) -> Option<http.ClientRequest> {
+    let made: Option<http.ClientRequest> = try {
+        http.ClientRequest.post("${cfg.api}/v1/emails/send")
+            .with_json_body(send_body(m, cfg.from))
+            .with_bearer(cfg.key.raw)?
+            .with_header("Idempotency-Key", m.mark)?
+            .with_header("User-Agent", "bloodhog/$VERSION")?
+            .with_timeout(PATIENCE)
+            .with_max_response_bytes(65_536)
+    }
+    made
+}
+
+priv fn hand_over(cfg: MailConfig, m: Outgoing) -> Verdict needs { http.Client } {
+    let .Some(req) = send_request(cfg, m) else { return .Never { why: core.Error.new(.Internal, "the request could not be written", "check BLOODHOG_NIGHTMAIL_KEY") } }
+    match try http.Client.execute(req) {
+        .Ok(r) => read_answer(r.status, r.headers.get("Retry-After"), text_of(r.body), cfg.key.raw),
+        .Err(e) => read_failure(e, cfg.api),
+    }
+}
+
+/// Follows no redirect, so the key goes nowhere else. Plain HTTP only to this machine, and private addresses only when
+/// the owner named one.
+pub layer Courier.Nightmail(cfg: MailConfig): Courier needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    fn send(m: Outgoing) -> Verdict {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: is_local(cfg.api), allow_private_ips: cfg.api != NIGHTMAIL }) } { hand_over(cfg, m) }
+    }
+}

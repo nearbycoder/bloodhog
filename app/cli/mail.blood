@@ -1,0 +1,69 @@
+/// The mails of the server, and your own password. Like users and tokens these need a password.
+namespace cli_app
+
+@derive(Copy, Eq, cli.Value)
+pub enum MailAction { Status, Test, Mine }
+
+@derive(Copy, Eq, cli.Value)
+pub enum Switch { On, Off }
+
+priv fn is_on(s: Option<Switch>) -> Option<bool> { match s { .Some(x) => .Some(x is .On), .None => .None } }
+
+@derive(cli.Command)
+pub struct MailCmdArgs {
+    @cli.Command(positional: true, help: "status: is email on, and the last mails. test: send one now. mine: the mails you get yourself")
+    action: MailAction
+    @cli.Command(positional: true, help: "test: the address to send it to")
+    to: Option<str>
+    @cli.Command(long: "as", help: "Your email address. The password is read from a prompt or stdin")
+    email: str
+    @cli.Command(help: "mine: a summary every Monday morning")
+    weekly: Option<Switch>
+    @cli.Command(help: "mine: tells you when a site stops sending events, and when it is back")
+    alerts: Option<Switch>
+    @cli.Command(help: "mine: time zone of these mails, such as Europe/London")
+    tz: Option<str>
+}
+
+priv fn mail(common: Common, a: MailCmdArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    let changes = a.weekly is .Some(_) || a.alerts is .Some(_) || a.tz is .Some(_)
+    if changes && a.action != .Mine { fail CliError { code: 1, why: core.Error.bad("--weekly, --alerts and --tz belong to 'mail mine'", "write bloodhog mail mine --as ${a.email} --weekly on") } }
+    if a.to is .Some(_) && a.action != .Test { fail CliError { code: 1, why: core.Error.bad("only 'mail test' takes an address", "write bloodhog mail test ADDRESS --as ${a.email}") } }
+    match a.action {
+        .Status => as_user(common, a.email, "/api/v1/mail", .None, [])?,
+        .Test => {
+            let .Some(to) = a.to else { fail CliError { code: 1, why: core.Error.bad("which address?", "write bloodhog mail test ADDRESS --as ${a.email}") } }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("to", to)
+            w.end_object()
+            as_user(common, a.email, "/api/v1/mail/test", .Some(w.finish()), [])?
+        }
+        .Mine => {
+            let body: Option<str> = if changes { .Some(std.json.encode(ops.MailArgs { weekly: is_on(a.weekly), alerts: is_on(a.alerts), tz: a.tz.clone() })) } else { .None }
+            as_user(common, a.email, "/api/v1/mail/mine", body, [])?
+        }
+    }
+}
+
+@derive(cli.Command)
+pub struct PasswordArgs {
+    @cli.Command(long: "as", help: "Your email address. Both passwords are read from a prompt or stdin, the current one first")
+    email: str
+}
+
+priv fn password(common: Common, a: PasswordArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    let typed = read_secrets(["Your password", "New password"])?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("current", typed[0])
+    w.field_str("password", typed[1])
+    w.end_object()
+    as_user(common, a.email, "/api/v1/password", .Some(w.finish()), [typed[0].clone()])?
+}

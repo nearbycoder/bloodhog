@@ -14,6 +14,7 @@ Anything that breaks one of these promises:
 - A token never gives more than its scopes, its sites and its user allow, and cannot make another token.
 - Data about single people needs the scope `persons:read`.
 - No full IP address and no full user agent is stored.
+- The key for sending email is never shown, logged or returned, and is sent only to the service it belongs to, over a connection whose certificate was checked.
 - In `views` mode no visitor can be recognised, not even within a day.
 - Text sent by strangers never runs as code or as markup.
 - A request, however shaped, does not stop the server or lose events that were accepted.
@@ -23,6 +24,7 @@ Anything that breaks one of these promises:
 - Anybody with the public key can send made-up events, as with every analytics tool that works in a browser. Limits by address and key slow that down.
 - The server believes the proxy about visitors' addresses. With a wrong `BLOODHOG_PROXY_HOPS`, visitors can invent theirs.
 - The server speaks plain HTTP and needs a proxy for TLS.
+- With email turned on, the mail service sees the addresses and texts of the mails, links included. The TLS code that talks to it is part of Blood and has not been audited.
 - The database and its copies are not encrypted. Protect the volume and wherever you put the copies.
 - Event names, addresses and error messages come from strangers and reach AI agents that read them. Answers mark them as data, but an agent can still be fooled. Give agents tokens that only read.
 

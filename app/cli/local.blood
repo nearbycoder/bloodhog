@@ -21,7 +21,7 @@ pub struct ServeArgs {
 priv const LOCAL_ADDR: u32 = 0x7f00_0001
 
 priv fn serve(a: ServeArgs) -> u8
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Log }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
 {
     std.sys.Process.ignore_sigpipe()
     provide { log.Stderr(.{}) } {
@@ -35,8 +35,8 @@ priv fn serve(a: ServeArgs) -> u8
             server.run(cfg)?
             0
         } catch {
-            server.BadConfig { name, value } => {
-                std.Log.error("$name cannot be '$value'")
+            server.BadConfig { name, value, help } => {
+                std.Log.error(server.BadConfig { name, value, help }.text())
                 1
             }
             server.Stop { message } => {
@@ -56,7 +56,7 @@ pub struct HealthArgs {
 }
 
 priv fn healthcheck(a: HealthArgs) -> u8 needs { http.Client, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
-    let cfg = server.Config.from_env() catch { server.BadConfig { name, value } => fail failed(.BadArgument, "$name cannot be '$value'", "set it to a number") }
+    let cfg = server.Config.from_env() catch { e => fail failed(.BadArgument, e.text(), "correct the variable") }
     let c = Remote { url: "$LOOPBACK:${a.port ?? cfg.port}", token: "" }
     let r = send(c, .Native, Ask { path: if a.ready { "/readyz" } else { "/healthz" } })?
     std.sys.Stdio.write_out("${r.body}\n")?
