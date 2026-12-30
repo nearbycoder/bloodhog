@@ -3,9 +3,9 @@
 // Without a world there are the eight sites of `seed.mjs`. `crowd.mjs` says which others there are.
 import { OWNER, PASSWORD, Server } from '../e2e/lib/server.mjs'
 import { seedWorld } from './crowd.mjs'
-import { seed } from './seed.mjs'
+import { COUNTRY, seed } from './seed.mjs'
 
-const s = await Server.start()
+const s = await Server.start({ env: COUNTRY })
 await s.login()
 const t = Date.now()
 const [days = '90', world, scale = '1'] = process.argv.slice(2)

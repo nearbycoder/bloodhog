@@ -1,0 +1,285 @@
+/// A map of the world with a number for each country.
+///
+/// ```
+/// charts.world(charts.World { title: "Visitors by country", total: 900, places: [
+///     charts.Place { code: "DE", name: "Germany", count: 120, href: "/sites/shop?where=country%3DDE" },
+/// ] })
+/// ```
+///
+/// A country is darker the more it has, in at most five steps. Each step is the same number of times as large as the
+/// one before, so that a country with one visitor can be seen beside one with 90% of them. A step holds at least twice
+/// as much as the one before: numbers close to each other look the same. The legend says where each step begins.
+namespace charts
+
+@derive(Eq, Show)
+pub struct Place {
+    /// Two letters of ISO 3166-1 such as `DE`, or `XK` for Kosovo.
+    pub code: str
+    pub name: str
+    pub count: u64
+    /// Where a click leads. Without one the country only shows its number.
+    pub href: str = ""
+    /// The page shows only this country. It is marked, and its number stays in view.
+    pub on: bool = false
+    /// What a click does, when that is not plain from the name.
+    pub hint: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum MapSize {
+    /// Half a page wide or more
+    Large
+    /// A few hundred pixels, beside others
+    Small
+}
+
+@derive(Eq, Show)
+pub struct World {
+    /// What it shows, for a reader who cannot see it, such as `Visitors by country`.
+    pub title: str
+    /// In the order in which the keyboard goes through them, usually the largest first.
+    pub places: Vec<Place>
+    /// Of how many the counts are a part. It is not their sum: somebody can be in two countries. 0 shows no shares.
+    pub total: u64 = 0
+    /// What is counted.
+    pub one: str = "visitor"
+    pub many: str = "visitors"
+    pub size: MapSize = .Large
+    /// The outlines are on the page already, from `world_land`. For several small maps on one page.
+    pub shared: bool = false
+    /// Where the steps of colour begin, from `world_steps` over the counts of several maps, so that a colour means the
+    /// same on all of them. Empty takes them from this map alone.
+    pub steps: Vec<u64> = []
+    /// What the colours mean stands below. Maps with the same `steps` need it once.
+    pub legend: bool = true
+}
+
+/// Steps of colour.
+priv const STEPS: u64 = 5
+/// The id of the outlines that several small maps share.
+priv const LAND: str = "world-land"
+
+/// One line of the generated outlines.
+@derive(Copy)
+priv struct Land { code: view str, x: u64, y: u64, dot: bool, path: view str }
+
+priv fn land_of(line: view str) -> Land {
+    let ends: [u64; 4] = [0, 0, 0, 0]
+    let n: u64 = 0
+    for i in 0..line.len() {
+        if n == 4 { break }
+        if line.byte(i) == '|' { ends[n] = i; n += 1 }
+    }
+    Land { code: line[..ends[0]], x: whole(line[ends[0] + 1..ends[1]]), y: whole(line[ends[1] + 1..ends[2]]), dot: ends[3] > ends[2] + 1, path: line[ends[3] + 1..] }
+}
+
+priv fn whole(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { n = n * 10 + (s.byte(i) - '0').to_u64() }
+    n
+}
+
+priv fn lands(size: MapSize) -> Vec<str> { if size is .Large { [x.clone() for x in LARGE] } else { [x.clone() for x in SMALL] } }
+
+/// Whether the map has a place for this code. It has one for every country but Antarctica.
+pub fn on_map(code: str) -> bool { find_land(lands(.Small), code) is .Some(_) }
+
+priv fn find_land(all: Vec<str>, code: str) -> Option<u64> {
+    // Land that is no country has `-` for a code.
+    if code.len() != 2 || code.starts_with("-") { return .None }
+    for i in 0..all.len() { if all[i].starts_with(code) { return .Some(i) } }
+    .None
+}
+
+/// Where each step begins, from the smallest number to the largest. There are fewer than five when the numbers are
+/// small or close to each other.
+pub fn world_steps(counts: Vec<u64>) -> Vec<u64> {
+    let min: u64 = 0
+    let max: u64 = 0
+    for n in counts {
+        if n == 0 { continue }
+        if min == 0 || n < min { min = n }
+        max = std.num.max(max, n)
+    }
+    if max == 0 { return [] }
+    let low = std.num.min(min.to_f64(), max.to_f64() / 32.0)
+    let by = fifth_root(max.to_f64() / low)
+    let out: Vec<u64> = [min]
+    let edge = low
+    for _ in 1..STEPS {
+        edge = edge * by
+        let start = round_start(edge)
+        if start > out[out.len() - 1] && start <= max { out.push(start) }
+    }
+    out
+}
+
+priv fn fifth_root(x: f64) -> f64 {
+    let low: f64 = 1.0
+    let high = std.num.max(x, 1.0)
+    for _ in 0..80 {
+        let mid = (low + high) / 2.0
+        if mid * mid * mid * mid * mid < x { low = mid } else { high = mid }
+    }
+    high
+}
+
+/// The nearest number that is easy to read: 1 to 10, then 15, 20, 30, 40, 50, 60, 80, 100, 150 and so on.
+priv fn round_start(x: f64) -> u64 {
+    if x < 10.0 { return (x + 0.5).to_u64() }
+    let p: f64 = 1.0
+    while p * 10.0 <= x { p = p * 10.0 }
+    let best = p
+    for m in [1.5f64, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] {
+        let old = if best > x { best - x } else { x - best }
+        let new = if m * p > x { m * p - x } else { x - m * p }
+        if new < old { best = m * p }
+    }
+    best.to_u64()
+}
+
+/// The class of a number. The largest step is always the strongest colour.
+priv fn tone(n: u64, steps: Vec<u64>) -> u64 {
+    let at: u64 = 0
+    for s in steps { if n >= s { at += 1 } }
+    STEPS - steps.len() + at
+}
+
+/// The outlines for every small map with `shared` on this page. Put it there once, before them.
+pub fn world_land() -> str {
+    let out = std.text.with_capacity(24_000)
+    out.push("<svg class=\"world-land\" aria-hidden=\"true\"><defs><g id=\"$LAND\">")
+    push_neutral(mut out, lands(.Small), [])
+    out.push("</g></defs></svg>")
+    out
+}
+
+/// Every place that is not in `but`: the outlines as one path, and those too small to see as one row of dots.
+priv fn push_neutral(mut out: str, all: Vec<str>, but: Vec<u64>) {
+    out.push("<path class=\"land-no\" d=\"")
+    for i in 0..all.len() { if !but.contains(i) { out.push(land_of(all[i]).path) } }
+    out.push("\"/><path class=\"spot-no\" d=\"")
+    for i in 0..all.len() {
+        let l = land_of(all[i])
+        if l.dot && !but.contains(i) { out.push("M${l.x} ${l.y}h0") }
+    }
+    out.push("\"/>")
+}
+
+pub fn world(w: World) -> str {
+    let all = lands(w.size)
+    let wide = if w.size is .Large { LARGE_W } else { SMALL_W }
+    let high = if w.size is .Large { LARGE_H } else { SMALL_H }
+    let box = "viewBox=\"0 0 $wide $high\""
+    let steps: Vec<u64> = if w.steps.is_empty() { world_steps([p.count for p in w.places]) } else { w.steps.clone() }
+    let shown: Vec<(u64, u64)> = []
+    let off: Vec<u64> = []
+    for i in 0..w.places.len() {
+        if w.places[i].count == 0 { continue }
+        match find_land(all, w.places[i].code) { .Some(at) => shown.push((i, at)), .None => off.push(i) }
+    }
+    let linked = w.places.any({ p => !p.href.is_empty() })
+    let out = std.text.with_capacity(64_000)
+    out.push(if w.size is .Large { "<div class=\"world\">" } else { "<div class=\"world mini\">" })
+    // Without links it is one picture. Its numbers are said with its name.
+    out.push(if linked { "<div class=\"globe\" role=\"group\" aria-label=\"" } else { "<div class=\"globe\" role=\"img\" aria-label=\"" })
+    esc(mut out, if linked { w.title } else { w.spoken() })
+    out.push("\"><svg class=\"sea\" $box aria-hidden=\"true\">")
+    if w.shared && w.size is .Small { out.push("<use href=\"#$LAND\"/>") } else { push_neutral(mut out, all, [at for (_, at) in shown]) }
+    out.push("</svg>")
+    for (i, at) in shown { push_place(mut out, w, w.places[i], land_of(all[at]), box, (wide, high), tone(w.places[i].count, steps)) }
+    out.push("</div>")
+    if w.legend { push_scale(mut out, w, steps) }
+    push_places_off(mut out, w, off)
+    out.push("</div>")
+    out
+}
+
+/// A country is a layer of its own over the whole map, of which only the country itself takes the pointer. So its
+/// box can lie above all others, and stands beside it without a script.
+priv fn push_place(mut out: str, w: World, p: Place, l: Land, box: str, size: (u64, u64), tone: u64) {
+    let tag = if p.href.is_empty() { "span" } else { "a" }
+    out.push("<$tag class=\"land m$tone")
+    if l.dot { out.push(" dot") }
+    if p.on { out.push(" on") }
+    out.push("\"")
+    if !p.href.is_empty() {
+        out.push(" href=\"")
+        esc(mut out, p.href)
+        out.push("\"")
+        if p.on { out.push(" aria-current=\"true\"") }
+    }
+    out.push("><svg $box><title>")
+    esc(mut out, w.says(p))
+    if !p.hint.is_empty() {
+        out.push(". ")
+        esc(mut out, p.hint)
+    }
+    // The empty title keeps the browser from showing its own box over this one.
+    out.push("</title><g><title></title>")
+    if !l.path.is_empty() { out.push("<path d=\"${l.path}\"/>") }
+    if l.dot { out.push("<path class=\"ring\" d=\"M${l.x} ${l.y}h0\"/><path class=\"spot\" d=\"M${l.x} ${l.y}h0\"/>") }
+    let x = (l.x * 50 + size.0 / 2) / size.0
+    let y = (l.y * 50 + size.1 / 2) / size.1
+    out.push("</g></svg><span class=\"tip x$x z$y")
+    if y < 16 { out.push(" low") }
+    out.push("\" aria-hidden=\"true\"><b>")
+    esc(mut out, p.name)
+    out.push("</b><span class=\"k\"><strong>${grouped(p.count)}</strong> ")
+    esc(mut out, w.noun(p.count))
+    if w.total > 0 { out.push(", ${w.share(p)}") }
+    out.push("</span>")
+    if !p.hint.is_empty() {
+        out.push("<i>")
+        esc(mut out, p.hint)
+        out.push("</i>")
+    }
+    out.push("</span></$tag>")
+}
+
+priv fn World.noun(w: World, n: u64) -> str { if n == 1 { w.one.clone() } else { w.many.clone() } }
+
+priv fn World.share(w: World, p: Place) -> str { Unit.Share.full(std.num.min(part(p.count, w.total), 1.0)) }
+
+/// `Germany, 1,204 visitors, 12.3%`
+priv fn World.says(w: World, p: Place) -> str { "${p.name}, ${grouped(p.count)} ${w.noun(p.count)}${if w.total > 0 { ", ${w.share(p)}" } else { "" }}" }
+
+/// The name of the picture with its largest numbers.
+priv fn World.spoken(w: World) -> str {
+    let out = w.title.clone()
+    let all = [p.clone() for p in w.places if p.count > 0]
+    for i in 0..std.num.min(all.len(), 5) { out.push("${if i == 0 { ": " } else { "; " }}${w.says(all[i])}") }
+    if all.len() > 5 { out.push("; and ${all.len() - 5} more") }
+    out
+}
+
+/// What the colours mean, with the numbers of each.
+priv fn push_scale(mut out: str, w: World, steps: Vec<u64>) {
+    if steps.is_empty() { return }
+    let max: u64 = 0
+    for p in w.places { max = std.num.max(max, p.count) }
+    out.push("<p class=\"scale\"><span class=\"m0\">None</span>")
+    for i in 0..steps.len() {
+        let last = i + 1 == steps.len()
+        out.push("<span class=\"m${STEPS - steps.len() + i + 1}\">${grouped(steps[i])}")
+        let end = if last { max } else { steps[i + 1] - 1 }
+        if last && !w.steps.is_empty() { out.push(" and more") } else if end > steps[i] { out.push("–${grouped(end)}") }
+        if last {
+            out.push(" ")
+            esc(mut out, if w.steps.is_empty() { w.noun(end) } else { w.many })
+        }
+        out.push("</span>")
+    }
+    out.push("</p>")
+}
+
+/// A number that has no place on the map is said below it, so that nothing is lost.
+priv fn push_places_off(mut out: str, w: World, off: Vec<u64>) {
+    if off.is_empty() { return }
+    out.push("<p class=\"scale\">Not on the map: ")
+    for i in 0..off.len() {
+        if i > 0 { out.push("; ") }
+        esc(mut out, w.says(w.places[off[i]]))
+    }
+    out.push("</p>")
+}
