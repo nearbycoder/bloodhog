@@ -1,7 +1,12 @@
 // The shapes that the drops take. A form fills one record for each drop, in pixels from its anchor.
 export const REC = 9 // x, y, radius, tail, reach, r, g, b, push
-export const HEX = { blood: '#d0213c', coffee: '#6f4226', s2: '#00857f', s3: '#b07700', s4: '#4b5fc9', s5: '#557d00', s6: '#b4559f', s7: '#cc5a1a', off: '#b9c4bf' }
-export const INK = Object.fromEntries(Object.entries(HEX).map(([k, h]) => [k, [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255)]))
+/** The colours of the style sheet, as the liquid takes them. `dye` reads them again after a change of the mode. */
+export const INK = Object.fromEntries(['blood', 'coffee', 's2', 's3', 's4', 's5', 's6', 's7', 'off'].map(k => [k, [0, 0, 0]]))
+export function dye() {
+  const css = getComputedStyle(document.documentElement)
+  for (const [k, ink] of Object.entries(INK)) { const hex = css.getPropertyValue(`--${k}`).trim(); for (let i = 0; i < 3; i++) ink[i] = parseInt(hex.slice(1 + i * 2, 3 + i * 2), 16) / 255 }
+}
+dye()
 
 /** Like `hash`, without jumps from one drop to the next. */
 export const wave = (x, k = 0) => { const i = Math.floor(x), f = x - i; return mix(hash(i, k), hash(i + 1, k), f * f * (3 - 2 * f)) }
@@ -52,6 +57,9 @@ export class Still {
   }
 
   step() {}
+
+  /** Its drops keep their colour from `measure`, and the forms that move ask for it in every picture. */
+  dye() { for (let i = 0; i < this.count; i++) this.rec.set(INK.blood, i * REC + 5) }
 }
 
 /** The map: a country under the pointer swells. */

@@ -16,7 +16,10 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="A red hog whose head is a drop of blood, under drops that fall from small websites">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="theme-color" content="#eff3f0">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#eff3f0" media="(prefers-color-scheme: light)" data-of="light">
+<meta name="theme-color" content="#182620" media="(prefers-color-scheme: dark)" data-of="dark">
+<script src="js/mode.js"></script>
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="assets/touch.png">
 <link rel="preload" href="fonts/bagel-fat-one.woff2" as="font" type="font/woff2" crossorigin>
@@ -40,6 +43,7 @@
   </nav>
   <a class="signin" href="https://app.bloodhog.com">Sign in</a>
   <a class="coffee" href="https://buymeacoffee.com/nearbycoder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h13v7a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5ZM17 10h1.6a2.4 2.4 0 0 1 0 6H17M8 2.5v2.6M12.6 2.5v2.6"/></svg><span><span class="long">Buy me a </span>coffee</span></a>
+  <button type="button" class="mode" aria-label="Switch to dark"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="moon" d="M20.5 14.2A8.8 8.8 0 1 1 9.8 3.5a7 7 0 0 0 10.7 10.7Z"/><path class="sun" d="M12 7.6a4.4 4.4 0 0 1 0 8.8a4.4 4.4 0 0 1 0-8.8ZM12 2.2v1.4M12 20.4v1.4M2.2 12h1.4M20.4 12h1.4M5.1 5.1l1 1M17.9 17.9l1 1M5.1 18.9l1-1M17.9 6.1l1-1"/></svg></button>
   <a class="hub" href="https://github.com/nearbycoder/bloodhog">GitHub</a>
 </header>
 
