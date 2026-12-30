@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "core" }
         Dep { name: "engine" }
+        Dep { name: "letter" }
         Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

@@ -180,20 +180,27 @@ pub fn Store.put_week(s: view Store, user: u32, week: str, mail: Option<NewMail>
 
 // ── Sites that stopped sending ───────────────────────────────────────────────────────────────────────
 
-/// A data set whose silence was told, and when its last event was.
+/// A data set whose silence was told, with the times of its last event and of the alert.
 @derive(Copy, Eq, Show)
-pub struct Quiet { pub dataset: u32, pub since: i64 }
+pub struct Quiet { pub dataset: u32, pub since: i64, pub told: i64 }
 
 pub fn Store.quiet(s: view Store) -> Vec<Quiet> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT dataset, since FROM quiet ORDER BY dataset", [])? }?
-    [Quiet { dataset: as_u32(r[0]), since: as_int(r[1]) } for r in rows]
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT dataset, since, told FROM quiet ORDER BY dataset", [])? }?
+    [Quiet { dataset: as_u32(r[0]), since: as_int(r[1]), told: as_int(r[2]) } for r in rows]
 }
 
 /// Remembers who is silent now and who no longer is, together with the mails that say so.
 pub fn Store.note_quiet(s: view Store, stopped: Vec<Quiet>, back: Vec<u32>, mails: Vec<(u32, NewMail)>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     with_writer<(), core.Error>(s) { mut w => conn_tx<(), core.Error>(mut w.conn) { mut c =>
-        for q in stopped { let _ = conn_run(mut c, "INSERT INTO quiet(dataset,since,told) VALUES(?,?,?)", [int(q.dataset.to_i64()), int(q.since), int(now_ms())])? }
+        for q in stopped { let _ = conn_run(mut c, "INSERT INTO quiet(dataset,since,told) VALUES(?,?,?)", [int(q.dataset.to_i64()), int(q.since), int(q.told)])? }
         for d in back { let _ = conn_run(mut c, "DELETE FROM quiet WHERE dataset=?", [int(d.to_i64())])? }
         for (user, m) in mails { put_mail(mut c, user, m)? }
     }? }?
+}
+
+/// A short proof that this server made `what`, such as the link that ends mails to somebody. It holds across restarts
+/// and cannot be turned back into the key.
+pub fn Store.seal(s: view Store, what: str) -> str {
+    let whole = std.enc.hex_32(std.hash.blake3_keyed(s.secret, std.bytes.of_str("seal\n$what")))
+    whole[..32].clone()
 }

@@ -67,14 +67,32 @@ pub struct MemberArgs {
     /// Replaces the list
     pub sites: Option<Vec<str>> = .None
     pub disabled: Option<bool> = .None
+    /// Send a new user, or one who has no password yet, an email with a link to choose one. Instead of password
+    pub invite: bool = false
 }
 
-/// Adds a user, or changes one who is there already.
+/// Adds a user, or changes one who is there already. `Desk.set_member` can also invite.
 pub fn set_member(s: view store.Store, user: store.User, a: MemberArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let mine = user.access()
     mine.need(.MembersWrite)?
     let email = std.text.ascii_lower_str(a.email.trim())
     let old = s.users()?.find({ u => u.email == email })
+    let m = member_of(old, a)?
+    match old {
+        .Some(u) => {
+            s.update_user(mine.who, u.id, m)?
+            if a.password is .Some(p) { s.set_password(mine.who, u.id, p)? }
+        }
+        .None => {
+            let .Some(p) = a.password else { fail core.Error.new(.NotFound, "no user ${core.one_line(core.clip(email, 80))}", "to add one, send a password, or invite to email them a link") }
+            let _ = s.add_user(mine.who, email, p, m)?
+        }
+    }
+    list_members(s, user)?
+}
+
+/// What the user has with the changes of `a`, or what a new one gets.
+priv fn member_of(old: Option<store.User>, a: MemberArgs) -> store.Member fails { core.Error } {
     let m = match old {
         .Some(u) => store.Member { name: u.name.clone(), role: u.role, extra: u.extra, sites: u.sites.clone(), disabled: u.disabled },
         .None => store.Member { name: "", role: .Viewer },
@@ -85,22 +103,12 @@ pub fn set_member(s: view store.Store, user: store.User, a: MemberArgs) -> core.
     if a.sites is .Some(list) { m.sites = [core.SiteRef.parse(x)? for x in list] }
     if a.disabled is .Some(x) { m.disabled = x }
     if m.sites.is_empty() { fail core.Error.bad("the user would see no site", "name sites, tag:NAME, or * for all") }
-    match old {
-        .Some(u) => {
-            s.update_user(mine.who, u.id, m)?
-            if a.password is .Some(p) { s.set_password(mine.who, u.id, p)? }
-        }
-        .None => {
-            let .Some(p) = a.password else { fail core.Error.new(.NotFound, "no user ${core.one_line(core.clip(email, 80))}", "send a password to add one") }
-            let _ = s.add_user(mine.who, email, p, m)?
-        }
-    }
-    list_members(s, user)?
+    m
 }
 
 pub fn list_members(s: view store.Store, user: store.User) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     user.access().need(.MembersWrite)?
     let rows: Vec<Vec<core.Cell>> = []
-    for u in s.users()? { rows.push([.Text(u.email.clone()), .Text(u.name.clone()), .Text(core.wire_name(u.role)), text_cell(u.extra.text()), .Text(refs_text(u.sites)), if u.disabled { .Text("yes") } else { .Empty }]) }
-    core.Answer { head: "users", cols: ["email", "name", "role", "grant", "sites", "disabled"], rows }
+    for u in s.users()? { rows.push([.Text(u.email.clone()), .Text(u.name.clone()), .Text(core.wire_name(u.role)), text_cell(u.extra.text()), .Text(refs_text(u.sites)), if u.disabled { .Text("yes") } else { .Empty }, if u.invited { .Text("yes") } else { .Empty }]) }
+    core.Answer { head: "users", cols: ["email", "name", "role", "grant", "sites", "disabled", "invited"], rows }
 }
