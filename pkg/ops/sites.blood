@@ -90,7 +90,7 @@ priv fn one_site(d: view Desk, s: view store.Store, who: core.Access, all: store
         }
     }
     if !public_key.is_empty() { for (name, code) in snippets(d.origin, public_key) { add(mut rows, name, code) } }
-    core.Answer { head: "site ${x.slug}, times in ${x.zone}", notes: [], cols: ["setting", "value"], rows }
+    core.Answer { head: "site ${x.slug}, times in ${x.zone}", notes: [], cols: ["setting", "value"], rows, whole: true }
 }
 
 priv fn sees_slug(who: core.Access, all: store.Catalog, slug: str) -> bool { all.sites.any({ y => y.slug == slug && who.sees(y) }) }

@@ -258,6 +258,9 @@ priv fn find_twice(mut r: Reader, ask: Ask, part: Part, mut s: Scan) needs { She
     let (from, to) = (s.from, s.to)
     s.from = std.i64.MIN
     s.to = std.i64.MAX
+    // The report reads these events again, and tells then which it left out.
+    let tell = s.tell
+    s.tell = .None
     let texts = Words.new(ask.seed)
     let best = Map.new<u64, Winner>()
     let twice = Index.new()
@@ -288,5 +291,6 @@ priv fn find_twice(mut r: Reader, ask: Ask, part: Part, mut s: Scan) needs { She
     }
     s.from = from
     s.to = to
+    s.tell = tell
     s.twice = move twice
 }

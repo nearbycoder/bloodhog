@@ -25,6 +25,10 @@ test "a site is created with its goals, changed, archived and restored" {
         assert row(made, "goal @purchase") == "goal @purchase|purchase"
         assert row(made, "tz") == "tz|Europe/Berlin"
         assert cell(made, "install", "value").contains("(\"https://stats.example/t.js?k=bhp_")
+        // An agent pastes the tag as it is in the text form.
+        let key = cell(made, "prod public key", "value")
+        let shown = d.sites(s, admin(), core.SitesArgs { site: .Some("my-app") })?
+        for text in [made.to_text(), shown.to_text()] { assert text.contains("\ninstall|${core.tracker_tag("https://stats.example", key)}\n") }
         assert cell(made, "install posthog-js", "value").contains("api_host: 'https://stats.example'")
         assert cell(made, "prod public key", "value").starts_with("bhp_")
         assert code_of(try d.sites_write(s, admin(), act(.Create, "my-app"))) == "conflict"

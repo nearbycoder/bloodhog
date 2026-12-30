@@ -402,3 +402,30 @@ test "a site that counts views gives a goal to the page load it names, and one t
         assert t.series[0].total == core.Cell.Int(3)
     }
 }
+
+test "an event left out for its traffic is told once" {
+    let c = new_case(65, 1500, 2, 45)?
+    let all = core.Query { kind: .Trend, from: "2026-10-01", events: ["purchase"], measure: "events", interval: .Total }
+    for q in [
+        all.clone(),
+        core.Query { by: .Some("country"), ..all.clone() },
+        core.Query { measure: "users", ..all.clone() },
+        core.Query { measure: "sum:amount", ..all.clone() },
+        core.Query { compare: .Previous, ..all.clone() },
+        core.Query { kind: .Revenue, measure: "users", ..all.clone() },
+    ] {
+        let ask = test_ask(c, q)?
+        let truth = new_truth(c, ask.clone())
+        let ranges = [frame_for(truth, i)?.range for i in 0..ask.parts.len()]
+        let (bot, internal): (u64, u64) = (0, 0)
+        for row in c.world.rows {
+            let range = ranges[row.dataset.to_u64() - 1]
+            if row.event.name != "purchase" || row.event.ts < range.from || row.event.ts >= range.to { continue }
+            // Deleted people are in no answer, and nothing is said about them.
+            if aid_of(row) != 0 && person_for(aid_of(row)) == HIDDEN { continue }
+            match row.event.traffic { .Bot => bot += 1, .Internal => internal += 1, _ => {} }
+        }
+        let told = ask_engine(c, ask)?.about.excluded
+        assert bot > 0 && internal > 0 && told.bot == bot && told.internal == internal
+    }
+}
