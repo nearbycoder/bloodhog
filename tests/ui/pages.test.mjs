@@ -347,7 +347,7 @@ test('somebody who may only read sees no way to change things, and is refused wh
   assert.equal(add.status, 303)
   const p = await b.page()
   await signIn(p, s.url, 'reader@example.com', 'another long password')
-  assert.deepEqual(await p.run(`[...document.querySelectorAll('.site')].map(e => e.innerText)`), ['Kite'])
+  assert.deepEqual(await p.run(`[...document.querySelectorAll('.tile .n')].map(e => e.innerText)`), ['Kite'])
   assert.doesNotMatch(await p.text('main'), /Add a site/)
   await p.go(`${s.url}/sites/kite`)
   assert.doesNotMatch(await p.text('main'), /Newest events/, 'single events need persons:read')

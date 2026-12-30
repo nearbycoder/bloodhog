@@ -60,6 +60,8 @@ html:has(.dock) { scroll-padding-bottom: 86px; }
   .carry { grid-template-columns: minmax(0, 1fr); } .lines { padding-right: 0; } .aside { border: 0; border-top: 1px solid var(--line); margin: 18px -16px 0; padding: 14px 16px 0; } .sites-in { display: grid; grid-template-columns: 1fr 1fr; gap: 0 32px; }
   .home-cards.n3 { grid-template-columns: 1fr 1fr; } .home-cards.n3 > :last-child { grid-column: 1 / -1; } .home-cards.n3 .plain-rows { display: grid; grid-template-columns: 1fr 1fr; gap: 0 32px; } .tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
+/* Four or more names do not fit a narrow dock: their colours do. */
+@media (max-width: 900px) { .dock .picks { gap: 6px; flex: 0 1 auto; } .dock .picks .n, .dock .picks .off, .dock .picks .pick::before { display: none; } .dock .picks .pick { min-width: 0; width: 18px; height: 18px; padding: 0; border: 0; background: var(--c); border-radius: 4px; } }
 @media (max-width: 860px) { .home-cards.n3, .home-cards.n2, .home-cards.beside { grid-template-columns: minmax(0, 1fr); } .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 620px) {
   /* The title, the tag and the button in one line, the dates under them. */
@@ -70,5 +72,5 @@ html:has(.dock) { scroll-padding-bottom: 86px; }
   .every .controls h2 { width: 100%; } .every .controls > [data-bw-island=busy] { width: auto; margin-left: auto; } .every .controls .seg a { padding-inline: 12px; } .quiet-sites .box { width: 20px; height: 20px; } .quiet-sites li { min-height: 32px; } .sites tbody th { padding-left: 38px !important; } .sites tbody th .box { left: 8px; }
   .dock { bottom: 8px; padding: 7px 7px 7px 10px; gap: 8px; } .dock > .spark, .dock .n, .dock .pick b, .dock .chg, .dock .off { display: none; } .dock .pick { min-width: 0 !important; width: 16px; height: 16px; padding: 0; border: 0; background: var(--c); border-radius: 4px; } .dock .pick::before { display: none; } .dock .picks, .dock-in { gap: 5px; flex: 0 1 auto; }
 }
-@media (max-width: 345px) { .home-head .button, .home-head .pop > summary { padding-inline: 8px; } }
+@media (max-width: 345px) { .moves li { grid-template-columns: 22px minmax(0, 1fr) auto 62px; } .moves .spark { display: none; } .sites th, .sites td { padding-inline: 2px; } .sites tbody th { padding-left: 27px !important; } .sites tbody th .box { left: 4px; width: 18px; height: 18px; } .sites .c-change { padding-right: 6px; } .home-head .seg a { padding-inline: 0; font-size: 12px; letter-spacing: -.03em; } .home-head .button, .home-head .pop > summary { padding-inline: 8px; } }
 @media (forced-colors: active) { .tile.put { outline: 2px solid Highlight; } }
