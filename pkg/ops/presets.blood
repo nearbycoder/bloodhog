@@ -1,0 +1,30 @@
+/// Goals for common kinds of apps. Data only: a site may use any other name as well.
+namespace ops
+
+/// Name and goals, with `;` between them.
+priv const PRESETS: [(str, str); 8] = [
+    ("saas", "visit=$$pageview|$$screen; signup=sign_up; convert=sign_up; purchase=purchase; refund=refund; subscribe=subscription_changed{props.status=active}; cancel=subscription_changed{props.status=canceled}"),
+    ("content", "visit=$$pageview; key_action=article_read; signup=newsletter_signup; convert=newsletter_signup"),
+    ("commerce", "visit=$$pageview|$$screen; key_action=add_to_cart; convert=purchase; purchase=purchase; refund=refund"),
+    ("game", "visit=$$pageview|$$screen; activate=tutorial_complete; key_action=game_start; convert=game_start; purchase=purchase; refund=refund"),
+    ("mobile", "active=Application Opened; signup=sign_up; convert=sign_up; purchase=purchase; refund=refund"),
+    ("desktop", "active=app_opened; signup=sign_up; convert=sign_up; purchase=purchase; refund=refund"),
+    ("backend", "active=api_used|job_finished; key_action=api_used"),
+    ("cli", "active=command_run; key_action=command_run"),
+]
+
+pub fn preset_names() -> Vec<str> { [PRESETS[i].0.clone() for i in 0..PRESETS.len()] }
+
+/// The goals of a preset that `have` lacks.
+priv fn preset_goals(name: str, have: Vec<str>) -> Vec<core.Goal> fails { core.Error } {
+    for i in 0..PRESETS.len() {
+        if PRESETS[i].0 != name { continue }
+        let out: Vec<core.Goal> = []
+        for rule in PRESETS[i].1.split(";") {
+            let g = core.Goal.parse(rule.trim())?
+            if !have.contains(g.name) { out.push(g) }
+        }
+        return out
+    }
+    fail core.Error.new(.NotFound, "no preset '${core.one_line(core.clip(name, 64))}'", core.hint(name, preset_names(), "presets: ${std.text.join(preset_names(), ", ")}"))
+}

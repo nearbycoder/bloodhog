@@ -1,0 +1,74 @@
+/// What the tests of this package share: three sites with a few days of made-up events.
+namespace ops
+
+/// 2026-10-05T12:00:00Z, a Monday
+priv const NOON: i64 = 1_791_201_600_000
+priv const DAY: i64 = 86_400_000
+
+priv fn admin() -> core.Access { core.Access { who: "ann", scopes: core.Role.Owner.scopes().union(core.Scopes.of([.PersonsRead])), sites: [.All] } }
+
+priv fn agent(sites: Vec<core.SiteRef>) -> core.Access { core.Access { who: "agent", scopes: core.agent_scopes(), sites: sites.clone() } }
+
+/// Moves the test clock to noon and opens a store.
+priv fn open_world() -> store.Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { core.Error } {
+    if now_ms() < NOON { std.sys.Clock.Test.advance(std.time.millis(NOON - now_ms())) }
+    store.Store.open(store.Options { path: "/bloodhog.db", reserve: 65_536 })?
+}
+
+priv fn make(d: view Desk, s: view store.Store, slug: str, tag: str, goals: Vec<str>, mode: core.IdMode = .Persistent) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Create, site: slug.clone(), tags: [tag.clone()], goals: goals.clone(), id_mode: .Some(mode) })?
+    dataset_of(s.catalog(), slug, .Prod)?.id
+}
+
+priv fn number(n: u64) -> std.Uuid { std.Uuid.v7_from(NOON.to_u64(), n & 0xfff, n) }
+
+priv fn event(n: u64, name: str, who: str, ts: i64) -> core.Event {
+    core.Event { ts, received_at: std.num.max(ts, NOON), uuid: number(n), name: name.clone(), distinct_id: who.clone(), id_kind: .User, source: .Web, host: "app.example", path: "/p$n", props: [core.Prop { key: "plan", value: .Str(if n % 2 == 0 { "pro" } else { "free" }) }] }
+}
+
+priv fn put(s: view store.Store, dataset: u32, events: Vec<core.Event>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let r = s.ingest(store.Batch { dataset, events: events.clone() })?
+    if r.stored != events.len() { fail core.Error.new(.Internal, "${r.stored} of ${events.len()} stored", "") }
+}
+
+/// `shop` has 3 visitors today, 1 before, 2 of today's converted, one paid. `blog` has 1 and an error.
+/// `kiosk` counts views only.
+priv fn fill(d: view Desk, s: view store.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let shop = make(d, s, "shop", "apps", ["convert=sign_up"])?
+    let paid = event(6, "purchase", "ann", NOON - 1_000)
+    paid.amount = .Some(1_999)
+    paid.currency = "EUR"
+    paid.txn = "t1"
+    put(s, shop, [
+        event(1, "$$pageview", "ann", NOON - 9_000),
+        event(2, "$$pageview", "bob", NOON - 8_000),
+        event(3, "$$pageview", "eve", NOON - 7_000),
+        event(4, "sign_up", "ann", NOON - 6_000),
+        event(5, "sign_up", "bob", NOON - 5_000),
+        paid,
+        event(7, "$$pageview", "old", NOON - 8 * DAY),
+    ])?
+    let blog = make(d, s, "blog", "docs", [])?
+    put(s, blog, [event(11, "$$pageview", "zed", NOON - 4_000), event(12, "$$exception", "zed", NOON - 3_000)])?
+    let kiosk = make(d, s, "kiosk", "apps", [], .Views)?
+    let seen = event(21, "$$pageview", "", NOON - 2_000)
+    seen.id_kind = .None
+    seen.view = "v1"
+    put(s, kiosk, [seen])?
+}
+
+/// The cells of the row that starts with `key`, joined with `|`.
+priv fn row(a: core.Answer, key: str) -> str {
+    for r in a.rows { if r[0].text() == key { return std.text.join([c.text() for c in r], "|") } }
+    "no row $key in ${std.text.join([r[0].text() for r in a.rows], " ")}"
+}
+
+priv fn cell(a: core.Answer, key: str, col: str) -> str {
+    let at = a.cols.find_index({ c => c == col }) ?? return "no column $col"
+    for r in a.rows { if r[0].text() == key { return r[at].text() } }
+    "no row $key"
+}
+
+priv fn note(a: core.Answer, part: str) -> bool { a.notes.any({ n => n.contains(part) }) }
+
+priv fn code_of<T>(r: Result<T, core.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.code.name() } }

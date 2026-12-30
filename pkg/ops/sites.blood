@@ -1,0 +1,94 @@
+/// `sites`: the sites a caller may see, and everything about one of them.
+namespace ops
+
+/// Days the counts of `sites` cover.
+priv const HEALTH_DAYS: u32 = 7
+
+/// What was stored and refused lately. Duplicates are neither: a client may send an event twice.
+priv struct Recent { stored: u64 = 0, dropped: u64 = 0, last: Option<i64> = .None }
+
+priv fn recent(s: view store.Store, dataset: u32) -> Recent needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let h = s.health(dataset, HEALTH_DAYS)?
+    let out = Recent { last: h.last_event }
+    for t in h.tallies {
+        if t.what == "stored" { out.stored += t.n }
+        if t.what.starts_with("dropped") { out.dropped += t.n }
+    }
+    out
+}
+
+pub fn Desk.sites(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    a.check()?
+    let all = s.catalog()
+    if a.site is .Some(slug) { return one_site(d, s, all, all.sites[who.one(slug, all.sites)?])? }
+    let rows: Vec<Vec<core.Cell>> = []
+    let hidden: u64 = 0
+    for x in all.sites {
+        if !who.sees(x) || !finds(x, a.search) { continue }
+        if x.archived && !a.archived { hidden += 1; continue }
+        let r = recent(s, dataset_of(all, x.slug, .Prod)?.id)?
+        rows.push([
+            .Text(x.slug.clone()),
+            .Text(x.name.clone()),
+            text_cell(std.text.join([y.text() for y in x.domains], " ")),
+            text_cell(std.text.join(x.tags, " ")),
+            core.Cell.count(r.stored),
+            core.Cell.count(r.dropped),
+            match r.last { .Some(ts) => .Text(core.clock_text(core.Zone.utc(), ts)), .None => .Empty },
+            if x.archived { .Text("yes") } else { .Empty },
+        ])
+    }
+    let notes: Vec<str> = ["events and refused are prod events of the last $HEALTH_DAYS days, by the day they arrived. sites SITE shows why events were refused"]
+    if hidden > 0 { notes.push("$hidden archived ${if hidden == 1 { "site is" } else { "sites are" }} not listed. archived=true lists them") }
+    let tag = core.args_tag("sites", core.SitesArgs { limit: 0, cursor: .None, ..a.clone() })
+    let count = rows.len()
+    let answer = core.Answer { head: "$count ${if count == 1 { "site" } else { "sites" }}, times in UTC", notes, cols: ["site", "name", "domains", "tags", "events", "refused", "last_event", "archived"], rows }
+    drop_empty(answer, 1).page(a.cursor, a.limit, tag)?
+}
+
+priv fn finds(x: core.Site, search: Option<str>) -> bool {
+    matches(x.slug, search) || matches(x.name, search) || x.domains.any({ y => matches(y.text(), search) }) || x.tags.any({ t => matches(t, search) })
+}
+
+priv fn one_site(d: view Desk, s: view store.Store, all: store.Catalog, x: core.Site) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let zone = core.Zone.named(x.zone)?
+    let rows: Vec<Vec<core.Cell>> = []
+    add(mut rows, "name", x.name)
+    add(mut rows, "archived", if x.archived { "yes: it takes no events" } else { "" })
+    add(mut rows, "domains", std.text.join([y.text() for y in x.domains], " "))
+    add(mut rows, "tags", std.text.join(x.tags, " "))
+    add(mut rows, "tz", x.zone)
+    add(mut rows, "currency", x.currency)
+    add(mut rows, "week_start", core.wire_name(x.week_start))
+    add(mut rows, "controller", x.controller)
+    add(mut rows, "preset", x.preset)
+    for g in x.goals { add(mut rows, "goal @${g.name}", g.text()[g.name.len() + 1..].clone()) }
+    for (name, list) in s.link_groups() { if list.contains(x.slug) { add(mut rows, "link group", "$name: ${std.text.join(list, " ")}") } }
+    let public_key = ""
+    let keys = s.keys(x.slug)?
+    for env in [core.Env.Prod, .Staging, .Dev] {
+        let set = dataset_of(all, x.slug, env)?
+        let r = recent(s, set.id)?
+        let keep = if set.keep_days == 0 { "keeps events for good" } else { "keeps events ${set.keep_days} days" }
+        let last = match r.last { .Some(ts) => ", last ${core.clock_text(zone, ts)}", .None => "" }
+        let name = core.wire_name(env)
+        add(mut rows, name, "id_mode ${core.wire_name(set.id_mode)}, $keep, ${r.stored} events and ${r.dropped} refused in $HEALTH_DAYS days$last")
+        for k in keys {
+            if k.env != env { continue }
+            let state = if k.key.state is .Active { "" } else { " (${core.wire_name(k.key.state)})" }
+            add(mut rows, "$name ${core.wire_name(k.key.kind)} key", "${k.shown}$state")
+            if env is .Prod && k.key.kind is .Public && k.key.state is .Active { public_key = k.shown.clone() }
+        }
+        for t in s.health(set.id, HEALTH_DAYS)?.tallies {
+            if t.what != "stored" { add(mut rows, "$name ${std.time.format_date(core.Zone.utc().date(t.day * core.DAY_MS))}", "${t.n} ${t.what}") }
+        }
+    }
+    if !public_key.is_empty() { add(mut rows, "install", snippet(d.origin, public_key)) }
+    core.Answer { head: "site ${x.slug}, times in ${x.zone}", notes: [], cols: ["setting", "value"], rows }
+}
+
+priv fn add(mut rows: Vec<Vec<core.Cell>>, name: str, value: str) { if !value.is_empty() { rows.push([.Text(name.clone()), .Text(value.clone())]) } }
+
+/// posthog-js, or any other PostHog SDK, pointed at this server.
+priv fn snippet(origin: str, key: str) -> str { "posthog.init('$key', { api_host: '$origin' })" }

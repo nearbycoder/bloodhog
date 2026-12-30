@@ -1,0 +1,159 @@
+/// `schema`: which events a site sends, and what one event looks like.
+namespace ops
+
+/// How many of the newest events of a site the properties of one event are read from.
+priv const SAMPLE: u64 = 1_000
+/// Sites whose events are read. The names of all sites are listed.
+priv const SAMPLED_SITES: u64 = 20
+priv const TOP_VALUES: u64 = 5
+/// Values remembered for each property, so that ids do not fill the memory.
+priv const MAX_VALUES: u64 = 200
+
+pub fn Desk.schema(d: view Desk, s: view store.Store, who: core.Access, a: core.SchemaArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    let at = pick(s, who, a.check()?, a.env)?
+    let tag = core.args_tag("schema", core.SchemaArgs { limit: 0, cursor: .None, ..a.clone() })
+    let out = if a.event is .Some(name) { event_schema(d, s, at, a, name)? } else { event_names(s, at, a)? }
+    for n in at.notes { out.notes.push(n.clone()) }
+    out.page(a.cursor, a.limit, tag)?
+}
+
+priv fn matches(name: str, search: Option<str>) -> bool {
+    match search { .Some(part) => std.text.ascii_lower_str(name).contains(std.text.ascii_lower_str(part.trim())), .None => true }
+}
+
+priv struct NameSum { name: str, events: u64, first: i64, last: i64, sites: u64, goals: Vec<str> }
+
+priv fn event_names(s: view store.Store, at: Picked, a: core.SchemaArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let list: Vec<NameSum> = []
+    let places: Map<str, u64> = Map.new()
+    for i in 0..at.sites.len() {
+        for n in s.names(at.datasets[i].id)? {
+            if n.events == 0 || !matches(n.name, a.search) { continue }
+            let here = places.lookup(n.name) ?? list.len()
+            if here == list.len() {
+                places.insert(n.name.clone(), here)
+                list.push(NameSum { name: n.name.clone(), events: 0, first: n.first, last: n.last, sites: 0, goals: [] })
+            }
+            list[here].events += n.events
+            list[here].sites += 1
+            list[here].first = std.num.min(list[here].first, n.first)
+            list[here].last = std.num.max(list[here].last, n.last)
+            for g in at.sites[i].goals {
+                if g.any.any({ m => m.event == n.name }) && !list[here].goals.contains("@${g.name}") { list[here].goals.push("@${g.name}") }
+            }
+        }
+    }
+    list.sort_by { x, y => if x.events != y.events { y.events.cmp(x.events) } else { x.name.cmp(y.name) } }
+    let zone = if at.sites.len() == 1 { zones_of(at.sites)?[0].clone() } else { core.Zone.utc() }
+    let rows: Vec<Vec<core.Cell>> = []
+    for x in list {
+        rows.push([.Text(x.name.clone()), core.Cell.count(x.events), .Text(core.clock_text(zone, x.first)), .Text(core.clock_text(zone, x.last)), core.Cell.count(x.sites), text_cell(std.text.join(x.goals, " "))])
+    }
+    let where = if at.sites.len() == 1 { at.sites[0].slug.clone() } else { "${at.sites.len()} sites" }
+    let several = at.sites.len() > 1
+    let answer = core.Answer {
+        head: "events of $where${env_text(a.env)}, all time, most frequent first. Times are in ${zone.name}",
+        notes: ["schema with event=NAME shows its properties"],
+        cols: ["event", "events", "first", "last", "sites", "goals"],
+        rows,
+        public: true,
+    }
+    let shown = drop_empty(answer, 5)
+    if several { shown } else { without_column(shown, 4) }
+}
+
+priv fn env_text(env: core.Env) -> str { if env is .Prod { "" } else { ", ${core.wire_name(env)}" } }
+
+priv fn without_column(a: core.Answer, drop: u64) -> core.Answer {
+    let keep = [i for i in 0..a.cols.len() if i != drop]
+    core.Answer { cols: [a.cols[i].clone() for i in keep], rows: [[r[i].clone() for i in keep] for r in a.rows], ..a.clone() }
+}
+
+priv struct PropSum {
+    name: str
+    events: u64 = 0
+    types: Vec<str> = []
+    values: Map<str, u64>
+    /// More different values than are remembered.
+    many: bool = false
+}
+
+priv fn event_schema(d: view Desk, s: view store.Store, at: Picked, a: core.SchemaArgs, name: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let one = core.EventRef.parse(name)?
+    // A goal is a different event on each site. Those without it have nothing to show.
+    let asked = [i for i in 0..at.sites.len() if match one { .Goal(g) => at.sites[i].goals.any({ x => x.name == g }), .Name(_) => true }]
+    if asked.is_empty() { fail core.Error.new(.NotFound, "none of these sites has the goal ${one.text()}", "sites SITE lists its goals") }
+    let plan = core.Query { kind: .Trend, measure: "events", events: [one.text()], env: a.env, sites: [x.slug.clone() for x in at.sites], from: "90d", traffic: .All, interval: .Total }.check(now_ms())?
+    let seen: u64 = 0
+    let props: Vec<PropSum> = []
+    let places: Map<str, u64> = Map.new()
+    let used = std.num.min(asked.len(), SAMPLED_SITES)
+    let share = SAMPLE / used
+    admitted<(), core.Error>(d) { t =>
+        for i in 0..used {
+            for e in newest_events(s, t, at.datasets[asked[i]].id, plan, share)? {
+                seen += 1
+                for p in e.props { add_prop(mut props, mut places, p) }
+            }
+        }
+    }?
+    if seen == 0 { fail unknown_event(s, at, one)? }
+    props.sort_by { x, y => if x.events != y.events { y.events.cmp(x.events) } else { x.name.cmp(y.name) } }
+    let rows: Vec<Vec<core.Cell>> = []
+    for p in props {
+        if !matches(p.name, a.search) { continue }
+        rows.push([.Text("props.${p.name}"), .Text(std.text.join(p.types, " ")), core.Cell.share(p.events, seen), .Text(top_values(p))])
+    }
+    let notes: Vec<str> = ["read from the newest $seen events of the last 90 days. in_events is the share of them that has the property"]
+    if used < asked.len() { notes.push("only the first $used of ${asked.len()} sites were read. Name one site to see others") }
+    core.Answer { head: "properties of ${core.one_line(one.text())}${env_text(a.env)}", notes, cols: ["property", "types", "in_events", "top_values"], rows, public: true }
+}
+
+priv fn newest_events(s: view store.Store, t: Turn, dataset: u32, plan: core.Plan, limit: u64) -> Vec<core.Event> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot([dataset], t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, [dataset], plan, t.memory)?
+    let rows = provide { store.StoredShelf(snap) } { engine.list_events(ask, [], .Start, limit)? }
+    [x.row.event.clone() for x in rows]
+}
+
+priv fn add_prop(mut props: Vec<PropSum>, mut places: Map<str, u64>, p: core.Prop) {
+    let at = places.lookup(p.key) ?? props.len()
+    if at == props.len() {
+        places.insert(p.key.clone(), at)
+        props.push(PropSum { name: p.key.clone(), values: Map.new() })
+    }
+    props[at].events += 1
+    let kind = kind_name(p.value)
+    if !props[at].types.contains(kind) { props[at].types.push(kind) }
+    let text = core.clip(p.value.text(), 60)
+    let n = props[at].values.lookup(text) ?? 0
+    if n == 0 && props[at].values.len() >= MAX_VALUES {
+        props[at].many = true
+        return
+    }
+    props[at].values.insert(text, n + 1)
+}
+
+priv fn kind_name(v: core.Value) -> str {
+    match v { .Null => "null", .Bool(_) => "bool", .Int(_) => "int", .Num(_) => "number", .Str(_) => "text", _ => "json" }
+}
+
+/// `pro (12), free (3)`, and how many more there are.
+priv fn top_values(p: PropSum) -> str {
+    let all = p.values.entries()
+    all.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    let out = ["${all[i].0} (${all[i].1})" for i in 0..std.num.min(all.len(), TOP_VALUES)]
+    let rest = all.len().saturating_sub(TOP_VALUES)
+    if rest > 0 { out.push("${if p.many { "over " } else { "" }}$rest more") }
+    std.text.join(out, ", ")
+}
+
+priv fn unknown_event(s: view store.Store, at: Picked, e: core.EventRef) -> core.Error needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let known: Vec<str> = []
+    for d in at.datasets { for n in s.names(d.id)? { if n.events > 0 && !known.contains(n.name) && known.len() < 5_000 { known.push(n.name.clone()) } } }
+    let text = core.one_line(core.clip(e.text(), 80))
+    if e is .Name(name) && !known.contains(name) { return core.Error.new(.NotFound, "no event '$text' on these sites", core.hint(name, known, "schema without event lists the names")) }
+    core.Error.new(.NotFound, "no event '$text' in the last 90 days", "schema without event shows when each was last seen")
+}

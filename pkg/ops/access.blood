@@ -1,0 +1,106 @@
+/// Users and API tokens. Only somebody signed in manages these, never the bearer of a token: a stolen
+/// token must not be able to make another one.
+namespace ops
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct TokenArgs {
+    /// What will use it, such as ci or laptop
+    pub name: str
+    /// Empty means query:read, config:read and annotations:write
+    pub scopes: Vec<str> = []
+    /// Site ids, tag:NAME or *. Empty means every site you may see
+    pub sites: Vec<str> = []
+    /// Days until it stops working. Without it, never
+    pub days: Option<u32> = .None
+}
+
+/// A token that belongs to `user` and never gives more than `user` has.
+pub fn create_token(s: view store.Store, user: store.User, a: TokenArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let mine = user.access()
+    let scopes = if a.scopes.is_empty() { core.agent_scopes().both(mine.scopes) } else { core.Scopes.parse(std.text.join(a.scopes, ","))? }
+    if !scopes.within(mine.scopes) {
+        let lacking = core.Scopes { bits: scopes.bits & ~mine.scopes.bits }.text()
+        fail core.Error.new(.Forbidden, "you do not have $lacking yourself", if mine.scopes.has(.MembersWrite) { "give it to yourself first, with members set ${user.email} --grant $lacking" } else { "ask an owner for it" })
+    }
+    if a.days is .Some(n) && (n == 0 || n > 3_650) { fail core.Error.bad("days is $n", "send 1 to 3650, or leave it out") }
+    let made = s.create_token(mine.who, store.Grant { name: a.name.clone(), scopes, sites: core.parse_site_refs(a.sites)?, user: .Some(user.id), days: a.days })?
+    core.Answer { head: "new token ${made.token.name}", notes: ["copy it now: it is not stored and cannot be shown again"], cols: ["token", "id", "scopes", "sites", "expires"], rows: [[.Text(made.text), core.Cell.count(made.token.id.to_u64()), .Text(scopes.text()), .Text(refs_text(made.token.sites)), time_cell(made.token.expires)]] }
+}
+
+priv fn refs_text(refs: Vec<core.SiteRef>) -> str { std.text.join([r.text() for r in refs], " ") }
+
+priv fn time_cell(ms: i64) -> core.Cell { if ms == 0 { .Empty } else { .Text(core.clock_text(core.Zone.utc(), ms)) } }
+
+/// The tokens of `user`, or everybody's for who may manage users.
+pub fn list_tokens(s: view store.Store, user: store.User) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let names: Map<u32, str> = Map.new()
+    for u in s.users()? { names.insert(u.id, u.email.clone()) }
+    let rows: Vec<Vec<core.Cell>> = []
+    for t in s.tokens()? {
+        if !may_manage(user, t) { continue }
+        let owner = match t.user { .Some(id) => names.lookup(id) ?? "", .None => "" }
+        rows.push([core.Cell.count(t.id.to_u64()), .Text(t.name.clone()), text_cell(owner), .Text(t.scopes.text()), .Text(refs_text(t.sites)), time_cell(t.created), time_cell(t.used), time_cell(t.expires), if t.revoked { .Text("yes") } else { .Empty }])
+    }
+    core.Answer { head: "API tokens, times in UTC", cols: ["id", "name", "user", "scopes", "sites", "created", "used", "expires", "revoked"], rows }
+}
+
+priv fn may_manage(user: store.User, t: store.Token) -> bool { t.user == .Some(user.id) || user.access().scopes.has(.MembersWrite) }
+
+pub fn revoke_token(s: view store.Store, user: store.User, id: u32) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    // Somebody else's token is answered like one that does not exist.
+    if !s.tokens()?.any({ t => t.id == id && may_manage(user, t) }) { fail core.Error.new(.NotFound, "no token $id", "list the tokens") }
+    s.revoke_token(user.access().who, id)?
+    core.Answer { head: "revoked token $id" }
+}
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MemberArgs {
+    pub email: str
+    /// Needed for a new user, who is made with it. Not for a change
+    pub password: Option<str> = .None
+    pub name: Option<str> = .None
+    pub role: Option<core.Role> = .None
+    /// Scopes on top of the role, such as persons:read. Replaces the list
+    pub grant: Option<Vec<str>> = .None
+    /// Replaces the list
+    pub sites: Option<Vec<str>> = .None
+    pub disabled: Option<bool> = .None
+}
+
+/// Adds a user, or changes one who is there already.
+pub fn set_member(s: view store.Store, user: store.User, a: MemberArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let mine = user.access()
+    mine.need(.MembersWrite)?
+    let email = std.text.ascii_lower_str(a.email.trim())
+    let old = s.users()?.find({ u => u.email == email })
+    let m = match old {
+        .Some(u) => store.Member { name: u.name.clone(), role: u.role, extra: u.extra, sites: u.sites.clone(), disabled: u.disabled },
+        .None => store.Member { name: "", role: .Viewer },
+    }
+    if a.name is .Some(x) { m.name = x.clone() }
+    if a.role is .Some(x) { m.role = x }
+    if a.grant is .Some(list) { m.extra = if list.is_empty() { core.Scopes {} } else { core.Scopes.parse(std.text.join(list, ","))? } }
+    if a.sites is .Some(list) { m.sites = [core.SiteRef.parse(x)? for x in list] }
+    if a.disabled is .Some(x) { m.disabled = x }
+    if m.sites.is_empty() { fail core.Error.bad("the user would see no site", "name sites, tag:NAME, or * for all") }
+    match old {
+        .Some(u) => {
+            s.update_user(mine.who, u.id, m)?
+            if a.password is .Some(p) { s.set_password(mine.who, u.id, p)? }
+        }
+        .None => {
+            let .Some(p) = a.password else { fail core.Error.new(.NotFound, "no user ${core.one_line(core.clip(email, 80))}", "send a password to add one") }
+            let _ = s.add_user(mine.who, email, p, m)?
+        }
+    }
+    list_members(s, user)?
+}
+
+pub fn list_members(s: view store.Store, user: store.User) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    user.access().need(.MembersWrite)?
+    let rows: Vec<Vec<core.Cell>> = []
+    for u in s.users()? { rows.push([.Text(u.email.clone()), .Text(u.name.clone()), .Text(core.wire_name(u.role)), text_cell(u.extra.text()), .Text(refs_text(u.sites)), if u.disabled { .Text("yes") } else { .Empty }]) }
+    core.Answer { head: "users", cols: ["email", "name", "role", "grant", "sites", "disabled"], rows }
+}

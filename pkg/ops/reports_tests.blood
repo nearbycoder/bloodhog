@@ -1,0 +1,142 @@
+/// The reading operations against events the test counts itself.
+namespace ops
+
+test "overview puts one row for each site, and does not call views visitors" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "https://stats.example")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let a = d.overview(s, admin(), core.OverviewArgs {})?
+        assert [r[0].text() for r in a.rows] == ["shop", "blog", "kiosk"]
+        assert cell(a, "shop", "visitors") == "3"
+        assert cell(a, "shop", "change") == "200%"
+        assert cell(a, "shop", "conversions") == "2"
+        assert cell(a, "shop", "rate") == "66.7%"
+        assert cell(a, "shop", "revenue") == "19.99 EUR"
+        assert cell(a, "shop", "events") == "6"
+        assert cell(a, "blog", "errors") == "1"
+        assert cell(a, "blog", "conversions") == ""
+        assert cell(a, "blog", "last_event") == "2026-10-05 11:59"
+        assert cell(a, "kiosk", "visitors") == ""
+        assert cell(a, "kiosk", "views") == "1"
+        assert note(a, "kiosk counts views only")
+        let by_name = d.overview(s, admin(), core.OverviewArgs { sort: .Name, limit: 1 })?
+        assert by_name.rows[0][0].text() == "blog"
+        let rest = d.overview(s, admin(), core.OverviewArgs { sort: .Name, cursor: by_name.next })?
+        assert [r[0].text() for r in rest.rows] == ["kiosk", "shop"]
+        assert d.overview(s, admin(), core.OverviewArgs { sort: .Revenue })?.rows[0][0].text() == "shop"
+        assert code_of(try d.overview(s, admin(), core.OverviewArgs { env: .Dev })) == "bad_argument"
+    }
+}
+
+test "a token sees its own sites and nothing about the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let only = agent([.Tag("docs")])
+        let a = d.overview(s, only, core.OverviewArgs {})?
+        assert [r[0].text() for r in a.rows] == ["blog"]
+        assert note(a, "2 more sites match, which this token cannot see")
+        assert [r[0].text() for r in d.sites(s, only, core.SitesArgs {})?.rows] == ["blog"]
+        let q = core.Query { kind: .Trend, sites: ["shop"] }
+        // The same answer as for a site that does not exist.
+        assert code_of(try d.query(s, only, q)) == "not_found"
+        assert code_of(try d.query(s, only, core.Query { sites: ["nope"], ..q.clone() })) == "not_found"
+        assert (try d.query(s, only, q)) is .Err(e) && !e.fix.contains("shop")
+        assert code_of(try d.sites(s, only, core.SitesArgs { site: .Some("shop") })) == "not_found"
+        // Names and raw ids need a scope of their own, also as a filter.
+        assert code_of(try d.events(s, only, core.EventsArgs { site: "blog" })) == "forbidden"
+        assert code_of(try d.query(s, only, core.Query { sites: ["blog"], where: ["user=zed"], ..q.clone() })) == "forbidden"
+        assert code_of(try d.sites_write(s, only, core.SitesWriteArgs { action: .Update, site: "blog", name: .Some("x") })) == "forbidden"
+        let blind = core.Access { who: "none", scopes: core.agent_scopes(), sites: [] }
+        assert code_of(try d.overview(s, blind, core.OverviewArgs {})) == "not_found"
+    }
+}
+
+test "query answers over one and over all sites" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let all = d.query(s, admin(), core.Query { kind: .Trend, events: ["$$pageview"], measure: "events", by: .Some("site") })?
+        assert row(all, "shop") == "shop|3" && row(all, "blog") == "blog|1" && row(all, "kiosk") == "kiosk|1"
+        let steps = d.query(s, admin(), core.Query { kind: .Funnel, sites: ["shop"], events: ["$$pageview", "@convert", "purchase"] })?
+        assert [r[2].text() for r in steps.rows] == ["3", "2", "1"]
+        let bad = try d.query(s, admin(), core.Query { kind: .Funnel, sites: ["blog"], events: ["$$pageview", "@convert"] })
+        assert bad is .Err(e) && e.code == .NotFound && e.message.contains("no goal @convert")
+        assert code_of(try d.query(s, admin(), core.Query { kind: .Retention, sites: ["kiosk"], events: ["$$pageview"] })) == "bad_argument"
+    }
+}
+
+test "events come newest first, page without gaps, and follow one person" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let seen: Vec<str> = []
+        let at: Option<str> = .None
+        for _ in 0..10 {
+            let a = d.events(s, admin(), core.EventsArgs { site: "shop", limit: 2, cursor: at })?
+            for r in a.rows { seen.push("${r[1].text()} ${r[2].text()}") }
+            at = a.next
+            if at is .None { break }
+        }
+        assert seen == ["purchase ann", "sign_up bob", "sign_up ann", "$$pageview eve", "$$pageview bob", "$$pageview ann"]
+        let ann = d.events(s, admin(), core.EventsArgs { site: "shop", user: .Some("ann") })?
+        assert [r[1].text() for r in ann.rows] == ["purchase", "sign_up", "$$pageview"]
+        assert ann.public && cell(ann, "2026-10-05 11:59:59", "amount") == "19.99 EUR"
+        assert code_of(try d.events(s, admin(), core.EventsArgs { site: "shop", user: .Some("nobody") })) == "not_found"
+        assert d.events(s, admin(), core.EventsArgs { site: "shop", event: .Some("@convert"), where: ["props.plan=pro"] })?.rows.len() == 1
+        // A cursor belongs to its arguments.
+        let first = d.events(s, admin(), core.EventsArgs { site: "shop", limit: 1 })?
+        assert code_of(try d.events(s, admin(), core.EventsArgs { site: "blog", cursor: first.next })) == "bad_cursor"
+    }
+}
+
+test "schema lists names, and what one event looks like" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let names = d.schema(s, admin(), core.SchemaArgs {})?
+        assert row(names, "$$pageview").starts_with("$$pageview|6|") && cell(names, "$$pageview", "sites") == "3"
+        assert cell(names, "sign_up", "goals") == "@convert"
+        assert d.schema(s, admin(), core.SchemaArgs { search: .Some("SIGN") })?.rows.len() == 1
+        let one = d.schema(s, admin(), core.SchemaArgs { sites: ["shop"], event: .Some("$$pageview") })?
+        assert row(one, "props.plan") == "props.plan|text|100%|free (3), pro (1)"
+        let typo = try d.schema(s, admin(), core.SchemaArgs { event: .Some("signup") })
+        assert typo is .Err(e) && e.code == .NotFound && e.fix.contains("sign_up")
+    }
+}
+
+test "only so many reports run at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits { queries: 1, wait_ms: 1 }, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let inside = admitted<str, core.Error>(d) { _ => code_of(try d.query(s, admin(), core.Query { kind: .Trend })) }?
+        assert inside == "busy"
+        // The slot is free again, also after a failure.
+        assert code_of(try d.query(s, admin(), core.Query { kind: .Trend, sites: ["blog"], events: ["@nope"] })) == "not_found"
+        assert code_of(try d.query(s, admin(), core.Query { kind: .Trend })) == "ok"
+    }
+}
+
+test "a report stops at its deadline and its memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let late = Desk.new(Limits { budget_ms: -1 }, "")?
+        fill(late, s)?
+        assert code_of(try late.query(s, admin(), core.Query { kind: .Trend })) == "timeout"
+        let small = Desk.new(Limits { memory: 1 }, "")?
+        assert code_of(try small.query(s, admin(), core.Query { kind: .Trend })) == "too_expensive"
+    }
+}

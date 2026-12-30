@@ -1,0 +1,86 @@
+/// `events`: the newest raw events of one site, or of one person.
+namespace ops
+
+pub fn Desk.events(d: view Desk, s: view store.Store, who: core.Access, a: core.EventsArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.PersonsRead)?
+    let p = a.check()?
+    let after = core.Cursor.decode(p.cursor, p.tag)?
+    if after is .Row(_) { fail core.Error.new(.BadCursor, "this cursor is not for a list of events", "leave cursor out to start again") }
+    let at = pick(s, who, [.Slug(p.site.clone())], p.env)?
+    let zone = zones_of(at.sites)?[0]
+    let wanted: Vec<str> = match a.event { .Some(name) => [name.clone()], .None => [] }
+    let plan = core.Query { kind: .Trend, measure: "events", events: wanted, sites: [p.site.clone()], env: p.env, where: a.where.clone(), from: a.from.clone(), to: a.to.clone(), traffic: p.traffic, interval: .Total }.check(now_ms())?
+    // One more than asked tells whether there is another page.
+    let list = admitted<Vec<Shown>, core.Error>(d) { t => newest(s, t, at.datasets[0].id, plan, p.user, after, p.limit + 1)? }?
+    let more = list.len() > p.limit
+    list.truncate(p.limit)
+    let next: Option<str> = if more { core.Cursor.Event { ts: list[list.len() - 1].event.ts, seq: list[list.len() - 1].seq }.encode(p.tag) } else { .None }
+    let notes: Vec<str> = ["times are in ${zone.name}"]
+    if list.is_empty() { notes.push("no event matches. Try a longer range, or ask sites ${p.site} for refused events") }
+    let what = match a.event { .Some(name) => core.one_line(name), .None => "events" }
+    let of = if p.user is .Some(id) { " of ${core.one_line(id)}" } else { "" }
+    let env = if p.env is .Prod { "" } else { " ${core.wire_name(p.env)}" }
+    let cols: Vec<str> = ["time", "event", "user", "page", "source", "traffic", "country", "browser", "os", "release", "amount", "props"]
+    drop_empty(core.Answer { head: "newest $what$of on ${p.site}$env", notes, cols, rows: [event_cells(x, zone) for x in list], next, public: true }, 3)
+}
+
+/// An event with the raw id behind it.
+priv struct Shown { event: core.Event, seq: u64, user: str }
+
+priv fn newest(s: view store.Store, t: Turn, dataset: u32, plan: core.Plan, user: Option<str>, after: core.Cursor, limit: u64) -> Vec<Shown> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let number: Option<u32> = match user { .Some(raw) => .Some(s.person(dataset, raw)?.number), .None => .None }
+    let snap = s.snapshot([dataset], t.until - now_ms())?
+    defer s.release(move snap)
+    let aids: Vec<u32> = match number {
+        .Some(n) => [i.to_u32() for i in 0..snap.people[0].person.len() if snap.people[0].person[i] == n],
+        .None => [],
+    }
+    // No id at all would mean everybody. The person can have been deleted since it was looked up.
+    if number is .Some(_) && aids.is_empty() { return [] }
+    let ask = s.ask(mut snap, [dataset], plan, t.memory)?
+    let rows = provide { store.StoredShelf(snap) } { engine.list_events(ask, aids, after, limit)? }
+    let texts = s.id_texts(dataset, [x.row.ids.aid for x in rows])?
+    [Shown { event: rows[i].row.event.clone(), seq: rows[i].seq, user: texts[i].clone() } for i in 0..rows.len()]
+}
+
+priv fn text_cell(s: str) -> core.Cell { if s.is_empty() { .Empty } else { .Text(s.clone()) } }
+
+priv fn event_cells(x: Shown, zone: core.Zone) -> Vec<core.Cell> {
+    let e = x.event
+    let page = if e.screen.is_empty() { "${e.host}${e.path}" } else { e.screen.clone() }
+    let cash: core.Cell = match e.amount { .Some(n) => .Cash(core.Money { minor: n, currency: e.currency.clone() }), .None => .Empty }
+    [
+        .Text(second_text(zone, e.ts)),
+        .Text(e.name.clone()),
+        text_cell(x.user),
+        text_cell(page),
+        .Text(core.wire_name(e.source)),
+        if e.traffic is .Normal { .Empty } else { .Text(core.wire_name(e.traffic)) },
+        text_cell(e.country),
+        text_cell(e.browser),
+        text_cell(e.os),
+        text_cell(e.release),
+        cash,
+        text_cell(props_text(e.props)),
+    ]
+}
+
+priv fn props_text(props: Vec<core.Prop>) -> str {
+    if props.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..props.len() {
+        if i > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, props[i].key)
+        out.push_byte(':')
+        props[i].value.push_json(mut out)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// `2026-12-29 14:05:09`
+priv fn second_text(z: core.Zone, ms: i64) -> str {
+    let second = core.floor_div(ms, 1_000) - core.floor_div(ms, 60_000) * 60
+    "${core.clock_text(z, ms)}:${if second < 10 { "0" } else { "" }}$second"
+}

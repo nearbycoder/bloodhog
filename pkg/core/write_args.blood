@@ -8,6 +8,8 @@ pub enum SiteAction {
     Update
     /// Hide the site and stop taking its events. The data stays
     Archive
+    /// Undo archive
+    Restore
     /// Delete the site and all its data
     Delete
     /// Make a new key. The old one stays accepted, with a warning
@@ -75,7 +77,7 @@ pub struct SiteEdit {
 pub fn SitesWriteArgs.scope(a: SitesWriteArgs) -> Scope {
     match a.action {
         .Update => .ConfigWrite,
-        .Create | .Archive | .Delete => .SitesWrite,
+        .Create | .Archive | .Restore | .Delete => .SitesWrite,
         .RotateKey => .KeysWrite,
     }
 }

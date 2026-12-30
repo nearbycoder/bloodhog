@@ -1,0 +1,98 @@
+/// What every operation needs besides the store: the slots for queries, and the secret of confirm tokens.
+namespace ops
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// Reports that may run at once.
+    pub queries: u64 = 2
+    /// How long a call waits for a free slot before it is refused.
+    pub wait_ms: u64 = 5_000
+    /// How long one call may run in all.
+    pub budget_ms: i64 = 20_000
+    /// About how many bytes one report may hold.
+    pub memory: u64 = 268_435_456
+}
+
+pub struct Desk {
+    limits: Limits
+    slots: std.sync.Semaphore
+    /// New at each start, so a preview does not outlive the server.
+    secret: Vec<u8>
+    /// The address clients reach this server at, for snippets. Such as `https://stats.example.com`.
+    origin: str
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+pub fn Desk.new(limits: Limits, origin: str) -> Desk needs { std.sys.Random } fails { core.Error } {
+    let secret = std.sys.Random.bytes(32) catch { _ => fail core.Error.new(.Internal, "the system gives no random numbers", "check the host") }
+    Desk { limits, slots: std.sync.Semaphore.new(limits.queries), secret, origin: origin.clone() }
+}
+
+/// One admitted call. All reports of the call share its slot and its time.
+@derive(Copy)
+priv struct Turn { until: i64, memory: u64 }
+
+/// Runs `body` in a free slot.
+priv fn admitted<R, E>(d: view Desk, body: (Turn) -> R from { body } fails E) -> R needs { std.sys.Clock } fails { core.Error, E } {
+    if !d.slots.acquire_timeout(1, std.time.millis(d.limits.wait_ms.to_i64())) {
+        fail core.Error.new(.Busy, "${d.limits.queries} reports are running and none finished in time", "retry in a few seconds, or ask for fewer days or sites")
+    }
+    defer d.slots.release(1)
+    body(Turn { until: now_ms() + d.limits.budget_ms, memory: d.limits.memory })?
+}
+
+/// Asks the engine about `datasets`, in that order.
+priv fn report(s: view store.Store, t: Turn, datasets: Vec<u32>, plan: core.Plan) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot(datasets, t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, datasets, plan, t.memory)?
+    provide { store.StoredShelf(snap) } { engine.run(ask)? }
+}
+
+/// The sites of a call, with one dataset each.
+priv struct Picked {
+    sites: Vec<core.Site>
+    datasets: Vec<core.Dataset>
+    notes: Vec<str>
+}
+
+priv fn ids_of(p: Picked) -> Vec<u32> { [d.id for d in p.datasets] }
+
+priv fn pick(s: view store.Store, who: core.Access, want: Vec<core.SiteRef>, env: core.Env) -> Picked fails { core.Error } {
+    let all = s.catalog()
+    let chosen = who.choose(want, all.sites)?
+    let out = Picked { sites: [], datasets: [], notes: [] }
+    for i in chosen.at {
+        out.sites.push(all.sites[i].clone())
+        out.datasets.push(dataset_of(all, all.sites[i].slug, env)?)
+    }
+    if chosen.hidden > 0 { out.notes.push("${chosen.hidden} more ${if chosen.hidden == 1 { "site matches" } else { "sites match" }}, which this token cannot see") }
+    if out.sites.is_empty() { fail core.Error.new(.NotFound, "there is no site to answer about", if sees_all(who) { "create one: sites_write create my-app" } else { "ask an owner for a token that sees a site" }) }
+    out
+}
+
+priv fn sees_all(a: core.Access) -> bool { a.sites.any({ r => r is .All }) }
+
+priv fn dataset_of(all: store.Catalog, slug: str, env: core.Env) -> core.Dataset fails { core.Error } {
+    match all.datasets.find({ d => d.site == slug && d.env == env }) {
+        .Some(d) => d.clone(),
+        .None => fail core.Error.new(.Corrupt, "site $slug has no ${core.wire_name(env)} data set", "restore the newest backup"),
+    }
+}
+
+/// One zone for each site. Reading a zone unpacks the whole list of them, so each is read once.
+priv fn zones_of(sites: Vec<core.Site>) -> Vec<core.Zone> fails { core.Error } {
+    let known: Map<str, core.Zone> = Map.new()
+    let out: Vec<core.Zone> = []
+    for x in sites {
+        if known.lookup(x.zone) is .Some(z) {
+            out.push(z)
+            continue
+        }
+        let z = core.Zone.named(x.zone)?
+        known.insert(x.zone.clone(), z.clone())
+        out.push(z)
+    }
+    out
+}

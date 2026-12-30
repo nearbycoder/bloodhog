@@ -1,0 +1,21 @@
+/// The one door for callers that have a name and JSON: REST, MCP and `bloodhog call`.
+namespace ops
+
+/// The operations of this build. Flags need their evaluation first and are not among them.
+pub const SERVED: [core.Op; 6] = [.Overview, .Query, .Events, .Schema, .Sites, .SitesWrite]
+
+/// What `who` may call.
+pub fn served(who: core.Access) -> Vec<core.Op> { [o for o in SERVED if who.may_call(o)] }
+
+/// Runs one operation. `json` is the object with its arguments.
+pub fn Desk.call(d: view Desk, s: view store.Store, who: core.Access, op: core.Op, json: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    match op {
+        .Overview => d.overview(s, who, core.decode_args<core.OverviewArgs>(json)?)?,
+        .Query => d.query(s, who, core.decode_args<core.Query>(json)?)?,
+        .Events => d.events(s, who, core.decode_args<core.EventsArgs>(json)?)?,
+        .Schema => d.schema(s, who, core.decode_args<core.SchemaArgs>(json)?)?,
+        .Sites => d.sites(s, who, core.decode_args<core.SitesArgs>(json)?)?,
+        .SitesWrite => d.sites_write(s, who, core.decode_args<core.SitesWriteArgs>(json)?)?,
+        .Flags | .FlagsWrite => fail core.Error.new(.NotFound, "this version has no feature flags", "use overview, query, events, schema, sites or sites_write"),
+    }
+}

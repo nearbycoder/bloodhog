@@ -1,0 +1,92 @@
+/// `sites_write`: create, change, archive and delete sites, and replace their keys.
+namespace ops
+
+pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(a.scope())?
+    let edit = a.check()?
+    let all = s.catalog()
+    if a.action is .Create { return create_site(d, s, who, a, edit)? }
+    let site = all.sites[who.one(a.site, all.sites)?].clone()
+    match a.action {
+        .Create | .Update => {
+            add_preset(mut edit, [g.name.clone() for g in site.goals])?
+            stays_visible(who, site, edit)?
+            s.update_site(who.who, a.site, a.env, edit)?
+            changed(d, s, a.site, "updated ${a.site}")?
+        }
+        .Archive => {
+            s.archive_site(who.who, a.site, true)?
+            core.Answer { head: "archived ${a.site}", notes: ["it takes no events and is left out of *. Its data stays. sites_write restore ${a.site} undoes this"] }
+        }
+        .Restore => {
+            s.archive_site(who.who, a.site, false)?
+            core.Answer { head: "restored ${a.site}", notes: ["it takes events again"] }
+        }
+        .Delete => {
+            let what = call_text(who, a, "${[x.id for x in all.datasets if x.site == a.site]}")
+            let .Some(token) = a.confirm else { return delete_preview(d, s, all, a.site, what)? }
+            check_confirm(d, token, what)?
+            s.delete_site(who.who, a.site)?
+            core.Answer { head: "deleted ${a.site}", notes: ["its events, people, settings and keys are gone. A backup made before still has them"] }
+        }
+        .RotateKey => {
+            let env = core.wire_name(a.env)
+            let kind = core.wire_name(a.key)
+            let old = [k.clone() for k in s.keys(a.site)? if k.env == a.env && k.key.kind == a.key && k.key.state is .Active]
+            let what = call_text(who, a, "${[k.key.id for k in old]}")
+            let .Some(token) = a.confirm else {
+                let note = if old.is_empty() { "there is none yet, so nothing else changes" } else { "${std.text.join([k.shown.clone() for k in old], " ")} stays accepted, with a warning, until it is blocked" }
+                return preview(d, "a new $env $kind key for ${a.site}", [note], what)
+            }
+            check_confirm(d, token, what)?
+            let fresh = s.rotate_key(who.who, a.site, a.env, a.key)?
+            let notes: Vec<str> = if a.key is .Secret { ["copy it now: it is not stored and cannot be shown again. Keep it on servers"] } else { ["put it into your clients. The old one works until then"] }
+            core.Answer { head: "new $env $kind key for ${a.site}", notes, cols: ["key"], rows: [[.Text(fresh.text)]] }
+        }
+    }
+}
+
+/// The caller, the arguments without the token, and the things meant, so a token fits nothing else.
+priv fn call_text(who: core.Access, a: core.SitesWriteArgs, things: str) -> str { "${who.who}\n${core.args_tag("sites_write", core.SitesWriteArgs { confirm: .None, ..a.clone() })}\n$things" }
+
+priv fn create_site(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs, move edit: core.SiteEdit) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let blank = core.Site { slug: a.site.clone(), name: a.site.clone(), tags: edit.tags.clone() ?? [] }
+    if !who.sees(blank) { fail core.Error.new(.Forbidden, "this token may not see a site '${a.site}', so it may not create it", "its sites are ${std.text.join([r.text() for r in who.sites], ", ")}. Use one of those tags or names, or ask an owner for a token with sites *") }
+    add_preset(mut edit, [])?
+    let _ = s.create_site(who.who, a.site, edit)?
+    changed(d, s, a.site, "created ${a.site}")?
+}
+
+priv fn add_preset(mut edit: core.SiteEdit, have: Vec<str>) fails { core.Error } {
+    let .Some(name) = edit.preset.clone() else { return }
+    let known = have.clone()
+    for g in edit.goals { known.push(g.name.clone()) }
+    for g in edit.drop_goals { known.push(g.clone()) }
+    for g in preset_goals(name, known)? { edit.goals.push(g.clone()) }
+}
+
+/// A token for `tag:x` that takes the tag away would lock itself out.
+priv fn stays_visible(who: core.Access, site: core.Site, edit: core.SiteEdit) fails { core.Error } {
+    let .Some(tags) = edit.tags else { return }
+    if who.sees(core.Site { tags: tags.clone(), ..site.clone() }) { return }
+    fail core.Error.new(.Forbidden, "without its tags this token could not see ${site.slug} any more", "keep one of ${std.text.join([r.text() for r in who.sites], ", ")}")
+}
+
+/// The site as it is now, after a change that already happened.
+priv fn changed(d: view Desk, s: view store.Store, slug: str, head: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let all = s.catalog()
+    let .Some(x) = all.sites.find({ y => y.slug == slug }) else { return core.Answer { head: head.clone() } }
+    core.Answer { head: "$head. It is now:", ..one_site(d, s, all, x)? }
+}
+
+priv fn delete_preview(d: view Desk, s: view store.Store, all: store.Catalog, slug: str, what: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let parts: Vec<str> = []
+    for x in all.datasets {
+        if x.site != slug { continue }
+        let n: u64 = 0
+        for e in s.names(x.id)? { n += e.events }
+        parts.push("$n ${core.wire_name(x.env)}")
+    }
+    let notes: Vec<str> = ["this deletes ${std.text.join(parts, ", ")} events and all people, goals, flags and keys of $slug, for good", "sites_write archive $slug hides the site and keeps its data"]
+    preview(d, "delete $slug", notes, what)
+}

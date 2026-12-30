@@ -1,0 +1,111 @@
+/// Writing sites, and the previews that guard what cannot be undone.
+namespace ops
+
+priv fn act(action: core.SiteAction, site: str) -> core.SitesWriteArgs { core.SitesWriteArgs { action, site: site.clone() } }
+
+/// The token a preview names.
+priv fn token_in(a: core.Answer) -> str {
+    for n in a.notes {
+        let at: Option<u64> = try n.find("confirm=")
+        if at is .Some(i) {
+            let words = n[i + 8..].clone().split(" ")
+            return words[0].clone()
+        }
+    }
+    ""
+}
+
+test "a site is created with its goals, changed, archived and restored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "https://stats.example")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let made = d.sites_write(s, admin(), core.SitesWriteArgs { preset: .Some("saas"), goals: ["signup=joined"], tz: .Some("Europe/Berlin"), ..act(.Create, "my-app") })?
+        assert row(made, "goal @signup") == "goal @signup|joined"
+        assert row(made, "goal @purchase") == "goal @purchase|purchase"
+        assert row(made, "tz") == "tz|Europe/Berlin"
+        assert cell(made, "install", "value").contains("api_host: 'https://stats.example'")
+        assert cell(made, "prod public key", "value").starts_with("bhp_")
+        assert code_of(try d.sites_write(s, admin(), act(.Create, "my-app"))) == "conflict"
+        assert (try d.sites_write(s, admin(), core.SitesWriteArgs { preset: .Some("sas"), ..act(.Update, "my-app") })) is .Err(e) && e.fix.contains("saas")
+        // Goals the site has already stay as they are.
+        let kept = d.sites_write(s, admin(), core.SitesWriteArgs { preset: .Some("content"), ..act(.Update, "my-app") })?
+        assert row(kept, "goal @signup") == "goal @signup|joined" && row(kept, "goal @key_action") == "goal @key_action|article_read"
+        let _ = d.sites_write(s, admin(), act(.Archive, "my-app"))?
+        assert d.sites(s, admin(), core.SitesArgs {})?.rows.is_empty()
+        assert d.sites(s, admin(), core.SitesArgs { archived: true })?.rows.len() == 1
+        let _ = d.sites_write(s, admin(), act(.Restore, "my-app"))?
+        assert d.sites(s, admin(), core.SitesArgs {})?.rows.len() == 1
+    }
+}
+
+test "a delete needs the token of its own preview" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let shown = d.sites_write(s, admin(), act(.Delete, "shop"))?
+        assert note(shown, "7 prod") && note(shown, "nothing has changed yet")
+        let token = token_in(shown)
+        let sure = core.SitesWriteArgs { confirm: .Some(token), ..act(.Delete, "shop") }
+        assert s.catalog().sites.len() == 3
+        // Not for another site, another action, another caller, or made up.
+        assert code_of(try d.sites_write(s, admin(), core.SitesWriteArgs { site: "blog", ..sure.clone() })) == "needs_confirm"
+        assert code_of(try d.sites_write(s, admin(), core.SitesWriteArgs { action: .RotateKey, ..sure.clone() })) == "needs_confirm"
+        assert code_of(try d.sites_write(s, core.Access { who: "bob", ..admin() }, sure)) == "needs_confirm"
+        for junk in ["", "yes", "99999999999999-00", "9223372036854775808-aa", "-"] { assert code_of(try d.sites_write(s, admin(), core.SitesWriteArgs { confirm: .Some(junk.clone()), ..sure.clone() })) == "needs_confirm" }
+        // Nor of a server that restarted, nor for ever.
+        assert code_of(try Desk.new(Limits {}, "")?.sites_write(s, admin(), sure)) == "needs_confirm"
+        std.sys.Clock.Test.advance(std.time.millis(CONFIRM_MS + 1))
+        assert code_of(try d.sites_write(s, admin(), sure)) == "needs_confirm"
+        assert s.catalog().sites.len() == 3
+        let again = token_in(d.sites_write(s, admin(), act(.Delete, "shop"))?)
+        let done = core.SitesWriteArgs { confirm: .Some(again), ..act(.Delete, "shop") }
+        assert d.sites_write(s, admin(), done)?.head == "deleted shop"
+        assert code_of(try d.sites_write(s, admin(), done)) == "not_found"
+        // A new site of that name is another site.
+        let _ = d.sites_write(s, admin(), act(.Create, "shop"))?
+        assert code_of(try d.sites_write(s, admin(), done)) == "needs_confirm"
+        let log = s.audit(0, 10)?
+        assert log.any({ e => e.action == "site.delete" && e.who == "ann" && e.target == "shop" })
+    }
+}
+
+test "a new key needs a token too, and a used token is spent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let old = s.keys("shop")?.find({ k => k.env is .Prod }) ?? { fail core.Error.new(.Internal, "no key", "") }
+        let text = old.shown.clone()
+        let token = token_in(d.sites_write(s, admin(), act(.RotateKey, "shop"))?)
+        assert s.door(text) is .Some(x) && x.key.state is .Active
+        let sure = core.SitesWriteArgs { confirm: .Some(token), ..act(.RotateKey, "shop") }
+        let fresh = d.sites_write(s, admin(), sure)?.rows[0][0].text()
+        assert s.door(text) is .Some(x) && x.key.state is .Retired
+        assert s.door(fresh) is .Some(x) && x.key.state is .Active
+        assert code_of(try d.sites_write(s, admin(), sure)) == "needs_confirm"
+        let secret = core.SitesWriteArgs { key: .Secret, ..act(.RotateKey, "shop") }
+        let given = d.sites_write(s, admin(), core.SitesWriteArgs { confirm: .Some(token_in(d.sites_write(s, admin(), secret)?)), ..secret })?
+        assert given.rows[0][0].text().starts_with("bhs_") && note(given, "cannot be shown again")
+        // It is shown in part from then on.
+        assert cell(d.sites(s, admin(), core.SitesArgs { site: .Some("shop") })?, "prod secret key", "value").ends_with("...")
+    }
+}
+
+test "a token for a tag stays inside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let docs = core.Access { who: "docs", scopes: core.Role.Admin.scopes(), sites: [.Tag("docs")] }
+        assert code_of(try d.sites_write(s, docs, act(.Create, "wiki"))) == "forbidden"
+        assert code_of(try d.sites_write(s, docs, core.SitesWriteArgs { tags: ["docs"], ..act(.Create, "wiki") })) == "ok"
+        assert code_of(try d.sites_write(s, docs, core.SitesWriteArgs { tags: ["apps"], ..act(.Update, "wiki") })) == "forbidden"
+        assert code_of(try d.sites_write(s, docs, act(.Delete, "shop"))) == "not_found"
+        assert s.catalog().sites.len() == 4
+    }
+}

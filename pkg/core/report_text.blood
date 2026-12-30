@@ -352,7 +352,8 @@ priv fn head_text(a: About, p: Plan) -> str {
     out
 }
 
-priv fn left_out(x: Excluded) -> Option<str> {
+/// What the default `traffic` kept out of the numbers, or nothing.
+pub fn Excluded.note(x: Excluded) -> Option<str> {
     if x.bot + x.internal + x.ci == 0 { return .None }
     let parts: Vec<str> = []
     if x.bot > 0 { parts.push("${x.bot} bot") }
@@ -369,7 +370,7 @@ pub fn Report.answer(r: Report, p: Plan) -> Answer fails { Error } {
     let counts_people = !(p.kind is .Overlap) && !(p.kind is .Trend && !(p.measure is .Users))
     if r.about.sites.len() > 1 && !splits_by_site(p) && counts_people { notes.push("somebody who used two sites counts once for each") }
     if r.about.mixed_zones { notes.push("each site uses its own days. Set tz for one zone") }
-    if left_out(r.about.excluded) is .Some(n) { notes.push(n) }
+    if r.about.excluded.note() is .Some(n) { notes.push(n) }
     for n in r.about.notes { notes.push(n.clone()) }
     let public = r.data is .Errors(_) || (p.by is .Some(_) && !splits_by_site(p))
     Answer { head: head_text(r.about, p), notes, cols: t.cols, rows: t.rows, public }.page(p.cursor, p.limit, p.tag)?

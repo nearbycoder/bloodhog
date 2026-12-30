@@ -1,0 +1,149 @@
+/// `overview`: one row for each site, put together from four reports.
+namespace ops
+
+/// The goal every site can map its most wanted event to.
+pub const MAIN_GOAL: str = "convert"
+
+priv struct Line {
+    slug: str
+    dataset: u32
+    /// Views are counted here, never people.
+    blind: bool
+    has_goal: bool
+    now: core.Visit = core.Visit {}
+    before: core.Visit = core.Visit {}
+    events: u64 = 0
+    errors: u64 = 0
+    /// One for each currency.
+    cash: Vec<core.Money> = []
+    last: Option<i64> = .None
+}
+
+pub fn Desk.overview(d: view Desk, s: view store.Store, who: core.Access, a: core.OverviewArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    let p = a.check()?
+    let at = pick(s, who, p.sites, p.env)?
+    if at.sites.len() > core.MAX_GROUPS { fail core.Error.new(.TooExpensive, "${at.sites.len()} sites in one overview", "name at most ${core.MAX_GROUPS}, for example with tag:NAME") }
+    let lines: Vec<Line> = []
+    for i in 0..at.sites.len() {
+        let x = at.sites[i].clone()
+        lines.push(Line { slug: x.slug, dataset: at.datasets[i].id, blind: at.datasets[i].id_mode is .Views, has_goal: x.goals.any({ g => g.name == MAIN_GOAL }) })
+    }
+    let notes = at.notes.clone()
+    let about = admitted<core.About, core.Error>(d) { t => fill_lines(s, t, a, mut lines, mut notes)? }?
+    for i in 0..lines.len() { lines[i].last = s.health(lines[i].dataset, 1)?.last_event }
+    sort_lines(mut lines, p.sort)
+    if about.mixed_zones { notes.push("each site uses its own days") }
+    if about.excluded.note() is .Some(n) { notes.push(n) }
+    if lines.any({ l => l.has_goal }) {
+        notes.push("conversions are visitors who did @$MAIN_GOAL, and rate is their share")
+        if lines.any({ l => !l.has_goal }) { notes.push("without conversions: sites that have no goal $MAIN_GOAL. Set it with sites_write update SITE --goals $MAIN_GOAL=EVENT") }
+    }
+    let sites = if lines.len() == 1 { "1 site" } else { "${lines.len()} sites" }
+    let env = if p.env is .Prod { "" } else { ", ${core.wire_name(p.env)}" }
+    let head = "overview of $sites$env, ${about.dates}${if about.mixed_zones { "" } else { " ${about.zone}" }}, by ${core.wire_name(p.sort)}. change is against ${about.before_dates ?? "the range before"}"
+    let zones = zones_of(at.sites)?
+    let rows = [line_cells(l, zones[at.sites.find_index({ x => x.slug == l.slug }) ?? 0]) for l in lines]
+    drop_empty(core.Answer { head, notes, cols: ["site", "visitors", "change", "sessions", "views", "conversions", "rate", "revenue", "events", "errors", "last_event"], rows }, 5).page(p.cursor, p.limit, p.tag)?
+}
+
+priv fn fill_lines(s: view store.Store, t: Turn, a: core.OverviewArgs, mut lines: Vec<Line>, mut notes: Vec<str>) -> core.About needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    let base = core.Query { kind: .Web, env: a.env, from: a.from.clone(), to: a.to.clone(), by: .Some("site") }
+    let all = [l.dataset for l in lines]
+    // The goal is a different event on each site and missing on some, so those are asked without it.
+    for with_goal in [true, false] {
+        let ids = [l.dataset for l in lines if l.has_goal == with_goal]
+        if ids.is_empty() { continue }
+        let events: Vec<str> = if with_goal { ["@$MAIN_GOAL"] } else { [] }
+        let r = report(s, t, ids, core.Query { compare: .Previous, events, ..base.clone() }.check(now)?)?
+        for n in r.about.notes { if !notes.contains(n) { notes.push(n.clone()) } }
+        if r.data is .Visits(v) {
+            for row in v.rows {
+                if line_at(lines, row.key) is .Some(i) {
+                    lines[i].now = row.now
+                    lines[i].before = row.before ?? core.Visit {}
+                }
+            }
+        }
+    }
+    let events = report(s, t, all, core.Query { kind: .Trend, measure: "events", compare: .Previous, ..base.clone() }.check(now)?)?
+    for (i, n) in site_counts(events, lines) { lines[i].events = n }
+    let errors = report(s, t, all, core.Query { kind: .Trend, measure: "events", events: ["$$exception"], ..base.clone() }.check(now)?)?
+    for (i, n) in site_counts(errors, lines) { lines[i].errors = n }
+    let money = report(s, t, all, core.Query { kind: .Revenue, ..base.clone() }.check(now)?)?
+    if money.data is .Revenue(x) {
+        for row in x.rows {
+            if line_at(lines, row.key) is .Some(i) { lines[i].cash.push(core.Money { minor: row.now.gross - row.now.refunds, currency: row.currency.clone() }) }
+        }
+    }
+    events.about.clone()
+}
+
+priv fn line_at(lines: Vec<Line>, key: core.Slice) -> Option<u64> {
+    let .Is(slug) = key else { return .None }
+    lines.find_index({ l => l.slug == slug })
+}
+
+priv fn site_counts(r: core.Report, lines: Vec<Line>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Trend(t) = r.data else { return out }
+    for x in t.series { if line_at(lines, x.key) is .Some(i) && x.total is .Int(n) { out.push((i, n.to_u64())) } }
+    out
+}
+
+/// Who came, or how many views there were where nobody is told apart.
+priv fn crowd(l: Line, v: core.Visit) -> u64 { if l.blind { v.views } else { v.visitors } }
+
+priv fn change_of(l: Line) -> core.Cell { core.Cell.count(crowd(l, l.now)).change(core.Cell.count(crowd(l, l.before))) }
+
+priv fn line_cells(l: Line, zone: core.Zone) -> Vec<core.Cell> {
+    let seen: core.Cell = match l.last { .Some(ts) => .Text(core.clock_text(zone, ts)), .None => .Empty }
+    let cash: core.Cell = if l.cash.is_empty() { .Empty } else if l.cash.len() == 1 { .Cash(l.cash[0].clone()) } else { .Text(std.text.join([m.to_text() for m in l.cash], " + ")) }
+    [
+        .Text(l.slug.clone()),
+        if l.blind { .Empty } else { core.Cell.count(l.now.visitors) },
+        change_of(l),
+        if l.blind { .Empty } else { core.Cell.count(l.now.sessions) },
+        core.Cell.count(l.now.views),
+        if l.has_goal { core.Cell.count(l.now.converted) } else { .Empty },
+        if l.has_goal { core.Cell.share(l.now.converted, crowd(l, l.now)) } else { .Empty },
+        cash,
+        core.Cell.count(l.events),
+        core.Cell.count(l.errors),
+        seen,
+    ]
+}
+
+/// Largest first, then by name. Money is compared only within one currency.
+priv fn sort_lines(mut lines: Vec<Line>, by: core.SiteSort) {
+    lines.sort_by { a, b =>
+        let order: std.Ordering = match by {
+            .Name => .Equal,
+            .Visitors => crowd(b, b.now).cmp(crowd(a, a.now)),
+            .Change => {
+                let (x, y) = (share_of(change_of(a)), share_of(change_of(b)))
+                if x > y { .Less } else if x < y { .Greater } else { .Equal }
+            }
+            .Sessions => b.now.sessions.cmp(a.now.sessions),
+            .Events => b.events.cmp(a.events),
+            .Conversions => b.now.converted.cmp(a.now.converted),
+            .Errors => b.errors.cmp(a.errors),
+            .Revenue => {
+                let (x, y) = (first_cash(a), first_cash(b))
+                if x.currency != y.currency { if x.currency.is_empty() { .Greater } else if y.currency.is_empty() { .Less } else { x.currency.cmp(y.currency) } } else { y.minor.cmp(x.minor) }
+            }
+        }
+        if order is .Equal { a.slug.cmp(b.slug) } else { order }
+    }
+}
+
+priv fn share_of(c: core.Cell) -> f64 { c.number() ?? -1.0e300 }
+
+priv fn first_cash(l: Line) -> core.Money { if l.cash.is_empty() { core.Money { minor: 0, currency: "" } } else { l.cash[0].clone() } }
+
+/// Without the columns, from `from` on, that are empty in every row.
+priv fn drop_empty(a: core.Answer, from: u64) -> core.Answer {
+    let keep = [i for i in 0..a.cols.len() if i < from || a.rows.any({ r => r[i] != core.Cell.Empty })]
+    core.Answer { cols: [a.cols[i].clone() for i in keep], rows: [[r[i].clone() for i in keep] for r in a.rows], ..a.clone() }
+}

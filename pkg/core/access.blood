@@ -72,6 +72,9 @@ pub fn Scopes.has(s: Scopes, one: Scope) -> bool { s.bits & scope_bit(one) != 0 
 
 pub fn Scopes.union(a: Scopes, b: Scopes) -> Scopes { Scopes { bits: a.bits | b.bits } }
 
+/// What `a` and `b` both give.
+pub fn Scopes.both(a: Scopes, b: Scopes) -> Scopes { Scopes { bits: a.bits & b.bits } }
+
 /// Whether `a` gives nothing that `b` does not: a caller may only hand out scopes it has.
 pub fn Scopes.within(a: Scopes, b: Scopes) -> bool { a.bits & ~b.bits == 0 }
 

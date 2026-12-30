@@ -1,0 +1,33 @@
+/// Confirm tokens: a preview gives one, and only the same call on the same things may use it.
+namespace ops
+
+priv const CONFIRM_MS: i64 = 600_000
+
+/// `what` names the caller, the call without its token, and the things as they are now.
+priv fn sign(secret: [u8], until: i64, what: str) -> str {
+    let mac = std.crypto.hmac_sha256(secret, std.bytes.of_str("$until\n$what"))
+    std.enc.hex_str(mac[0..12])
+}
+
+priv fn confirm_token(d: view Desk, what: str) -> str needs { std.sys.Clock } {
+    let until = now_ms() + CONFIRM_MS
+    "$until-${sign(d.secret, until, what)}"
+}
+
+priv fn check_confirm(d: view Desk, token: str, what: str) needs { std.sys.Clock } fails { core.Error } {
+    let bad = core.Error.new(.NeedsConfirm, "this confirm token does not fit this call", "leave confirm out to get a new preview, then send exactly the same arguments with its token. What it was for may have changed since")
+    let t = token.trim()
+    let cut: Option<u64> = try t.find("-")
+    let .Some(dash) = cut else { fail bad }
+    let until: Option<i64> = try std.num.parse_i64(t[..dash])
+    let .Some(end) = until else { fail bad }
+    if !std.crypto.ct_eq(std.bytes.of_str(sign(d.secret, end, what)), std.bytes.of_str(t[dash + 1..])) { fail bad }
+    if now_ms() > end { fail core.Error.new(.NeedsConfirm, "this confirm token is too old", "leave confirm out to get a new preview") }
+}
+
+/// The answer to a call that has to be confirmed. Nothing has changed yet.
+priv fn preview(d: view Desk, head: str, move notes: Vec<str>, what: str) -> core.Answer needs { std.sys.Clock } {
+    let all: Vec<str> = ["nothing has changed yet. To go on, send the same call with confirm=${confirm_token(d, what)} within ${CONFIRM_MS / 60_000} minutes"]
+    for n in notes { all.push(n.clone()) }
+    core.Answer { head: "preview: $head", notes: all }
+}

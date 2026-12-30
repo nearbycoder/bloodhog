@@ -1,0 +1,25 @@
+/// `query`: any report over the sites the caller may see.
+namespace ops
+
+pub fn Desk.query(d: view Desk, s: view store.Store, who: core.Access, q: core.Query) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let plan = q.check(now_ms())?
+    need_all(who, plan.scopes())?
+    let at = pick(s, who, plan.sites, plan.env)?
+    let r = admitted<core.Report, core.Error>(d) { t => report(s, t, ids_of(at), plan)? }?
+    for n in at.notes { r.about.notes.push(n.clone()) }
+    r.answer(plan)?
+}
+
+/// The same numbers without a table, for charts.
+pub fn Desk.query_report(d: view Desk, s: view store.Store, who: core.Access, q: core.Query) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let plan = q.check(now_ms())?
+    need_all(who, plan.scopes())?
+    let at = pick(s, who, plan.sites, plan.env)?
+    let r = admitted<core.Report, core.Error>(d) { t => report(s, t, ids_of(at), plan)? }?
+    for n in at.notes { r.about.notes.push(n.clone()) }
+    r
+}
+
+priv fn need_all(who: core.Access, asked: core.Scopes) fails { core.Error } {
+    for i in 0..core.SCOPES.len() { if asked.has(core.SCOPES[i].0) { who.need(core.SCOPES[i].0)? } }
+}

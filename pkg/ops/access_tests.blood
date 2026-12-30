@@ -1,0 +1,57 @@
+/// Users hand out no more than they have.
+namespace ops
+
+test "a token never gives more than its user has, now or later" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let setup = s.setup_token(.None)? ?? ""
+        let owner = s.setup(setup, "ann@example.com", "Ann", "correct horse battery")?.user
+        let plain = create_token(s, owner, TokenArgs { name: "agent" })?.rows[0][0].text()
+        assert s.bearer(plain)? is .Some(x) && x.scopes == core.agent_scopes() && x.who == "agent (ann@example.com)"
+        // Raw events are in no role, not even the owner's.
+        let raw = TokenArgs { name: "raw", scopes: ["persons:read"] }
+        assert (try create_token(s, owner, raw)) is .Err(e) && e.code == .Forbidden && e.fix.contains("yourself first")
+        let _ = set_member(s, owner, MemberArgs { email: "Ann@Example.com", grant: .Some(["persons:read"]) })?
+        let same = s.users()?[0].clone()
+        assert same.role is .Owner
+        let given = create_token(s, same, raw)?.rows[0][0].text()
+        let who = s.bearer(given)? ?? { fail core.Error.new(.Internal, "no bearer", "") }
+        assert d.events(s, who, core.EventsArgs { site: "blog" })?.rows.len() == 2
+        // Taken from the user, it is gone from the token.
+        let _ = set_member(s, same, MemberArgs { email: "ann@example.com", grant: .Some([]) })?
+        assert s.bearer(given)? is .Some(x) && !x.scopes.has(.PersonsRead)
+
+        assert code_of(try set_member(s, same, MemberArgs { email: "bob@example.com" })) == "not_found"
+        let _ = set_member(s, same, MemberArgs { email: "bob@example.com", password: .Some("another long one"), sites: .Some(["blog"]) })?
+        let bob = s.users()?.find({ u => u.email == "bob@example.com" }) ?? { fail core.Error.new(.Internal, "no bob", "") }
+        let his = bob.clone()
+        assert code_of(try create_token(s, his, TokenArgs { name: "x", scopes: ["sites:write"] })) == "forbidden"
+        assert code_of(try list_members(s, his)) == "forbidden"
+        assert code_of(try set_member(s, his, MemberArgs { email: "bob@example.com", role: .Some(.Owner) })) == "forbidden"
+        let wide = create_token(s, his, TokenArgs { name: "wide", sites: ["*"] })?.rows[0][0].text()
+        let sees = s.bearer(wide)? ?? { fail core.Error.new(.Internal, "no bearer", "") }
+        assert [r[0].text() for r in d.sites(s, sees, core.SitesArgs {})?.rows] == ["blog"]
+        // He sees and revokes only his own.
+        assert list_tokens(s, his)?.rows.len() == 1 && list_tokens(s, same)?.rows.len() == 3
+        assert code_of(try revoke_token(s, his, 1)) == "not_found"
+        assert code_of(try revoke_token(s, same, 3)) == "ok"
+        assert s.bearer(wide)? is .None
+    }
+}
+
+test "JSON calls name what is wrong" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        assert d.call(s, admin(), .Sites, "{}")?.rows.len() == 3
+        assert (try d.call(s, admin(), .Query, "{\"kind\":\"trend\",\"site\":\"shop\"}")) is .Err(e) && e.message == "no argument 'site'" && e.fix.contains("sites")
+        assert (try d.call(s, admin(), .Overview, "[]")) is .Err(e) && e.code == .BadArgument
+        assert code_of(try d.call(s, admin(), .Flags, "{}")) == "not_found"
+        assert [o.name() for o in served(agent([.All]))] == ["overview", "query", "schema", "sites"]
+    }
+}
