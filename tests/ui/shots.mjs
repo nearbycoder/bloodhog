@@ -40,9 +40,9 @@ try {
       for (let i = 0; i < 9; i++) await p.key('ArrowLeft')
       await wait(100)
       await p.shot(path.join(folder, `chart-picked-${width}-${dark ? 'dark' : 'light'}.png`), { full: false })
-      await p.go(`${s.url}/settings`)
-      await p.fill('input[name=name]', 'Claude Code')
-      await p.after(() => p.click('main form.form .button'))
+      await p.go(`${s.url}/settings/account?open=token`)
+      await p.fill('#token input[name=name]', 'Claude Code')
+      await p.after(() => p.click('#token .button'))
       await shoot('token-made')
       p.close()
     }

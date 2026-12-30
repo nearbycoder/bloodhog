@@ -13,12 +13,17 @@ export const PAGES = [
   ['report-funnel', '/reports?kind=funnel&site=fieldnotes&e=@visit&e=@signup&e=note_created'],
   ['report-retention', '/reports?kind=retention&site=fieldnotes&e=$pageview&interval=week&from=90d'],
   ['add-site', '/new'],
-  ['install', '/sites/new-idea/install'],
+  ['install', '/sites/new-idea/settings?open=tag&first=1'],
+  ['settings', '/settings'],
+  ['settings-find', '/settings/find?q=zone'],
   ['site-settings', '/sites/fieldnotes/settings'],
-  ['tokens', '/settings'],
+  ['site-settings-visitors', '/sites/fieldnotes/settings?open=mode'],
+  ['site-settings-dates', '/sites/harbor-shop/settings?open=dates'],
   ['people', '/settings/people'],
-  ['email', '/settings/email'],
+  ['people-add', '/settings/people?open=add'],
+  ['server', '/settings/server'],
   ['your-account', '/settings/account'],
+  ['token', '/settings/account?open=token'],
   ['forgot', '/forgot'],
   ['not-found', '/sites/nothing-here'],
 ]
@@ -51,4 +56,10 @@ export async function signIn(page, server, email, password) {
   await page.fill('input[name=email]', email)
   await page.fill('input[name=password]', password)
   await page.after(() => page.click('main form button'))
+}
+
+/** Opens a row of the settings, and waits until it stands still. */
+export async function openRow(page, id) {
+  await page.click(`#${id} > summary`)
+  await page.until(`document.getElementById('${id}').open && !document.getAnimations().length`)
 }
