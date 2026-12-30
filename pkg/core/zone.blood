@@ -1,0 +1,148 @@
+/// IANA time zones from the built-in database, with no file access.
+namespace core
+
+pub const SECOND_MS: i64 = 1_000
+pub const MINUTE_MS: i64 = 60_000
+pub const HOUR_MS: i64 = 3_600_000
+/// A day of exactly 24 hours. Calendar days come from `Zone.day_start`, never from this.
+pub const DAY_MS: i64 = 86_400_000
+
+priv const DAY_SECS: i64 = 86_400
+
+/// Changes of offset from 1970 to 2100. Outside that the nearest offset holds.
+@derive(Eq, Show)
+pub struct Zone {
+    pub name: str
+    priv first: i64
+    priv changes: Vec<i64>
+    priv offsets: Vec<i64>
+}
+
+pub fn Zone.utc() -> Zone { Zone { name: "UTC", first: 0, changes: [], offsets: [] } }
+
+/// Reads the whole packed database (about 0.3 MB), so keep the result instead of asking per event.
+pub fn Zone.named(name: str) -> Zone fails { Error } {
+    for line in tz_text().lines() {
+        if !line.contains(name) { continue }
+        let (names, rule) = split_line(line)
+        if names.contains(name) { return parse_rule(name, rule) }
+    }
+    fail Error.bad("no time zone '${one_line(clip(name, 64))}'", hint(name, zone_names(), "send an IANA name such as Europe/London"))
+}
+
+/// Every accepted name, links included.
+pub fn zone_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for line in tz_text().lines() {
+        let (names, _) = split_line(line)
+        out.append_move(move names)
+    }
+    out.sort()
+    out
+}
+
+priv fn split_line(line: str) -> (Vec<str>, str) {
+    let parts = line.split("|")
+    (parts[0].split(" "), parts[1].clone())
+}
+
+priv fn tz_text() -> str {
+    let packed = std.bytes.Bytes.with_capacity(TZ_PACKED.len() * 120)
+    for row in TZ_PACKED { packed.push_str(row) }
+    // The text is a constant that a test reads in full, so these cannot fail at run time.
+    let frame = std.enc.base64_decode_vec(packed.view_of(), .Standard) ?? []
+    let text = std.compress.zstd.decompress(frame, TZ_TEXT_BYTES) ?? []
+    std.text.from_utf8_lossy(text)
+}
+
+priv fn parse_rule(name: str, rule: str) -> Zone {
+    let z = Zone { name: name.clone(), first: 0, changes: [], offsets: [] }
+    let at: i64 = 0
+    let parts = rule.split(" ")
+    for i in 0..parts.len() {
+        let n = std.num.parse_i64_radix(parts[i], 36) ?? 0
+        if i == 0 {
+            z.first = n
+        } else if i % 2 == 1 {
+            at += n
+            z.changes.push(at)
+        } else {
+            z.offsets.push(n)
+        }
+    }
+    z
+}
+
+/// Index of the first change after `secs`.
+priv fn next_change(z: Zone, secs: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = z.changes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if z.changes[mid] <= secs { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn offset_before(z: Zone, change: u64) -> i64 { if change == 0 { z.first } else { z.offsets[change - 1] } }
+
+/// Seconds east of UTC at `ms`.
+pub fn Zone.offset_at(z: Zone, ms: i64) -> i64 { offset_before(z, next_change(z, floor_div(ms, 1000))) }
+
+/// The clock on the wall at `ms`.
+pub fn Zone.local(z: Zone, ms: i64) -> std.time.DateTime {
+    let secs = floor_div(ms, 1000)
+    let wall = secs + z.offset_at(ms)
+    let day = floor_div(wall, DAY_SECS)
+    let rest = (wall - day * DAY_SECS).to_u64()
+    std.time.DateTime {
+        date: std.time.civil_from_days(day),
+        time: std.time.TimeOfDay {
+            hour: std.time.Hour((rest / 3600).to_u8()),
+            minute: std.time.Minute((rest / 60 % 60).to_u8()),
+            second: std.time.Second((rest % 60).to_u8()),
+            nano: std.time.Nano(((ms - secs * 1000) * 1_000_000).to_u32()),
+        },
+    }
+}
+
+/// The calendar day at `ms`.
+pub fn Zone.date(z: Zone, ms: i64) -> std.time.Date { z.local(ms).date }
+
+/// When a wall clock first shows `dt`. A time the clock jumps over gives the moment of the jump.
+pub fn Zone.instant(z: Zone, dt: std.time.DateTime) -> i64 {
+    let wall = wall_secs(dt)
+    // No zone is more than a day from UTC, so the answer lies between the changes around `wall`.
+    let k = next_change(z, wall - DAY_SECS * 2)
+    let secs = loop {
+        let at = wall - offset_before(z, k)
+        let from = if k == 0 { std.i64.MIN } else { z.changes[k - 1] }
+        if at < from { break from }
+        if k == z.changes.len() || at < z.changes[k] { break at }
+        k += 1
+    }
+    secs * 1000 + (dt.time.nano / 1_000_000).to_i64()
+}
+
+/// The first moment of the day. Midnight is skipped or repeated by some clock changes.
+pub fn Zone.day_start(z: Zone, d: std.time.Date) -> i64 { z.instant(at_midnight(d)) }
+
+/// The first moment of the next day.
+pub fn Zone.day_end(z: Zone, d: std.time.Date) -> i64 { z.day_start(std.time.add_days(d, 1)) }
+
+pub fn at_midnight(d: std.time.Date) -> std.time.DateTime {
+    std.time.DateTime { date: d, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } }
+}
+
+priv fn wall_secs(dt: std.time.DateTime) -> i64 {
+    let hour: u8 = dt.time.hour
+    let minute: u8 = dt.time.minute
+    let second: u8 = dt.time.second
+    std.time.days_from_civil(dt.date) * DAY_SECS + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64()
+}
+
+/// Division that rounds down, also below zero. `by` is above zero.
+pub fn floor_div(n: i64, by: i64) -> i64 requires by > 0 {
+    let q = n / by
+    if n % by < 0 { q - 1 } else { q }
+}

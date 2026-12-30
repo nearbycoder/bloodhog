@@ -1,0 +1,39 @@
+namespace core
+
+priv fn minor(text: str, currency: str) -> i64 fails { Error } { Money.parse(text, currency)?.minor }
+
+test "each currency keeps its own decimals" {
+    assert minor("19.99", "USD")? == 1999
+    assert minor("1000", "JPY")? == 1000
+    assert minor("5.125", "KWD")? == 5125
+    assert minor("-7.5", "eur")? == -750
+    assert minor(" 4.9e1 ", "EUR")? == 4900
+    assert minor("0", "EUR")? == 0
+}
+
+test "float noise is rounded and large sums stay exact" {
+    assert minor("19.990000000000002", "USD")? == 1999
+    assert minor("0.30000000000000004", "USD")? == 30
+    assert minor("0.005", "USD")? == 1
+    assert minor("-0.005", "USD")? == -1
+    assert minor("90071992547409.93", "USD")? == 9_007_199_254_740_993
+}
+
+test "amounts and currencies that cannot be read are refused" {
+    for text in ["", "abc", "1,99", "NaN", "Infinity", "1e30", "92233720368547758.08", "0x10", "1 2"] {
+        assert (try Money.parse(text, "USD")).is_err()
+    }
+    for code in ["", "US", "XXX", "USDT", "$$", "U D", "€"] {
+        assert (try Money.parse("1", code)).is_err()
+    }
+    assert Money.parse("92233720368547758.07", "USD")?.minor == std.i64.MAX
+}
+
+test "amounts print with every decimal" {
+    assert Money { minor: -5, currency: "USD" }.to_text() == "-0.05 USD"
+    assert Money { minor: 1000, currency: "JPY" }.to_text() == "1000 JPY"
+    assert Money { minor: 5, currency: "KWD" }.amount() == "0.005"
+    assert Money { minor: std.i64.MIN, currency: "USD" }.amount() == "-92233720368547758.08"
+    assert Money.parse_minor("-250", "gbp")?.to_text() == "-2.50 GBP"
+    assert (try Money.parse_minor("2.5", "GBP")).is_err()
+}

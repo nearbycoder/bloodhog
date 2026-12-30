@@ -1,0 +1,2 @@
+/// Segments, the in-memory table and the kernels that compute a `core.Report`.
+namespace engine

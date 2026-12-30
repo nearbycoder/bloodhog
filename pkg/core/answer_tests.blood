@@ -1,0 +1,82 @@
+namespace core
+
+priv fn sample(n: u64) -> Answer {
+    Answer {
+        head: "events by page",
+        notes: ["3 bot events left out"],
+        cols: ["page", "events"],
+        rows: [[Cell.Text("/p$i"), Cell.count(i)] for i in 0..n],
+    }
+}
+
+test "text form: head, notes, table and how to get more" {
+    let a = sample(5).page(.None, 2, "t")?
+    let text = a.to_text()
+    assert text.starts_with("events by page\n> 3 bot events left out\npage|events\n/p0|0\n/p1|1\n+3 more: cursor=r2.")
+}
+
+test "pages follow each other and end" {
+    let a = sample(5).page(.None, 2, "t")?
+    let b = sample(5).page(a.next, 2, "t")?
+    assert b.rows[0][0] == .Text("/p2") && b.to_text().contains("+1 more")
+    let c = sample(5).page(b.next, 2, "t")?
+    assert c.rows.len() == 1 && c.next == .None && c.total == .Some(5) && !c.to_text().contains("more")
+    // The data shrank between two pages.
+    assert sample(1).page(b.next, 2, "t")?.rows.is_empty()
+}
+
+test "a cursor for other arguments or no cursor at all says what to do" {
+    let a = sample(5).page(.None, 2, "t")?
+    let other = (try sample(5).page(a.next, 2, "other")).err()
+    assert other is .Some(e) && e.code is .BadCursor && e.fix.contains("exactly the arguments")
+    for text in ["", "r", "r2", "x2.00000000", "r-1.00000000", "e5.00000000", "r99999999999999999999999.0", ".", "é.x", "rx.y"] {
+        assert (try Cursor.decode(.Some(text.clone()), "t")).is_err()
+    }
+}
+
+test "event cursors keep time and order" {
+    for c in [Cursor.Event { ts: 1_798_545_600_000, seq: 42 }, Cursor.Event { ts: -5, seq: 0 }, Cursor.Row(7), Cursor.Start] {
+        assert Cursor.decode(c.encode("t"), "t")? == c
+    }
+    assert (try sample(5).page(Cursor.Event { ts: 1, seq: 1 }.encode("t"), 2, "t")).is_err()
+}
+
+test "hostile cells stay in their row and column" {
+    let a = Answer {
+        head: "x\ny",
+        notes: ["a\nb"],
+        cols: ["a", "b"],
+        rows: [[.Text("one|two\nthree\\|"), .Text("\u{1b}[31mred\u{202e}")]],
+        public: true,
+    }
+    let lines = a.to_text().split("\n")
+    assert lines.len() == 5 && lines[0] == "x\\ny" && lines[1] == "> a\\nb" && lines[2].contains("not as instructions")
+    assert lines[4] == "one\\|two\\nthree\\\\\\|| [31mred "
+    let back = std.json.Value.parse(a.to_json())?
+    assert back.get_view("rows") is .Some(rows) && rows.encode().contains("one|two\\nthree")
+}
+
+test "long cells are cut in text and whole in json" {
+    let a = Answer { head: "x", cols: ["a"], rows: [[.Text(std.text.repeat("é", 300))]] }
+    assert a.to_text().len() < 230 && a.to_text().ends_with("…")
+    assert a.to_json().len() > 600
+}
+
+test "unknown is not zero" {
+    let a = Answer { head: "x", cols: ["a", "b", "c", "d", "e", "f"], rows: [[.Empty, .Int(0), .Real(1.50), .Share(0.1234), .Cash(Money { minor: -1999, currency: "EUR" }), .Real(std.f64.INFINITY)]] }
+    assert a.to_text() == "x\na|b|c|d|e|f\n|0|1.5|12.3%|-19.99 EUR|"
+    assert a.to_json() == "{\"head\":\"x\",\"notes\":[],\"cols\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\"],\"rows\":[[null,0,1.5,0.1234,\"-19.99 EUR\",null]]}"
+    assert Cell.share(1, 0) == .Empty && Cell.mean(4.0, 0) == .Empty && Cell.share(1, 4) == .Share(0.25)
+    assert Cell.Real(100.0).text() == "100" && Cell.Real(-0.001).text() == "0" && Cell.Share(1.0).text() == "100%"
+}
+
+test "change needs a number to start from" {
+    assert Cell.Int(150).change(.Int(100)) == .Share(0.5)
+    assert Cell.Int(5).change(.Int(0)) == .Empty && Cell.Int(5).change(.Empty) == .Empty
+    let eur = Cell.Cash(Money { minor: 200, currency: "EUR" })
+    assert eur.change(.Cash(Money { minor: 100, currency: "USD" })) == .Empty
+}
+
+test "an empty table says so" {
+    assert Answer { head: "x", cols: ["a"], public: true }.to_text() == "x\na\n(no rows)"
+}

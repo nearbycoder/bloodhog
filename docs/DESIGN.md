@@ -30,6 +30,10 @@ This document is binding. If code needs to differ, change this file in the same 
 | `js/` | | | the browser tracker, the only hand-written JavaScript |
 | `deploy/` | | | Dockerfile, compose files, smoke test |
 
+Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
+
+`scripts/check.sh` runs check, lint and tests, and must pass before a commit.
+
 Files stay under 800 lines. Packages without caps stay pure so they test fast and can compile to WASM.
 
 ## Data model
@@ -39,7 +43,7 @@ Files stay under 800 lines. Packages without caps stay pure so they test fast an
 - **key**: public (write only, in clients) or secret (trusted ingest), bound to a dataset. States: active, retired (accepted with a warning), blocked.
 - **event**: `ts` (corrected), `client_ts`, `received_at`, `uuid`, `name`, `aid`, `id_kind` (none, device, user, cookieless), `device`, `session`, `window`, `view`, `g0..g4`, `source`, `trusted`, `traffic` (normal, internal, bot, ci), `privacy` bits, host, path, screen, country, region, browser, os, device type, release, `amount` (i64 minor units, may be negative), `currency`, `txn`, and the cleaned remaining properties.
 - **aid** is the dense per-dataset id of the raw `distinct_id`. A person id is never written on an event; `aid -> person` is applied at query time, so a merge or its undo is one map change.
-- **session** rows hold entry facts (referrer domain, UTM, click id kind, landing path, channel), start, end, views, events, engaged time. 30 minutes idle, 24 hours at most. Server, CLI and import events never open a session.
+- **session** rows hold entry facts (referrer domain, UTM, click id kind, landing path, channel), start, end, views, events, actions (events that are neither a view nor passive), engaged time. A session bounced when it has one view, no action and is shorter than 10 seconds. 30 minutes idle, 24 hours at most. Server, CLI and import events never open a session.
 - **money**: one count per `(dataset, event name, txn)`; a trusted event beats an untrusted one. Currencies are never added together.
 - **groups**: up to 5 types per site; a slot is never reused.
 
@@ -72,7 +76,14 @@ Paths: `/i/v1/analytics/events` and `/i/v1/ai/events` (PostHog v1); `/batch/`, `
 
 ## Queries
 
-One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel, retention, sessions, web, revenue, errors, overlap, lifecycle), `events` or goals, `measure`, `actor` (person, session, device, group slot), `where`, `by`, `from`, `to`, `interval`, `tz`, `compare`, `limit`, `cursor`. `site` is a normal breakdown column.
+One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel, retention, sessions, web, revenue, errors, overlap, lifecycle), `events` or goals, `measure`, `actor` (person, session, device, group slot), `where`, `by`, `from`, `to`, `interval`, `tz`, `compare`, `window`, `cohort`, `periods`, `traffic`, `limit`, `cursor`. `site` is a normal breakdown column.
+
+- `Query.check` reads every part once and returns a `Plan`; `engine` takes only a `Plan`. A combination that has no meaning is refused with the call to make instead, never ignored.
+- `window` is the funnel's conversion window. `cohort` (first_ever, first, recurring) and `periods` shape retention. `traffic` (normal, all, internal, bot, ci) replaces the default exclusion. `interval` also takes `auto`, which is a total when `by` is set, and `total`.
+- `7d` is today and the six days before it. A date as `to` is included.
+- A cursor carries a mark of the arguments it belongs to and is refused with others. It is not a secret and grants nothing.
+- Engine results are typed (`core.Report`); only `Report.answer` turns them into a table. A breakdown keeps 1,000 values and one `(other)`.
+- Overlaps of fewer than 10 people show as `<10`.
 
 - Days, weeks and months use the site's time zone with explicit boundaries, so 23 and 25 hour days are right. Cross-site answers use each site's own days and say so.
 - Bots and internal traffic are excluded by default and counted in a note.
@@ -90,7 +101,7 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 
 ## Agent surface
 
-Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`, `flags`, `flags_write`. Same structs as `/api/v1/*` and the CLI. MCP is stateless over `/mcp` (2025-06-18, 2025-11-25, 2026-07-28) with a bearer token; `bloodhog mcp` bridges stdio. Errors say what to send instead.
+Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`, `flags`, `flags_write`. Same structs as `/api/v1/*` and the CLI. In `sites_write` and `flags_write` an empty list changes nothing and `clear` empties a setting by name, because a command line cannot tell an empty list from an absent one; goals are `NAME=EVENT` with optional conditions. MCP is stateless over `/mcp` (2025-06-18, 2025-11-25, 2026-07-28) with a bearer token; `bloodhog mcp` bridges stdio. Errors say what to send instead.
 
 ## Client side
 

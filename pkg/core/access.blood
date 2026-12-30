@@ -1,0 +1,225 @@
+/// What a caller may do, and on which sites.
+namespace core
+
+/// The number of each scope is its bit in `Scopes` and is stored. Never change or reuse one.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    /// Send events. The only one a public key has, with `FlagsEval`.
+    Ingest
+    IngestTrusted
+    FlagsEval
+    QueryRead
+    ConfigRead
+    ConfigWrite
+    AnnotationsWrite
+    FlagsWrite
+    /// Names, raw events and timelines. Part of no role.
+    PersonsRead
+    PersonsDelete
+    Export
+    SitesWrite
+    KeysWrite
+    LinksWrite
+    MembersWrite
+}
+
+/// Every scope by name. The position is the stored bit.
+pub const SCOPES: [(Scope, str); 15] = [
+    (.Ingest, "ingest"),
+    (.IngestTrusted, "ingest:trusted"),
+    (.FlagsEval, "flags:eval"),
+    (.QueryRead, "query:read"),
+    (.ConfigRead, "config:read"),
+    (.ConfigWrite, "config:write"),
+    (.AnnotationsWrite, "annotations:write"),
+    (.FlagsWrite, "flags:write"),
+    (.PersonsRead, "persons:read"),
+    (.PersonsDelete, "persons:delete"),
+    (.Export, "export"),
+    (.SitesWrite, "sites:write"),
+    (.KeysWrite, "keys:write"),
+    (.LinksWrite, "links:write"),
+    (.MembersWrite, "members:write"),
+]
+
+priv fn scope_bit(s: Scope) -> u32 {
+    for i in 0..SCOPES.len() {
+        if SCOPES[i].0 == s { return 1u32 << i.to_u32() }
+    }
+    0
+}
+
+pub fn Scope.name(s: Scope) -> str {
+    for i in 0..SCOPES.len() {
+        if SCOPES[i].0 == s { return SCOPES[i].1.clone() }
+    }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Scopes {
+    /// As stored. Bits no version knows give no access.
+    pub bits: u32 = 0
+}
+
+pub fn Scopes.of(list: [Scope]) -> Scopes {
+    let bits: u32 = 0
+    for s in list { bits |= scope_bit(s) }
+    Scopes { bits }
+}
+
+pub fn Scopes.has(s: Scopes, one: Scope) -> bool { s.bits & scope_bit(one) != 0 }
+
+pub fn Scopes.union(a: Scopes, b: Scopes) -> Scopes { Scopes { bits: a.bits | b.bits } }
+
+/// Whether `a` gives nothing that `b` does not: a caller may only hand out scopes it has.
+pub fn Scopes.within(a: Scopes, b: Scopes) -> bool { a.bits & ~b.bits == 0 }
+
+/// Reads `query:read,config:read`.
+pub fn Scopes.parse(text: str) -> Scopes fails { Error } {
+    let bits: u32 = 0
+    for part in text.split(",") {
+        let name = part.trim()
+        let found: u32 = 0
+        for i in 0..SCOPES.len() {
+            if SCOPES[i].1 == name { found = 1u32 << i.to_u32() }
+        }
+        if found == 0 {
+            let names = [SCOPES[i].1.clone() for i in 0..SCOPES.len()]
+            fail Error.bad("no scope '${one_line(clip(name, 40))}'", hint(name, names, "scopes: ${std.text.join(names, ", ")}"))
+        }
+        bits |= found
+    }
+    Scopes { bits }
+}
+
+pub fn Scopes.text(s: Scopes) -> str { std.text.join([SCOPES[i].1.clone() for i in 0..SCOPES.len() if s.has(SCOPES[i].0)], ",") }
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Role {
+    Viewer
+    Editor
+    Admin
+    Owner
+}
+
+/// `persons:read` is in none of them and has to be granted by name.
+pub fn Role.scopes(r: Role) -> Scopes {
+    let viewer = Scopes.of([.QueryRead, .ConfigRead])
+    let editor = viewer.union(Scopes.of([.ConfigWrite, .AnnotationsWrite, .FlagsWrite]))
+    let admin = editor.union(Scopes.of([.SitesWrite, .KeysWrite, .PersonsDelete]))
+    match r {
+        .Viewer => viewer,
+        .Editor => editor,
+        .Admin => admin,
+        .Owner => admin.union(Scopes.of([.LinksWrite, .MembersWrite, .Export])),
+    }
+}
+
+/// What a new agent token gets: read reports, add annotations.
+pub fn agent_scopes() -> Scopes { Scopes.of([.QueryRead, .ConfigRead, .AnnotationsWrite]) }
+
+/// Sites by name: in a query the ones asked for, in a grant the ones allowed.
+@derive(Eq, Show)
+pub enum SiteRef {
+    All
+    Slug(str)
+    Tag(str)
+}
+
+pub fn SiteRef.parse(text: str) -> SiteRef fails { Error } {
+    let t = text.trim()
+    if t == "*" { return .All }
+    if t.starts_with("tag:") && t.len() > 4 && t.len() <= 68 { return .Tag(t[4..].clone()) }
+    if !is_slug(t) { fail Error.bad("'${one_line(clip(t, 68))}' is not a site", "send a site id such as my-app, tag:NAME, or * for all. sites lists them") }
+    .Slug(t)
+}
+
+pub fn SiteRef.text(r: SiteRef) -> str {
+    match r { .All => "*", .Slug(s) => s.clone(), .Tag(t) => "tag:$t" }
+}
+
+pub fn SiteRef.takes(r: SiteRef, s: Site) -> bool {
+    match r {
+        .All => true,
+        .Slug(slug) => slug == s.slug,
+        .Tag(tag) => s.tags.contains(tag),
+    }
+}
+
+/// No entry means every site. In a grant write `*` for that; an empty grant allows nothing.
+pub fn parse_site_refs(texts: Vec<str>) -> Vec<SiteRef> fails { Error } {
+    if texts.is_empty() { return [SiteRef.All] }
+    if texts.len() > 1_000 { fail Error.bad("${texts.len()} sites in one list", "use tag:NAME or *") }
+    [SiteRef.parse(t)? for t in texts]
+}
+
+/// The caller of one operation.
+@derive(Eq, Show)
+pub struct Access {
+    /// The user or token name, for the audit log.
+    pub who: str
+    pub scopes: Scopes
+    pub sites: Vec<SiteRef>
+}
+
+/// The sites a query gets, as positions in the list given to `Access.choose`.
+@derive(Eq, Show)
+pub struct Chosen {
+    pub at: Vec<u64>
+    /// `*` or a tag also matched this many sites the caller may not see. Say so in a note.
+    pub hidden: u64
+}
+
+pub fn Access.need(a: Access, scope: Scope) fails { Error } {
+    if a.scopes.has(scope) { return }
+    fail Error.new(.Forbidden, "this token lacks the scope ${scope.name()}", "ask an owner for a token with ${scope.name()}. It has: ${if a.scopes.bits == 0 { "nothing" } else { a.scopes.text() }}")
+}
+
+pub fn Access.sees(a: Access, s: Site) -> bool {
+    for r in a.sites {
+        if r.takes(s) { return true }
+    }
+    false
+}
+
+/// Picks the sites `want` names, in the order of `all`. A site the caller may not see is answered like
+/// one that does not exist. Archived sites are taken only by their slug.
+pub fn Access.choose(a: Access, want: Vec<SiteRef>, all: Vec<Site>) -> Chosen fails { Error } {
+    for r in want {
+        if r is .All { continue }
+        let known = all.any({ s => r.takes(s) && a.sees(s) })
+        if !known { fail unknown_site(a, r, all) }
+    }
+    let at: Vec<u64> = []
+    let hidden: u64 = 0
+    for i in 0..all.len() {
+        let named = want.any({ r => r is .Slug(_) && r.takes(all[i]) })
+        let taken = named || (!all[i].archived && want.any({ r => r.takes(all[i]) }))
+        if !taken { continue }
+        if a.sees(all[i]) { at.push(i) } else { hidden += 1 }
+    }
+    Chosen { at, hidden }
+}
+
+priv fn unknown_site(a: Access, r: SiteRef, all: Vec<Site>) -> Error {
+    let names: Vec<str> = []
+    for s in all {
+        if !a.sees(s) { continue }
+        if r is .Tag(_) {
+            for t in s.tags { if !names.contains("tag:$t") { names.push("tag:$t") } }
+        } else {
+            names.push(s.slug.clone())
+        }
+    }
+    let what = if r is .Tag(_) { "no site has" } else { "no site" }
+    Error.new(.NotFound, "$what '${r.text()}'", hint(r.text(), names, "sites lists the ones this token can see"))
+}
+
+/// The one site `slug` names, as a position in `all`.
+pub fn Access.one(a: Access, slug: str, all: Vec<Site>) -> u64 fails { Error } {
+    let r = SiteRef.parse(slug)?
+    if !(r is .Slug(_)) { fail Error.bad("this needs one site, not '${r.text()}'", "send one site id. sites lists them") }
+    a.choose([r], all)?.at[0]
+}

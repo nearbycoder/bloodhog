@@ -1,0 +1,17 @@
+Package {
+    name: "server"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "wire" }
+        Dep { name: "engine" }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "ops", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

@@ -1,0 +1,111 @@
+/// Property values: what an event carries, how a filter compares it, how it is written as JSON.
+namespace core
+
+@derive(Eq, Show)
+pub enum Value {
+    /// Absent, or JSON `null`. The two are never told apart.
+    Null
+    Bool(bool)
+    Int(i64)
+    /// Always finite.
+    Num(f64)
+    Str(str)
+    /// An array, an object, or a number no other variant holds exactly, as valid JSON text.
+    Json(str)
+}
+
+@derive(Eq, Show)
+pub struct Prop {
+    pub key: str
+    pub value: Value
+}
+
+/// Reads one JSON value. Fails only on malformed JSON.
+pub fn Value.from_cursor(c: std.json.Cursor) -> Value fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => .Null,
+        .Bool => .Bool(c.as_bool()?),
+        .Str => .Str(c.as_str()?),
+        .Number => from_number(std.text.from_utf8_lossy(c.raw()?)),
+        .Array | .Object => .Json(std.text.from_utf8_lossy(c.raw()?).trim()),
+    }
+}
+
+/// Reads JSON text that holds exactly one value.
+pub fn Value.from_json(text: str) -> Value fails { std.json.Bad } {
+    let whole = std.json.Cursor.new(text)
+    whole.skip_value()?
+    if !whole.at_end() { fail std.json.Bad { at: whole.offset(), field: .None, expected: "the end of the value", found: .Str } }
+    Value.from_cursor(std.json.Cursor.new(text))?
+}
+
+priv fn from_number(text: str) -> Value {
+    let raw = text.trim()
+    let whole = !raw.contains(".") && !raw.contains("e") && !raw.contains("E")
+    if whole {
+        // `-0` is a float in JavaScript; as an integer it is 0. Larger integers keep every digit as text.
+        let small: Option<i64> = try std.num.parse_i64(raw)
+        return match small { .Some(n) => .Int(n), .None => .Json(raw) }
+    }
+    let x = std.num.parse_f64(raw) ?? std.f64.INFINITY
+    if x.is_finite() { .Num(x) } else { .Json(raw) }
+}
+
+pub fn Value.push_json(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Num(x) => out.push_str(std.json.encode(x)),
+        .Str(s) => std.json.push_str(mut out, s),
+        .Json(s) => out.push_str(s),
+    }
+}
+
+pub fn Value.to_json(v: Value) -> str {
+    let out = std.bytes.Bytes.new()
+    v.push_json(mut out)
+    out.into_str_lossy()
+}
+
+/// The text shown in tables and used as a breakdown value. Absent is the empty text.
+pub fn Value.text(v: Value) -> str {
+    match v {
+        .Null => "",
+        .Str(s) => s.clone(),
+        _ => v.to_json(),
+    }
+}
+
+/// The number a measure or a `>` filter reads. Text that is a number counts, since many clients send one.
+pub fn Value.number(v: Value) -> Option<f64> {
+    match v {
+        .Int(n) => .Some(n.to_f64()),
+        .Num(x) => .Some(x),
+        .Str(s) => plain_number(s),
+        .Null | .Bool(_) | .Json(_) => .None,
+    }
+}
+
+priv fn plain_number(s: str) -> Option<f64> {
+    if s.is_empty() || s.len() > 40 { return .None }
+    let first = s.byte(0)
+    if !(first >= '0' && first <= '9') && first != '-' { return .None }
+    let .Ok(x) = try std.num.parse_f64(s) else { return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+/// Order by size when both are numbers and exact integers when both are integers; else no order.
+pub fn Value.compare(a: Value, b: Value) -> Option<Ordering> {
+    if a is .Int(x) && b is .Int(y) { return .Some(x.cmp(y)) }
+    let .Some(x) = a.number() else { return .None }
+    let .Some(y) = b.number() else { return .None }
+    .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal })
+}
+
+/// Property names the packages agree on. `wire` writes them, `engine` and `ops` read them.
+pub const P_ERROR_KEY: str = "$$exception_fingerprint"
+pub const P_ERROR_TYPE: str = "$$exception_type"
+pub const P_ERROR_MESSAGE: str = "$$exception_message"
+/// Milliseconds of attention an event adds to its session.
+pub const P_ENGAGED_MS: str = "$$engaged_ms"

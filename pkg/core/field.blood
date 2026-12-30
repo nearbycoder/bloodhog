@@ -1,0 +1,195 @@
+/// What a query can filter and split by.
+namespace core
+
+/// A built-in column. Everything else is a property.
+@derive(Copy, Eq, Show)
+pub enum Column {
+    Site
+    Event
+    User
+    Host
+    Page
+    Screen
+    Country
+    Region
+    Browser
+    Os
+    DeviceType
+    Release
+    Source
+    Trusted
+    Traffic
+    IdKind
+    Currency
+    Channel
+    Referrer
+    Landing
+    Exit
+    UtmSource
+    UtmMedium
+    UtmCampaign
+    UtmTerm
+    UtmContent
+    Click
+}
+
+/// Every column by the name a query uses.
+pub const COLUMNS: [(Column, str); 27] = [
+    (.Site, "site"),
+    (.Event, "event"),
+    (.User, "user"),
+    (.Host, "host"),
+    (.Page, "page"),
+    (.Screen, "screen"),
+    (.Country, "country"),
+    (.Region, "region"),
+    (.Browser, "browser"),
+    (.Os, "os"),
+    (.DeviceType, "device_type"),
+    (.Release, "release"),
+    (.Source, "source"),
+    (.Trusted, "trusted"),
+    (.Traffic, "traffic"),
+    (.IdKind, "id_kind"),
+    (.Currency, "currency"),
+    (.Channel, "channel"),
+    (.Referrer, "referrer"),
+    (.Landing, "landing"),
+    (.Exit, "exit"),
+    (.UtmSource, "utm_source"),
+    (.UtmMedium, "utm_medium"),
+    (.UtmCampaign, "utm_campaign"),
+    (.UtmTerm, "utm_term"),
+    (.UtmContent, "utm_content"),
+    (.Click, "click"),
+]
+
+pub fn Column.name(c: Column) -> str {
+    for i in 0..COLUMNS.len() {
+        if COLUMNS[i].0 == c { return COLUMNS[i].1.clone() }
+    }
+    ""
+}
+
+/// Known only for a whole visit, so it is read from the session and not from the event.
+pub fn Column.is_session(c: Column) -> bool {
+    c is .Channel | .Referrer | .Landing | .Exit | .UtmSource | .UtmMedium | .UtmCampaign | .UtmTerm | .UtmContent | .Click
+}
+
+@derive(Eq, Show)
+pub enum Field {
+    Column(Column)
+    /// `props.NAME`
+    Prop(str)
+    /// `person.NAME`, with today's value
+    Person(str)
+    /// `group.TYPE`: the key of the event's group of that type
+    Group(str)
+    /// `group.TYPE.NAME`: a property of that group, with today's value
+    GroupProp { kind: str, name: str }
+}
+
+priv const FIELD_HELP: str = "use site, event, page, country, browser, os, device_type, release, source, channel, referrer, landing, utm_source, props.NAME, person.NAME, group.TYPE or group.TYPE.NAME"
+
+pub fn Field.parse(text: str) -> Field fails { Error } {
+    let t = text.trim()
+    let shown = one_line(clip(t, 80))
+    for i in 0..COLUMNS.len() {
+        if COLUMNS[i].1 == t { return .Column(COLUMNS[i].0) }
+    }
+    match t {
+        "path" => return .Column(.Page),
+        "device" => return .Column(.DeviceType),
+        _ => {}
+    }
+    if after(t, "props.") is .Some(name) { return .Prop(name) }
+    if after(t, "person.") is .Some(name) { return .Person(name) }
+    if after(t, "group.") is .Some(rest) {
+        let dot: Option<u64> = try rest.find(".")
+        let kind = rest[..dot ?? rest.len()].clone()
+        if !is_group_type(kind) { fail Error.bad("'$shown' has no valid group type", "write group.TYPE or group.TYPE.NAME, such as group.company.plan") }
+        let .Some(at) = dot else { return .Group(kind) }
+        if at + 1 < rest.len() { return .GroupProp { kind, name: rest[at + 1..].clone() } }
+    }
+    let names = [COLUMNS[i].1.clone() for i in 0..COLUMNS.len()]
+    fail Error.bad("no field '$shown'", hint(t, names, "$FIELD_HELP. An event property needs the props. prefix"))
+}
+
+/// The rest of `t` after `prefix`, when there is some.
+priv fn after(t: str, prefix: str) -> Option<str> {
+    if t.len() > prefix.len() && t.starts_with(prefix) { .Some(t[prefix.len()..].clone()) } else { .None }
+}
+
+/// Group types are named by apps: letters, digits, `_`, `-` and spaces, at most 64 bytes.
+pub fn is_group_type(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '_' && b != '-' && b != ' ' { return false }
+    }
+    true
+}
+
+pub fn Field.text(f: Field) -> str {
+    match f {
+        .Column(c) => c.name(),
+        .Prop(name) => "props.$name",
+        .Person(name) => "person.$name",
+        .Group(kind) => "group.$kind",
+        .GroupProp { kind, name } => "group.$kind.$name",
+    }
+}
+
+/// Reading it reveals something about one person, so the caller needs `persons:read`.
+pub fn Field.is_personal(f: Field) -> bool { f is .Person(_) | .Column(.User) }
+
+priv fn text_value(s: str) -> Value { if s.is_empty() { .Null } else { .Str(s.clone()) } }
+
+/// What the event itself says for `c`. `.Null` for `Site` and session columns, which it does not know.
+pub fn Event.column(e: Event, c: Column) -> Value {
+    match c {
+        .Event => text_value(e.name),
+        .User => text_value(e.distinct_id),
+        .Host => text_value(e.host),
+        .Page => text_value(e.path),
+        .Screen => text_value(e.screen),
+        .Country => text_value(e.country),
+        .Region => text_value(e.r#region),
+        .Browser => text_value(e.browser),
+        .Os => text_value(e.os),
+        .DeviceType => text_value(e.device_type),
+        .Release => text_value(e.release),
+        .Source => .Str(wire_name(e.source)),
+        .Trusted => .Bool(e.trusted),
+        .Traffic => .Str(wire_name(e.traffic)),
+        .IdKind => .Str(wire_name(e.id_kind)),
+        .Currency => text_value(e.currency),
+        .Site | .Channel | .Referrer | .Landing | .Exit | .UtmSource | .UtmMedium | .UtmCampaign | .UtmTerm | .UtmContent | .Click => .Null,
+    }
+}
+
+/// What the visit says for `c`. `.Null` for columns only an event has.
+pub fn Session.column(s: Session, c: Column) -> Value {
+    match c {
+        .Channel => text_value(s.entry.channel),
+        .Referrer => text_value(s.entry.referrer),
+        .Landing => text_value(s.entry.landing),
+        .Exit => text_value(s.exit),
+        .UtmSource => text_value(s.entry.utm_source),
+        .UtmMedium => text_value(s.entry.utm_medium),
+        .UtmCampaign => text_value(s.entry.utm_campaign),
+        .UtmTerm => text_value(s.entry.utm_term),
+        .UtmContent => text_value(s.entry.utm_content),
+        .Click => text_value(s.entry.click),
+        .Host => text_value(s.host),
+        .Country => text_value(s.country),
+        .Browser => text_value(s.browser),
+        .Os => text_value(s.os),
+        .DeviceType => text_value(s.device_type),
+        .Release => text_value(s.release),
+        .Source => .Str(wire_name(s.source)),
+        .Traffic => .Str(wire_name(s.traffic)),
+        .Site | .Event | .User | .Page | .Screen | .Region | .Trusted | .IdKind | .Currency => .Null,
+    }
+}

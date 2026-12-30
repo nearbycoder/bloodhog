@@ -1,0 +1,273 @@
+/// Date ranges and buckets with explicit boundaries, so days of 23 and 25 hours are right.
+namespace core
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum WeekStart {
+    Monday
+    Sunday
+    Saturday
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Interval {
+    /// `total` with `by` and for reports that are one table, else hour, day, week or month by length
+    Auto
+    Hour
+    Day
+    Week
+    Month
+    /// One number for the whole range
+    Total
+}
+
+/// One end of a range before a time zone is known.
+@derive(Copy, Eq, Show)
+pub enum Edge {
+    Now
+    /// Days before today. `7d` is 6: today counts as one of the seven.
+    DaysAgo(i64)
+    HoursAgo(i64)
+    WeekStart
+    MonthStart
+    YearStart
+    /// A calendar day. As the end of a range the whole day is included.
+    On(std.time.Date)
+    /// An exact moment, in ms.
+    At(i64)
+}
+
+/// `from` and `to` of a query, still without a time zone.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: Edge
+    pub to: Edge
+}
+
+/// `[from, to)` in ms UTC. `to` is never later than the time it was resolved at.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub from: i64
+    pub to: i64
+}
+
+/// One period of a report.
+@derive(Eq, Show)
+pub struct Bucket {
+    pub from: i64
+    pub to: i64
+    /// `2026-12-29` for a day or the first day of a week, `2026-12`, or `2026-12-29T14:00+01:00`.
+    pub label: str
+    /// The range covers only a part of this period, or the period is not over.
+    pub partial: bool
+}
+
+pub const MAX_BUCKETS: u64 = 1_000
+
+priv const EDGE_HELP: str = "send 24h, 7d, 4w, today, yesterday, week, month, year, a date such as 2026-12-01, or a time such as 2026-12-01T09:00:00Z"
+
+priv fn parse_edge(name: str, text: str) -> Edge fails { Error } {
+    let t = text.trim()
+    match t {
+        "now" => return .Now,
+        "today" => return .DaysAgo(0),
+        "yesterday" => return .DaysAgo(1),
+        "week" => return .WeekStart,
+        "month" => return .MonthStart,
+        "year" => return .YearStart,
+        _ => {}
+    }
+    let date: Option<std.time.Date> = try std.time.parse_date(t)
+    if date is .Some(d) { return .On(d) }
+    let moment: Option<std.time.Timestamp> = try std.time.parse_rfc3339(t)
+    if moment is .Some(m) { return .At(floor_div(m.ns, 1_000_000)) }
+    let bad = Error.bad("cannot read $name '${one_line(clip(t, 40))}'", EDGE_HELP)
+    if t.len() < 2 || t.len() > 6 { fail bad }
+    let count: Option<u64> = try std.num.parse_u64(t[..t.floor_char_boundary(t.len() - 1)])
+    let .Some(n) = count else { fail bad }
+    if n == 0 { fail bad }
+    match t[t.floor_char_boundary(t.len() - 1)..] {
+        "h" => .HoursAgo(n.to_i64()),
+        "d" => .DaysAgo(n.to_i64() - 1),
+        "w" => .DaysAgo(n.to_i64() * 7 - 1),
+        _ => fail bad,
+    }
+}
+
+pub fn Span.parse(from: str, to: str) -> Span fails { Error } {
+    let a = parse_edge("from", from)?
+    if a is .Now { fail Error.bad("from=now is an empty range", EDGE_HELP) }
+    Span { from: a, to: parse_edge("to", to)? }
+}
+
+/// The first day of the week, month or year `d` is in.
+priv fn week_of(d: std.time.Date, start: WeekStart) -> std.time.Date {
+    let first: i64 = match start { .Monday => 0, .Sunday => 6, .Saturday => 5 }
+    let day: i64 = match std.time.weekday(d) { .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6 }
+    std.time.add_days(d, 0 - (day - first + 7) % 7)
+}
+
+priv fn month_of(d: std.time.Date) -> std.time.Date { std.time.Date { day: 1, ..d } }
+
+/// The range in one site's zone. `now` is the current time in ms.
+pub fn Span.resolve(s: Span, z: Zone, week: WeekStart, now: i64) -> Range fails { Error } {
+    let today = z.date(now)
+    let from = match s.from {
+        .Now => now,
+        .At(ms) => ms,
+        .HoursAgo(n) => now - n * HOUR_MS,
+        .DaysAgo(n) => z.day_start(std.time.add_days(today, 0 - n)),
+        .WeekStart => z.day_start(week_of(today, week)),
+        .MonthStart => z.day_start(month_of(today)),
+        .YearStart => z.day_start(std.time.Date { month: 1, day: 1, ..today }),
+        .On(d) => z.day_start(d),
+    }
+    let end = match s.to {
+        .Now => now,
+        .At(ms) => ms,
+        .HoursAgo(n) => now - n * HOUR_MS,
+        .DaysAgo(n) => z.day_end(std.time.add_days(today, 0 - n)),
+        .WeekStart => z.day_start(week_of(today, week)),
+        .MonthStart => z.day_start(month_of(today)),
+        .YearStart => z.day_start(std.time.Date { month: 1, day: 1, ..today }),
+        .On(d) => z.day_end(d),
+    }
+    if from >= now { fail Error.bad("the range starts in the future", "send an earlier from; now is ${moment_label(z, now)}") }
+    if from >= end { fail Error.bad("from is not before to", "swap from and to, or leave out to for a range up to now") }
+    Range { from, to: std.num.min(end, now) }
+}
+
+/// The same wall clock time, `days` and `months` earlier.
+priv fn earlier(z: Zone, ms: i64, days: i64, months: i64) -> i64 {
+    let wall = z.local(ms)
+    let date = std.time.add_months(std.time.add_days(wall.date, 0 - days), 0 - months)
+    z.instant(std.time.DateTime { date, time: wall.time })
+}
+
+priv fn shifted(r: Range, z: Zone, days: i64, months: i64) -> Range {
+    Range { from: earlier(z, r.from, days, months), to: earlier(z, r.to, days, months) }
+}
+
+/// The period just before, up to the same time of day, so an unfinished day is compared with the same
+/// part of an earlier one. Ranges that do not start at midnight move by their own length.
+pub fn Range.previous(r: Range, z: Zone) -> Range {
+    if z.day_start(z.date(r.from)) != r.from { return Range { from: r.from - (r.to - r.from), to: r.from } }
+    let first = std.time.days_from_civil(z.date(r.from))
+    let last = std.time.days_from_civil(z.date(r.to - 1))
+    shifted(r, z, last - first + 1, 0)
+}
+
+pub fn Range.year_before(r: Range, z: Zone) -> Range { shifted(r, z, 0, 12) }
+
+priv fn rough_days_ago(e: Edge, now: i64) -> i64 {
+    match e {
+        .Now => 0,
+        .DaysAgo(n) => n,
+        .HoursAgo(n) => n / 24,
+        .WeekStart => 7,
+        .MonthStart => 31,
+        .YearStart => 366,
+        .On(d) => floor_div(now, DAY_MS) - std.time.days_from_civil(d),
+        .At(ms) => (now - ms) / DAY_MS,
+    }
+}
+
+/// How long the range is in days, before it is resolved. Good enough to choose an interval.
+priv fn rough_days(s: Span, now: i64) -> i64 {
+    let end = std.num.max(rough_days_ago(s.to, now), 0)
+    std.num.max(rough_days_ago(s.from, now) - end, 0) + 1
+}
+
+/// What `auto` means for this range in a report over time.
+pub fn Span.interval(s: Span, now: i64) -> Interval {
+    let days = rough_days(s, now)
+    if days <= 2 { .Hour } else if days <= 92 { .Day } else if days <= 731 { .Week } else { .Month }
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `2026-11-01T01:00-04:00`. The offset tells the two hours of an autumn night apart.
+priv fn moment_label(z: Zone, ms: i64) -> str {
+    let wall = z.local(ms)
+    let offset = z.offset_at(ms) / 60
+    let size = offset.unsigned_abs()
+    let hour: u8 = wall.time.hour
+    let minute: u8 = wall.time.minute
+    let sign = if offset < 0 { "-" } else { "+" }
+    "${std.time.format_date(wall.date)}T${two(hour.to_u64())}:${two(minute.to_u64())}$sign${two(size / 60)}:${two(size % 60)}"
+}
+
+/// The full hour around `ms`, cut short by a clock change on either side.
+priv fn hour_around(z: Zone, ms: i64) -> Range {
+    let offset = z.offset_at(ms) * 1000
+    let from = floor_div(ms + offset, HOUR_MS) * HOUR_MS - offset
+    let k = next_change(z, floor_div(ms, 1000))
+    Range {
+        from: if k > 0 { std.num.max(from, z.changes[k - 1] * 1000) } else { from },
+        to: if k < z.changes.len() { std.num.min(from + HOUR_MS, z.changes[k] * 1000) } else { from + HOUR_MS },
+    }
+}
+
+/// The periods of `r`, in order and without gaps: each `to` is the next `from`. `now` decides
+/// whether the last one is over.
+pub fn buckets(r: Range, z: Zone, by: Interval, week: WeekStart, now: i64) -> Vec<Bucket> fails { Error } {
+    let out: Vec<Bucket> = []
+    if by is .Auto | .Total {
+        return [Bucket { from: r.from, to: r.to, label: "total", partial: false }]
+    }
+    if by is .Hour {
+        let at = r.from
+        while at < r.to {
+            let hour = hour_around(z, at)
+            push_bucket(mut out, r, hour.from, hour.to, moment_label(z, hour.from), now)?
+            at = hour.to
+        }
+        return out
+    }
+    let first = z.date(r.from)
+    let day = match by { .Week => week_of(first, week), .Month => month_of(first), _ => first }
+    let start = z.day_start(day)
+    while start < r.to {
+        let following = match by {
+            .Week => std.time.add_days(day, 7),
+            .Month => std.time.add_months(day, 1),
+            _ => std.time.add_days(day, 1),
+        }
+        let next = z.day_start(following)
+        let date = std.time.format_date(day)
+        // A day the zone skipped is empty and has no bucket.
+        if next > start { push_bucket(mut out, r, start, next, if by is .Month { date[..7].clone() } else { date }, now)? }
+        day = following
+        start = next
+    }
+    out
+}
+
+priv fn push_bucket(mut out: Vec<Bucket>, r: Range, from: i64, to: i64, move label: str, now: i64) fails { Error } {
+    if out.len() == MAX_BUCKETS {
+        fail Error.new(.TooExpensive, "more than $MAX_BUCKETS periods in this range", "send a longer interval, such as day, week or month, or a shorter range")
+    }
+    let partial = from < r.from || to > r.to || to > now
+    out.push(Bucket { from: std.num.max(from, r.from), to: std.num.min(to, r.to), label, partial })
+}
+
+/// The boundaries of `buckets`: one more than there are buckets. Bucket `i` is `[edges[i], edges[i + 1])`.
+pub fn edges(list: Vec<Bucket>) -> Vec<i64> {
+    let out = [b.from for b in list]
+    if list.len() > 0 { out.push(list[list.len() - 1].to) }
+    out
+}
+
+/// Reads `30m`, `24h`, `14d` or `2w` as milliseconds.
+pub fn parse_duration(name: str, text: str) -> i64 fails { Error } {
+    let t = text.trim()
+    let bad = Error.bad("cannot read $name '${one_line(clip(t, 40))}'", "send a number and m, h, d or w, such as 30m, 24h or 14d")
+    if t.len() < 2 || t.len() > 7 { fail bad }
+    let cut = t.floor_char_boundary(t.len() - 1)
+    let count: Option<u64> = try std.num.parse_u64(t[..cut])
+    let .Some(n) = count else { fail bad }
+    let unit = match t[cut..] { "m" => MINUTE_MS, "h" => HOUR_MS, "d" => DAY_MS, "w" => DAY_MS * 7, _ => fail bad }
+    if n == 0 { fail bad }
+    n.to_i64() * unit
+}

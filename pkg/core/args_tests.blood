@@ -1,0 +1,101 @@
+namespace core
+
+priv fn site_fix(json: str) -> str {
+    try { let _ = decode_args<SitesWriteArgs>(json)?.check()?; "ACCEPTED" } catch { Error { message, fix, .. } => "$message. $fix" }
+}
+
+priv fn flag_fix(json: str) -> str {
+    try { let _ = decode_args<FlagsWriteArgs>(json)?.check()?; "ACCEPTED" } catch { Error { message, fix, .. } => "$message. $fix" }
+}
+
+test "every operation has a name, a scope and an object schema that refuses unknown fields" {
+    for o in OPS {
+        assert Op.parse(o.name())? == o
+        assert o.scopes().bits != 0 && !o.about().is_empty()
+        let schema = o.schema()
+        assert schema.get_view("type") is .Some(_) && property_names(schema).len() > 3
+        assert schema.encode().contains("\"additionalProperties\":false")
+    }
+    let e = (try Op.parse("site")).err()
+    assert e is .Some(x) && x.fix.contains("sites")
+}
+
+test "the default agent token reads reports and cannot write or see people" {
+    let a = Access { who: "agent", scopes: agent_scopes(), sites: [.All] }
+    let open = [o.name() for o in OPS if a.may_call(o)]
+    assert open == ["overview", "query", "schema", "sites", "flags"]
+}
+
+test "overview, events, schema, sites and flags check their arguments" {
+    let o = decode_args<OverviewArgs>("{\"sites\":[\"tag:web\"],\"sort\":\"revenue\",\"from\":\"30d\"}")?.check()?
+    assert o.sites == [SiteRef.Tag("web")] && o.sort is .Revenue && o.span.from == Edge.DaysAgo(29)
+    assert (try decode_args<OverviewArgs>("{\"env\":\"dev\"}")?.check()).is_err()
+    let e = decode_args<EventsArgs>("{\"site\":\"shop\",\"event\":\"@signup\",\"user\":\"u1\"}")?.check()?
+    assert e.site == "shop" && e.event == .Some(EventRef.Goal("signup")) && e.user == .Some("u1") && e.traffic is .All
+    for bad in ["{\"site\":\"*\"}", "{\"site\":\"shop\",\"user\":\"\"}", "{\"site\":\"shop\",\"limit\":0}", "{\"site\":\"shop\",\"where\":[\"x\"]}"] {
+        assert (try decode_args<EventsArgs>(bad)?.check()).is_err()
+    }
+    assert decode_args<SchemaArgs>("{}")?.check()? == [SiteRef.All]
+    decode_args<SitesArgs>("{\"site\":\"shop\"}")?.check()?
+    assert (try decode_args<SitesArgs>("{\"site\":\"tag:a\"}")?.check()).is_err()
+    assert decode_args<FlagsArgs>("{\"sites\":[\"shop\"]}")?.check()? == [SiteRef.Slug("shop")]
+}
+
+test "a site edit reads every setting" {
+    let e = decode_args<SitesWriteArgs>("""
+        {"action":"create","site":"my-app","name":" My app ","domains":["Example.com/docs"],"tags":["web"],"tz":"Asia/Kolkata","currency":"eur",
+         "week_start":"sunday","goals":["signup=sign_up","old="],"id_mode":"persistent","keep_days":760}
+        """)?.check()?
+    assert e.name == .Some("My app") && e.zone == .Some("Asia/Kolkata") && e.currency == .Some("EUR") && e.week_start is .Some(.Sunday)
+    assert e.domains is .Some(d) && d[0].text() == "example.com/docs"
+    assert e.goals.len() == 1 && e.drop_goals == ["old"] && e.id_mode is .Some(.Persistent) && e.keep_days == .Some(760)
+}
+
+test "a wrong site change says what to send" {
+    assert site_fix("{\"action\":\"create\",\"site\":\"My App\"}").contains("my-app")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\"}").contains("at least one of")
+    assert site_fix("{\"action\":\"delete\",\"site\":\"a\",\"name\":\"b\"}").contains("takes no settings")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"tz\":\"Mars\"}").contains("IANA")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"currency\":\"EURO\"}").contains("ISO 4217")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"domains\":[\"https://a.com\"]}").contains("no https")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"goals\":[\"signup\"]}").contains("NAME=EVENT")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"name\":\"a\\nb\"}").contains("one line")
+    assert site_fix("{\"action\":\"delete\",\"site\":\"a\"}") == "ACCEPTED"
+}
+
+test "a list is emptied by name, never by leaving it out" {
+    let e = decode_args<SitesWriteArgs>("{\"action\":\"update\",\"site\":\"a\",\"clear\":[\"tags\"]}")?.check()?
+    assert e.tags == .Some([]) && e.domains == .None
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"tags\":[]}").contains("at least one of")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"tags\":[\"x\"],\"clear\":[\"tags\"]}").contains("both set and cleared")
+    assert site_fix("{\"action\":\"update\",\"site\":\"a\",\"clear\":[\"tag\"]}").contains("tags")
+    let f = decode_args<FlagsWriteArgs>("{\"action\":\"set\",\"flag\":\"f\",\"sites\":[\"a\"],\"clear\":[\"where\"]}")?.check()?
+    assert f.where == .Some([]) && f.variants == .None
+}
+
+test "a scope for each kind of site change" {
+    for pair in [("update", Scope.ConfigWrite), ("create", .SitesWrite), ("delete", .SitesWrite), ("rotate_key", .KeysWrite)] {
+        let args = decode_args<SitesWriteArgs>("{\"action\":\"${pair.0}\",\"site\":\"a\"}")?
+        assert args.scope() == pair.1
+    }
+}
+
+test "a flag edit checks shares, percentages and sites" {
+    let e = decode_args<FlagsWriteArgs>("{\"action\":\"set\",\"flag\":\"new-checkout\",\"sites\":[\"*\"],\"rollout\":50,\"variants\":[\"a=30\",\"b=70\"],\"actor\":\"group:company\"}")?.check()?
+    assert e.variants == .Some([Variant { name: "a", percent: 30 }, Variant { name: "b", percent: 70 }]) && e.actor == .Some(Actor.Group("company"))
+    assert flag_fix("{\"action\":\"set\",\"flag\":\"f\",\"sites\":[],\"enabled\":true}").contains("send * for all")
+    assert flag_fix("{\"action\":\"set\",\"flag\":\"f\",\"sites\":[\"a\"],\"rollout\":101}").contains("0 to 100")
+    assert flag_fix("{\"action\":\"set\",\"flag\":\"f\",\"sites\":[\"a\"],\"variants\":[\"a=30\",\"b=60\"]}").contains("add up to 90")
+    assert flag_fix("{\"action\":\"set\",\"flag\":\"f\",\"sites\":[\"a\"],\"variants\":[\"a=50\",\"a=50\"]}").contains("twice")
+    assert flag_fix("{\"action\":\"set\",\"flag\":\"f\",\"sites\":[\"a\"]}").contains("at least one of")
+    assert flag_fix("{\"action\":\"delete\",\"flag\":\"f\",\"sites\":[\"a\"],\"enabled\":true}").contains("takes no settings")
+    assert flag_fix("{\"action\":\"delete\",\"flag\":\"f\",\"sites\":[\"a\"]}") == "ACCEPTED"
+    assert flag_fix("{\"action\":\"set\",\"flag\":\"a b\",\"sites\":[\"a\"],\"enabled\":true}").contains("new-checkout")
+}
+
+test "write arguments read the same from the command line" {
+    let a = cli.parse<SitesWriteArgs>(["update", "my-app", "--domains", "a.com", "--domains", "b.com", "--goals", "signup=sign_up", "--week-start", "sunday"])?
+    assert a.domains == ["a.com", "b.com"] && a.week_start is .Some(.Sunday) && a.tags.is_empty()
+    assert a == decode_args<SitesWriteArgs>(std.json.encode(a))?
+    assert cli.parse<SitesWriteArgs>(["rotate_key", "my-app", "--key", "secret"])?.key is .Secret
+}

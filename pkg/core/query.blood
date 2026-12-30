@@ -1,0 +1,397 @@
+/// The one query every report is asked with, and the checked form the engine runs.
+namespace core
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Kind {
+    /// A measure over time, or split with by
+    Trend
+    /// How many go through the events in order
+    Funnel
+    /// How many come back in later periods
+    Retention
+    /// Visits: count, length, bounces
+    Sessions
+    /// Visitors, views, bounces and engaged time, split by page, channel, country and so on
+    Web
+    /// Gross, refunds and net for each currency
+    Revenue
+    /// Error groups with counts and releases
+    Errors
+    /// People shared between sites of a link group
+    Overlap
+    /// New, returning, resurrecting and dormant actors
+    Lifecycle
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Compare {
+    None
+    Previous
+    /// The same dates one year before
+    Year
+}
+
+/// Who joins a retention cohort, and when.
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Cohort {
+    /// Only actors whose first ever start event is in the range
+    @cli.Value(name: "first_ever", alias: "first-ever")
+    FirstEver
+    /// Once, at the first start event in the range
+    First
+    /// In every period with a start event
+    Recurring
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum TrafficSet {
+    /// Without bots, internal and CI traffic
+    Normal
+    All
+    Internal
+    Bot
+    Ci
+}
+
+pub fn TrafficSet.takes(s: TrafficSet, t: Traffic) -> bool {
+    match s {
+        .Normal => t is .Normal,
+        .All => true,
+        .Internal => t is .Internal,
+        .Bot => t is .Bot,
+        .Ci => t is .Ci,
+    }
+}
+
+/// Ask one report over one, some or all sites.
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct Query {
+    @cli.Command(positional: true)
+    pub kind: Kind
+    /// Event names, or goals such as @signup. trend: one series each, none means every event. funnel: the steps in order. retention: start and return. web and sessions: a goal to count conversions of
+    @cli.Command(delimiter: ",")
+    pub events: Vec<str> = []
+    /// Site ids, tag:NAME, or *. Empty means every site you may see
+    @cli.Command(delimiter: ",")
+    pub sites: Vec<str> = []
+    pub env: Env = .Prod
+    /// users, events, sessions, or sum, avg, min, max, p50, p75, p90, p95 or p99 of a number, such as sum:amount or p75:props.load_ms
+    pub measure: str = "users"
+    /// Who is counted: person, session, device, or group:TYPE such as group:company
+    pub actor: str = "person"
+    /// All must match: country=US|CA, props.level>=3, page~checkout, props.plan!=free, release=* (present)
+    pub where: Vec<str> = []
+    /// Split by site, page, country, browser, os, device_type, release, source, channel, referrer, landing, utm_source, props.NAME, person.NAME or group.TYPE
+    pub by: Option<str> = .None
+    /// 24h, 7d, 4w, today, yesterday, week, month, year, a date such as 2026-12-01, or a time. 7d is today and the six days before
+    pub from: str = "7d"
+    /// now, or a date, which is included
+    pub to: str = "now"
+    pub interval: Interval = .Auto
+    /// IANA time zone for every site. Without it each site uses its own days
+    pub tz: Option<str> = .None
+    pub compare: Compare = .None
+    /// funnel: the longest time from the first step to the last, such as 30m, 24h or 14d
+    pub window: str = "14d"
+    /// retention: who is in a cohort
+    pub cohort: Cohort = .FirstEver
+    /// retention: which later periods to show. Empty means day 1, 7, 30, week 1, 2, 4, 8 or month 1, 2, 3, 6
+    @cli.Command(delimiter: ",")
+    pub periods: Vec<u64> = []
+    pub traffic: TrafficSet = .Normal
+    pub limit: u64 = 20
+    /// From the last line of the previous answer, with the same arguments
+    pub cursor: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    /// Minor units, always kept apart by currency
+    Amount
+    Prop(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stat {
+    Sum
+    Avg
+    Min
+    Max
+    /// 50, 75, 90, 95 or 99
+    Percentile(u8)
+}
+
+@derive(Eq, Show)
+pub enum Measure {
+    /// Distinct actors
+    Users
+    Events
+    Sessions
+    Of { stat: Stat, target: Target }
+}
+
+priv const STATS: [(str, Stat); 10] = [
+    ("sum", .Sum),
+    ("avg", .Avg),
+    ("min", .Min),
+    ("max", .Max),
+    ("median", .Percentile(50)),
+    ("p50", .Percentile(50)),
+    ("p75", .Percentile(75)),
+    ("p90", .Percentile(90)),
+    ("p95", .Percentile(95)),
+    ("p99", .Percentile(99)),
+]
+
+pub fn Measure.parse(text: str) -> Measure fails { Error } {
+    let t = text.trim()
+    match t {
+        "users" | "actors" => return .Users,
+        "events" => return .Events,
+        "sessions" => return .Sessions,
+        _ => {}
+    }
+    let help = "send users, events, sessions, or STAT:NUMBER such as sum:amount, avg:props.value or p75:props.load_ms"
+    let bad = Error.bad("cannot read the measure '${one_line(clip(t, 60))}'", help)
+    let colon: Option<u64> = try t.find(":")
+    let .Some(cut) = colon else { fail bad }
+    for i in 0..STATS.len() {
+        if STATS[i].0 != t[..cut] { continue }
+        let of: str = t[cut + 1..].clone()
+        if of == "amount" { return .Of { stat: STATS[i].1, target: .Amount } }
+        if of.len() > 6 && of.starts_with("props.") { return .Of { stat: STATS[i].1, target: .Prop(of[6..].clone()) } }
+        if !of.is_empty() { fail Error.bad("'${one_line(clip(of, 60))}' is not a number to measure", "send ${STATS[i].0}:amount for money, or ${STATS[i].0}:props.${one_line(clip(of, 60))} for a property") }
+    }
+    fail bad
+}
+
+pub fn Measure.text(m: Measure) -> str {
+    match m {
+        .Users => "users",
+        .Events => "events",
+        .Sessions => "sessions",
+        .Of { stat, target } => {
+            let name = match stat { .Sum => "sum", .Avg => "avg", .Min => "min", .Max => "max", .Percentile(p) => "p$p" }
+            let of = match target { .Amount => "amount", .Prop(key) => "props.$key" }
+            "$name:$of"
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum Actor {
+    Person
+    Session
+    Device
+    /// A group type. Each site has its own slot for it.
+    Group(str)
+}
+
+pub fn Actor.parse(text: str) -> Actor fails { Error } {
+    let t = text.trim()
+    match t {
+        "person" | "user" => return .Person,
+        "session" => return .Session,
+        "device" => return .Device,
+        _ => {}
+    }
+    if t.starts_with("group:") && is_group_type(t[6..]) { return .Group(t[6..].clone()) }
+    fail Error.bad("no actor '${one_line(clip(t, 60))}'", if is_group_type(t) { "send person, session, device, or group:$t if $t is a group type" } else { "send person, session, device or group:TYPE" })
+}
+
+pub fn Actor.text(a: Actor) -> str {
+    match a { .Person => "person", .Session => "session", .Device => "device", .Group(kind) => "group:$kind" }
+}
+
+/// A query with every part read and checked. Goals and group types are still names, because each
+/// site has its own.
+@derive(Eq, Show)
+pub struct Plan {
+    pub kind: Kind
+    pub events: Vec<EventRef>
+    pub sites: Vec<SiteRef>
+    pub env: Env
+    pub measure: Measure
+    pub actor: Actor
+    pub where: Vec<Filter>
+    pub by: Option<Field>
+    pub span: Span
+    /// Never `Auto`.
+    pub interval: Interval
+    /// Set only when the caller chose one zone for all sites.
+    pub zone: Option<Zone>
+    pub compare: Compare
+    pub window_ms: i64
+    pub cohort: Cohort
+    pub periods: Vec<u64>
+    pub traffic: TrafficSet
+    pub limit: u64
+    pub cursor: Option<str>
+    /// The arguments a cursor belongs to. Give it to `Answer.page`.
+    pub tag: str
+}
+
+pub const MAX_LIMIT: u64 = 500
+pub const MAX_STEPS: u64 = 10
+priv const MAX_WINDOW_MS: i64 = 366 * 86_400_000
+
+pub fn check_limit(limit: u64) fails { Error } {
+    if limit == 0 || limit > MAX_LIMIT { fail Error.bad("limit is $limit", "send 1 to $MAX_LIMIT, and use cursor for more rows") }
+}
+
+/// How many events each kind takes.
+priv fn event_count(k: Kind) -> (u64, u64) {
+    match k {
+        .Trend | .Revenue => (0, MAX_STEPS),
+        .Funnel => (2, MAX_STEPS),
+        .Retention => (1, 2),
+        .Sessions | .Web | .Overlap | .Lifecycle => (0, 1),
+        .Errors => (0, 0),
+    }
+}
+
+priv fn check_events(k: Kind, n: u64) fails { Error } {
+    let (low, high) = event_count(k)
+    if n >= low && n <= high { return }
+    let name = wire_name(k)
+    let fix = match k {
+        .Funnel => "send 2 to $MAX_STEPS events in order, such as @visit,@signup",
+        .Retention => "send the start event and the return event, such as @signup,@active, or one event for both",
+        .Errors => "leave events out. Narrow it down with where, such as release=1.4.0",
+        .Trend | .Revenue => "send at most $MAX_STEPS events",
+        .Sessions | .Web | .Overlap | .Lifecycle => "send at most one event or goal",
+    }
+    fail Error.bad("$name does not work with $n events", fix)
+}
+
+priv fn check_interval(k: Kind, asked: Interval, split: bool, span: Span, now: i64) -> Interval fails { Error } {
+    let name = wire_name(k)
+    match k {
+        .Sessions | .Revenue if split && !(asked is .Auto | .Total) => {
+            fail Error.bad("$name with by has one row for each value", "leave interval out, or use kind trend with measure ${if k is .Sessions { "sessions" } else { "sum:amount" }}")
+        }
+        .Trend | .Sessions | .Revenue => if asked is .Auto { if split { .Total } else { span.interval(now) } } else { asked },
+        .Funnel | .Web | .Errors | .Overlap => {
+            if !(asked is .Auto | .Total) { fail Error.bad("$name has no interval", "leave interval out. For numbers over time use kind trend") }
+            .Total
+        }
+        .Retention | .Lifecycle => {
+            if asked is .Hour | .Total { fail Error.bad("$name does not work with interval ${wire_name(asked)}", "send day, week or month") }
+            if asked is .Auto { .Day } else { asked }
+        }
+    }
+}
+
+priv fn check_by(k: Kind, by: Option<Field>, events: u64) fails { Error } {
+    let .Some(field) = by else { return }
+    let name = wire_name(k)
+    let is_site = field is .Column(.Site)
+    match k {
+        .Errors | .Overlap => fail Error.bad("$name has no by", "leave by out. For one value use where, such as where country=US"),
+        .Retention | .Lifecycle => if !is_site { fail Error.bad("$name can only be split by site", "send by=site, or narrow it down with where, such as country=US") },
+        .Trend => if events > 1 && !is_site { fail Error.bad("by splits one event, and this names $events", "send one event with by, or leave by out for one series for each event") },
+        .Funnel | .Sessions | .Web | .Revenue => {}
+    }
+}
+
+priv fn check_periods(asked: Vec<u64>, by: Interval) -> Vec<u64> fails { Error } {
+    if asked.is_empty() {
+        return match by { .Week => [1, 2, 4, 8], .Month => [1, 2, 3, 6], _ => [1, 7, 30] }
+    }
+    if asked.len() > 31 { fail Error.bad("${asked.len()} periods", "send at most 31") }
+    let out = asked.clone()
+    out.sort()
+    for i in 0..out.len() {
+        if out[i] == 0 || out[i] > 366 { fail Error.bad("period ${out[i]} is out of range", "send periods from 1 to 366. Period 0 is the size of the cohort and always shown") }
+        if i > 0 && out[i] == out[i - 1] { fail Error.bad("period ${out[i]} is there twice", "send each period once") }
+    }
+    out
+}
+
+/// Reads and checks every argument. `now` is the current time in ms.
+pub fn Query.check(q: Query, now: i64) -> Plan fails { Error } {
+    let name = wire_name(q.kind)
+    check_limit(q.limit)?
+    check_events(q.kind, q.events.len())?
+    let events = [EventRef.parse(e)? for e in q.events]
+    let sites = parse_site_refs(q.sites)?
+    if q.env is .Dev && !(sites.len() == 1 && sites[0] is .Slug(_)) {
+        fail Error.bad("dev data is never part of an answer over several sites", "name one site, or use env prod or staging")
+    }
+    let measure = Measure.parse(q.measure)?
+    if !(measure is .Users) && !(q.kind is .Trend) {
+        fail Error.bad("$name has fixed columns and no measure", "leave measure out, or use kind trend with measure ${measure.text()}")
+    }
+    let actor = Actor.parse(q.actor)?
+    if !(actor is .Person) && q.kind is .Sessions | .Web | .Errors | .Overlap {
+        fail Error.bad("$name always counts people", "leave actor out")
+    }
+    if actor is .Session && q.kind is .Retention | .Lifecycle {
+        fail Error.bad("a session cannot come back", "send actor person, device or group:TYPE")
+    }
+    if !(q.compare is .None) && !(q.kind is .Trend | .Sessions | .Web | .Revenue) {
+        fail Error.bad("$name has no compare", "ask twice with other dates, or use kind trend, sessions, web or revenue")
+    }
+    let by: Option<Field> = match q.by { .Some(text) => .Some(Field.parse(text)?), .None => .None }
+    check_by(q.kind, by, events.len())?
+    let span = Span.parse(q.from, q.to)?
+    let interval = check_interval(q.kind, q.interval, by is .Some(_), span, now)?
+    let window_ms = parse_duration("window", q.window)?
+    if window_ms > MAX_WINDOW_MS { fail Error.bad("window ${q.window} is too long", "send at most 366d") }
+    let zone: Option<Zone> = match q.tz { .Some(text) => .Some(Zone.named(text)?), .None => .None }
+    Plan {
+        kind: q.kind,
+        events,
+        sites,
+        env: q.env,
+        measure,
+        actor,
+        where: parse_filters(q.where)?,
+        by,
+        span,
+        interval,
+        zone,
+        compare: q.compare,
+        window_ms,
+        cohort: q.cohort,
+        periods: check_periods(q.periods, interval)?,
+        traffic: q.traffic,
+        limit: q.limit,
+        cursor: q.cursor.clone(),
+        tag: args_tag("query", Query { limit: 0, cursor: .None, ..q.clone() }),
+    }
+}
+
+/// Text that is the same for the same arguments. Leave `limit` and `cursor` out of `args`.
+pub fn args_tag<T: std.Json>(tool: str, args: T) -> str { "$tool ${std.json.encode(args)}" }
+
+/// What the caller must hold to run it.
+pub fn Plan.scopes(p: Plan) -> Scopes {
+    let personal = p.where.any({ f => f.field.is_personal() }) || (p.by is .Some(f) && f.is_personal())
+    if personal { Scopes.of([.QueryRead, .PersonsRead]) } else { Scopes.of([.QueryRead]) }
+}
+
+/// One site's own dates for a plan.
+@derive(Eq, Show)
+pub struct Frame {
+    pub range: Range
+    /// The range to compare with.
+    pub before: Option<Range>
+    pub buckets: Vec<Bucket>
+}
+
+/// Turns the plan's dates into moments. `zone` is `plan.zone`, or else the site's own.
+pub fn Plan.frame(p: Plan, zone: Zone, week: WeekStart, now: i64) -> Frame fails { Error } {
+    let range = p.span.resolve(zone, week, now)?
+    let before: Option<Range> = match p.compare {
+        .None => .None,
+        .Previous => .Some(range.previous(zone)),
+        .Year => .Some(range.year_before(zone)),
+    }
+    Frame { range, before, buckets: buckets(range, zone, p.interval, week, now)? }
+}

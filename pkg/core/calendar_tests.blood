@@ -1,0 +1,126 @@
+namespace core
+
+priv fn span(from: str, to: str, zone: str, now: str) -> Range fails { Error, std.Malformed } {
+    Span.parse(from, to)?.resolve(Zone.named(zone)?, .Monday, ms(now)?)?
+}
+
+priv fn labels(list: Vec<Bucket>) -> str { std.text.join(["${b.label}${if b.partial { "*" } else { "" }}" for b in list], " ") }
+
+priv fn hours_of(b: Bucket) -> f64 { (b.to - b.from).to_f64() / 3_600_000.0 }
+
+test "7d is seven local days up to now" {
+    let r = span("7d", "now", "Asia/Kolkata", "2026-12-28T19:00:00Z")?
+    // 00:30 on the 29th in India.
+    assert r.from == ms("2026-12-22T18:30:00Z")? && r.to == ms("2026-12-28T19:00:00Z")?
+    let list = buckets(r, Zone.named("Asia/Kolkata")?, .Day, .Monday, ms("2026-12-28T19:00:00Z")?)?
+    assert labels(list) == "2026-12-23 2026-12-24 2026-12-25 2026-12-26 2026-12-27 2026-12-28 2026-12-29*"
+}
+
+test "dates include the whole last day and never pass now" {
+    let r = span("2026-12-01", "2026-12-03", "Europe/London", "2026-12-29T12:00:00Z")?
+    assert r.from == ms("2026-12-01T00:00:00Z")? && r.to == ms("2026-12-04T00:00:00Z")?
+    assert span("2026-12-28", "2026-12-31", "UTC", "2026-12-29T12:00:00Z")?.to == ms("2026-12-29T12:00:00Z")?
+    assert span("yesterday", "yesterday", "UTC", "2026-12-29T12:00:00Z")? == Range { from: ms("2026-12-28T00:00:00Z")?, to: ms("2026-12-29T00:00:00Z")? }
+    assert span("24h", "now", "UTC", "2026-12-29T12:00:00Z")?.from == ms("2026-12-28T12:00:00Z")?
+    assert span("month", "now", "America/New_York", "2027-01-01T03:00:00Z")?.from == ms("2026-12-01T05:00:00Z")?
+}
+
+test "days across a clock change have 23, 24.5 and 25 hours" {
+    let ny = Zone.named("America/New_York")?
+    let r = span("2026-10-31", "2026-11-02", "America/New_York", "2026-12-01T00:00:00Z")?
+    let list = buckets(r, ny, .Day, .Monday, ms("2026-12-01T00:00:00Z")?)?
+    assert [hours_of(b) for b in list] == [24.0, 25.0, 24.0]
+    let howe = span("2026-04-05", "2026-04-05", "Australia/Lord_Howe", "2026-12-01T00:00:00Z")?
+    assert (howe.to - howe.from) == 24 * HOUR_MS + HOUR_MS / 2
+}
+
+test "hours name both halves of a repeated hour and skip a missing one" {
+    let ny = Zone.named("America/New_York")?
+    let now = ms("2026-12-01T00:00:00Z")?
+    let autumn = buckets(span("2026-11-01", "2026-11-01", "America/New_York", "2026-12-01T00:00:00Z")?, ny, .Hour, .Monday, now)?
+    assert autumn.len() == 25
+    assert autumn[1].label == "2026-11-01T01:00-04:00" && autumn[2].label == "2026-11-01T01:00-05:00"
+    let spring = buckets(span("2026-03-08", "2026-03-08", "America/New_York", "2026-12-01T00:00:00Z")?, ny, .Hour, .Monday, now)?
+    assert spring.len() == 23 && spring[2].label == "2026-03-08T03:00-04:00"
+    let howe = Zone.named("Australia/Lord_Howe")?
+    let half = buckets(span("2026-04-05", "2026-04-05", "Australia/Lord_Howe", "2026-12-01T00:00:00Z")?, howe, .Hour, .Monday, now)?
+    assert half.len() == 25 && half[2].label == "2026-04-05T01:30+10:30" && hours_of(half[2]) == 0.5
+    for i in 1..half.len() { assert half[i].from == half[i - 1].to }
+    let nepal = Zone.named("Asia/Kathmandu")?
+    let day = buckets(span("2026-06-01", "2026-06-01", "Asia/Kathmandu", "2026-12-01T00:00:00Z")?, nepal, .Hour, .Monday, now)?
+    assert day.len() == 24 && day[0].label == "2026-06-01T00:00+05:45" && hours_of(day[0]) == 1.0
+}
+
+test "weeks and months start where the site says and mark cut periods" {
+    let z = Zone.named("Europe/London")?
+    let now = ms("2026-12-29T12:00:00Z")?
+    let r = span("2026-12-10", "now", "Europe/London", "2026-12-29T12:00:00Z")?
+    assert labels(buckets(r, z, .Week, .Monday, now)?) == "2026-12-07* 2026-12-14 2026-12-21 2026-12-28*"
+    assert labels(buckets(r, z, .Week, .Sunday, now)?) == "2026-12-06* 2026-12-13 2026-12-20 2026-12-27*"
+    let quarter = span("2026-10-01", "now", "Europe/London", "2026-12-29T12:00:00Z")?
+    let months = buckets(quarter, z, .Month, .Monday, now)?
+    assert labels(months) == "2026-10 2026-11 2026-12*"
+    assert hours_of(months[0]) == 31.0 * 24.0 + 1.0
+    assert labels(buckets(quarter, z, .Total, .Monday, now)?) == "total"
+}
+
+test "buckets touch each other and cover the range in every zone" {
+    let now = ms("2026-12-29T12:00:00Z")?
+    for name in ["America/New_York", "Europe/London", "Asia/Kolkata", "Asia/Kathmandu", "Australia/Lord_Howe", "Pacific/Apia", "America/Havana"] {
+        let z = Zone.named(name)?
+        for by in [Interval.Hour, Interval.Day, Interval.Week, Interval.Month] {
+            let start = if by is .Hour { "2026-11-20T03:17:00Z" } else { "2024-12-20T03:17:00Z" }
+            let r = Range { from: ms(start)?, to: now }
+            let list = buckets(r, z, by, .Monday, now)?
+            let at = edges(list)
+            assert at.len() == list.len() + 1 && at[0] == r.from && at[at.len() - 1] == r.to
+            for i in 1..list.len() { assert list[i].from == list[i - 1].to && list[i].to > list[i].from }
+        }
+    }
+}
+
+test "the day Samoa skipped has no bucket" {
+    let z = Zone.named("Pacific/Apia")?
+    let now = ms("2012-02-01T00:00:00Z")?
+    let r = Span.parse("2011-12-29", "2011-12-31")?.resolve(z, .Monday, now)?
+    assert labels(buckets(r, z, .Day, .Monday, now)?) == "2011-12-29 2011-12-31"
+}
+
+test "the previous period ends at the same time of day" {
+    let z = Zone.named("America/New_York")?
+    let r = span("7d", "now", "America/New_York", "2026-11-04T15:00:00Z")?
+    // 10:00 EST now, 10:00 EDT a week before.
+    assert r.previous(z) == Range { from: ms("2026-10-22T04:00:00Z")?, to: ms("2026-10-28T14:00:00Z")? }
+    let whole = span("2026-11-01", "2026-11-01", "America/New_York", "2026-12-01T00:00:00Z")?
+    assert whole.previous(z).to == whole.from
+    let rolling = span("24h", "now", "UTC", "2026-11-04T15:00:00Z")?
+    assert rolling.previous(Zone.utc()) == Range { from: ms("2026-11-02T15:00:00Z")?, to: ms("2026-11-03T15:00:00Z")? }
+    let leap = Range { from: ms("2024-02-29T00:00:00Z")?, to: ms("2024-03-01T00:00:00Z")? }
+    assert leap.year_before(Zone.utc()) == Range { from: ms("2023-02-28T00:00:00Z")?, to: ms("2023-03-01T00:00:00Z")? }
+}
+
+test "ranges that make no sense are refused" {
+    for from in ["", "7", "d", "0d", "-3d", "7x", "2026-13-01", "2026-02-30", "now", "7é", "99999999d"] {
+        assert (try Span.parse(from, "now")).is_err()
+    }
+    assert (try Span.parse("7d", "soon")).is_err()
+    let now = ms("2026-12-29T12:00:00Z")?
+    let backwards = try Span.parse("2026-12-10", "2026-12-01")?.resolve(Zone.utc(), .Monday, now)
+    assert backwards is .Err(e) && e.message == "from is not before to"
+    let future = try Span.parse("2027-01-01", "now")?.resolve(Zone.utc(), .Monday, now)
+    assert future is .Err(e) && e.message.contains("future")
+    let year = Span.parse("365d", "now")?.resolve(Zone.utc(), .Monday, now)?
+    let hours = try buckets(year, Zone.utc(), .Hour, .Monday, now)
+    assert hours is .Err(e) && e.code is .TooExpensive
+}
+
+test "auto picks a readable interval, and windows read as durations" {
+    let now = ms("2026-12-29T12:00:00Z")?
+    assert Span.parse("24h", "now")?.interval(now) is .Hour
+    assert Span.parse("7d", "now")?.interval(now) is .Day
+    assert Span.parse("2026-01-01", "now")?.interval(now) is .Week
+    assert Span.parse("2020-01-01", "now")?.interval(now) is .Month
+    assert Span.parse("2020-01-01", "2020-01-02")?.interval(now) is .Hour
+    assert parse_duration("window", "30m")? == 1_800_000 && parse_duration("window", "2w")? == 14 * DAY_MS
+    for bad in ["", "m", "0d", "5", "5y", "1.5h"] { assert (try parse_duration("window", bad)).is_err() }
+}

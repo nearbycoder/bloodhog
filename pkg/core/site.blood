@@ -1,0 +1,271 @@
+/// Sites, their datasets, keys and goals.
+namespace core
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Env {
+    Prod
+    Staging
+    /// Local traffic. Never part of an answer over several sites
+    Dev
+}
+
+/// How a browser visitor is told apart.
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum IdMode {
+    /// Cookieless until the app reports consent
+    Consent
+    Persistent
+    Cookieless
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum KeyKind {
+    /// Write only, ships in clients
+    Public
+    /// For trusted servers
+    Secret
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum KeyState {
+    Active
+    /// Still accepted, with a warning: old app versions live for years.
+    Retired
+    Blocked
+}
+
+@derive(Eq, Show)
+pub struct Site {
+    pub slug: str
+    pub name: str
+    pub tags: Vec<str> = []
+    pub domains: Vec<Domain> = []
+    /// IANA name.
+    pub zone: str = "UTC"
+    pub currency: str = "USD"
+    pub week_start: WeekStart = .Monday
+    /// Who is responsible for the data. Only sites with the same one can share a link group.
+    pub controller: str = ""
+    pub preset: str = ""
+    pub goals: Vec<Goal> = []
+    pub archived: bool = false
+}
+
+/// One site in one environment. Everything stored is keyed by `id`.
+@derive(Eq, Show)
+pub struct Dataset {
+    pub id: u32
+    pub site: str
+    pub env: Env
+    pub id_mode: IdMode = .Consent
+    /// Event months older than this are deleted. 0 keeps everything.
+    pub keep_days: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Key {
+    pub id: u32
+    pub dataset: u32
+    pub kind: KeyKind
+    pub state: KeyState
+}
+
+/// `example.com`, `*.example.com` or `example.com/docs`.
+@derive(Eq, Show)
+pub struct Domain {
+    /// Lower case, no port. `*.` in front also takes every subdomain, but not the bare domain.
+    pub host: str
+    /// Empty, or starts with `/` and does not end with it.
+    pub prefix: str = ""
+}
+
+pub fn Domain.parse(text: str) -> Domain fails { Error } {
+    let t = text.trim()
+    let shown = one_line(clip(t, 80))
+    let bad = Error.bad("'$shown' is not a domain", "send a host such as example.com or *.example.com, with an optional path such as example.com/docs and no https://")
+    let slash: Option<u64> = try t.find("/")
+    let cut = slash ?? t.len()
+    let host = std.text.ascii_lower_str(t[..cut].clone())
+    let name = if host.starts_with("*.") { host[2..].clone() } else { host.clone() }
+    if name.is_empty() || name.len() > 253 || t.contains("://") { fail bad }
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { fail bad }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { fail bad }
+        }
+    }
+    let prefix = t[cut..].clone()
+    while prefix.ends_with("/") { prefix = prefix[..prefix.len() - 1].clone() }
+    if prefix.contains("?") || prefix.contains("#") || prefix.contains(" ") { fail bad }
+    Domain { host, prefix }
+}
+
+pub fn Domain.text(d: Domain) -> str { "${d.host}${d.prefix}" }
+
+/// `/docs` takes `/docs` and `/docs/a`, not `/docsify`. A port in `host` is ignored.
+pub fn Domain.takes(d: Domain, host: str, path: str) -> bool {
+    let name = bare_host(host)
+    let same = if d.host.starts_with("*.") { name.len() > d.host.len() - 1 && name.ends_with(d.host[1..]) } else { name == d.host }
+    if !same || !path.starts_with(d.prefix) { return false }
+    d.prefix.is_empty() || path.len() == d.prefix.len() || path.byte(d.prefix.len()) == '/'
+}
+
+priv fn bare_host(host: str) -> str {
+    let low = std.text.ascii_lower_str(host.trim())
+    if low.starts_with("[") {
+        let end: Option<u64> = try low.find("]")
+        return low[1..end ?? low.len()].clone()
+    }
+    let colon: Option<u64> = try low.find(":")
+    low[..colon ?? low.len()].clone()
+}
+
+/// Traffic from these goes to `dev`, even with the production key.
+pub fn is_local_host(host: str) -> bool {
+    let name = bare_host(host)
+    name == "localhost" || name == "127.0.0.1" || name == "0.0.0.0" || name == "::1" || name.ends_with(".localhost") || name.ends_with(".local")
+}
+
+/// One event name with optional conditions.
+@derive(Eq, Show)
+pub struct Match {
+    pub event: str
+    pub where: Vec<Filter> = []
+}
+
+/// What a site calls `@signup`, `@activate` or `@purchase`: any one of its events.
+@derive(Eq, Show)
+pub struct Goal {
+    pub name: str
+    pub any: Vec<Match>
+}
+
+priv const GOAL_HELP: str = "write NAME=EVENT, NAME=EVENT|EVENT or NAME=EVENT{FILTER,FILTER}, such as subscribe=subscription_changed{props.status=active}. Put a \\ before | , { or } inside a name"
+
+/// Lower-case letters, digits and `_`, at most 40 bytes.
+pub fn is_goal_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 40 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}
+
+pub fn Goal.parse(text: str) -> Goal fails { Error } {
+    let shown = one_line(clip(text, 80))
+    let bad = Error.bad("cannot read the goal '$shown'", GOAL_HELP)
+    let eq: Option<u64> = try text.find("=")
+    let .Some(cut) = eq else { fail bad }
+    let name = text[..cut].trim()
+    if name.starts_with("@") { name = name[1..].clone() }
+    if !is_goal_name(name) { fail Error.bad("'${one_line(clip(name, 40))}' is not a goal name", "use lower-case letters, digits and _, such as key_action") }
+    let any: Vec<Match> = []
+    for part in alternatives(text[cut + 1..]) { any.push(parse_match(part, bad)?) }
+    Goal { name, any }
+}
+
+/// Splits at each `|` outside braces. Filters inside braces have a `|` of their own.
+priv fn alternatives(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let inside: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '{' { inside = true }
+        if b == '}' { inside = false }
+        if b == '|' && !inside {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..].clone())
+    out
+}
+
+priv fn parse_match(part: str, bad: Error) -> Match fails { Error } {
+    let sides = split_escaped(part, '{')
+    let event = unescape(sides[0].trim())
+    if event.is_empty() || event.len() > MAX_NAME_BYTES || sides.len() > 2 { fail bad.clone() }
+    if sides.len() == 1 { return Match { event } }
+    let rest = sides[1].trim()
+    if !rest.ends_with("}") { fail bad.clone() }
+    let where = [Filter.parse(f.trim())? for f in split_escaped(rest[..rest.len() - 1], ',')]
+    Match { event, where }
+}
+
+priv fn escape_name(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    for c in ["|", ",", "{", "}"] { out = out.replace(c, "\\$c") }
+    out
+}
+
+pub fn Goal.text(g: Goal) -> str {
+    let any: Vec<str> = []
+    for m in g.any {
+        if m.where.is_empty() {
+            any.push(escape_name(m.event))
+        } else {
+            let where = [f.text().replace(",", "\\,") for f in m.where]
+            any.push("${escape_name(m.event)}{${std.text.join(where, ",")}}")
+        }
+    }
+    "${g.name}=${std.text.join(any, "|")}"
+}
+
+/// An event a query names: `@signup` for a goal, anything else for an event as sent.
+@derive(Eq, Show)
+pub enum EventRef {
+    Goal(str)
+    Name(str)
+}
+
+pub fn EventRef.parse(text: str) -> EventRef fails { Error } {
+    let t = text.trim()
+    if t.is_empty() { fail Error.bad("an event name is empty", "send names such as $$pageview or goals such as @signup") }
+    if !t.starts_with("@") { return .Name(t) }
+    let name = t[1..].clone()
+    if !is_goal_name(name) { fail Error.bad("'${one_line(clip(t, 40))}' is not a goal", "a goal is @ and lower-case letters, digits or _, such as @signup") }
+    .Goal(name)
+}
+
+pub fn EventRef.text(e: EventRef) -> str {
+    match e { .Goal(name) => "@$name", .Name(name) => name.clone() }
+}
+
+/// One series, funnel step or side of a retention report, with goals replaced by the site's own events.
+@derive(Eq, Show)
+pub struct Step {
+    pub name: str
+    pub any: Vec<Match>
+}
+
+/// Looks the goals up in one site.
+pub fn Site.steps(s: Site, events: Vec<EventRef>) -> Vec<Step> fails { Error } {
+    let out: Vec<Step> = []
+    for e in events {
+        match e {
+            .Name(name) => out.push(Step { name: name.clone(), any: [Match { event: name.clone() }] }),
+            .Goal(name) => {
+                let at = s.goals.find_index({ g => g.name == name })
+                let .Some(i) = at else {
+                    let known = ["@${g.name}" for g in s.goals]
+                    fail Error.new(.NotFound, "site ${s.slug} has no goal @$name", hint("@$name", known, "map it with sites_write update --goals $name=EVENT, or send the event name"))
+                }
+                out.push(Step { name: "@$name", any: s.goals[i].any.clone() })
+            }
+        }
+    }
+    out
+}

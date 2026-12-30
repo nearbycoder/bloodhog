@@ -1,0 +1,3 @@
+/// Turns what clients send into `core.Event`: PostHog v0 and v1 bodies, native bodies, URLs, user
+/// agents, bots and channels.
+namespace wire

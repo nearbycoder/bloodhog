@@ -1,0 +1,63 @@
+/// Exact amounts: decimal text in, whole minor units stored. No float is involved.
+namespace core
+
+@derive(Eq, Show)
+pub struct Money {
+    /// Cents for EUR, yen for JPY, fils for KWD. Negative for refunds.
+    pub minor: i64
+    /// ISO 4217, upper case.
+    pub currency: str
+}
+
+/// ISO 4217 codes in use, by number of decimals. Funds, metals and test codes are left out.
+priv const NO_DECIMALS: str = " BIF CLP DJF GNF ISK JPY KMF KRW PYG RWF UGX VND VUV XAF XOF XPF "
+priv const THREE_DECIMALS: str = " BHD IQD JOD KWD LYD OMR TND "
+priv const TWO_DECIMALS: str = " AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CNY COP CRC CUP CVE CZK DKK DOP DZD EGP ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GTQ GYD HKD HNL HRK HTG HUF IDR ILS INR IRR JMD KES KGS KHR KPW KYD KZT LAK LBP LKR LRD LSL MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD PAB PEN PGK PHP PKR PLN QAR RON RSD RUB SAR SBD SCR SDG SEK SGD SHP SLE SLL SOS SRD SSP STN SVC SYP SZL THB TJS TMT TOP TRY TTD TWD TZS UAH USD UYU UZS VED VES WST XCD XCG YER ZAR ZMW ZWG ZWL "
+
+/// How many decimals the currency has, or `.None` for a code that is not a currency.
+pub fn currency_decimals(code: str) -> Option<u8> {
+    if code.len() != 3 || code.contains(" ") { return .None }
+    let key = " $code "
+    if TWO_DECIMALS.contains(key) { return .Some(2) }
+    if NO_DECIMALS.contains(key) { return .Some(0) }
+    if THREE_DECIMALS.contains(key) { return .Some(3) }
+    .None
+}
+
+/// Reads an amount in major units, such as `19.99` or the raw JSON number `4.9e1`.
+/// Digits past the currency's last decimal are rounded, half away from zero: clients that add floats
+/// send `19.990000000000002`.
+pub fn Money.parse(text: str, currency: str) -> Money fails { Error } {
+    let code = std.text.ascii_upper_str(currency.trim())
+    let .Some(decimals) = currency_decimals(code) else {
+        fail Error.bad("unknown currency '${one_line(clip(currency, 16))}'", "send a three-letter ISO 4217 code such as EUR")
+    }
+    let bad = Error.bad("cannot read the amount '${one_line(clip(text, 40))}'", "send a plain decimal number in major units, such as 19.99")
+    let exact = decimal.Decimal.parse(text.trim()) catch { _ => fail bad }
+    let shifted = exact.rescale(decimals, .HalfAwayFromZero) catch { _ => fail bad }
+    let (lo, hi, negative, _) = shifted.to_parts()
+    if hi != 0 || lo > std.i64.MAX.to_u64() { fail bad }
+    Money { minor: if negative { 0 - lo.to_i64() } else { lo.to_i64() }, currency: code }
+}
+
+/// Reads an amount that is already in minor units, for clients that send cents.
+pub fn Money.parse_minor(text: str, currency: str) -> Money fails { Error } {
+    let one = Money.parse("1", currency)?
+    let minor = std.num.parse_i64(text.trim()) catch {
+        _ => fail Error.bad("cannot read '${one_line(clip(text, 40))}' as minor units", "send a whole number, such as 1999 for 19.99")
+    }
+    Money { minor, currency: one.currency }
+}
+
+/// Major units with every decimal of the currency: `-19.99`, `1000`, `5.125`.
+pub fn Money.amount(m: Money) -> str {
+    let decimals = (currency_decimals(m.currency) ?? 2).to_u64()
+    let digits = "${m.minor.unsigned_abs()}"
+    while digits.len() <= decimals { digits = "0$digits" }
+    let whole: view str = digits[..digits.len() - decimals]
+    let sign = if m.minor < 0 { "-" } else { "" }
+    if decimals == 0 { "$sign$whole" } else { "$sign$whole.${digits[digits.len() - decimals..]}" }
+}
+
+/// `19.99 EUR`
+pub fn Money.to_text(m: Money) -> str { "${m.amount()} ${m.currency}" }

@@ -1,0 +1,376 @@
+/// Turns a report into the compact table agents, the CLI and exports show.
+namespace core
+
+const OTHER_TEXT: str = "(other)"
+const MISSING_TEXT: str = "(none)"
+
+/// `*` marks a period that is not complete.
+priv fn period_text(b: Bucket) -> str { if b.partial { "${b.label}*" } else { b.label.clone() } }
+
+/// The text of a row's or series' key. `buckets` are the report's own.
+pub fn Slice.text(k: Slice, buckets: Vec<Bucket>) -> str {
+    match k {
+        .All => "all",
+        .Period(i) => if i < buckets.len() { period_text(buckets[i]) } else { "" },
+        .Is(s) => s.clone(),
+        .Missing => MISSING_TEXT.clone(),
+        .Other => OTHER_TEXT.clone(),
+    }
+}
+
+/// The table under construction.
+priv struct Table {
+    cols: Vec<str>
+    rows: Vec<Vec<Cell>>
+    notes: Vec<str>
+}
+
+priv fn add_cols(mut cols: Vec<str>, names: [str]) { for n in names { cols.push(n.clone()) } }
+
+priv fn add_cells(mut row: Vec<Cell>, cells: Vec<Cell>) { for c in cells { row.push(c.clone()) } }
+
+priv fn cell_at(cells: Vec<Cell>, i: u64) -> Cell { if i < cells.len() { cells[i].clone() } else { .Empty } }
+
+priv fn table(move cols: Vec<str>) -> Table { Table { cols, rows: [], notes: [] } }
+
+priv fn splits_by_site(p: Plan) -> bool { p.by is .Some(.Column(.Site)) }
+
+priv fn by_name(p: Plan) -> str { match p.by { .Some(f) => f.text(), .None => "" } }
+
+/// The first column of a table with periods or `by` values as rows.
+priv fn key_name(p: Plan) -> str {
+    if p.by is .Some(_) { return by_name(p) }
+    match p.interval { .Hour => "hour", .Day => "day", .Week => "week", .Month => "month", .Auto | .Total => "range" }
+}
+
+priv fn seconds(ms: i64) -> Cell { .Real(ms.to_f64() / 1000.0) }
+
+priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+
+priv fn change_text(now: Cell, before: Option<Cell>, dates: Option<str>) -> str {
+    let .Some(old) = before else { return "" }
+    let when = dates ?? "the range before"
+    let change = now.change(old)
+    if change is .Share(x) { return " (${if x > 0.0 { "+" } else { "" }}${change.text()} against $when)" }
+    let was = old.text()
+    if was.is_empty() { "" } else { " ($was in $when)" }
+}
+
+priv fn compared(p: Plan) -> bool { !(p.compare is .None) }
+
+priv fn trend_table(t: Trend, a: About, p: Plan) -> Table {
+    let measure = p.measure.text()
+    let several = t.series.any({ s => s.name != t.series[0].name })
+    let once = p.measure is .Users | .Sessions
+    if p.by is .None && !(p.interval is .Total) {
+        let out = table([key_name(p)])
+        for s in t.series { out.cols.push(s.name.clone()) }
+        for i in 0..t.buckets.len() {
+            let row: Vec<Cell> = [.Text(period_text(t.buckets[i]))]
+            for s in t.series { row.push(cell_at(s.points, i)) }
+            out.rows.push(row)
+        }
+        for s in t.series {
+            let total = s.total.text()
+            let rest = if once { ", each counted once, so not the sum of the rows" } else { "" }
+            if !total.is_empty() { out.notes.push("${s.name} over the whole range: $total $measure${change_text(s.total, s.before, a.before_dates)}$rest") }
+        }
+        return out
+    }
+    let out = table([])
+    if p.by is .Some(_) { out.cols.push(by_name(p)) }
+    if several || p.by is .None { out.cols.push("event") }
+    out.cols.push(measure)
+    if compared(p) { add_cols(mut out.cols, ["before", "change"]) }
+    if !(p.interval is .Total) { for b in t.buckets { out.cols.push(period_text(b)) } }
+    for s in t.series {
+        let row: Vec<Cell> = []
+        if p.by is .Some(_) { row.push(.Text(s.key.text(t.buckets))) }
+        if several || p.by is .None { row.push(.Text(s.name.clone())) }
+        row.push(s.total.clone())
+        if compared(p) {
+            let old: Cell = s.before ?? .Empty
+            row.push(old.clone())
+            row.push(s.total.change(old))
+        }
+        if !(p.interval is .Total) { for i in 0..t.buckets.len() { row.push(cell_at(s.points, i)) } }
+        out.rows.push(row)
+    }
+    push_capped(mut out, t.values, by_name(p))
+    out
+}
+
+priv fn push_capped(mut t: Table, values: u64, name: str) {
+    if values > MAX_GROUPS { t.notes.push("$name has $values values. The largest $MAX_GROUPS are listed, the others are together in $OTHER_TEXT") }
+}
+
+priv fn funnel_table(f: Funnel, p: Plan) -> Table {
+    if p.by is .None {
+        let out = table(["step", "event", p.actor.text(), "of_first", "of_previous", "median_s"])
+        for g in f.groups {
+            for i in 0..g.steps.len() {
+                let s = g.steps[i].clone()
+                let before = if i == 0 { s.actors } else { g.steps[i - 1].actors }
+                out.rows.push([
+                    Cell.count(i + 1),
+                    .Text(s.name.clone()),
+                    Cell.count(s.actors),
+                    Cell.share(s.actors, g.steps[0].actors),
+                    Cell.share(s.actors, before),
+                    match s.median_ms { .Some(ms) => seconds(ms), .None => .Empty },
+                ])
+            }
+        }
+        push_open(mut out, f, p)
+        return out
+    }
+    let out = table([by_name(p)])
+    if !f.groups.is_empty() { for i in 0..f.groups[0].steps.len() { out.cols.push("${i + 1} ${f.groups[0].steps[i].name}") } }
+    out.cols.push("conversion")
+    for g in f.groups {
+        let row: Vec<Cell> = [.Text(g.key.text([]))]
+        for s in g.steps { row.push(Cell.count(s.actors)) }
+        let n = g.steps.len()
+        row.push(if n == 0 { .Empty } else { Cell.share(g.steps[n - 1].actors, g.steps[0].actors) })
+        out.rows.push(row)
+    }
+    push_open(mut out, f, p)
+    push_capped(mut out, f.values, by_name(p))
+    out
+}
+
+priv fn push_open(mut t: Table, f: Funnel, p: Plan) {
+    t.notes.push("steps count in order within ${duration_text(p.window_ms)} of the first")
+    if f.open > 0 { t.notes.push("${f.open} that did not finish still have time to, so recent conversion is too low") }
+}
+
+/// `14d`, `36h` or `5m`, the way `window` is written.
+priv fn duration_text(ms: i64) -> str {
+    if ms % DAY_MS == 0 { "${ms / DAY_MS}d" } else if ms % HOUR_MS == 0 { "${ms / HOUR_MS}h" } else { "${ms / MINUTE_MS}m" }
+}
+
+priv fn retention_table(r: Retention, p: Plan) -> Table {
+    let unit = match r.interval { .Week => "w", .Month => "m", _ => "d" }
+    let head: Vec<str> = [if p.by is .Some(_) { "site" } else { "cohort" }, "size"]
+    for n in r.periods { head.push("$unit$n") }
+    let out = table(head)
+    for g in r.groups {
+        let size: u64 = 0
+        for c in g.rows { size += c.size }
+        let all: Vec<Cell> = [.Text(g.key.text([])), Cell.count(size)]
+        for i in 0..r.periods.len() {
+            all.push(match g.kept(i) { .Some(pair) => Cell.share(pair.0, pair.1), .None => .Empty })
+        }
+        out.rows.push(all)
+        if p.by is .Some(_) { continue }
+        for c in g.rows {
+            let row: Vec<Cell> = [.Text(if c.partial { "${c.label}*" } else { c.label.clone() }), Cell.count(c.size)]
+            for i in 0..r.periods.len() {
+                row.push(if i < c.kept.len() && c.kept[i] is .Some(n) { Cell.share(n, c.size) } else { .Empty })
+            }
+            out.rows.push(row)
+        }
+    }
+    out.notes.push("an empty cell is a period that is not over yet. Averages are weighted and use finished periods only")
+    if p.by is .Some(_) { out.notes.push("leave by out and name one site to see each cohort") }
+    out
+}
+
+priv fn visit_cells(now: Visit, before: Option<Visit>, goal: bool, compare: bool) -> Vec<Cell> {
+    let out: Vec<Cell> = [
+        Cell.count(now.visitors),
+        Cell.count(now.views),
+        Cell.count(now.sessions),
+        Cell.share(now.bounced, now.sessions),
+        Cell.mean(now.duration_ms.to_f64() / 1000.0, now.sessions),
+        Cell.mean(now.engaged_ms.to_f64() / 1000.0, now.sessions),
+    ]
+    if goal { add_cells(mut out, [Cell.count(now.converted), Cell.share(now.converted, now.visitors)]) }
+    if compare {
+        let old: Cell = match before { .Some(b) => Cell.count(b.visitors), .None => .Empty }
+        out.push(old.clone())
+        out.push(Cell.count(now.visitors).change(old))
+    }
+    out
+}
+
+priv fn visits_table(v: Visits, a: About, p: Plan) -> Table {
+    let head: Vec<str> = [key_name(p), "visitors", "views", "sessions", "bounced", "avg_s", "engaged_s"]
+    let goal = v.goal is .Some(_)
+    if goal { add_cols(mut head, ["converted", "rate"]) }
+    if compared(p) { add_cols(mut head, ["before", "change"]) }
+    let out = table(head)
+    for r in v.rows {
+        let row: Vec<Cell> = [.Text(r.key.text(v.buckets))]
+        add_cells(mut row, visit_cells(r.now, r.before, goal, compared(p)))
+        out.rows.push(row)
+    }
+    if v.rows.len() > 1 {
+        let t = v.total.now
+        let before: Option<Cell> = match v.total.before { .Some(b) => .Some(Cell.count(b.visitors)), .None => .None }
+        let now = Cell.count(t.visitors)
+        out.notes.push("whole range: ${plural(t.visitors, "visitor")}${change_text(now, before, a.before_dates)}, ${plural(t.sessions, "session")}, ${plural(t.views, "view")}. Visitors are counted once, so not the sum of the rows")
+    }
+    if v.goal is .Some(g) { out.notes.push("converted are visitors that did $g") }
+    push_capped(mut out, v.values, by_name(p))
+    out
+}
+
+priv fn cash(minor: i64, currency: str) -> Cell { .Cash(Money { minor, currency: currency.clone() }) }
+
+priv fn revenue_table(r: Revenue, a: About, p: Plan) -> Table {
+    let head: Vec<str> = [key_name(p), "gross", "refunds", "net", "orders", "buyers"]
+    if compared(p) { add_cols(mut head, ["net_before", "change"]) }
+    let out = table(head)
+    for x in r.rows {
+        let net = cash(x.now.gross - x.now.refunds, x.currency)
+        let row: Vec<Cell> = [.Text(x.key.text(r.buckets)), cash(x.now.gross, x.currency), cash(x.now.refunds, x.currency), net.clone(), Cell.count(x.now.orders), Cell.count(x.now.buyers)]
+        if compared(p) {
+            let old: Cell = match x.before { .Some(b) => cash(b.gross - b.refunds, x.currency), .None => .Empty }
+            row.push(old.clone())
+            row.push(net.change(old))
+        }
+        out.rows.push(row)
+    }
+    if r.rows.len() > 1 {
+        for t in r.totals {
+            let net = cash(t.now.gross - t.now.refunds, t.currency)
+            let before: Option<Cell> = match t.before { .Some(b) => .Some(cash(b.gross - b.refunds, t.currency)), .None => .None }
+            out.notes.push("whole range: net ${net.text()}${change_text(net, before, a.before_dates)}, ${plural(t.now.orders, "order")}, ${plural(t.now.buyers, "buyer")}")
+        }
+    }
+    if r.totals.len() > 1 { out.notes.push("currencies are never added together") }
+    if r.untrusted > 0 { out.notes.push("${plural(r.untrusted, "payment")} came from a browser or app, which anybody can fake. Send payments with the secret key") }
+    push_capped(mut out, r.values, by_name(p))
+    out
+}
+
+priv fn errors_table(e: Errors, a: About) -> Table {
+    let utc = Zone.utc()
+    let out = table(["id", "error", "message", "events", "users", "sites", "first_utc", "last_utc", "releases"])
+    let fresh: u64 = 0
+    for g in e.groups {
+        if g.first_ms >= a.range.from { fresh += 1 }
+        out.rows.push([
+            .Text(g.id.clone()),
+            .Text(g.kind.clone()),
+            .Text(g.message.clone()),
+            Cell.count(g.events),
+            Cell.count(g.users),
+            .Text(std.text.join(g.sites, " ")),
+            .Text(clock_text(utc, g.first_ms)),
+            .Text(clock_text(utc, g.last_ms)),
+            .Text(std.text.join(g.releases, " ")),
+        ])
+    }
+    out.notes.push("${plural(e.values, "error group")}, ${plural(e.events, "event")}, ${plural(e.users, "user")}. $fresh of the listed groups are new in this range")
+    if e.sessions > 0 { out.notes.push("sessions without an error: ${Cell.share(e.sessions.saturating_sub(e.sessions_hit), e.sessions).text()} of ${e.sessions}") }
+    if e.values > e.groups.len() { out.notes.push("only the ${e.groups.len()} groups with the most users are listed") }
+    out
+}
+
+/// Too few people to show without pointing at somebody.
+priv fn shared_text(n: u64) -> str { if n > 0 && n < MIN_SHARED { "<$MIN_SHARED" } else { "$n" } }
+
+priv fn overlap_table(o: Overlap) -> Table {
+    let out = table(["site_a", "users_a", "site_b", "users_b", "shared", "of_a", "of_b"])
+    for x in o.pairs {
+        if x.a >= o.sites.len() || x.b >= o.sites.len() { continue }
+        let a = o.sites[x.a].clone()
+        let b = o.sites[x.b].clone()
+        let few = x.actors > 0 && x.actors < MIN_SHARED
+        out.rows.push([
+            .Text(a.site.clone()),
+            Cell.count(a.actors),
+            .Text(b.site.clone()),
+            Cell.count(b.actors),
+            if few { .Text(shared_text(x.actors)) } else { Cell.count(x.actors) },
+            if few { .Empty } else { Cell.share(x.actors, a.actors) },
+            if few { .Empty } else { Cell.share(x.actors, b.actors) },
+        ])
+    }
+    let parts = ["${shared_text(o.by_count[i])} on ${plural(i + 1, "site")}" for i in 0..o.by_count.len()]
+    // With the total, a hidden count could be worked out from the others.
+    let hidden = o.by_count.any({ n => n > 0 && n < MIN_SHARED })
+    let people = if hidden { "" } else if o.people == 1 { "1 person: " } else { "${o.people} people: " }
+    out.notes.push("link group ${o.group}, $people${std.text.join(parts, ", ")}")
+    out
+}
+
+priv fn lifecycle_table(l: Lifecycle, p: Plan) -> Table {
+    let split = p.by is .Some(_)
+    let head: Vec<str> = if split { ["site"] } else { [] }
+    add_cols(mut head, [match p.interval { .Week => "week", .Month => "month", _ => "day" }, "new", "returning", "resurrected", "dormant"])
+    let out = table(head)
+    for g in l.groups {
+        for i in 0..l.buckets.len() {
+            if i >= g.points.len() { continue }
+            let f = g.points[i]
+            let row: Vec<Cell> = if split { [.Text(g.key.text([]))] } else { [] }
+            add_cells(mut row, [.Text(period_text(l.buckets[i])), Cell.count(f.fresh), Cell.count(f.returning), Cell.count(f.resurrected), Cell.count_or_empty(f.dormant)])
+            out.rows.push(row)
+        }
+    }
+    out.notes.push("dormant were active in the period before and not in this one. It is empty until the period is over")
+    out
+}
+
+priv fn Report.table(r: Report, p: Plan) -> Table {
+    match r.data {
+        .Trend(t) => trend_table(t, r.about, p),
+        .Funnel(f) => funnel_table(f, p),
+        .Retention(x) => retention_table(x, p),
+        .Visits(v) => visits_table(v, r.about, p),
+        .Revenue(x) => revenue_table(x, r.about, p),
+        .Errors(e) => errors_table(e, r.about),
+        .Overlap(o) => overlap_table(o),
+        .Lifecycle(l) => lifecycle_table(l, p),
+    }
+}
+
+priv fn has_partial(r: Report) -> bool {
+    match r.data {
+        .Trend(t) => t.buckets.any({ b => b.partial }),
+        .Retention(x) => x.groups.any({ g => g.key is .All && g.rows.any({ c => c.partial }) }),
+        .Visits(v) => v.rows.any({ x => x.key is .Period(_) }) && v.buckets.any({ b => b.partial }),
+        .Revenue(x) => x.rows.any({ y => y.key is .Period(_) }) && x.buckets.any({ b => b.partial }),
+        .Lifecycle(l) => l.buckets.any({ b => b.partial }),
+        .Funnel(_) | .Errors(_) | .Overlap(_) => false,
+    }
+}
+
+priv fn head_text(a: About, p: Plan) -> str {
+    let out = wire_name(p.kind)
+    if p.kind is .Trend { out.push(" of ${p.measure.text()}") }
+    if !p.events.is_empty() { out.push(" of ${std.text.join([e.text() for e in p.events], ", ")}") }
+    if !(p.actor is .Person) { out.push(", counting ${p.actor.text()}") }
+    if p.by is .Some(f) { out.push(", by ${f.text()}") }
+    if !p.where.is_empty() { out.push(", where ${std.text.join([f.text() for f in p.where], " and ")}") }
+    if a.sites.len() <= 5 { out.push(", ${std.text.join(a.sites, " ")}") } else { out.push(", ${a.sites.len()} sites") }
+    if !(p.env is .Prod) { out.push(", ${wire_name(p.env)}") }
+    out.push(", ${a.dates}${if a.mixed_zones { "" } else { " ${a.zone}" }}")
+    out
+}
+
+priv fn left_out(x: Excluded) -> Option<str> {
+    if x.bot + x.internal + x.ci == 0 { return .None }
+    let parts: Vec<str> = []
+    if x.bot > 0 { parts.push("${x.bot} bot") }
+    if x.internal > 0 { parts.push("${x.internal} internal") }
+    if x.ci > 0 { parts.push("${x.ci} CI") }
+    .Some("left out ${std.text.join(parts, ", ")} events. traffic=all includes them")
+}
+
+/// The page of the report the plan asks for.
+pub fn Report.answer(r: Report, p: Plan) -> Answer fails { Error } {
+    let t = r.table(p)
+    let notes = t.notes.clone()
+    if has_partial(r) { notes.push("* is a period that is not complete") }
+    let counts_people = !(p.kind is .Overlap) && !(p.kind is .Trend && !(p.measure is .Users))
+    if r.about.sites.len() > 1 && !splits_by_site(p) && counts_people { notes.push("somebody who used two sites counts once for each") }
+    if r.about.mixed_zones { notes.push("each site uses its own days. Set tz for one zone") }
+    if left_out(r.about.excluded) is .Some(n) { notes.push(n) }
+    for n in r.about.notes { notes.push(n.clone()) }
+    let public = r.data is .Errors(_) || (p.by is .Some(_) && !splits_by_site(p))
+    Answer { head: head_text(r.about, p), notes, cols: t.cols, rows: t.rows, public }.page(p.cursor, p.limit, p.tag)?
+}

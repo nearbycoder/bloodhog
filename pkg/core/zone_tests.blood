@@ -1,0 +1,88 @@
+namespace core
+
+priv fn ms(rfc: str) -> i64 fails { std.Malformed } { std.time.parse_rfc3339(rfc)?.ns / 1_000_000 }
+
+priv fn day(text: str) -> std.time.Date fails { std.Malformed } { std.time.parse_date(text)? }
+
+/// Hours in a local day.
+priv fn hours(z: Zone, date: str) -> f64 fails { std.Malformed } {
+    (z.day_end(day(date)?) - z.day_start(day(date)?)).to_f64() / 3_600_000.0
+}
+
+test "every zone in the database reads back" {
+    let names = zone_names()
+    assert names.len() > 590
+    assert tz_text().len() == TZ_TEXT_BYTES
+    for line in tz_text().lines() {
+        let rule = parse_rule("x", line.split("|")[1])
+        assert rule.changes.len() == rule.offsets.len()
+        for i in 1..rule.changes.len() { assert rule.changes[i] > rule.changes[i - 1] }
+        for o in rule.offsets { assert o > -86_400 && o < 86_400 }
+    }
+    assert Zone.named("US/Eastern")?.changes == Zone.named("America/New_York")?.changes
+}
+
+test "an unknown zone names the closest ones" {
+    let e = (try Zone.named("Europe/Lodnon")).err()
+    assert e is .Some(x) && x.fix.contains("Europe/London")
+    assert (try Zone.named("")).is_err()
+    assert (try Zone.named("Europe")).is_err()
+    assert (try Zone.named("Europe/London|0")).is_err()
+}
+
+test "New York days at both clock changes" {
+    let z = Zone.named("America/New_York")?
+    assert z.day_start(day("2026-03-08")?) == ms("2026-03-08T05:00:00Z")?
+    assert z.day_end(day("2026-03-08")?) == ms("2026-03-09T04:00:00Z")?
+    assert hours(z, "2026-03-08")? == 23.0
+    assert hours(z, "2026-11-01")? == 25.0
+    assert hours(z, "2026-07-04")? == 24.0
+    assert z.date(ms("2026-03-09T03:59:59Z")?) == day("2026-03-08")?
+}
+
+test "London days at both clock changes" {
+    let z = Zone.named("Europe/London")?
+    assert hours(z, "2026-03-29")? == 23.0
+    assert hours(z, "2026-10-25")? == 25.0
+    assert z.day_start(day("2026-06-01")?) == ms("2026-05-31T23:00:00Z")?
+    assert z.offset_at(ms("1970-06-01T00:00:00Z")?) == 3600
+}
+
+test "Kolkata and Kathmandu keep their part-hour offsets" {
+    let k = Zone.named("Asia/Kolkata")?
+    assert k.date(ms("2026-12-28T18:15:00Z")?) == day("2026-12-28")?
+    assert k.day_start(day("2026-12-29")?) == ms("2026-12-28T18:30:00Z")?
+    let n = Zone.named("Asia/Kathmandu")?
+    assert n.day_start(day("2026-12-29")?) == ms("2026-12-28T18:15:00Z")?
+    // Nepal moved its clocks from +05:30 to +05:45 at the start of 1986.
+    assert hours(n, "1986-01-01")? == 23.75
+}
+
+test "Lord Howe moves its clocks by half an hour" {
+    let z = Zone.named("Australia/Lord_Howe")?
+    assert z.offset_at(ms("2026-07-01T00:00:00Z")?) == 37_800
+    assert z.offset_at(ms("2026-12-01T00:00:00Z")?) == 39_600
+    assert hours(z, "2026-04-05")? == 24.5
+    assert hours(z, "2026-10-04")? == 23.5
+}
+
+test "a midnight that is skipped, repeated, or a whole day that never was" {
+    let paulo = Zone.named("America/Sao_Paulo")?
+    assert paulo.day_start(day("2018-11-04")?) == ms("2018-11-04T03:00:00Z")?
+    assert hours(paulo, "2018-11-04")? == 23.0
+    let havana = Zone.named("America/Havana")?
+    assert havana.day_start(day("2025-11-02")?) == ms("2025-11-02T04:00:00Z")?
+    assert hours(havana, "2025-11-02")? == 25.0
+    let apia = Zone.named("Pacific/Apia")?
+    assert hours(apia, "2011-12-30")? == 0.0
+    assert hours(apia, "2011-12-31")? == 24.0
+}
+
+test "local and instant are inverse away from repeated hours, also before 1970" {
+    let z = Zone.named("America/New_York")?
+    for text in ["1969-07-20T20:17:40.5Z", "1960-02-29T00:00:00Z", "2026-03-08T07:00:00Z", "2100-12-31T23:59:59.999Z", "2150-06-01T12:00:00Z"] {
+        assert z.instant(z.local(ms(text)?)) == ms(text)?
+    }
+    let repeated = z.local(ms("2026-11-01T06:30:00Z")?)
+    assert z.instant(repeated) == ms("2026-11-01T05:30:00Z")?
+}

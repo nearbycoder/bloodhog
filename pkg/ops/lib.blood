@@ -1,0 +1,3 @@
+/// One handler for each operation, with its permission checks and query admission. REST, CLI, MCP
+/// and the UI call these and nothing below them.
+namespace ops

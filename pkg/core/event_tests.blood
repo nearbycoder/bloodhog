@@ -1,0 +1,55 @@
+namespace core
+
+priv fn round_trip(json: str) -> str fails { std.json.Bad } { Value.from_json(json)?.to_json() }
+
+test "property values keep what the client sent" {
+    for json in ["null", "true", "0", "-9223372036854775808", "0.1", "-2.5e-7", "\"a \\\"b\\\" é\"", "[1,{\"a\":null}]", "18446744073709551615", "1e999"] {
+        assert round_trip(json)? == json
+    }
+    assert Value.from_json(" 1.50 ")? == Value.Num(1.5)
+    assert Value.from_json("9007199254740993")? == Value.Int(9_007_199_254_740_993)
+    for bad in ["", "tru", "1 2", "[1", "\"a", "NaN", "01"] { assert (try Value.from_json(bad)).is_err() }
+}
+
+test "text counts as a number only when it is one" {
+    assert Value.Str("12.5").number() == .Some(12.5)
+    for s in ["", "abc", "inf", "nan", "1abc", " 1", "1e999"] { assert Value.Str(s.clone()).number() == .None }
+    assert Value.Bool(true).number() == .None
+    assert Value.Int(9_007_199_254_740_993).compare(.Int(9_007_199_254_740_992)) == .Some(.Greater)
+    assert Value.Str("9").compare(.Int(10)) == .Some(.Less)
+    assert Value.Str("a").compare(.Int(10)) == .None
+}
+
+test "codes on disk read back and unknown ones are refused" {
+    for c in 0..=255 {
+        let code: u8 = c.to_u8()
+        if IdKind.from_code(code) is .Some(k) { assert k.code() == code }
+        if Source.from_code(code) is .Some(s) { assert s.code() == code }
+        if Traffic.from_code(code) is .Some(t) { assert t.code() == code }
+        if Privacy.from_bits(code) is .Some(p) { assert p.bits() == code }
+    }
+    assert IdKind.from_code(3) == .Some(.Cookieless) && IdKind.from_code(4) == .None
+    assert Source.from_code(5) == .Some(.Server) && Source.from_code(8) == .None
+    assert Traffic.from_code(2) == .Some(.Bot) && Traffic.from_code(4) == .None
+    assert Privacy.from_bits(3) == .None && Privacy.from_bits(16) == .None
+    assert Privacy.from_bits(14) == .Some(Privacy { consent: .Granted, opt_out: true, cookieless: true })
+}
+
+test "an event answers for its last value of a key, and its size grows with it" {
+    let small = Event { ts: 1, received_at: 2, uuid: std.Uuid.nil(), name: "a" }
+    let e = Event { props: [Prop { key: "k", value: .Int(1) }, Prop { key: "k", value: .Str("two") }], ..small.clone() }
+    assert e.prop("k") == Value.Str("two")
+    assert e.prop("K") == Value.Null
+    assert e.size() > small.size()
+    assert max_event_bytes("$$ai_generation") == 1_048_576 && max_event_bytes("ai") == 65_536
+}
+
+test "a bounce is one short view with nothing done" {
+    let s = Session { id: 1, aid: 1, start: 0, end: 9_000, views: 1, events: 3, actions: 0, engaged_ms: 0, entry: Entry {} }
+    assert s.bounced()
+    assert !Session { actions: 1, ..s.clone() }.bounced()
+    assert !Session { views: 2, ..s.clone() }.bounced()
+    assert !Session { end: 10_000, ..s.clone() }.bounced()
+    assert !Session { views: 0, ..s.clone() }.bounced()
+    assert is_passive("$$web_vitals") && !is_passive("$$pageview") && is_view("$$screen")
+}

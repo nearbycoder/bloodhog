@@ -1,0 +1,111 @@
+/// Small text rules shared by the parsers and renderers.
+namespace core
+
+/// Site, group type and preset names: 1 to 64 of a-z, 0-9 and `-`, not starting or ending with `-`.
+pub fn is_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with("-") || s.ends_with("-") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '-' { return false }
+    }
+    true
+}
+
+/// Splits at `sep`, except where a `\` stands before it. `unescape` removes the `\` from a part.
+pub fn split_escaped(s: str, sep: u8) -> Vec<str> requires sep < 128 {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() {
+            i += 2
+            continue
+        }
+        if b == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..].clone())
+    out
+}
+
+pub fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() { i += 1 }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// Characters that could move, hide or reorder text around them in a terminal or a log.
+priv fn is_unsafe_char(c: u32) -> bool {
+    c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029 || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2069) || c == 0xfeff
+}
+
+/// `s` with line breaks written as `\n` and other control or direction characters as spaces.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == '\n' {
+            out.push("\\n")
+        } else if is_unsafe_char(c) {
+            out.push(" ")
+        } else {
+            std.text.push_char(mut out, ch)
+        }
+    }
+    out
+}
+
+/// The first `max` bytes of `s` or fewer, on a character boundary, with `…` when something was cut.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[..s.floor_char_boundary(max)]}…"
+}
+
+/// Up to three of `names` that look like `want`, best first.
+pub fn closest(want: str, names: [str]) -> Vec<str> {
+    let low = std.text.ascii_lower_str(want)
+    let scored: Vec<(u64, str)> = []
+    for name in names {
+        let other = std.text.ascii_lower_str(name)
+        let far = edits(low, other)
+        let near = far * 2 <= std.num.max(low.len(), other.len())
+        let inside = low.len() >= 3 && (other.contains(low) || (other.len() >= 3 && low.contains(other)))
+        if near || inside { scored.push((far, name.clone())) }
+    }
+    scored.sort_by { a, b => a.0.cmp(b.0) }
+    [scored[i].1.clone() for i in 0..std.num.min(scored.len(), 3)]
+}
+
+/// `did you mean a, b?` or `fallback` when nothing is close.
+pub fn hint(want: str, names: [str], fallback: str) -> str {
+    let near = closest(want, names)
+    if near.is_empty() { fallback.clone() } else { "did you mean ${std.text.join(near, ", ")}? $fallback" }
+}
+
+/// Levenshtein distance in bytes. Names longer than 64 bytes are compared by their first 64.
+priv fn edits(a: str, b: str) -> u64 {
+    let n = std.num.min(a.len(), 64)
+    let m = std.num.min(b.len(), 64)
+    let row: Vec<u64> = [j for j in 0..m + 1]
+    for i in 0..n {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..m {
+            let change: u64 = if a.byte(i) == b.byte(j) { 0 } else { 1 }
+            let best = std.num.min(corner + change, std.num.min(row[j], row[j + 1]) + 1)
+            corner = row[j + 1]
+            row[j + 1] = best
+        }
+    }
+    row[m]
+}

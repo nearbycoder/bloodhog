@@ -1,0 +1,73 @@
+/// The one failure type of every operation: what went wrong, and what to send instead.
+namespace core
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Code {
+    BadArgument
+    /// The cursor belongs to other arguments, or is not a cursor.
+    BadCursor
+    Unauthorized
+    Forbidden
+    NotFound
+    /// The name is taken, or the thing changed since the preview.
+    Conflict
+    /// A destructive call without its confirm token.
+    NeedsConfirm
+    TooLarge
+    /// Over the memory budget or the row limit of one query.
+    TooExpensive
+    Timeout
+    /// Queue or query slots are full. Retry.
+    Busy
+    DiskFull
+    /// Stored data could not be read. Never answered with a smaller number.
+    Corrupt
+    Internal
+}
+
+/// The HTTP status this failure answers with.
+pub fn Code.status(c: Code) -> u16 {
+    match c {
+        .BadArgument | .BadCursor | .TooExpensive => 400,
+        .Unauthorized => 401,
+        .Forbidden => 403,
+        .NotFound => 404,
+        .Conflict | .NeedsConfirm => 409,
+        .TooLarge => 413,
+        .Corrupt | .Internal => 500,
+        .Busy | .DiskFull => 503,
+        .Timeout => 504,
+    }
+}
+
+pub fn Code.name(c: Code) -> str { wire_name(c) }
+
+@derive(Eq, Show, std.Json, std.JsonSchema)
+pub struct Error {
+    pub code: Code
+    pub message: str
+    /// The exact next step.
+    pub fix: str
+}
+
+pub fn Error.new(code: Code, message: str, fix: str) -> Error { Error { code, message: message.clone(), fix: fix.clone() } }
+
+pub fn Error.bad(message: str, fix: str) -> Error { Error.new(.BadArgument, message, fix) }
+
+pub fn Error.to_text(e: Error) -> str { "error ${e.code.name()}: ${one_line(e.message)}\nfix: ${one_line(e.fix)}" }
+
+/// `{"error":{"code":..,"message":..,"fix":..}}`
+pub fn Error.to_json(e: Error) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("error", e)
+    w.end_object()
+    w.finish()
+}
+
+/// The text a unit enum has in JSON, such as `first_ever`.
+pub fn wire_name<T: std.Json>(x: T) -> str {
+    let quoted = std.json.encode(x)
+    quoted[1..quoted.len() - 1].clone()
+}

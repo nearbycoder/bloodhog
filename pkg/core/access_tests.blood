@@ -1,0 +1,55 @@
+namespace core
+
+priv fn site(slug: str, move tags: Vec<str>) -> Site { Site { slug: slug.clone(), name: slug.clone(), tags } }
+
+priv fn some_sites() -> Vec<Site> {
+    [site("shop", ["web"]), site("blog", ["web"]), site("app", []), Site { archived: true, ..site("old", ["web"]) }]
+}
+
+priv fn caller(move sites: Vec<SiteRef>) -> Access { Access { who: "test", scopes: agent_scopes(), sites } }
+
+test "a scope name reads back and unknown ones list the rest" {
+    for i in 0..SCOPES.len() { assert Scopes.parse(SCOPES[i].1)? == Scopes.of([SCOPES[i].0]) }
+    assert Scopes.parse("query:read, export")?.text() == "query:read,export"
+    assert Scopes.parse("query:read")?.within(agent_scopes()) && !Scopes.parse("export")?.within(agent_scopes())
+    let e = (try Scopes.parse("query:raed")).err()
+    assert e is .Some(x) && x.fix.contains("did you mean query:read")
+    assert (try Scopes.parse("")).is_err()
+}
+
+test "person data is in no role and not in the default agent token" {
+    for r in [Role.Viewer, Role.Editor, Role.Admin, Role.Owner] { assert !r.scopes().has(.PersonsRead) }
+    assert Role.Viewer.scopes().within(Role.Editor.scopes()) && Role.Admin.scopes().within(Role.Owner.scopes())
+    let a = caller([.All])
+    a.need(.QueryRead)?
+    let e = (try a.need(.PersonsRead)).err()
+    assert e is .Some(x) && x.code is .Forbidden && x.fix.contains("persons:read")
+    assert !Scopes { bits: 0x8000_0000 }.has(.QueryRead)
+}
+
+test "all sites means all the caller may see" {
+    let all = some_sites()
+    assert caller([.All]).choose([.All], all)? == Chosen { at: [0, 1, 2], hidden: 0 }
+    assert caller([.Slug("shop")]).choose([.All], all)? == Chosen { at: [0], hidden: 2 }
+    assert caller([.Tag("web")]).choose(parse_site_refs(["tag:web", "shop"])?, all)? == Chosen { at: [0, 1], hidden: 0 }
+    assert caller([]).choose([.All], all)? == Chosen { at: [], hidden: 3 }
+    assert caller([.All]).choose([.Slug("old")], all)?.at == [3]
+}
+
+test "a hidden site looks like a missing one and is not suggested" {
+    let all = some_sites()
+    let a = caller([.Slug("shop")])
+    let hidden = (try a.choose([.Slug("blog")], all)).err()
+    let missing = (try a.choose([.Slug("blag")], all)).err()
+    assert hidden is .Some(x) && missing is .Some(y) && x.code is .NotFound && x.fix == y.fix && !x.fix.contains("blog")
+    let near = (try caller([.All]).choose([.Slug("shpo")], all)).err()
+    assert near is .Some(x) && x.fix.contains("did you mean shop")
+    assert (try caller([.All]).choose([.Tag("nope")], all)).is_err()
+    assert caller([.All]).one("app", all)? == 2
+    assert (try caller([.All]).one("*", all)).is_err()
+}
+
+test "site names that are not slugs are refused" {
+    for bad in ["", "Shop", "a b", "-a", "a-", "tag:", "a/b"] { assert (try SiteRef.parse(bad)).is_err() }
+    assert SiteRef.parse("tag:team a")? == SiteRef.Tag("team a")
+}

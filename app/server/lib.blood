@@ -1,0 +1,2 @@
+/// HTTP, ingest workers, the writer task, jobs and MCP over HTTP.
+namespace server

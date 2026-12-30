@@ -1,0 +1,272 @@
+/// The arguments of the operations that change something.
+namespace core
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum SiteAction {
+    Create
+    Update
+    /// Hide the site and stop taking its events. The data stays
+    Archive
+    /// Delete the site and all its data
+    Delete
+    /// Make a new key. The old one stays accepted, with a warning
+    @cli.Value(name: "rotate_key", alias: "rotate-key")
+    RotateKey
+}
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SitesWriteArgs {
+    @cli.Command(positional: true)
+    pub action: SiteAction
+    /// Site id. create: the id to use, such as my-app
+    @cli.Command(positional: true)
+    pub site: str
+    pub name: Option<str> = .None
+    /// Replaces the list. example.com, *.example.com or example.com/docs
+    @cli.Command(delimiter: ",")
+    pub domains: Vec<str> = []
+    /// Replaces the list
+    @cli.Command(delimiter: ",")
+    pub tags: Vec<str> = []
+    /// IANA name such as Europe/London. Days, weeks and months follow it
+    pub tz: Option<str> = .None
+    /// ISO 4217, used when an event has an amount and no currency
+    pub currency: Option<str> = .None
+    pub week_start: Option<WeekStart> = .None
+    /// Who is responsible for the data
+    pub controller: Option<str> = .None
+    /// Adds the goals of a preset that the site does not have yet
+    pub preset: Option<str> = .None
+    /// NAME=EVENT, such as signup=sign_up or subscribe=changed{props.status=active}. Replaces goals of the same name, and NAME= removes one
+    pub goals: Vec<str> = []
+    /// Settings to empty: domains, tags, controller or keep_days
+    @cli.Command(delimiter: ",")
+    pub clear: Vec<str> = []
+    /// The environment id_mode, keep_days and rotate_key are for
+    pub env: Env = .Prod
+    pub id_mode: Option<IdMode> = .None
+    /// Delete events after this many days. 0 keeps them
+    pub keep_days: Option<u32> = .None
+    /// rotate_key: which key
+    pub key: KeyKind = .Public
+    /// Token from the preview. delete and rotate_key run only with it
+    pub confirm: Option<str> = .None
+}
+
+/// The checked settings of a create or update. `.None` leaves a setting as it is.
+@derive(Eq, Show)
+pub struct SiteEdit {
+    pub name: Option<str>
+    pub domains: Option<Vec<Domain>>
+    pub tags: Option<Vec<str>>
+    pub zone: Option<str>
+    pub currency: Option<str>
+    pub week_start: Option<WeekStart>
+    pub controller: Option<str>
+    pub preset: Option<str>
+    pub goals: Vec<Goal>
+    pub drop_goals: Vec<str>
+    pub id_mode: Option<IdMode>
+    pub keep_days: Option<u32>
+}
+
+pub fn SitesWriteArgs.scope(a: SitesWriteArgs) -> Scope {
+    match a.action {
+        .Update => .ConfigWrite,
+        .Create | .Archive | .Delete => .SitesWrite,
+        .RotateKey => .KeysWrite,
+    }
+}
+
+priv fn short_text(name: str, text: Option<str>) -> Option<str> fails { Error } {
+    let .Some(raw) = text else { return .None }
+    let t = raw.trim()
+    if t.len() > 100 || one_line(t) != t { fail Error.bad("$name is too long or has line breaks", "send at most 100 bytes on one line") }
+    .Some(t)
+}
+
+priv fn check_clear(asked: Vec<str>, names: Vec<str>) fails { Error } {
+    for name in asked {
+        if !names.contains(name) { fail Error.bad("cannot clear '${one_line(clip(name, 60))}'", hint(name, names, "clear takes ${std.text.join(names, ", ")}")) }
+    }
+}
+
+pub fn SitesWriteArgs.check(a: SitesWriteArgs) -> SiteEdit fails { Error } {
+    if !is_slug(a.site) || a.site == "all" {
+        fail Error.bad("'${one_line(clip(a.site, 64))}' cannot be a site id", "use 1 to 64 lower-case letters, digits and -, such as my-app")
+    }
+    let edit = SiteEdit {
+        name: short_text("name", a.name)?,
+        domains: .None,
+        tags: .None,
+        zone: .None,
+        currency: .None,
+        week_start: a.week_start,
+        controller: short_text("controller", a.controller)?,
+        preset: a.preset.clone(),
+        goals: [],
+        drop_goals: [],
+        id_mode: a.id_mode,
+        keep_days: a.keep_days,
+    }
+    if !a.domains.is_empty() { edit.domains = .Some([Domain.parse(d)? for d in a.domains]) }
+    for t in a.tags {
+        if !is_slug(t) { fail Error.bad("'${one_line(clip(t, 64))}' cannot be a tag", "use lower-case letters, digits and -") }
+    }
+    if !a.tags.is_empty() { edit.tags = .Some(a.tags.clone()) }
+    check_clear(a.clear, ["domains", "tags", "controller", "keep_days"])?
+    for name in a.clear {
+        let both = match name {
+            "domains" => edit.domains is .Some(_),
+            "tags" => edit.tags is .Some(_),
+            "controller" => edit.controller is .Some(_),
+            _ => edit.keep_days is .Some(_),
+        }
+        if both { fail Error.bad("$name is both set and cleared", "send $name, or name it in clear") }
+        match name {
+            "domains" => edit.domains = .Some([]),
+            "tags" => edit.tags = .Some([]),
+            "controller" => edit.controller = .Some(""),
+            _ => edit.keep_days = .Some(0),
+        }
+    }
+    if a.tz is .Some(name) { edit.zone = .Some(Zone.named(name)?.name) }
+    if a.currency is .Some(code) { edit.currency = .Some(Money.parse("0", code)?.currency) }
+    if a.preset is .Some(name) && !is_slug(name) { fail Error.bad("'${one_line(clip(name, 64))}' is not a preset", "send a preset name such as saas") }
+    for text in a.goals {
+        let name = text.trim()
+        if name.ends_with("=") && is_goal_name(name[..name.len() - 1]) {
+            edit.drop_goals.push(name[..name.len() - 1].clone())
+        } else {
+            edit.goals.push(Goal.parse(text)?)
+        }
+    }
+    let changes = edit != no_edit()
+    if a.action is .Update && !changes { fail Error.bad("update changes nothing", "send at least one of name, domains, tags, tz, currency, week_start, controller, preset, goals, id_mode, keep_days or clear") }
+    if changes && !(a.action is .Create | .Update) { fail Error.bad("${wire_name(a.action)} takes no settings", "send only site, env, key and confirm, or use action update") }
+    edit
+}
+
+priv fn no_edit() -> SiteEdit {
+    SiteEdit {
+        name: .None,
+        domains: .None,
+        tags: .None,
+        zone: .None,
+        currency: .None,
+        week_start: .None,
+        controller: .None,
+        preset: .None,
+        goals: [],
+        drop_goals: [],
+        id_mode: .None,
+        keep_days: .None,
+    }
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum FlagAction {
+    Set
+    Delete
+}
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct FlagsWriteArgs {
+    @cli.Command(positional: true)
+    pub action: FlagAction
+    @cli.Command(positional: true)
+    pub flag: str
+    /// Site ids, tag:NAME, or *. Required, so nothing changes everywhere by accident
+    @cli.Command(delimiter: ",")
+    pub sites: Vec<str>
+    pub env: Env = .Prod
+    pub enabled: Option<bool> = .None
+    /// Percent of actors, 0 to 100
+    pub rollout: Option<u32> = .None
+    /// Replaces the list. Shares that add up to 100, such as control=50,blue=50
+    @cli.Command(delimiter: ",")
+    pub variants: Vec<str> = []
+    /// Replaces the list. Who can get it, same conditions as in query
+    pub where: Vec<str> = []
+    /// Settings to empty: variants or where
+    @cli.Command(delimiter: ",")
+    pub clear: Vec<str> = []
+    /// person, device, or group:TYPE to give a whole group the same variant
+    pub actor: Option<str> = .None
+    /// Token from the preview. Needed for delete, or when more than one site changes
+    pub confirm: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Variant {
+    pub name: str
+    pub percent: u32
+}
+
+/// The checked arguments. `.None` leaves a setting as it is.
+@derive(Eq, Show)
+pub struct FlagEdit {
+    pub sites: Vec<SiteRef>
+    pub enabled: Option<bool>
+    pub rollout: Option<u32>
+    pub variants: Option<Vec<Variant>>
+    pub where: Option<Vec<Filter>>
+    pub actor: Option<Actor>
+}
+
+/// Letters, digits, `_`, `-` and `.`, at most 100 bytes.
+pub fn is_flag_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '_' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn parse_variants(list: Vec<str>) -> Vec<Variant> fails { Error } {
+    let help = "send NAME=PERCENT with shares that add up to 100, such as control=50 and blue=50"
+    let out: Vec<Variant> = []
+    let sum: u64 = 0
+    for text in list {
+        let bad = Error.bad("cannot read the variant '${one_line(clip(text, 60))}'", help)
+        let parts = text.split("=")
+        if parts.len() != 2 || !is_flag_name(parts[0].trim()) { fail bad }
+        let share: Option<u32> = try std.num.parse_u32(parts[1].trim())
+        let .Some(percent) = share else { fail bad }
+        if out.any({ v => v.name == parts[0].trim() }) { fail Error.bad("the variant ${parts[0].trim()} is there twice", help) }
+        sum += percent.to_u64()
+        out.push(Variant { name: parts[0].trim(), percent })
+    }
+    if sum != 100 { fail Error.bad("the variant shares add up to $sum", help) }
+    out
+}
+
+pub fn FlagsWriteArgs.check(a: FlagsWriteArgs) -> FlagEdit fails { Error } {
+    if !is_flag_name(a.flag) { fail Error.bad("'${one_line(clip(a.flag, 60))}' cannot be a flag name", "use letters, digits, _, - and ., such as new-checkout") }
+    if a.sites.is_empty() { fail Error.bad("sites is empty", "name the sites to change, or send * for all") }
+    if a.rollout is .Some(n) && n > 100 { fail Error.bad("rollout is $n", "send a percentage from 0 to 100") }
+    let edit = FlagEdit { sites: parse_site_refs(a.sites)?, enabled: a.enabled, rollout: a.rollout, variants: .None, where: .None, actor: .None }
+    if !a.variants.is_empty() { edit.variants = .Some(parse_variants(a.variants)?) }
+    if !a.where.is_empty() { edit.where = .Some(parse_filters(a.where)?) }
+    check_clear(a.clear, ["variants", "where"])?
+    for name in a.clear {
+        let both = if name == "variants" { edit.variants is .Some(_) } else { edit.where is .Some(_) }
+        if both { fail Error.bad("$name is both set and cleared", "send $name, or name it in clear") }
+        if name == "variants" { edit.variants = .Some([]) } else { edit.where = .Some([]) }
+    }
+    if a.actor is .Some(text) {
+        let actor = Actor.parse(text)?
+        if actor is .Session { fail Error.bad("a flag cannot change with every session", "send person, device or group:TYPE") }
+        edit.actor = .Some(actor)
+    }
+    let changes = edit.enabled is .Some(_) || edit.rollout is .Some(_) || edit.variants is .Some(_) || edit.where is .Some(_) || edit.actor is .Some(_)
+    if a.action is .Delete && changes { fail Error.bad("delete takes no settings", "send only flag, sites, env and confirm, or use action set") }
+    if a.action is .Set && !changes { fail Error.bad("set changes nothing", "send at least one of enabled, rollout, variants, where, actor or clear") }
+    edit
+}

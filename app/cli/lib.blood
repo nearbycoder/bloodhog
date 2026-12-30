@@ -1,0 +1,2 @@
+/// `serve`, every operation as a command, the MCP stdio bridge, `capture`, `backup`, `healthcheck`.
+namespace cli_app

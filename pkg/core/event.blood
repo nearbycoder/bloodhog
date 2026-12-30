@@ -1,0 +1,310 @@
+/// The event row: `wire` decodes it, `store` gives it ids and keeps it, `engine` reads it.
+///
+/// The `code` of each enum here is written to disk. Never change or reuse one.
+namespace core
+
+/// What the raw `distinct_id` stands for. Decides which counts over several days are valid.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum IdKind {
+    /// No actor. Never counted as a user.
+    None
+    Device
+    User
+    /// Changes every day, so it cannot be followed from one day to the next.
+    Cookieless
+}
+
+pub fn IdKind.code(k: IdKind) -> u8 {
+    match k { .None => 0, .Device => 1, .User => 2, .Cookieless => 3 }
+}
+
+pub fn IdKind.from_code(code: u8) -> Option<IdKind> {
+    match code { 0 => .Some(.None), 1 => .Some(.Device), 2 => .Some(.User), 3 => .Some(.Cookieless), _ => .None }
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Source {
+    Other
+    Web
+    Ios
+    Android
+    Desktop
+    Server
+    Cli
+    Import
+}
+
+pub fn Source.code(s: Source) -> u8 {
+    match s { .Other => 0, .Web => 1, .Ios => 2, .Android => 3, .Desktop => 4, .Server => 5, .Cli => 6, .Import => 7 }
+}
+
+pub fn Source.from_code(code: u8) -> Option<Source> {
+    match code {
+        0 => .Some(.Other),
+        1 => .Some(.Web),
+        2 => .Some(.Ios),
+        3 => .Some(.Android),
+        4 => .Some(.Desktop),
+        5 => .Some(.Server),
+        6 => .Some(.Cli),
+        7 => .Some(.Import),
+        _ => .None,
+    }
+}
+
+/// Whether an event from here may open a session. The others may only join one a client opened.
+pub fn Source.opens_sessions(s: Source) -> bool { s is .Web | .Ios | .Android | .Desktop }
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Traffic {
+    Normal
+    Internal
+    Bot
+    Ci
+}
+
+pub fn Traffic.code(t: Traffic) -> u8 {
+    match t { .Normal => 0, .Internal => 1, .Bot => 2, .Ci => 3 }
+}
+
+pub fn Traffic.from_code(code: u8) -> Option<Traffic> {
+    match code { 0 => .Some(.Normal), 1 => .Some(.Internal), 2 => .Some(.Bot), 3 => .Some(.Ci), _ => .None }
+}
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Consent {
+    Unknown
+    Denied
+    Granted
+}
+
+/// On what basis the event was stored. One byte: bits 0 and 1 consent, bit 2 GPC or DNT, bit 3 cookieless.
+@derive(Copy, Eq, Show)
+pub struct Privacy {
+    pub consent: Consent = .Unknown
+    /// The browser sent `Sec-GPC` or `DNT`.
+    pub opt_out: bool = false
+    pub cookieless: bool = false
+}
+
+pub fn Privacy.bits(p: Privacy) -> u8 {
+    let consent: u8 = match p.consent { .Unknown => 0, .Denied => 1, .Granted => 2 }
+    let opt_out: u8 = if p.opt_out { 4 } else { 0 }
+    let cookieless: u8 = if p.cookieless { 8 } else { 0 }
+    consent | opt_out | cookieless
+}
+
+/// `.None` for a pattern no version has written.
+pub fn Privacy.from_bits(bits: u8) -> Option<Privacy> {
+    if bits > 15 { return .None }
+    let consent: Consent = match bits & 3 { 0 => .Unknown, 1 => .Denied, 2 => .Granted, _ => return .None }
+    .Some(Privacy { consent, opt_out: bits & 4 != 0, cookieless: bits & 8 != 0 })
+}
+
+pub const GROUP_SLOTS: u64 = 5
+
+/// One group an event belongs to, by name. The store turns the type into a slot.
+@derive(Eq, Show)
+pub struct GroupKey {
+    /// The group type, such as `company`.
+    pub kind: str
+    pub key: str
+}
+
+/// How a visit began. Only the first page of a session knows it.
+@derive(Eq, Show)
+pub struct Entry {
+    /// Domain only. Empty for a direct visit.
+    pub referrer: str = ""
+    pub utm_source: str = ""
+    pub utm_medium: str = ""
+    pub utm_campaign: str = ""
+    pub utm_term: str = ""
+    pub utm_content: str = ""
+    /// Which network's click id was present, such as `google_ads`. The id itself is dropped.
+    pub click: str = ""
+    pub landing: str = ""
+    pub channel: str = ""
+}
+
+/// What an event says about a person or group, besides having happened.
+@derive(Eq, Show)
+pub struct Change {
+    /// The other id of the same person: the anonymous one for `$identify`, the alias for `$create_alias`.
+    pub link: str = ""
+    /// Link two people who are both known users. Only a secret key may ask for it.
+    pub force_link: bool = false
+    pub set: Vec<Prop> = []
+    pub set_once: Vec<Prop> = []
+    pub unset: Vec<str> = []
+    /// When present, `set` and `set_once` belong to this group and not to the person.
+    pub group: Option<GroupKey> = .None
+}
+
+/// One accepted event as text. In every `str` field the empty text means absent.
+@derive(Eq, Show)
+pub struct Event {
+    /// Milliseconds since 1970, UTC, corrected for the client's clock.
+    pub ts: i64
+    /// What the client's clock said, when it said something.
+    pub client_ts: Option<i64> = .None
+    pub received_at: i64
+    pub uuid: std.Uuid
+    pub name: str
+    /// The raw id the client sent.
+    pub distinct_id: str = ""
+    pub id_kind: IdKind = .None
+    pub device: str = ""
+    pub session: str = ""
+    pub window: str = ""
+    /// The page or screen view this happened in.
+    pub view: str = ""
+    pub groups: Vec<GroupKey> = []
+    pub source: Source = .Other
+    /// Sent with a secret key.
+    pub trusted: bool = false
+    pub traffic: Traffic = .Normal
+    pub privacy: Privacy = Privacy {}
+    pub host: str = ""
+    pub path: str = ""
+    pub screen: str = ""
+    /// ISO 3166-1, two letters.
+    pub country: str = ""
+    pub r#region: str = ""
+    pub browser: str = ""
+    pub os: str = ""
+    pub device_type: str = ""
+    pub release: str = ""
+    /// Minor units of `currency`, negative for a refund.
+    pub amount: Option<i64> = .None
+    pub currency: str = ""
+    pub txn: str = ""
+    /// Everything else the client sent, cleaned, in its order.
+    pub props: Vec<Prop> = []
+    /// Set on events that can begin a visit.
+    pub entry: Option<Entry> = .None
+    pub change: Option<Change> = .None
+}
+
+pub const MAX_EVENT_BYTES: u64 = 65_536
+/// For `$exception` and `$ai_*`.
+pub const MAX_LARGE_EVENT_BYTES: u64 = 1_048_576
+pub const MAX_NAME_BYTES: u64 = 200
+pub const MAX_ID_BYTES: u64 = 400
+pub const MAX_TEXT_BYTES: u64 = 8_192
+pub const MAX_PROPS: u64 = 200
+/// Distinct property keys per dataset. Later ones share the overflow column.
+pub const MAX_PROP_KEYS: u64 = 1_000
+
+pub fn max_event_bytes(name: str) -> u64 {
+    if name == "$$exception" || name.starts_with("$$ai_") { MAX_LARGE_EVENT_BYTES } else { MAX_EVENT_BYTES }
+}
+
+/// The property, or `.Null`. The last one wins when a client sent a key twice.
+pub fn Event.prop(e: Event, key: str) -> Value {
+    for i in 0..e.props.len() {
+        let p = e.props.len() - 1 - i
+        if e.props[p].key == key { return e.props[p].value.clone() }
+    }
+    .Null
+}
+
+/// About how much memory the event holds, for limits in bytes.
+pub fn Event.size(e: Event) -> u64 {
+    let n: u64 = 256
+    n += e.name.len() + e.distinct_id.len() + e.device.len() + e.session.len() + e.window.len() + e.view.len()
+    n += e.host.len() + e.path.len() + e.screen.len() + e.r#region.len() + e.browser.len() + e.os.len()
+    n += e.device_type.len() + e.release.len() + e.txn.len()
+    for g in e.groups { n += 48 + g.kind.len() + g.key.len() }
+    n += props_size(e.props)
+    if e.entry is .Some(x) {
+        n += 216 + x.referrer.len() + x.utm_source.len() + x.utm_medium.len() + x.utm_campaign.len() + x.utm_term.len() + x.utm_content.len() + x.landing.len()
+    }
+    if e.change is .Some(c) { n += 128 + props_size(c.set) + props_size(c.set_once) }
+    n
+}
+
+priv fn props_size(props: Vec<Prop>) -> u64 {
+    let n: u64 = 0
+    for p in props {
+        let held = match p.value {
+            .Str(s) => s.len(),
+            .Json(s) => s.len(),
+            _ => 0,
+        }
+        n += 56 + p.key.len() + held
+    }
+    n
+}
+
+/// The dense ids the store gives an event inside its dataset. 0 means none in every field.
+@derive(Eq, Show)
+pub struct Ids {
+    pub name: u32
+    /// The raw `distinct_id`. A person id is never written on an event.
+    pub aid: u32 = 0
+    pub device: u32 = 0
+    pub session: u64 = 0
+    /// One group per slot. A slot keeps its group type for the life of the site.
+    pub groups: [u32; 5] = [0, 0, 0, 0, 0]
+    /// One id for each of the event's `props`, in order. `PROP_OVERFLOW` for keys past the cap.
+    pub props: Vec<u32> = []
+}
+
+pub const PROP_OVERFLOW: u32 = 0
+
+/// What the MemTable takes: one stored event with its ids.
+@derive(Eq, Show)
+pub struct Row {
+    pub dataset: u32
+    pub ids: Ids
+    pub event: Event
+}
+
+/// One visit. Late events may move `start`, `end` and the entry facts.
+@derive(Eq, Show)
+pub struct Session {
+    pub id: u64
+    pub aid: u32
+    pub start: i64
+    pub end: i64
+    /// Pages and screens.
+    pub views: u64
+    pub events: u64
+    /// Events that are neither a view nor passive.
+    pub actions: u64
+    pub engaged_ms: u64
+    pub entry: Entry
+    pub host: str = ""
+    pub exit: str = ""
+    pub country: str = ""
+    pub browser: str = ""
+    pub os: str = ""
+    pub device_type: str = ""
+    pub release: str = ""
+    pub source: Source = .Web
+    pub traffic: Traffic = .Normal
+}
+
+pub const SESSION_IDLE_MS: i64 = 1_800_000
+pub const SESSION_MAX_MS: i64 = 86_400_000
+pub const BOUNCE_MS: i64 = 10_000
+
+pub fn Session.duration_ms(s: Session) -> i64 { std.num.max(s.end - s.start, 0) }
+
+/// One view, shorter than ten seconds, and nothing done.
+pub fn Session.bounced(s: Session) -> bool { s.views == 1 && s.actions == 0 && s.duration_ms() < BOUNCE_MS }
+
+pub fn is_view(name: str) -> bool { name == "$$pageview" || name == "$$screen" }
+
+/// Events that arrive without the person doing anything. They do not make a user active.
+pub fn is_passive(name: str) -> bool {
+    match name {
+        "$$pageleave" | "$$web_vitals" | "$$exception" | "$$feature_flag_called" | "$$set" | "$$identify" | "$$create_alias" | "$$groupidentify" | "Application Backgrounded" => true,
+        _ => false,
+    }
+}

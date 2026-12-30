@@ -1,0 +1,282 @@
+/// The arguments of every operation besides `Query`, and the list of operations. REST, CLI and MCP
+/// all read these structs.
+namespace core
+
+/// The eight operations agents see.
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum Op {
+    Overview
+    Query
+    Events
+    Schema
+    Sites
+    SitesWrite
+    Flags
+    FlagsWrite
+}
+
+pub const OPS: [Op; 8] = [.Overview, .Query, .Events, .Schema, .Sites, .SitesWrite, .Flags, .FlagsWrite]
+
+pub fn Op.name(o: Op) -> str { wire_name(o) }
+
+pub fn Op.parse(text: str) -> Op fails { Error } {
+    for o in OPS { if o.name() == text { return o } }
+    let names = [o.name() for o in OPS]
+    fail Error.new(.NotFound, "no operation '${one_line(clip(text, 40))}'", hint(text, names, "operations: ${std.text.join(names, ", ")}"))
+}
+
+/// The tool description. A constant: nothing a visitor sent may ever be placed here.
+pub fn Op.about(o: Op) -> str {
+    match o {
+        .Overview => "Compare all sites: visitors, change, sessions, conversions, revenue, errors. Use first, and for any ranking of sites.",
+        .Query => "Analytics report over one, some or all sites: trend, breakdown, funnel, retention, sessions, web, revenue, errors, overlap or lifecycle. by=site compares sites.",
+        .Events => "Newest raw events of one site, or one user's timeline. Use to check that tracking works.",
+        .Schema => "Event names with counts, or one event's properties, types and top values. Call before guessing a name.",
+        .Sites => "List sites with ingest health, or one site's settings, goals, keys and install snippet.",
+        .SitesWrite => "Create, update, archive or delete a site, or replace its key.",
+        .Flags => "List feature flags, or one flag's rules and exposures.",
+        .FlagsWrite => "Create, change or delete a feature flag on one or many sites.",
+    }
+}
+
+pub fn Op.writes(o: Op) -> bool { o is .SitesWrite | .FlagsWrite }
+
+/// Any one of these lets a caller see and call the operation. The arguments can ask for more:
+/// see `Plan.scopes` and `SitesWriteArgs.scope`.
+pub fn Op.scopes(o: Op) -> Scopes {
+    match o {
+        .Overview | .Query | .Schema => Scopes.of([.QueryRead]),
+        .Events => Scopes.of([.PersonsRead]),
+        .Sites | .Flags => Scopes.of([.ConfigRead]),
+        .SitesWrite => Scopes.of([.ConfigWrite, .SitesWrite, .KeysWrite]),
+        .FlagsWrite => Scopes.of([.FlagsWrite]),
+    }
+}
+
+pub fn Access.may_call(a: Access, o: Op) -> bool { a.scopes.bits & o.scopes().bits != 0 }
+
+/// The JSON Schema of the operation's arguments.
+pub fn Op.schema(o: Op) -> std.json.Value {
+    match o {
+        .Overview => std.JsonSchema.json_schema<OverviewArgs>(),
+        .Query => std.JsonSchema.json_schema<Query>(),
+        .Events => std.JsonSchema.json_schema<EventsArgs>(),
+        .Schema => std.JsonSchema.json_schema<SchemaArgs>(),
+        .Sites => std.JsonSchema.json_schema<SitesArgs>(),
+        .SitesWrite => std.JsonSchema.json_schema<SitesWriteArgs>(),
+        .Flags => std.JsonSchema.json_schema<FlagsArgs>(),
+        .FlagsWrite => std.JsonSchema.json_schema<FlagsWriteArgs>(),
+    }
+}
+
+/// Reads JSON arguments. A failure names the field and what it takes.
+pub fn decode_args<T: std.Json + std.JsonSchema>(json: str) -> T fails { Error } {
+    let schema = std.JsonSchema.json_schema<T>()
+    let fields = property_names(schema)
+    let whole = "send one JSON object with these fields: ${std.text.join(fields, ", ")}"
+    let doc: Option<std.json.Value> = try std.json.Value.parse(json)
+    let .Some(sent) = doc else { fail Error.bad("the arguments are not JSON", whole) }
+    if !sent.is_object() { fail Error.bad("the arguments are not a JSON object", whole) }
+    for key in property_keys(sent) {
+        if !fields.contains(key) { fail Error.bad("no argument '${one_line(clip(key, 60))}'", hint(key, fields, "arguments: ${std.text.join(fields, ", ")}")) }
+    }
+    std.json.decode<T>(json) catch {
+        std.json.Bad { field, expected, .. } => {
+            let name = field ?? ""
+            if name.is_empty() { fail Error.bad("the arguments do not fit: expected $expected", whole) }
+            let missing = !(sent.get_view(name) is .Some(_))
+            let what = if missing { "the argument $name is missing" } else { "the argument $name does not fit" }
+            fail Error.bad(what, field_help(schema, name))
+        }
+    }
+}
+
+priv fn property_keys(v: std.json.Value) -> Vec<str> {
+    match v {
+        .Object { keys, .. } => [keys.get(i).clone() for i in 0..keys.len()],
+        _ => [],
+    }
+}
+
+priv fn property_names(schema: std.json.Value) -> Vec<str> {
+    match schema.get_view("properties") { .Some(p) => property_keys(p), .None => [] }
+}
+
+priv fn field_help(schema: std.json.Value, name: str) -> str {
+    let .Some(all) = schema.get_view("properties") else { return "" }
+    let .Some(one) = all.get_view(name) else { return "see the schema for $name" }
+    "$name takes ${one.encode()}"
+}
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum SiteSort {
+    Visitors
+    Change
+    Sessions
+    Events
+    Conversions
+    Revenue
+    Errors
+    Name
+}
+
+/// One row for each site.
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct OverviewArgs {
+    /// Site ids, tag:NAME, or *. Empty means every site you may see
+    @cli.Command(delimiter: ",")
+    pub sites: Vec<str> = []
+    pub env: Env = .Prod
+    /// 24h, 7d, 4w, today, yesterday, week, month, year, or a date such as 2026-12-01
+    pub from: str = "7d"
+    /// now, or a date, which is included
+    pub to: str = "now"
+    /// Largest first. name sorts from a to z
+    pub sort: SiteSort = .Visitors
+    pub limit: u64 = 20
+    /// From the last line of the previous answer, with the same arguments
+    pub cursor: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct OverviewPlan {
+    pub sites: Vec<SiteRef>
+    pub env: Env
+    pub span: Span
+    pub sort: SiteSort
+    pub limit: u64
+    pub cursor: Option<str>
+    pub tag: str
+}
+
+pub fn OverviewArgs.check(a: OverviewArgs) -> OverviewPlan fails { Error } {
+    check_limit(a.limit)?
+    if a.env is .Dev { fail Error.bad("dev data is never part of an answer over several sites", "use env prod or staging, or query with one site") }
+    OverviewPlan {
+        sites: parse_site_refs(a.sites)?,
+        env: a.env,
+        span: Span.parse(a.from, a.to)?,
+        sort: a.sort,
+        limit: a.limit,
+        cursor: a.cursor.clone(),
+        tag: args_tag("overview", OverviewArgs { limit: 0, cursor: .None, ..a.clone() }),
+    }
+}
+
+/// Newest first.
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct EventsArgs {
+    @cli.Command(positional: true)
+    pub site: str
+    pub env: Env = .Prod
+    /// One event name or @goal
+    pub event: Option<str> = .None
+    /// The distinct_id of one person, to see their timeline
+    pub user: Option<str> = .None
+    /// Same conditions as in query
+    pub where: Vec<str> = []
+    pub from: str = "24h"
+    pub to: str = "now"
+    pub traffic: TrafficSet = .All
+    pub limit: u64 = 20
+    pub cursor: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct EventsPlan {
+    pub site: str
+    pub env: Env
+    pub event: Option<EventRef>
+    pub user: Option<str>
+    pub where: Vec<Filter>
+    pub span: Span
+    pub traffic: TrafficSet
+    pub limit: u64
+    pub cursor: Option<str>
+    pub tag: str
+}
+
+priv fn one_site(text: str) -> str fails { Error } {
+    if SiteRef.parse(text)? is .Slug(s) { return s.clone() }
+    fail Error.bad("this needs one site, not '$text'", "send one site id. sites lists them")
+}
+
+pub fn EventsArgs.check(a: EventsArgs) -> EventsPlan fails { Error } {
+    check_limit(a.limit)?
+    let event: Option<EventRef> = match a.event { .Some(text) => .Some(EventRef.parse(text)?), .None => .None }
+    if a.user is .Some(id) && id.is_empty() { fail Error.bad("user is empty", "send a distinct_id, or leave user out") }
+    EventsPlan {
+        site: one_site(a.site)?,
+        env: a.env,
+        event,
+        user: a.user.clone(),
+        where: parse_filters(a.where)?,
+        span: Span.parse(a.from, a.to)?,
+        traffic: a.traffic,
+        limit: a.limit,
+        cursor: a.cursor.clone(),
+        tag: args_tag("events", EventsArgs { limit: 0, cursor: .None, ..a.clone() }),
+    }
+}
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SchemaArgs {
+    /// Site ids, tag:NAME, or *. Empty means every site you may see
+    @cli.Command(delimiter: ",")
+    pub sites: Vec<str> = []
+    pub env: Env = .Prod
+    /// Set to list this event's properties, types and top values
+    pub event: Option<str> = .None
+    /// Part of an event or property name
+    pub search: Option<str> = .None
+    pub limit: u64 = 50
+    pub cursor: Option<str> = .None
+}
+
+pub fn SchemaArgs.check(a: SchemaArgs) -> Vec<SiteRef> fails { Error } {
+    check_limit(a.limit)?
+    parse_site_refs(a.sites)?
+}
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SitesArgs {
+    /// Set to get one site with its settings, goals, keys and install snippet
+    @cli.Command(positional: true)
+    pub site: Option<str> = .None
+    /// Part of an id, name, domain or tag
+    pub search: Option<str> = .None
+    /// Also list archived sites
+    pub archived: bool = false
+    pub limit: u64 = 100
+    pub cursor: Option<str> = .None
+}
+
+pub fn SitesArgs.check(a: SitesArgs) fails { Error } {
+    check_limit(a.limit)?
+    if a.site is .Some(s) { let _ = one_site(s)? }
+}
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct FlagsArgs {
+    /// Set to get one flag's rules and exposure counts
+    @cli.Command(positional: true)
+    pub flag: Option<str> = .None
+    /// Site ids, tag:NAME, or *. Empty means every site you may see
+    @cli.Command(delimiter: ",")
+    pub sites: Vec<str> = []
+    pub env: Env = .Prod
+    pub limit: u64 = 50
+    pub cursor: Option<str> = .None
+}
+
+pub fn FlagsArgs.check(a: FlagsArgs) -> Vec<SiteRef> fails { Error } {
+    check_limit(a.limit)?
+    parse_site_refs(a.sites)?
+}

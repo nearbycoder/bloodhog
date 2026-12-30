@@ -1,0 +1,39 @@
+namespace core
+
+test "domains take their own hosts and whole path parts" {
+    let docs = Domain.parse("Example.com/docs/")?
+    assert docs.text() == "example.com/docs"
+    assert docs.takes("example.com:8443", "/docs") && docs.takes("EXAMPLE.com", "/docs/a")
+    assert !docs.takes("example.com", "/docsify") && !docs.takes("www.example.com", "/docs")
+    let any = Domain.parse("*.example.com")?
+    assert any.takes("a.b.example.com", "/") && !any.takes("example.com", "/") && !any.takes("badexample.com", "/")
+    for bad in ["", "https://example.com", "exa mple.com", "example..com", "*.", "a.com/x?y=1", "*", "-a.com"] {
+        assert (try Domain.parse(bad)).is_err()
+    }
+}
+
+test "local traffic is recognised with and without a port" {
+    for host in ["localhost", "localhost:3000", "127.0.0.1:80", "[::1]:8080", "my-mac.local", "app.localhost"] { assert is_local_host(host) }
+    for host in ["example.com", "localhost.example.com", "local", "10.0.0.1", ""] { assert !is_local_host(host) }
+}
+
+test "goals print as they are read" {
+    for text in ["signup=sign_up", "visit=$$pageview|$$screen|Application Opened", "subscribe=changed{props.status=active|trial,country=US}|other", "odd=a\\|b\\{c"] {
+        assert Goal.parse(text)?.text() == text
+    }
+    let g = Goal.parse("@subscribe = changed{props.status=active|trial}")?
+    assert g.name == "subscribe" && g.any[0].event == "changed" && g.any[0].where[0].values == ["active", "trial"]
+    for bad in ["", "signup", "=a", "Sign Up=a", "a=", "a=b|", "a=b{props.x=1", "a=b{x}", "a=b{props.x=1}{y=2}", "a=b{country=}"] {
+        assert (try Goal.parse(bad)).is_err()
+    }
+}
+
+test "steps replace goals by the site's own events" {
+    let s = Site { slug: "shop", name: "Shop", goals: [Goal.parse("purchase=order_paid|purchase")?] }
+    let steps = s.steps([.Name("$$pageview"), .Goal("purchase")])?
+    assert steps[0].any[0].event == "$$pageview" && steps[1].name == "@purchase" && steps[1].any.len() == 2
+    let e = (try s.steps([.Goal("purchse")])).err()
+    assert e is .Some(x) && x.fix.contains("did you mean @purchase") && x.message.contains("shop")
+    assert EventRef.parse("@signup")? == EventRef.Goal("signup")
+    for bad in ["", "@", "@Sign up"] { assert (try EventRef.parse(bad)).is_err() }
+}

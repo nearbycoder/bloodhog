@@ -1,0 +1,50 @@
+namespace core
+
+priv fn keeps(filter: str, json: str) -> bool fails { Error, std.json.Bad } { Filter.parse(filter)?.accepts(Value.from_json(json)?) }
+
+test "every column has a name that reads back" {
+    for i in 0..COLUMNS.len() { assert Field.parse(COLUMNS[i].0.name())? == Field.Column(COLUMNS[i].0) }
+    assert Field.parse("path")? == Field.Column(.Page)
+    for text in ["props.level", "props.a.b", "props.$$feature/x", "person.plan", "group.company", "group.company.plan"] {
+        assert Field.parse(text)?.text() == text
+    }
+}
+
+test "a wrong field says what to write" {
+    let e = (try Field.parse("contry")).err()
+    assert e is .Some(x) && x.fix.contains("did you mean country")
+    let plain = (try Field.parse("level")).err()
+    assert plain is .Some(x) && x.fix.contains("props.NAME")
+    for bad in ["", "props.", "person.", "group.", "group..x", "group.company."] { assert (try Field.parse(bad)).is_err() }
+}
+
+test "filters compare numbers as numbers and text as text" {
+    assert keeps("props.n>=3", "3")? && keeps("props.n>=3", "\"10\"")? && !keeps("props.n>=3", "2.9")?
+    assert keeps("props.n<3", "-1")? && !keeps("props.n<3", "null")? && !keeps("props.n<3", "\"abc\"")?
+    assert keeps("props.n=3", "3.0")? && keeps("props.n=3", "\"3\"")? && !keeps("props.n=3", "\"3.0\"")?
+    assert keeps("props.id=9007199254740993", "9007199254740993")? && !keeps("props.id=9007199254740993", "9007199254740992")?
+    assert keeps("props.ok=false", "false")? && !keeps("props.ok=false", "true")?
+}
+
+test "several values, absence and case" {
+    assert keeps("country=US|CA", "\"CA\"")? && !keeps("country=US|CA", "\"ca\"")?
+    assert keeps("country!=US|CA", "\"DE\"")? && !keeps("country!=US|CA", "\"US\"")?
+    assert keeps("props.plan!=free", "null")? && !keeps("props.plan=free", "null")?
+    assert keeps("props.plan=*", "\"\"")? && !keeps("props.plan=*", "null")? && keeps("props.plan!=*", "null")?
+    assert keeps("page~Check", "\"/checkout\"")? && keeps("page!~check", "\"/home\"")?
+    assert keeps("props.x=a\\|b", "\"a|b\"")? && !keeps("props.x=a\\|b", "\"a\"")?
+}
+
+test "filters print as they are read" {
+    for text in ["country=US|CA", "props.level>=3", "page~checkout", "props.x=a\\|b", "props.plan!=*", "props.u=http://a?b=c"] {
+        assert Filter.parse(text)?.text() == text
+    }
+}
+
+test "filters that cannot be read are refused with the grammar" {
+    for bad in ["", "country", "=US", "country=", "country=US|", "props.n>abc", "props.n>1|2", "props.n>", "é=1"] {
+        let e = (try Filter.parse(bad)).err()
+        assert e is .Some(x) && !x.fix.is_empty()
+    }
+    assert (try parse_filters(Vec.filled(21, "country=US"))).is_err()
+}

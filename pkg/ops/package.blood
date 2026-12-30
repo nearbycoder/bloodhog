@@ -1,0 +1,9 @@
+Package {
+    name: "ops"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "engine" }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

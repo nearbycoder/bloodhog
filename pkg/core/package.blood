@@ -1,0 +1,7 @@
+/// Types and rules every other package shares: event row, query, results, time zones, money,
+/// scopes, errors and answer formats. Pure, so it also compiles to WebAssembly.
+Package {
+    name: "core"
+    caps: []
+    deps: [Dep { name: "decimal", source: .Blood }]
+}

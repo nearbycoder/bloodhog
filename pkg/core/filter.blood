@@ -1,0 +1,135 @@
+/// Conditions such as `country=US|CA`, `props.level>=3`, `page~checkout` and `props.plan!=free`.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Cond {
+    Is
+    Not
+    /// Contains, ignoring ASCII case.
+    Has
+    HasNot
+    Above
+    AtLeast
+    Below
+    AtMost
+    Present
+    Absent
+}
+
+@derive(Eq, Show)
+pub struct Filter {
+    pub field: Field
+    pub how: Cond
+    /// Any of these for `Is` and `Has`, none of these for `Not` and `HasNot`, one number for the rest.
+    pub values: Vec<str>
+}
+
+/// The longest spelling first, so `>=` is not read as `>`.
+priv const SIGNS: [(str, Cond); 8] = [
+    ("!=", .Not),
+    ("!~", .HasNot),
+    (">=", .AtLeast),
+    ("<=", .AtMost),
+    ("=", .Is),
+    ("~", .Has),
+    (">", .Above),
+    ("<", .Below),
+]
+
+priv const FILTER_HELP: str = "write FIELD=VALUE with =, !=, ~, !~, >, >=, < or <=, such as country=US|CA or props.level>=3. FIELD=* means present and FIELD!=* means absent"
+
+pub fn Filter.parse(text: str) -> Filter fails { Error } {
+    let shown = one_line(clip(text, 80))
+    for at in 1..text.len() {
+        if !text.is_char_boundary(at) { continue }
+        for k in 0..SIGNS.len() {
+            let sign = SIGNS[k].0
+            if !text[at..].starts_with(sign) { continue }
+            let field = Field.parse(text[..at])?
+            let raw: str = text[at + sign.len()..].clone()
+            return finish_filter(shown, field, SIGNS[k].1, raw)?
+        }
+    }
+    fail Error.bad("cannot read the filter '$shown'", FILTER_HELP)
+}
+
+priv fn finish_filter(shown: str, move field: Field, how: Cond, raw: str) -> Filter fails { Error } {
+    if raw.trim() == "*" && how is .Is { return Filter { field, how: .Present, values: [] } }
+    if raw.trim() == "*" && how is .Not { return Filter { field, how: .Absent, values: [] } }
+    let values = [unescape(part.trim()) for part in split_escaped(raw, '|')]
+    for v in values {
+        if v.is_empty() { fail Error.bad("the filter '$shown' has an empty value", "$FILTER_HELP. A | inside a value is written \\|") }
+    }
+    if how is .Above | .AtLeast | .Below | .AtMost {
+        if values.len() != 1 || Value.Str(values[0].clone()).number() is .None {
+            fail Error.bad("the filter '$shown' needs one number", FILTER_HELP)
+        }
+    }
+    Filter { field, how, values }
+}
+
+/// The one meaning of a filter, for stored columns, unflushed events, flags and the live view.
+/// An absent value fails every condition except `Not`, `HasNot` and `Absent`.
+pub fn Filter.accepts(f: Filter, v: Value) -> bool {
+    let absent = v is .Null
+    match f.how {
+        .Present => !absent,
+        .Absent => absent,
+        .Is => !absent && any_equal(f.values, v),
+        .Not => absent || !any_equal(f.values, v),
+        .Has => !absent && any_inside(f.values, v),
+        .HasNot => absent || !any_inside(f.values, v),
+        .Above => ordered(v, f.values) is .Some(.Greater),
+        .AtLeast => ordered(v, f.values) is .Some(.Greater) | .Some(.Equal),
+        .Below => ordered(v, f.values) is .Some(.Less),
+        .AtMost => ordered(v, f.values) is .Some(.Less) | .Some(.Equal),
+    }
+}
+
+/// `3` equals the stored numbers 3 and 3.0, and the stored text `3`, but not the text `3.0`.
+priv fn any_equal(wants: Vec<str>, v: Value) -> bool {
+    let text = v.text()
+    let is_number = v is .Int(_) | .Num(_)
+    for w in wants {
+        if w == text { return true }
+        if is_number && ordered(v, [w.clone()]) is .Some(.Equal) { return true }
+    }
+    false
+}
+
+priv fn any_inside(wants: Vec<str>, v: Value) -> bool {
+    let text = v.text()
+    for w in wants {
+        let at: Option<u64> = try std.text.find_fold_from(text, w, 0)
+        if at is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn ordered(v: Value, wants: Vec<str>) -> Option<Ordering> {
+    let whole: Option<i64> = try std.num.parse_i64(wants[0])
+    v.compare(match whole { .Some(n) => .Int(n), .None => .Str(wants[0].clone()) })
+}
+
+pub fn Filter.text(f: Filter) -> str {
+    let field = f.field.text()
+    let sign = match f.how {
+        .Present => return "$field=*",
+        .Absent => return "$field!=*",
+        .Is => "=",
+        .Not => "!=",
+        .Has => "~",
+        .HasNot => "!~",
+        .Above => ">",
+        .AtLeast => ">=",
+        .Below => "<",
+        .AtMost => "<=",
+    }
+    let values = [v.replace("\\", "\\\\").replace("|", "\\|") for v in f.values]
+    "$field$sign${std.text.join(values, "|")}"
+}
+
+pub fn parse_filters(texts: Vec<str>) -> Vec<Filter> fails { Error } {
+    if texts.len() > 20 { fail Error.bad("${texts.len()} filters in one list", "send at most 20") }
+    [Filter.parse(t)? for t in texts]
+}

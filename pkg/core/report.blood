@@ -1,0 +1,327 @@
+/// What `engine` returns for every kind of query. Numbers stay typed here; `Report.answer` makes
+/// the table, and charts read the same structs.
+namespace core
+
+/// Groups a report keeps at most. The rest is one `Other` group.
+pub const MAX_GROUPS: u64 = 1_000
+
+/// Overlaps of fewer people are shown as `<10`.
+pub const MIN_SHARED: u64 = 10
+
+/// What a row or a series is about.
+@derive(Eq, Show)
+pub enum Slice {
+    /// Everything the query selects.
+    All
+    /// An index into the report's `buckets`.
+    Period(u64)
+    /// A value of `by`. Visitors sent it, unless `by` is `site`.
+    Is(str)
+    /// The events that have no value for `by`.
+    Missing
+    /// All values past the first `MAX_GROUPS`. Uniques in it are counted, not added up.
+    Other
+}
+
+/// Events left out by `traffic=normal`.
+@derive(Copy, Eq, Show)
+pub struct Excluded {
+    pub bot: u64 = 0
+    pub internal: u64 = 0
+    pub ci: u64 = 0
+}
+
+/// What the numbers cover.
+@derive(Eq, Show)
+pub struct About {
+    /// Slugs, in the order of the answer.
+    pub sites: Vec<str>
+    /// The zone of the dates below.
+    pub zone: str
+    /// The sites use different zones, each its own days.
+    pub mixed_zones: bool
+    pub range: Range
+    /// `2026-12-23 to 2026-12-29`
+    pub dates: str
+    pub before_dates: Option<str>
+    pub excluded: Excluded = Excluded {}
+    /// What `engine` or `ops` have to add, such as late data or a site without a goal.
+    pub notes: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub about: About
+    pub data: Data
+}
+
+@derive(Eq, Show)
+pub enum Data {
+    Trend(Trend)
+    Funnel(Funnel)
+    Retention(Retention)
+    /// The kinds `sessions` and `web`.
+    Visits(Visits)
+    Revenue(Revenue)
+    Errors(Errors)
+    Overlap(Overlap)
+    Lifecycle(Lifecycle)
+}
+
+/// One event or goal of one group, and one currency when it measures money.
+@derive(Eq, Show)
+pub struct Series {
+    /// `sign_up`, `@signup`, or `all events`
+    pub name: str
+    pub key: Slice
+    /// One for each bucket. `Empty` where nothing was measured.
+    pub points: Vec<Cell>
+    /// Measured over the whole range. For users and percentiles that is not the sum of `points`.
+    pub total: Cell
+    /// The same over the range compared with.
+    pub before: Option<Cell> = .None
+}
+
+@derive(Eq, Show)
+pub struct Trend {
+    /// One bucket when the interval is `total`.
+    pub buckets: Vec<Bucket>
+    /// Largest total first, `Other` last.
+    pub series: Vec<Series>
+    /// How many values `by` has, also those in `Other`.
+    pub values: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct FunnelStep {
+    pub name: str
+    pub actors: u64
+    /// Median time since the step before. `.None` for the first step and when nobody got here.
+    pub median_ms: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct FunnelGroup {
+    pub key: Slice
+    pub steps: Vec<FunnelStep>
+}
+
+@derive(Eq, Show)
+pub struct Funnel {
+    /// One with key `All` when there is no `by`.
+    pub groups: Vec<FunnelGroup>
+    pub values: u64 = 0
+    /// Actors that did not finish and whose window is still open.
+    pub open: u64 = 0
+}
+
+
+@derive(Eq, Show)
+pub struct CohortRow {
+    /// The bucket label of the period in which these actors started.
+    pub label: str
+    /// More actors can still join.
+    pub partial: bool
+    pub size: u64
+    /// One for each of `Retention.periods`. `.None` when that period is not over for the whole cohort.
+    pub kept: Vec<Option<u64>>
+}
+
+@derive(Eq, Show)
+pub struct CohortGroup {
+    /// `All`, or a site.
+    pub key: Slice
+    pub rows: Vec<CohortRow>
+}
+
+@derive(Eq, Show)
+pub struct Retention {
+    /// `Day`, `Week` or `Month`: the unit of `periods` and of the cohorts.
+    pub interval: Interval
+    pub periods: Vec<u64>
+    pub groups: Vec<CohortGroup>
+}
+
+/// Actors kept in period number `at`, and the size of the cohorts that have finished it. Weighted, so
+/// a small cohort counts little. `.None` when no cohort has finished it.
+pub fn CohortGroup.kept(g: CohortGroup, at: u64) -> Option<(u64, u64)> {
+    let kept: u64 = 0
+    let size: u64 = 0
+    let any = false
+    for row in g.rows {
+        if at < row.kept.len() && row.kept[at] is .Some(n) {
+            kept += n
+            size += row.size
+            any = true
+        }
+    }
+    if any { .Some((kept, size)) } else { .None }
+}
+
+/// Sums over sessions, so averages of any set of rows stay exact.
+@derive(Copy, Eq, Show)
+pub struct Visit {
+    pub visitors: u64 = 0
+    pub views: u64 = 0
+    pub sessions: u64 = 0
+    pub bounced: u64 = 0
+    pub duration_ms: u64 = 0
+    pub engaged_ms: u64 = 0
+    /// Visitors that did the goal, or 0 without one.
+    pub converted: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct VisitRow {
+    pub key: Slice
+    pub now: Visit
+    pub before: Option<Visit> = .None
+}
+
+@derive(Eq, Show)
+pub struct Visits {
+    pub buckets: Vec<Bucket>
+    /// Periods in order, or values with the most visitors first and `Other` last. One row with key
+    /// `All` when there is neither.
+    pub rows: Vec<VisitRow>
+    /// The whole range. Visitors are counted once.
+    pub total: VisitRow
+    pub values: u64 = 0
+    /// The goal `converted` is about, as the query names it.
+    pub goal: Option<str> = .None
+}
+
+/// Minor units of one currency.
+@derive(Copy, Eq, Show)
+pub struct Takings {
+    pub gross: i64 = 0
+    /// What was paid back, as a positive number.
+    pub refunds: i64 = 0
+    pub orders: u64 = 0
+    pub buyers: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct RevenueRow {
+    pub key: Slice
+    pub currency: str
+    pub now: Takings
+    pub before: Option<Takings> = .None
+}
+
+@derive(Eq, Show)
+pub struct Revenue {
+    pub buckets: Vec<Bucket>
+    /// One for each key and currency.
+    pub rows: Vec<RevenueRow>
+    /// One for each currency, over the whole range.
+    pub totals: Vec<RevenueRow>
+    pub values: u64 = 0
+    /// Payments counted here that a browser or app reported, not a trusted server.
+    pub untrusted: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct ErrorGroup {
+    /// The fingerprint, for `where props.$$exception_fingerprint=`.
+    pub id: str
+    pub kind: str
+    pub message: str
+    pub sites: Vec<str>
+    pub events: u64
+    pub users: u64
+    /// First time ever, not only in the range.
+    pub first_ms: i64
+    pub last_ms: i64
+    /// Newest first.
+    pub releases: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct Errors {
+    /// Most users first.
+    pub groups: Vec<ErrorGroup>
+    /// Error groups in the range, also those not listed.
+    pub values: u64
+    pub events: u64
+    pub users: u64
+    pub sessions: u64
+    /// Sessions with at least one error.
+    pub sessions_hit: u64
+}
+
+@derive(Eq, Show)
+pub struct SiteActors {
+    pub site: str
+    pub actors: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Shared {
+    /// Indexes into `Overlap.sites`.
+    pub a: u64
+    pub b: u64
+    pub actors: u64
+}
+
+@derive(Eq, Show)
+pub struct Overlap {
+    /// The link group that lets these sites share people.
+    pub group: str
+    pub sites: Vec<SiteActors>
+    /// Each pair once, most shared people first.
+    pub pairs: Vec<Shared>
+    /// Distinct people over all sites.
+    pub people: u64
+    /// `[i]` is the people seen on exactly `i + 1` sites.
+    pub by_count: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Flow {
+    /// First active period ever.
+    pub fresh: u64 = 0
+    /// Also active in the period before.
+    pub returning: u64 = 0
+    /// Active again after at least one period without.
+    pub resurrected: u64 = 0
+    /// Active in the period before and not in this one. `.None` until this one is over.
+    pub dormant: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct FlowGroup {
+    pub key: Slice
+    /// One for each bucket.
+    pub points: Vec<Flow>
+}
+
+@derive(Eq, Show)
+pub struct Lifecycle {
+    pub buckets: Vec<Bucket>
+    pub groups: Vec<FlowGroup>
+}
+
+/// Dates as a reader writes them, with a time where an end is not midnight.
+pub fn Range.text(r: Range, z: Zone) -> str {
+    let end = z.date(r.to - 1)
+    let whole = z.day_end(end) == r.to
+    let first = z.date(r.from)
+    let from = if z.day_start(first) == r.from { std.time.format_date(first) } else { clock_text(z, r.from) }
+    let to = if whole { std.time.format_date(end) } else { clock_text(z, r.to) }
+    if from == to { from } else { "$from to $to" }
+}
+
+/// `2026-12-29 14:05`
+pub fn clock_text(z: Zone, ms: i64) -> str {
+    let wall = z.local(ms)
+    let hour: u8 = wall.time.hour
+    let minute: u8 = wall.time.minute
+    "${std.time.format_date(wall.date)} ${two(hour.to_u64())}:${two(minute.to_u64())}"
+}
+
+/// `zone` is the plan's, or the first site's when `mixed`.
+pub fn About.new(sites: Vec<str>, zone: Zone, mixed: bool, frame: Frame) -> About {
+    let before_dates: Option<str> = match frame.before { .Some(b) => .Some(b.text(zone)), .None => .None }
+    About { sites: sites.clone(), zone: zone.name.clone(), mixed_zones: mixed, range: frame.range, dates: frame.range.text(zone), before_dates }
+}

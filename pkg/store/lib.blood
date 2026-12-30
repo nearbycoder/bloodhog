@@ -1,0 +1,2 @@
+/// The one SQLite file: hot log, segments, dictionaries, identity, settings, access and audit.
+namespace store

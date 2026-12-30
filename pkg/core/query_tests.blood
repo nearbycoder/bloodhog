@@ -1,0 +1,104 @@
+namespace core
+
+priv const NOW: i64 = 1_798_545_600_000
+
+priv fn plan(json: str) -> Plan fails { Error } { decode_args<Query>(json)?.check(NOW)? }
+
+/// The fix a refused query gets.
+priv fn fix(json: str) -> str {
+    match try plan(json) { .Ok(_) => "ACCEPTED", .Err(e) => "${e.message}. ${e.fix}" }
+}
+
+test "the shortest query of each kind is accepted with its defaults" {
+    let trend = plan("{\"kind\":\"trend\"}")?
+    assert trend.sites == [SiteRef.All] && trend.env is .Prod && trend.measure is .Users && trend.actor is .Person
+    assert trend.interval is .Day && trend.compare is .None && trend.traffic is .Normal && trend.limit == 20
+    assert plan("{\"kind\":\"funnel\",\"events\":[\"@visit\",\"@signup\"]}")?.window_ms == 14 * DAY_MS
+    let back = plan("{\"kind\":\"retention\",\"events\":[\"@visit\"]}")?
+    assert back.periods == [1, 7, 30] && back.cohort is .FirstEver && back.interval is .Day
+    for kind in ["sessions", "web", "revenue", "errors", "overlap", "lifecycle"] { let _ = plan("{\"kind\":\"$kind\"}")? }
+}
+
+test "every field is read" {
+    let p = plan("""
+        {"kind":"trend","events":["@purchase"],"sites":["shop","tag:web"],"env":"staging","measure":"sum:amount","actor":"group:company",
+         "where":["country=US|CA"],"by":"channel","from":"2026-12-01","to":"2026-12-20","interval":"week","tz":"Asia/Kolkata",
+         "compare":"previous","traffic":"all","limit":5,"cursor":"x"}
+        """)?
+    assert p.events == [EventRef.Goal("purchase")] && p.sites == [SiteRef.Slug("shop"), SiteRef.Tag("web")] && p.env is .Staging
+    assert p.measure == Measure.Of { stat: .Sum, target: .Amount } && p.actor == Actor.Group("company")
+    assert p.where[0].text() == "country=US|CA" && p.by == .Some(Field.Column(.Channel)) && p.interval is .Week
+    assert p.zone is .Some(z) && z.name == "Asia/Kolkata"
+    assert p.compare is .Previous && p.traffic is .All && p.limit == 5 && p.cursor == .Some("x")
+}
+
+test "auto shows a total when the query splits, and time otherwise" {
+    assert plan("{\"kind\":\"trend\",\"by\":\"country\"}")?.interval is .Total
+    assert plan("{\"kind\":\"trend\",\"from\":\"24h\"}")?.interval is .Hour
+    assert plan("{\"kind\":\"trend\",\"by\":\"country\",\"interval\":\"day\"}")?.interval is .Day
+    assert plan("{\"kind\":\"web\",\"by\":\"page\"}")?.interval is .Total
+}
+
+test "each mistake is answered with what to send" {
+    assert fix("{\"kind\":\"funnel\",\"events\":[\"a\"]}").contains("2 to 10 events in order")
+    assert fix("{\"kind\":\"retention\"}").contains("start event and the return event")
+    assert fix("{\"kind\":\"trend\",\"measure\":\"sum:load_ms\"}").contains("sum:props.load_ms")
+    assert fix("{\"kind\":\"trend\",\"measure\":\"p42:amount\"}").contains("p75:props.load_ms")
+    assert fix("{\"kind\":\"web\",\"measure\":\"events\"}").contains("kind trend with measure events")
+    assert fix("{\"kind\":\"trend\",\"actor\":\"company\"}").contains("group:company")
+    assert fix("{\"kind\":\"trend\",\"events\":[\"a\",\"b\"],\"by\":\"country\"}").contains("one event with by")
+    assert fix("{\"kind\":\"sessions\",\"by\":\"country\",\"interval\":\"day\"}").contains("kind trend with measure sessions")
+    assert fix("{\"kind\":\"retention\",\"events\":[\"a\"],\"by\":\"country\"}").contains("by=site")
+    assert fix("{\"kind\":\"retention\",\"events\":[\"a\"],\"interval\":\"hour\"}").contains("day, week or month")
+    assert fix("{\"kind\":\"retention\",\"events\":[\"a\"],\"actor\":\"session\"}").contains("person, device")
+    assert fix("{\"kind\":\"funnel\",\"events\":[\"a\",\"b\"],\"compare\":\"previous\"}").contains("ask twice")
+    assert fix("{\"kind\":\"errors\",\"events\":[\"a\"]}").contains("leave events out")
+    assert fix("{\"kind\":\"trend\",\"by\":\"contry\"}").contains("did you mean country")
+    assert fix("{\"kind\":\"trend\",\"limit\":0}").contains("1 to 500")
+    assert fix("{\"kind\":\"trend\",\"limit\":501}").contains("1 to 500")
+    assert fix("{\"kind\":\"trend\",\"tz\":\"Lodnon\"}").contains("no time zone")
+    assert fix("{\"kind\":\"funnel\",\"events\":[\"a\",\"b\"],\"window\":\"400d\"}").contains("366d")
+    assert fix("{\"kind\":\"retention\",\"events\":[\"a\"],\"periods\":[0,1]}").contains("1 to 366")
+    assert fix("{\"kind\":\"retention\",\"events\":[\"a\"],\"periods\":[7,7]}").contains("once")
+}
+
+test "dev data stays out of answers over several sites" {
+    assert fix("{\"kind\":\"trend\",\"env\":\"dev\"}").contains("name one site")
+    assert fix("{\"kind\":\"trend\",\"env\":\"dev\",\"sites\":[\"tag:web\"]}").contains("name one site")
+    assert plan("{\"kind\":\"trend\",\"env\":\"dev\",\"sites\":[\"shop\"]}")?.env is .Dev
+}
+
+test "arguments that do not decode name the field and its values" {
+    assert fix("{\"kind\":\"tend\"}").contains("trend") && fix("{\"kind\":\"tend\"}").contains("kind")
+    assert fix("{}").contains("kind")
+    assert fix("{\"kind\":\"trend\",\"event\":\"a\"}").contains("did you mean events")
+    assert fix("{\"kind\":\"trend\",\"events\":\"a\"}").contains("array")
+    assert fix("{\"kind\":\"trend\",\"limit\":-1}").contains("limit")
+    assert fix("").contains("JSON object") && fix("[]").contains("JSON object")
+    assert fix("{\"kind\":\"trend\"} x").contains("JSON object")
+}
+
+test "person data asks for its own scope" {
+    assert !plan("{\"kind\":\"trend\",\"by\":\"country\"}")?.scopes().has(.PersonsRead)
+    assert plan("{\"kind\":\"trend\",\"by\":\"person.email\"}")?.scopes().has(.PersonsRead)
+    assert plan("{\"kind\":\"trend\",\"where\":[\"user=u1\"]}")?.scopes().has(.PersonsRead)
+}
+
+test "a page belongs to its arguments, whatever its size" {
+    let a = plan("{\"kind\":\"trend\",\"limit\":5}")?
+    assert a.tag == plan("{\"kind\":\"trend\",\"limit\":50,\"cursor\":\"r5.x\",\"from\":\"7d\"}")?.tag
+    assert a.tag != plan("{\"kind\":\"trend\",\"from\":\"30d\"}")?.tag
+}
+
+test "a frame has the site's own days and the days before" {
+    let p = plan("{\"kind\":\"trend\",\"from\":\"2026-12-01\",\"to\":\"2026-12-02\",\"interval\":\"day\",\"compare\":\"previous\"}")?
+    let f = p.frame(Zone.named("Asia/Kolkata")?, .Monday, NOW)?
+    assert f.buckets.len() == 2 && f.range.from == ms("2026-11-30T18:30:00Z")?
+    assert f.before == .Some(Range { from: ms("2026-11-28T18:30:00Z")?, to: f.range.from })
+}
+
+test "the command line reads the same query" {
+    let q = cli.parse<Query>(["funnel", "--events", "@visit,@signup", "--where", "props.a=1,2", "--where", "country=US", "--by", "country", "--cohort", "first_ever"])?
+    assert q.events == ["@visit", "@signup"] && q.where == ["props.a=1,2", "country=US"] && q.by == .Some("country")
+    assert q == decode_args<Query>(std.json.encode(q))?
+}
