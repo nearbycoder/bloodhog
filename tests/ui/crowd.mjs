@@ -2,6 +2,9 @@
 //   'crowd'  130 sites, from hundreds of visits a day down to none
 //   'few'    3 sites with ordinary traffic
 //   'quiet'  3 sites and 12 visitors in all
+//   'one'    1 site with ordinary traffic
+//   'none'   no site
+// Countries are only known when the server was started with `COUNTRY` of `seed.mjs`.
 import crypto from 'node:crypto'
 import { dice } from '../e2e/lib/dice.mjs'
 
@@ -24,8 +27,8 @@ function crowdSites() {
     const rank = (i * 47) % 130
     out.push({
       slug: `${first}-${second}`.toLowerCase(), name: `${first} ${second}`, tags: [tag],
-      // Three get nothing at all, four count views only, and one began a few days ago.
-      per: rank > 126 ? 0 : 420 / (rank + 1) ** 0.85, grow: 0.5 + d.roll() * 2, id_mode: [9, 31, 58, 90].includes(rank) ? 'views' : 'persistent', age: rank === 12 ? 9 : 400, taste: d.upto(FROM.length),
+      // Three get nothing at all, four count views only, one began a few days ago, and one stopped five days ago.
+      per: rank > 126 ? 0 : 420 / (rank + 1) ** 0.85, grow: 0.5 + d.roll() * 2, id_mode: [9, 31, 58, 90].includes(rank) ? 'views' : 'persistent', age: rank === 12 ? 9 : 400, stop: rank === 30 ? 5 : 0, taste: d.upto(FROM.length),
     })
   }
   return out
@@ -43,8 +46,8 @@ function visit(site, d, at, out, who) {
   const views = 1 + (d.chance(0.5) ? d.upto(3) : 0)
   const from = d.chance(0.35) ? FROM[site.taste] : d.pick(FROM)
   const host = `${site.slug}.example`, base = site.id_mode === 'views' ? {} : { distinct_id: who, session_id: uuid() }
-  const facts = { $raw_user_agent: AGENT, $geoip_country_code: d.pick(LANDS) }
-  const put = (event, page, referrer) => out.push({ event, uuid: uuid(), ...base, timestamp: new Date(at).toISOString(), source: 'web', properties: { ...facts, $current_url: `https://${host}${page}`, $referrer: referrer } })
+  const facts = { $raw_user_agent: AGENT }, land = d.pick(LANDS)
+  const put = (event, page, referrer) => out.push({ event, uuid: uuid(), ...base, timestamp: new Date(at).toISOString(), source: 'web', land, properties: { ...facts, $current_url: `https://${host}${page}`, $referrer: referrer } })
   for (let n = 0; n < views; n++) {
     put('$pageview', n === 0 ? '/' : `/page-${d.upto(20)}`, n === 0 ? from : `https://${host}/`)
     at += 5_000 + d.upto(40_000)
@@ -63,7 +66,8 @@ function trafficOf(site, number, { days, now, scale }) {
     const visits = Math.floor(wanted) + (d.chance(wanted % 1) ? 1 : 0)
     for (let v = 0; v < visits; v++) {
       const at = start + Math.floor(d.roll() * 0.95 * DAY)
-      if (at < now - 200_000) visit(site, d, at, out, crowd[Math.floor(d.roll() ** 1.6 * crowd.length)])
+      const kept = back < (site.stop ?? 0) ? [] : out
+      if (at < now - 200_000) visit(site, d, at, kept, crowd[Math.floor(d.roll() ** 1.6 * crowd.length)])
     }
   }
   return out
@@ -75,13 +79,13 @@ function quietTraffic(site, number, now) {
   return out
 }
 
-export const WORLDS = { crowd: crowdSites(), few, quiet: few }
+export const WORLDS = { crowd: crowdSites(), few, quiet: few, one: few.slice(0, 1), none: [] }
 
 /** Creates the sites of a world with an owner's token and sends their traffic. `scale` makes more or less of it. */
 export async function seedWorld(base, token, world, { days = 60, scale = 1, now = Date.now() } = {}) {
-  const ask = async (where, body, bearer) => {
+  const ask = async (where, body, bearer, more = {}) => {
     for (;;) {
-      const r = await fetch(base + where, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}` } })
+      const r = await fetch(base + where, { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', authorization: `Bearer ${bearer}`, ...more } })
       const text = await r.text()
       if (r.status === 200) return JSON.parse(text)
       // It takes only so many events at once.
@@ -97,9 +101,13 @@ export async function seedWorld(base, token, world, { days = 60, scale = 1, now 
       const made = await ask('/api/v1/sites_write', { action: 'create', site: site.slug, name: site.name, tz: 'Europe/Amsterdam', tags: site.tags, domains: [`${site.slug}.example`], id_mode: site.id_mode, ...(goal ? { goals: [`convert=${goal}`] } : {}) }, token)
       const key = made.rows.find(r => r[0] === 'prod public key')[1]
       const events = world === 'quiet' ? quietTraffic(site, number, now) : trafficOf(site, number, { days, now, scale })
-      for (let i = 0; i < events.length; i += 500) {
-        const said = await ask('/v1/events', { batch: events.slice(i, i + 500) }, key)
-        if (Object.keys(said.results).length) throw new Error(`${site.slug}: ${JSON.stringify(said.results).slice(0, 300)}`)
+      // One request comes from one country.
+      for (const [land, own] of Map.groupBy(events, e => e.land)) {
+        for (let i = 0; i < own.length; i += 500) {
+          const batch = own.slice(i, i + 500).map(({ land: _, ...e }) => e)
+          const said = await ask('/v1/events', { batch }, key, { 'x-country': land })
+          if (Object.keys(said.results).length) throw new Error(`${site.slug}: ${JSON.stringify(said.results).slice(0, 300)}`)
+        }
       }
       sent += events.length
     }
