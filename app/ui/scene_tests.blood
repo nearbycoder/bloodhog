@@ -1,0 +1,105 @@
+/// What both pages about many sites say of the same numbers.
+namespace ui
+
+priv fn shop(slug: str, people: u64, before: u64, orders: u64) -> core.BoardSite {
+    let tile = core.Tile { visitors: people / 4, views: people / 2, conversions: orders / 4 }
+    core.BoardSite {
+        site: core.Site { slug: slug.clone(), name: "The $slug", goals: [core.Goal { name: "convert", any: [core.Match { event: "order" }] }] },
+        mode: .Consent, last: .None, first: .Some(0), counts_views: false, has_goal: true,
+        now: [tile for _ in 0..4], before: [tile for _ in 0..4],
+        total: core.Tile { visitors: people, views: people * 2, conversions: orders }, total_before: core.Tile { visitors: before, views: before * 2, conversions: before / 2 },
+        covers: [.Whole, .Whole, .Whole, .Part], crowd: people,
+        since: .None, since_before: .None, origins: [],
+    }
+}
+
+priv fn scene(address: str, sites: Vec<core.BoardSite>) -> Scene {
+    let buckets = [core.Bucket { from: i.to_i64(), to: i.to_i64() + 1, label: "2026-12-0${i + 1}", partial: i == 3 } for i in 0..4]
+    let b = core.Board { buckets, interval: .Day, dates: "", before_dates: "", sites: sites.clone(), notes: [] }
+    Scene.new(move b, Lens.read(form(address)), "/compare", ["shop", "blog"])
+}
+
+test "a page picks for itself until the address says which sites are on the chart" {
+    let all: Vec<core.BoardSite> = [shop("blog", 400, 200, 40), shop("docs", 40, 40, 4), shop("shop", 800, 800, 200)]
+    let s = scene("", all)
+    assert s.picks.text() == "shop.1~blog.2" && s.picked() == [2, 0] && s.slot(1) is .None
+    assert s.toggle(1) == "/compare?s=shop.1~blog.2~docs.3" && s.toggle(2) == "/compare?s=blog.2"
+    assert scene("s=none", all).picked().is_empty() && scene("s=gone.4~docs.5", all).picks.text() == "docs.5"
+    // The mark of a site is its place by size, on every page.
+    assert s.ranks == [1, 2, 0] && s.mark(2) == "qq q0"
+    let m = s.site_lines(.Mid, true)
+    assert [t.slot for t in m.tracks] == [1, 2] && m.crowd.len() == 1 && m.put_href(0) == s.toggle(1) && m.ticks[3] == "Today"
+    assert m.tracks[0].off == "/compare?s=blog.2" && m.tracks[0].href == "/sites/shop"
+    assert s.with(s.picks.use(["docs", "blog"])) == "/compare?s=docs.1~blog.2"
+}
+
+test "a rate of a few visitors is told as a count, and nothing is compared with nobody" {
+    let s = scene("metric=rate", [shop("shop", 2, 1, 2), shop("blog", 400, 200, 40), shop("new", 30, 0, 3)])
+    assert s.value(0, .Rate) == "2 of 2" && s.delta(0, .Rate) == Delta {}
+    assert s.value(1, .Rate) == "10.0%" && s.delta(1, .Rate) == Delta { text: "40 points", way: -1 }
+    assert s.delta(1, .Visitors) == Delta { text: "100%", way: 1 } && s.delta(2, .Visitors) == Delta { text: "new", way: 1 }
+    assert s.label(.Conversions) == "Orders" && s.about() == "Conversion rate"
+    assert scene("", [shop("shop", 2, 1, 2)]).value_of_all(.Rate) == "2 of 2"
+    assert delta_of(.Some(50_000.0), .Some(1.0), .Views).text == "over 999%" && delta_of(.Some(5.0), .Some(5.0), .Views) == Delta { text: "0%" }
+}
+
+test "the field for a site leads to it with the same range, or puts it on the chart it came from" {
+    assert go_to("/compare?from=7d&s=shop.4&sort=name", "shop.4", "blog", true) == "/compare?from=7d&s=shop.4~blog.1&sort=name"
+    assert go_to("/?from=7d&tag=x", "", "blog", false) == "/sites/blog?from=7d"
+    // A page without a chart of several sites puts it on the one that compares them.
+    assert go_to("/sites/shop?from=7d&metric=views", "shop.1", "blog", true) == "/compare?from=7d&s=shop.1~blog.2"
+    assert go_to("//evil.example", "", "blog", true) == "/?s=blog.1"
+    let sites: Vec<core.Site> = [core.Site { slug: "shop", name: "Shop" }, core.Site { slug: "shop-two", name: "Second" }, core.Site { slug: "a", name: "Other", tags: ["fun"] }]
+    assert [x.slug.clone() for x in sites_for(sites, " SHOP ")] == ["shop"] && sites_for(sites, "sho").len() == 2 && sites_for(sites, "fun").len() == 1
+}
+
+test "the navigation keeps the range and the sites, but a page itself starts afresh" {
+    let f = Frame { assets: "", at: "/?from=7d&sort=name&q=x", picks: Picks.read("shop.3") }
+    assert f.link_to("/compare") == "/compare?from=7d&s=shop.3" && f.link_to("/") == "/"
+    assert Frame { assets: "", at: "/sites/shop?from=7d&metric=views" }.link_to("/") == "/?from=7d"
+    assert Frame { assets: "", at: "/settings?from=7d" }.link_to("/compare") == "/compare"
+}
+
+test "a site is found by its letters in order, the best match first" {
+    let all: Vec<FindSite> = [FindSite { slug: "a", name: "Campfire", size: 5.0 }, FindSite { slug: "b", name: "My Camp", size: 9.0 }, FindSite { slug: "c", name: "Hamcamp", size: 90.0 }, FindSite { slug: "d", name: "Café Müller", words: "bar.example" }]
+    assert found_by(all, "camp") == "abc" && found_by(all, "cmp") == "abc" && found_by(all, "BAR.ex") == "d" && found_by(all, "zz") == "" && found_by(all, "") == "cbad"
+    assert name_pieces("Campfire", find_sites(all, "cfr")[0].hit) == [(true, "C"), (false, "amp"), (true, "f"), (false, "i"), (true, "r"), (false, "e")]
+    // A letter of two bytes is never cut in half.
+    for q in ["é", "fé m", "ü"] { assert std.text.join([p.1.clone() for p in name_pieces("Café Müller", find_sites(all, q)[0].hit)], "") == "Café Müller" }
+    assert find_sites(all, "ü")[0].site.slug == "d"
+}
+
+priv fn found_by(all: Vec<FindSite>, q: str) -> str { std.text.join([f.site.slug.clone() for f in find_sites(all, q)], "") }
+
+/// 24 visitors on each whole day, and `last` on one that is not over.
+priv fn shift(slug: str, covers: Vec<core.Cover>, last: u64) -> core.BoardSite {
+    let x = shop(slug, 100, 100, 40)
+    let tile = core.Tile { visitors: 24, views: 48, conversions: 6 }
+    let cut = core.Tile { visitors: last, views: last, conversions: 0 }
+    x.now = [match c { .Outside => core.Tile {}, .Part => cut, .Whole => tile } for c in covers]
+    x.before = x.now.clone()
+    x.covers = covers.clone()
+    x
+}
+
+priv fn shown(m: charts.Many, name: str) -> str {
+    let t = m.tracks.find({ t => t.name.contains(name) }) ?? return "no line"
+    std.text.join([match v { .Some(n) => "${n.to_i64()}", .None => "-" } for v in t.values], " ")
+}
+
+/// For `docs` the first day is not its own, for the others the last.
+priv fn zones(address: str) -> Scene {
+    scene(address, [shift("app", [.Whole, .Whole, .Part, .Outside], 5), shift("docs", [.Outside, .Whole, .Whole, .Part], 1), shift("shop", [.Whole, .Whole, .Part, .Outside], 14)])
+}
+
+test "no line, table or strip shows a zero for a day that a site does not have" {
+    let s = zones("s=app.1~docs.2~shop.3")
+    let m = s.site_lines(.Mid, true)
+    assert shown(m, "app") == "24 24 5 -" && shown(m, "docs") == "- 24 24 1"
+    assert m.tracks.all({ t => t.end is .Some(e) && e.open })
+    // "Today" is under the last day only when it is today for all.
+    assert !m.ticks.contains("Today") && scene("", [shift("docs", [.Whole, .Whole, .Whole, .Part], 1)]).site_lines(.Mid, true).ticks.contains("Today")
+    // The only 0 of the plot is the one of its scale.
+    assert !m.draw().contains("<b>0</b>")
+    for html in [m.strips(), m.tip(0), m.tip(3)] { assert !html.contains(">0<") }
+}

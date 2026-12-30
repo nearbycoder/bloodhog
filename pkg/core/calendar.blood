@@ -154,11 +154,18 @@ priv fn shifted(r: Range, z: Zone, days: i64, months: i64) -> Range {
 /// The period just before, up to the same time of day, so an unfinished day is compared with the same
 /// part of an earlier one. Ranges that do not start at midnight move by their own length.
 pub fn Range.previous(r: Range, z: Zone) -> Range {
-    if z.day_start(z.date(r.from)) != r.from { return Range { from: r.from - (r.to - r.from), to: r.from } }
-    let first = std.time.days_from_civil(z.date(r.from))
-    let last = std.time.days_from_civil(z.date(r.to - 1))
-    shifted(r, z, last - first + 1, 0)
+    if !is_whole(r, z) { return Range { from: r.from - (r.to - r.from), to: r.from } }
+    shifted(r, z, day_count(r, z), 0)
 }
+
+/// Where a moment of the range is in the one before it.
+pub fn Range.moved_back(r: Range, z: Zone, ms: i64) -> i64 { if is_whole(r, z) { earlier(z, ms, day_count(r, z), 0) } else { ms - (r.to - r.from) } }
+
+/// Starts at midnight.
+priv fn is_whole(r: Range, z: Zone) -> bool { z.day_start(z.date(r.from)) == r.from }
+
+/// The days of the calendar it touches.
+priv fn day_count(r: Range, z: Zone) -> i64 { std.time.days_from_civil(z.date(r.to - 1)) - std.time.days_from_civil(z.date(r.from)) + 1 }
 
 pub fn Range.year_before(r: Range, z: Zone) -> Range { shifted(r, z, 0, 12) }
 

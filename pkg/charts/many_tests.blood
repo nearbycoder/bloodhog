@@ -1,0 +1,129 @@
+/// The plot of many sites: colours that stay, names that do not touch, and data that is thin or missing.
+namespace charts
+
+priv fn track(name: str, slot: u64, values: Vec<f64>) -> Track { Track { name: name.clone(), slot, values: some(values), href: "/sites/$name", off: "/?s=$name", mark: .Some(slot) } }
+
+/// Four days, the last one not over.
+priv fn board() -> Many {
+    Many {
+        labels: ["Mon", "Tue", "Wed", "Thu"],
+        ticks: ["1", "2", "3", "4"],
+        tracks: [track("shop", 1, [100.0, 80.0, 90.0, 20.0]), track("blog", 4, [40.0, 60.0, 88.0, 10.0])],
+        crowd: [Ghost { name: "docs", values: some([5.0, 9.0, 30.0, 1.0]), slug: "docs", mark: .Some(7) }],
+        put: "/?s=shop.1~$PLACE.2&q=a",
+        open: true,
+        title: "Visitors a day",
+    }
+}
+
+test "names stand at the last full day with its value, and never on each other" {
+    let html = board().draw()
+    assert board().last_full() == 2
+    assert html.contains("title=\"shop\" href=\"/sites/shop\">shop</a><b>90</b>") && html.contains(">blog</a><b>88</b>")
+    assert html.contains("href=\"/?s=blog\" aria-label=\"Take blog off the chart\"")
+    // 90 and 88 of 100 are 6 px apart, and a name needs 19.
+    let near = apart([0.1, 0.12, 0.9], 0.06)
+    assert (near[0] - 0.08).abs() < 0.0001 && (near[1] - 0.14).abs() < 0.0001 && near[2] == 0.9
+    let lists: Vec<Vec<f64>> = [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.5, 0.52, 0.99]]
+    for list in lists {
+        let out = apart(list, 0.1)
+        for i in 0..3 {
+            assert out[i] > -0.0001 && out[i] < 1.0001
+            if i > 0 { assert out[i] - out[i - 1] > 0.0999 }
+        }
+    }
+    assert apart([], 0.1).is_empty()
+}
+
+test "a line has the colour of its slot, and grey sites are drawn without one" {
+    let html = board().draw()
+    assert html.count("class=\"pl tr c1 v1\"") == 1 && html.count("class=\"pl tr c4 v4\"") == 1
+    assert html.count("class=\"mist g7\"") == 1 && html.count("class=\"peak g7 ") == 1
+    assert html.count("class=\"l open g1\"") == 1
+    // Without the first line the second keeps its colour.
+    let one = Many { tracks: [board().tracks[1].clone()], ..board() }
+    assert one.draw().contains("c4 v4") && !one.draw().contains("c1 v1")
+}
+
+test "one visitor does not fill the plot" {
+    let small = Many { tracks: [track("shop", 1, [0.0, 1.0, 0.0, 0.0])], crowd: [], ..board() }
+    // The axis ends at 12, not at 1.
+    assert small.draw().contains(">12</span>")
+    assert Many { unit: .Share, ..small.clone() }.draw().contains(">100%</span>")
+    assert small.strips().contains("class=\"d1\"") && !small.strips().contains("class=\"d6\"")
+    let line = mini([Mini { slot: 1, values: some([0.0, 1.0, 0.0]) }], false)
+    assert line.contains("L50 25.4L")
+}
+
+test "nothing at all is drawn without a fault" {
+    let none = Many { labels: [], ticks: [], tracks: [] }
+    assert none.is_empty() && none.draw().contains("</svg>") && none.tip(0) == "" && none.cursor(0) == "" && none.strips().contains("<ul")
+    assert none.nearest(0, 0.5, 1.0) is .None
+    for html in [mini([], true), mini([Mini { slot: 1, values: [] }], true), mini([Mini { slot: 1, values: [.None, .None] }], true), mini([Mini { slot: 1, values: [.None] }], false, 0.0)] {
+        assert html.contains("M0 28H100") && !html.contains("NaN") && !html.contains("inf")
+    }
+    let zero = Many { tracks: [Track { name: "new", slot: 1, values: [.None, .None, .None, .None] }], crowd: [], ..board() }
+    assert zero.is_empty() && !zero.draw().contains("NaN") && zero.tip(1).contains("no data")
+}
+
+test "a site that is new begins where it began, and the plot says since when" {
+    let p = Many { tracks: [Track { name: "new", slot: 2, values: [.None, .None, .Some(4.0), .Some(1.0)] }], crowd: [], since: .Some(2), ..board() }
+    let html = p.draw()
+    assert html.contains("First data 3</span>") && html.contains("d=\"M625 ")
+    assert !Many { since: .Some(0), ..p }.draw().contains("First data")
+}
+
+test "growth goes below zero and says what it is" {
+    let p = Many { growth: true, tracks: [track("shop", 1, [0.0, -0.5, 1.2, 0.1])], crowd: [], ..board() }
+    let html = p.draw()
+    assert html.contains(">0%</span>") && html.contains(">-50%</span>") && html.contains("<b>+120%</b>")
+    assert html.count("class=\"g0\"") == 1
+    // Every value is inside.
+    let a = axis_of(p)
+    assert a.low <= -0.5 && a.top >= 1.2
+    assert axis_of(Many { tracks: [track("flat", 1, [0.0, 0.0, 0.0, 0.0])], ..p }).top >= 0.2
+}
+
+test "no growth at all is a line at 0%, and not nothing" {
+    let flat = Many { growth: true, tracks: [track("shop", 1, [0.0, 0.0, 0.0, 0.0])], crowd: [], ..board() }
+    assert !flat.is_empty() && flat.draw().contains(">shop</a><b>0%</b>") && !flat.draw().contains("NaN")
+    assert Many { growth: false, ..flat.clone() }.is_empty() && Many { tracks: [], ..flat.clone() }.is_empty()
+}
+
+test "the nearest line is found, and a coloured one before a grey one" {
+    let p = board()
+    let top = axis_of(p).top
+    assert p.nearest(2, 1.0 - 90.0 / top, 0.05) is .Some(.Track(0)) && p.nearest(2, 1.0 - 30.0 / top, 0.05) is .Some(.Ghost(0))
+    assert p.nearest(2, 1.0 - 60.0 / top, 0.05) is .None
+    assert p.tip(2, .Some(.Ghost(0))).contains("docs") && p.tip(2, .Some(.Ghost(0))).contains("Click to put it on the chart") && !p.tip(2).contains("docs")
+    assert p.tip(1).split("blog")[0].contains("shop") && p.tip(3).contains("so far")
+    assert p.put_href(0) == "/?s=shop.1~docs.2&q=a" && !Many { put: "", ..board() }.tip(2, .Some(.Ghost(0))).contains("Click")
+    assert p.tip(1, .Some(.Track(1))).contains("key c4 hot") && !p.tip(1, .Some(.Track(1))).contains("key c1 hot")
+    let calm = Many { tracks: [Track { name: "shop", slot: 1, values: [.Some(1.0), .Some(2.0), .Some(3.0), .None] }], ..board() }
+    assert calm.tip(3).contains("in no average") && calm.spoken(3).contains("in no average") && !calm.tip(2).contains("average")
+    assert p.spoken(1) == "Tue: 80 shop: 60 blog"
+}
+
+test "text from outside stays text on the plot of many" {
+    let evil = "\"><script>alert('1')</script>&"
+    let p = Many { labels: [evil.clone(), "b"], ticks: [evil.clone(), "b"], tracks: [Track { name: evil.clone(), slot: 1, values: some([1.0, 2.0]), href: evil.clone(), off: evil.clone() }], crowd: [Ghost { name: evil.clone(), values: some([3.0, 4.0]), mark: .Some(1) }], since: .Some(1), title: evil.clone() }
+    for html in [p.draw(), p.tip(0, .Some(.Ghost(0))), p.legend(), p.table(evil), p.strips()] {
+        assert !html.contains("<script") && !html.contains("alert('") && html.contains("&lt;script&gt;")
+    }
+}
+
+test "each line ends on its own last day, and only what is not over is said to be so far" {
+    // Over for the shop on Thursday, for the blog on Wednesday, and docs has no Monday.
+    let shop = Track { end: .Some(End { at: 2, open: true }), ..track("shop", 1, [100.0, 80.0, 30.0]) }
+    shop.values.push(.None)
+    let docs = Track { end: .Some(End { at: 3, open: true }), ..track("docs", 2, [0.0, 70.0, 75.0, 5.0]) }
+    docs.values[0] = .None
+    let p = Many { tracks: [shop, docs], crowd: [], ..board() }
+    let html = p.draw()
+    // A name stands at the last full day of its own line.
+    assert html.contains(">shop</a><b>80</b>") && html.contains(">docs</a><b>75</b>") && !html.contains(">0</b>")
+    // On Wednesday the shop is not over, but docs is. On Thursday the shop has no day.
+    let (wed, thu) = (p.tip(2), p.tip(3))
+    assert wed.count("so far") == 1 && thu.count("so far") == 1 && !thu.contains(">0<")
+    assert p.tip(1).count("so far") == 0
+}

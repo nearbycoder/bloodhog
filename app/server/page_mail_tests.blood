@@ -1,0 +1,154 @@
+/// Links from mails, the forms about passwords, and who may do what with email, in the pages and in the API.
+namespace server
+
+/// The secret in a link of a mail.
+priv fn secret_in(text: str) -> str {
+    let rest = text.split("/password?t=")[1].clone()
+    rest.split("\n")[0].trim()
+}
+
+/// Sends what waits, and answers what the service was given so far.
+priv fn deliver(app: view App) -> Vec<Given> needs { Courier, Tape, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    let t = Mailer { up_since: now_ms() }
+    for _ in 0..5 { mail_round(app, mut t) }
+    Tape.given()
+}
+
+test "an owner invites somebody, who chooses a password with the link, once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let add = play_with_mail(app, [page_get("/settings/people", k.cookie), page_post("/settings/people", "do=add&email=eve%40example.com&role=viewer&sites=*&password=", k.cookie), page_get("/settings/people?ok=invited", k.cookie)])?
+        assert statuses(add) == [200, 303, 200] && where_to(add[1]) == "/settings/people?ok=invited"
+        assert body_of(add[2]).contains("invited, no password yet") && body_of(add[2]).contains("Send the invitation again")
+        let secret = secret_in(deliver(app)[0].text)
+        assert secret.starts_with("bh_link_") && !body_of(add[2]).contains(secret)
+        let res = play_with_mail(app, [
+            page_get("/password?t=$secret"),
+            page_post("/password", "t=$secret&password=short"),
+            page_post("/password", "t=$secret&password=hers+is+long+enough", "", "https://evil.example"),
+            page_post("/password", "t=$secret&password=hers+is+long+enough"),
+            page_get("/password?t=$secret"),
+            page_post("/password", "t=$secret&password=another+long+one"),
+            page_get("/login?ok=password"),
+            page_post("/login", "email=eve%40example.com&password=hers+is+long+enough"),
+        ])?
+        assert statuses(res) == [200, 400, 403, 303, 404, 404, 200, 303]
+        assert body_of(res[0]).contains("eve@example.com") && body_of(res[0]).contains(secret) && body_of(res[1]).contains(secret)
+        assert !body_of(res[1]).contains("value=\"short\"") && where_to(res[3]) == "/login?ok=password"
+        assert body_of(res[6]).contains("Your password is saved")
+        assert !body_of(play_with_mail(app, [page_get("/settings/people", k.cookie)])?[0]).contains("invited, no password yet")
+    }
+}
+
+test "without email a password is still needed to add somebody, and every page says in one line what is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [
+            page_get("/settings/people", k.cookie), page_get("/settings/account", k.cookie), page_get("/settings/email", k.cookie), page_get("/forgot"),
+            page_post("/settings/people", "do=add&email=eve%40example.com&role=viewer&sites=*&password=", k.cookie),
+            page_post("/settings/people", "do=add&email=eve%40example.com&role=viewer&sites=*&password=a+first+password", k.cookie),
+            page_post("/forgot", "email=ann%40example.com"),
+            page_post("/settings/email", "do=test&to=ann%40example.com", k.cookie),
+        ])?
+        for i in 0u64..3 { assert body_of(res[i]).contains("Email is off") && body_of(res[i]).contains("BLOODHOG_NIGHTMAIL_KEY") }
+        assert body_of(res[3]).contains("Ask an owner") && !body_of(res[3]).contains("BLOODHOG")
+        assert statuses(res) == [200, 200, 200, 200, 400, 303, 409, 409]
+        assert app.store.mails(9)?.is_empty()
+    }
+}
+
+test "forgot password answers alike for every address, builds the link from the setting, and ends every session" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let evil = http.TestReq.post("/forgot").host("evil.example").body_text("email=ann%40example.com").header("Content-Type", "application/x-www-form-urlencoded").header("Origin", "https://evil.example").header("X-Forwarded-Host", "evil.example")
+        let res = play_with_mail(app, [page_post("/forgot", "email=nobody%40example.com"), page_post("/forgot", "email=ann%40example.com"), page_get("/forgot?ok=asked"), page_post("/forgot", "email=nonsense"), evil])?
+        assert res[0].status == 303 && res[1].status == 303 && where_to(res[0]) == "/forgot?ok=asked" && where_to(res[1]) == where_to(res[0]) && res[0].body == res[1].body
+        assert body_of(res[2]).contains("If somebody with this address has an account") && res[3].status == 400
+        let sent = deliver(app)
+        assert sent.len() >= 1 && sent.all({ g => g.to == "ann@example.com" && g.text.contains("https://stats.example/password?t=") && !g.text.contains("evil.example") })
+        let secret = secret_in(sent[0].text)
+        assert statuses(play_with_mail(app, [page_get("/", k.cookie), page_post("/password", "t=$secret&password=a+new+long+password"), page_get("/", k.cookie), page_post("/login", "email=ann%40example.com&password=a+long+password"), page_post("/login", "email=ann%40example.com&password=a+new+long+password")])?) == [200, 303, 303, 401, 303]
+        let after = deliver(app)
+        assert after[after.len() - 1].subject.contains("password was changed") && !after[after.len() - 1].text.contains("bh_link_")
+    }
+}
+
+test "one client asks for a few links, then waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        let all = play_with_mail(app, [page_post("/forgot", "email=p$i%40example.com") for i in 0..7])?
+        assert statuses(all) == [303, 303, 303, 303, 303, 429, 429] && all[5].header("Retry-After") is .Some(_)
+        // Signing in is counted apart.
+        assert statuses(play_with_mail(app, [page_post("/login", "email=ann%40example.com&password=a+long+password")])?) == [303]
+    }
+}
+
+test "somebody changes their own password with the current one, stays signed in here, and is signed out elsewhere" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let other = app.store.login("ann@example.com", "a long password")?
+        let res = play(app, [
+            page_post("/settings/account", "do=password&current=wrong+password&password=a+new+long+password", k.cookie),
+            page_post("/settings/account", "do=password&current=a+long+password&password=short", k.cookie),
+            page_post("/settings/account", "do=password&current=a+long+password&password=a+new+long+password", k.cookie, "https://evil.example"),
+            page_post("/settings/account", "do=password&current=a+long+password&password=a+new+long+password", k.cookie),
+            page_get("/", "__Host-bh_session=${other.token}"),
+        ])?
+        assert res[0].status >= 400 && res[0].status < 500 && res[1].status == 400 && res[2].status == 403 && res[3].status == 303 && res[4].status == 303
+        assert !body_of(res[0]).contains("wrong password\"") && !body_of(res[0]).contains("a new long password")
+        let cookie = "${res[3].header("Set-Cookie") ?? ""}"
+        let fresh = "${cookie.split(";")[0]}"
+        assert statuses(play(app, [page_get("/settings/account?ok=changed", fresh), page_get("/", k.cookie)])?) == [200, 303]
+        let api = play(app, [post("/api/v1/password", "{\"current\":\"a new long password\",\"password\":\"the third long password\"}").header("Cookie", fresh).header("Sec-Fetch-Site", "same-origin"), call("/api/v1/password", k.token, "{\"current\":\"a new long password\",\"password\":\"x\"}")])?
+        assert statuses(api) == [200, 403] && !body_of(api[0]).contains("bh_login_") && api[0].header("Set-Cookie") is .Some(_)
+    }
+}
+
+test "the link of a weekly mail ends it with one click from a mail program, and only that one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let set = play_with_mail(app, [page_post("/settings/account", "do=mail&weekly=1&alerts=1&tz=Europe%2FLondon", k.cookie), page_post("/settings/account", "do=mail&weekly=1&tz=Mars%2FBase", k.cookie), page_get("/settings/account", k.cookie)])?
+        assert statuses(set) == [303, 400, 200] && body_of(set[2]).contains("Europe/London")
+        let ann = app.store.users()?[0].clone()
+        let url = ops.stop_url(app.desk, app.store, ann.id, .Weekly)
+        let path = url.strip_prefix("https://stats.example") ?? ""
+        let click = http.TestReq.post(path).host(HOST).body_text("List-Unsubscribe=One-Click").header("Content-Type", "application/x-www-form-urlencoded")
+        // Looking changes nothing: mail programs open links on their own.
+        assert play_with_mail(app, [page_get(path)])?[0].status == 200 && ops.mail_choice(app.store, ann)?.weekly
+        let res = play_with_mail(app, [click, page_get("${path}x"), http.TestReq.post("/unsubscribe?u=weekly-1-wrong").host(HOST).body_text("List-Unsubscribe=One-Click")])?
+        assert statuses(res) == [200, 404, 404]
+        let c = ops.mail_choice(app.store, ann)?
+        assert !c.weekly && c.alerts && c.zone == "Europe/London"
+    }
+}
+
+test "only somebody who manages users sees the mails and sends a test, which shows the real error with its fix" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = ops.set_member(app.store, app.store.users()?[0], ops.MemberArgs { email: "bob@example.com", password: .Some("another password") })?
+        let bob = "__Host-bh_session=${app.store.login("bob@example.com", "another password")?.token}"
+        let no = [page_get("/settings/email", bob), page_post("/settings/email", "do=test&to=x%40example.com", bob), post("/api/v1/mail/test", "{\"to\":\"x@example.com\"}").header("Cookie", bob).header("Sec-Fetch-Site", "same-origin"), call("/api/v1/mail/test", k.token, "{\"to\":\"x@example.com\"}"), post("/api/v1/mail/test", "{\"to\":\"x@example.com\"}")]
+        assert statuses(play_with_mail(app, no)?) == [403, 403, 403, 403, 401] && Tape.given().is_empty()
+        assert statuses(play_with_mail(app, [page_get("/settings/account", bob), http.TestReq.get("/api/v1/mail/mine").host(HOST).header("Cookie", bob)])?) == [200, 200]
+        Tape.answer([.Never { why: core.Error.new(.Conflict, "the domain is not yours", "publish its DNS records"), may_have_gone: false }, .Later { why: core.Error.new(.Conflict, "too many mails", "wait a minute"), wait_ms: .None }])
+        let mine = play_with_mail(app, [page_post("/settings/email", "do=test&to=x%40example.com", k.cookie), page_post("/settings/email", "do=test&to=x%40example.com", k.cookie), page_post("/settings/email", "do=test&to=x%40example.com", k.cookie), post("/api/v1/mail/test", "{\"to\":\"no address\"}").header("Cookie", k.cookie).header("Sec-Fetch-Site", "same-origin"), http.TestReq.get("/api/v1/mail").host(HOST).header("Cookie", k.cookie)])?
+        assert statuses(mine) == [409, 409, 200, 400, 200]
+        assert body_of(mine[0]).contains("The domain is not yours") && body_of(mine[0]).contains("ublish its DNS records") && body_of(mine[1]).contains("Too many mails")
+        assert body_of(mine[2]).contains("handed over") && Tape.given().len() == 3
+        for r in mine { assert !body_of(r).contains(KEY) }
+    }
+}

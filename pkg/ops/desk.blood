@@ -20,13 +20,20 @@ pub struct Desk {
     secret: Vec<u8>
     /// The address clients reach this server at, for snippets. Such as `https://stats.example.com`.
     origin: str
+    mail: MailSetup
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 pub fn Desk.new(limits: Limits, origin: str) -> Desk needs { std.sys.Random } fails { core.Error } {
     let secret = std.sys.Random.bytes(32) catch { _ => fail core.Error.new(.Internal, "the system gives no random numbers", "check the host") }
-    Desk { limits, slots: std.sync.Semaphore.new(limits.queries), secret, origin: origin.clone() }
+    Desk { limits, slots: std.sync.Semaphore.new(limits.queries), secret, origin: origin.clone(), mail: MailSetup {} }
+}
+
+/// The same desk, which now knows how mails are sent.
+pub fn Desk.with_mail(move d: Desk, m: MailSetup) -> Desk {
+    d.mail = m.clone()
+    move d
 }
 
 /// One admitted call. All reports of the call share its slot and its time.
@@ -83,7 +90,7 @@ priv fn pick(s: view store.Store, who: core.Access, want: Vec<core.SiteRef>, env
         out.sites.push(all.sites[i].clone())
         out.datasets.push(dataset_of(all, all.sites[i].slug, env)?)
     }
-    if chosen.hidden > 0 { out.notes.push("${chosen.hidden} more ${if chosen.hidden == 1 { "site matches" } else { "sites match" }}, which this token cannot see") }
+    if chosen.partial { out.notes.push("these are the sites this token can see, and not all that match") }
     if out.sites.is_empty() { fail core.Error.new(.NotFound, "there is no site to answer about", if sees_all(who) { "create one: sites_write create my-app" } else { "ask an owner for a token that sees a site" }) }
     out
 }

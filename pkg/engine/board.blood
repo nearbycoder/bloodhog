@@ -1,0 +1,84 @@
+/// Many sites side by side: each site's own numbers by period and by the values of a few fields.
+///
+/// Two passes over the events answer it, however many sites there are: one about visits and one about everybody who was
+/// active, who may have no visit, as in an app. The other reports would need one of each for every split, and list at
+/// most `core.MAX_GROUPS` sites.
+namespace engine
+
+/// One site of a board.
+pub struct BoardSite {
+    pub slug: str
+    /// Visits of the whole range. A visitor counts once here, so it is less than the sum of `points`.
+    pub all: core.Visit
+    /// The periods of this site alone, and the bucket of the board that each belongs to.
+    pub own: Vec<core.Bucket>
+    pub places: Vec<u32>
+    /// One for each bucket of the board.
+    pub points: Vec<core.Visit>
+    /// Everybody who was active, over the whole range and in each bucket. 0 on sites that count views only.
+    pub people: u64
+    pub active: Vec<u64>
+    /// For each field asked for, its values in any order.
+    pub splits: Vec<Vec<(core.Slice, core.Visit)>>
+}
+
+pub struct Board {
+    pub about: core.About
+    pub buckets: Vec<core.Bucket>
+    /// In the order of `Ask.parts`.
+    pub sites: Vec<BoardSite>
+}
+
+/// Answers a plan about visits for each site of `ask` on its own. Fields of `by` are those a visit has one value of. The
+/// goal of the plan may be missing on some sites when it says `own_goals`.
+pub fn board(ask: Ask, by: Vec<core.Field>) -> Board needs { Shelf } fails { core.Error } {
+    if by.any({ f => !is_visit_field(f) }) { fail core.Error.bad("a board is split by fields of visits only", "use one such as referrer, channel, country or landing") }
+    let (axis, r) = open(ask, true)?
+    let notes: Vec<str> = []
+    let sites: Vec<BoardSite> = []
+    for i in 0..ask.parts.len() {
+        let cuts: Vec<Cut> = [new_cut(ask, .None)]
+        for f in by { cuts.push(new_cut(ask, .Some(f.clone()))) }
+        let sums = new_sums()
+        add_part(mut r, ask, axis, i, false, true, mut cuts, mut sums)?
+        for (slug, n) in sums.loose { notes.push(loose_note(slug, n)) }
+        sites.push(BoardSite {
+            slug: ask.parts[i].site.slug.clone(),
+            all: sums.all,
+            own: axis.frames[i].buckets.clone(),
+            places: axis.places[i].clone(),
+            points: [row_at(cuts[0].sums.list, b) for b in 0..axis.buckets.len()],
+            people: 0,
+            active: Vec.filled<u64>(axis.buckets.len(), 0),
+            splits: [values_of(cuts[k]) for k in 1..cuts.len()],
+        })
+        spend(r, sites.len() * axis.buckets.len() * 80)?
+    }
+    if ask.parts.any({ p => !(p.dataset.id_mode is .Views) }) { add_active(mut r, ask, axis, mut sites)? }
+    let about = about_of(ask, axis, r, notes)
+    Board { about, buckets: axis.buckets.clone(), sites }
+}
+
+priv fn values_of(c: Cut) -> Vec<(core.Slice, core.Visit)> {
+    [(if i == 0 { core.Slice.Missing } else { core.Slice.Is(c.words.text(i)) }, c.sums.list[i]) for i in 0..c.sums.list.len() if c.sums.list[i] != core.Visit {}]
+}
+
+/// Counts everybody who was active, as a trend of users by site does.
+priv fn add_active(mut r: Reader, ask: Ask, axis: Axis, mut sites: Vec<BoardSite>) needs { Shelf } fails { core.Error } {
+    let plan = core.Plan { kind: .Trend, events: [], measure: .Users, by: .Some(.Column(.Site)), ..ask.plan.clone() }
+    let names = Names { words: Words.new(ask.seed), steps: 1, currencies: [], cash: Map.new(), keys: [] }
+    for p in ask.parts { let _ = names.words.add(p.site.slug) }
+    let use = [!(p.dataset.id_mode is .Views) for p in ask.parts]
+    let quiet: Vec<str> = []
+    let excluded = r.excluded
+    let t = tally(mut r, Ask { plan, ..ask.clone() }, axis, use, false, mut names, mut quiet)?
+    // The first pass has told what was left out already.
+    r.excluded = excluded
+    // Site `i` has the code `i + 1`.
+    let whole = t.whole.counts(sites.len() + 1)
+    let cells = t.users.counts((sites.len() + 1) * t.periods)
+    for i in 0..sites.len() {
+        sites[i].people = whole[i + 1]
+        sites[i].active = if t.periods == 1 { [whole[i + 1]] } else { cells.slice((i + 1) * t.periods, (i + 2) * t.periods) }
+    }
+}

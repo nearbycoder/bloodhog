@@ -9,7 +9,7 @@ Product analytics that you run yourself, for any web app or application: a SaaS,
 - **Reports** over one site or all: trends, breakdowns, funnels, retention, visits and their sources, revenue, errors, lifecycle, and people who use several of your sites.
 - **Made for agents.** An MCP server, a REST API and a command line run the same operations, and answer in short tables.
 - **Honest numbers.** An answer says what was left out, capped or still incomplete. Unique visitors are never added up.
-- **Private by default.** No full IP address or user agent is stored, and visitors get a daily id until they consent. Set to `views`, a site follows nobody at all.
+- **Private by default.** No full IP address or user agent is stored, and visitors get a daily id until they consent. Countries come from a table inside the program, so no other service learns who visits you. Set to `views`, a site follows nobody at all.
 - **One process, one SQLite file.** It answers an SDK only after the event is on disk.
 
 It is written in [Blood](https://github.com/anomalyco/blood). [docs/DESIGN.md](docs/DESIGN.md) says how it works and why.
@@ -27,7 +27,7 @@ What is missing or limited:
 | Feature flags | None. SDKs that ask get no flags |
 | Session replay, surveys, heatmaps | None. Replay data is accepted and thrown away |
 | SQL | None |
-| Countries | Only from a header of your proxy or CDN |
+| Countries | From a table inside the program, which is wrong for a few addresses in a hundred and as old as your release. A header of your CDN wins if you name one. No regions, no cities |
 | Tested SDKs | posthog-js and posthog-node. Others speak the same protocol but were not tried |
 | Tested browsers | The script in Chrome and WebKit, the web pages in Chrome |
 | MCP sign-in | A token. No OAuth, so clients that insist on it cannot connect |
@@ -111,6 +111,38 @@ Then ask: *Which of my sites grew this week, and where did the visitors come fro
 
 Event names, addresses and error messages were written by strangers. Give an agent that can also act elsewhere a token that only reads.
 
+## Email
+
+Optional. Without it everything else works, and you pass passwords on yourself. With it bloodhog sends:
+
+| | Who gets it |
+|---|---|
+| An invitation with a link to choose a password | Whoever an owner adds under **Settings, People** without a password |
+| A link for a new password, and a notice after each change | Whoever asks on the sign-in page |
+| A summary of the week, on Monday morning | Whoever turns it on under **Settings, Your account** |
+| An alert when a site stops sending events, and when it is back | Whoever turns it on there |
+
+Mails go through [Nightmail](https://nightmail.dev), an email API. **It is an outside service: it sees the addresses and the texts of these mails.** That includes the links, and the names of your sites with their weekly totals and sources. Nothing else about your visitors is sent.
+
+1. Create an account at <https://nightmail.dev>.
+2. Under **Domains**, add your domain and publish the DNS records it shows. Wait until it says that the domain is verified. Nightmail lets go of a domain whose records are not there after 72 hours; add it again then.
+3. Under **API keys**, create a key with the permission **Send**, limited to that domain. You see it once.
+4. Set these for the server, in `.env` or in Coolify, and restart it. `BLOODHOG_URL` must be set too, because the links in the mails use it:
+
+   ```sh
+   BLOODHOG_URL=https://stats.example.com
+   BLOODHOG_NIGHTMAIL_KEY=THE-KEY
+   BLOODHOG_MAIL_FROM=bloodhog <hello@example.com>
+   ```
+
+5. Send a test under **Settings, Email**, or on the command line. It shows what Nightmail answered, and what to do about it:
+
+   ```sh
+   docker compose exec bloodhog bloodhog mail test you@example.com --as you@example.com
+   ```
+
+[docs/self-hosting.md](docs/self-hosting.md#email) has the details: when an alert comes, what happens when a mail cannot be sent, and what is stored.
+
 ## Develop
 
 You need the Blood release named in `workspace.blood`, Clang, LLD, Node 22.13 or newer, and Google Chrome.
@@ -120,7 +152,8 @@ scripts/check.sh                        # types, lint and tests
 scripts/e2e.sh                          # the built program, driven by real SDKs, MCP clients and a browser
 scripts/ui.sh                           # its web pages in Chrome
 scripts/build.sh out                    # what a release holds
+node scripts/build-geo.mjs              # fetches the newest table of countries, which then belongs into a commit
 deploy/smoke.sh program out/bloodhog    # start, first login, hand-over, kill, backup, restore
 ```
 
-Please report security problems as [SECURITY.md](SECURITY.md) says. Licence: [MIT](LICENSE).
+Please report security problems as [SECURITY.md](SECURITY.md) says. Licence: [MIT](LICENSE). The table of countries is in the public domain, see [docs/self-hosting.md](docs/self-hosting.md#countries).

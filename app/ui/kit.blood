@@ -8,8 +8,12 @@ pub struct Frame {
     pub assets: str
     /// The address of who is signed in. Empty before that.
     pub who: str = ""
-    /// The part of the navigation this page belongs to: `sites`, `reports` or `settings`.
+    /// The part of the navigation this page belongs to: `sites`, `compare`, `reports` or `settings`.
     pub here: str = ""
+    /// Path and query of the page itself, so that the navigation keeps the range and a site can be put on its chart.
+    pub at: str = ""
+    /// The sites on the chart of this page. Nothing on a page without such a chart.
+    pub picks: Option<Picks> = .None
 }
 
 /// The one WebAssembly module, with all parts.
@@ -50,6 +54,8 @@ pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<
         web.Tag.script("${f.assets}/blood-boot.min.js"),
         web.Tag.script("${f.assets}/blood-tap.min.js"),
     ]
+    // Before the page is drawn, so that it never shows its top first.
+    if f.picks is .Some(_) { more.push(web.Tag.script("${f.assets}/stay.js").attr("blocking", "render")) }
     web.page_bytes(web.Head { title: full, styles, icon, noindex: true, more }) { v =>
         v.link("#main", class: "skip") { v => v.text("Skip to the content") }
         v.header(class: "top") { v =>
@@ -59,10 +65,13 @@ pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<
             }
             if !f.who.is_empty() {
                 v.nav(class: "menu", label: "Main") { v =>
-                    menu(mut v, "/", "Sites", f.here == "sites")
+                    menu(mut v, f.link_to("/"), "Overview", f.here == "sites")
+                    menu(mut v, f.link_to("/compare"), "Compare", f.here == "compare")
                     menu(mut v, "/reports", "Reports", f.here == "reports")
                     menu(mut v, "/settings", "Settings", f.here == "settings")
                 }
+                let src = f.module()
+                v.island(find_part().with(f.find()), src: src, class: "jump-box")
                 v.el("form", class: "who") { v =>
                     v.attr("method", "post")
                     v.attr("action", "/logout")

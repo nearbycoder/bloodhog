@@ -1,0 +1,72 @@
+/// The settings of email, checked at the start.
+namespace server
+
+/// A text that is never shown: not in a log, not in an error, not in an answer.
+@derive(Eq)
+pub struct Secret { raw: str = "" }
+
+impl std.Show for Secret {
+    fn show(x: Secret, mut s: str) { s.push(if x.raw.is_empty() { "(not set)" } else { "(not shown)" }) }
+}
+
+pub fn Secret.of(raw: str) -> Secret { Secret { raw: raw.clone() } }
+
+/// How mails are sent through Nightmail.
+@derive(Eq, Show)
+pub struct MailConfig {
+    pub key: Secret = Secret {}
+    /// `bloodhog <hello@example.com>`, or only the address.
+    pub from: str = ""
+    /// Where the API is.
+    pub api: str = "https://nightmail.dev"
+}
+
+priv const NIGHTMAIL: str = "https://nightmail.dev"
+
+/// Letters that could end a header or a quoted text early.
+priv fn is_plain(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) >= 127 || s.byte(i) == '"' || s.byte(i) == '\\' { return false } }
+    true
+}
+
+priv fn is_address(s: str) -> bool {
+    let parts = s.split("@")
+    is_plain(s) && s.len() <= 254 && parts.len() == 2 && !parts[0].is_empty() && parts[1].contains(".") && !s.contains("<") && !s.contains(">") && !s.contains(",")
+}
+
+priv fn is_sender(s: str) -> bool {
+    if is_address(s) { return true }
+    let parts = s.split("<")
+    if parts.len() != 2 || !parts[1].ends_with(">") || s.len() > 400 || core.one_line(s) != s { return false }
+    let name = parts[0].trim()
+    !name.is_empty() && !name.contains("\"") && !name.contains(">") && !name.contains("@") && is_address(parts[1][..parts[1].len() - 1])
+}
+
+/// Whether the address leads to this machine itself, where nobody can listen in between.
+priv fn is_local(url: str) -> bool {
+    for host in ["http://127.0.0.1", "http://localhost"] { if url == host || url.starts_with("$host:") { return true } }
+    false
+}
+
+/// The key goes there, so it is HTTPS or this machine.
+priv fn is_api(url: str) -> bool {
+    if !is_plain(url) || url.contains("@") || url.contains("?") || url.contains("#") || url.ends_with("/") { return false }
+    url.starts_with("https://") && url.len() > 8 || is_local(url)
+}
+
+priv fn check_mail(m: MailConfig) fails { BadConfig } {
+    if m.key.raw.len() > 400 || !is_plain(m.key.raw) { fail BadConfig { name: "BLOODHOG_NIGHTMAIL_KEY", value: "(not shown)", help: "copy the key again: it has a space or another letter that no key has" } }
+    if !m.from.is_empty() && !is_sender(m.from) { fail BadConfig { name: "BLOODHOG_MAIL_FROM", value: m.from.clone(), help: "write it as bloodhog <hello@example.com>" } }
+    if !is_api(m.api) { fail BadConfig { name: "BLOODHOG_NIGHTMAIL_URL", value: m.api.clone(), help: "it has to begin with https:// and have no slash at the end" } }
+}
+
+/// What the operations have to know: the sender and the address of links, but not the key.
+pub fn Config.mail_setup(c: Config) -> ops.MailSetup {
+    let missing: Vec<str> = []
+    if c.mail.key.raw.is_empty() { missing.push("BLOODHOG_NIGHTMAIL_KEY") }
+    if c.mail.from.is_empty() { missing.push("BLOODHOG_MAIL_FROM") }
+    if c.origin.is_empty() { missing.push("BLOODHOG_URL") }
+    let base = c.origin.clone()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    ops.MailSetup { base, from: c.mail.from.clone(), missing }
+}

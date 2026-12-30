@@ -1,6 +1,13 @@
 // Every page worth looking at, and the checks that hold for all of them.
 export const PAGES = [
   ['sites', '/'],
+  ['sites-table', '/?view=table'],
+  ['sites-rate', '/?metric=rate&sort=rising&view=all'],
+  ['compare', '/compare'],
+  ['compare-none', '/compare?s=none'],
+  ['compare-growth', '/compare?view=growth'],
+  ['compare-side-by-side', '/compare?view=apart'],
+  ['find-a-site', '/go?q=o'],
   ['site', '/sites/fieldnotes'],
   ['site-views', '/sites/ferry-times'],
   ['site-shop-24h', '/sites/harbor-shop?from=24h'],
@@ -14,6 +21,9 @@ export const PAGES = [
   ['site-settings', '/sites/fieldnotes/settings'],
   ['tokens', '/settings'],
   ['people', '/settings/people'],
+  ['email', '/settings/email'],
+  ['your-account', '/settings/account'],
+  ['forgot', '/forgot'],
   ['not-found', '/sites/nothing-here'],
 ]
 

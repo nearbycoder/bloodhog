@@ -23,9 +23,11 @@ pub struct Pulse {
     ending: std.sync.Atomic<bool>
     /// Whether the log said already that visitors come without an address.
     told_hidden: std.sync.Atomic<bool>
+    /// Whether a test mail is on its way.
+    testing: std.sync.Atomic<bool>
 }
 
-pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0), ending: std.sync.Atomic.new(false), told_hidden: std.sync.Atomic.new(false) } }
+pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0), ending: std.sync.Atomic.new(false), told_hidden: std.sync.Atomic.new(false), testing: std.sync.Atomic.new(false) } }
 
 pub fn Pulse.close(move p: Pulse) {
     let Pulse { health, .. } = move p
@@ -34,6 +36,10 @@ pub fn Pulse.close(move p: Pulse) {
 
 pub fn Pulse.end(p: Pulse) { p.ending.store(true, .Release) }
 pub fn Pulse.is_ending(p: Pulse) -> bool { p.ending.load(.Acquire) }
+
+/// False while another test mail is on its way. Each one holds a worker until the service answers.
+pub fn Pulse.start_test(p: Pulse) -> bool { !p.testing.swap(true, .AcqRel) }
+pub fn Pulse.end_test(p: Pulse) { p.testing.store(false, .Release) }
 
 /// True once, for the first event whose visitor came without an address.
 pub fn Pulse.is_first_hidden(p: Pulse) -> bool {

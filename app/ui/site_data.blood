@@ -254,5 +254,5 @@ priv fn best_of(r: Option<core.Report>, blind: bool) -> Vec<Row> {
     [row_with(key, now, blind) for (key, now) in v.best]
 }
 
-/// Whether anything of a list is known, such as a country behind a proxy that names it.
+/// Whether anything of a list is known, such as a country when the server may look it up.
 priv fn any_known(rows: Vec<Row>) -> bool { rows.any({ r => r.key is .Is(_) }) }

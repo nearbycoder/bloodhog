@@ -1,0 +1,119 @@
+/// Lines that are calmer than the numbers of each day, and lines that start at the same height.
+namespace core
+
+/// Days in an average. Every weekday is in it once, so weekends make no waves.
+priv const WEEK: u64 = 7
+/// An average of fewer days would be one lucky day.
+priv const LEAST_DAYS: u64 = 4
+/// Growth from fewer visitors than this at the start is chance.
+pub const GROWTH_FLOOR: u64 = 20
+
+/// What a value is made of: a number and what it is a share of, or a number of one day.
+priv const NOTHING: (f64, f64) = (0.0, 0.0)
+
+priv fn BoardSite.part(x: BoardSite, t: Tile, m: Metric) -> (f64, f64) {
+    if x.value(t, if m is .Rate { .Conversions } else { m }) is .Some(n) { return (n, if m is .Rate { x.rate_base(t).to_f64() } else { 1.0 }) }
+    NOTHING
+}
+
+/// The days of a site in a row, first those before the range where they count and then those of it. Its calendar is its
+/// own, so day `i` of the board has another place in the list of each site.
+priv struct Run {
+    /// Nothing for a day that is not over or cut off: part of a day is no day.
+    days: Vec<Option<(f64, f64)>>
+    /// Where the first of them is on the board. Days before the range lie below 0.
+    first: i64
+    /// Nothing happened before this day of the board.
+    since: i64
+}
+
+priv fn BoardSite.run(x: BoardSite, m: Metric, before: bool) -> Run {
+    let days: Vec<Option<(f64, f64)>> = []
+    if !before { x.add_days(mut days, m, true) }
+    let lead = days.len().to_i64()
+    x.add_days(mut days, m, before)
+    let since = if before { x.since_before } else { x.since }
+    Run { days, first: (x.start() ?? 0).to_i64() - lead, since: match since { .Some(i) => i.to_i64(), .None => std.i64.MIN } }
+}
+
+priv fn BoardSite.add_days(x: BoardSite, mut out: Vec<Option<(f64, f64)>>, m: Metric, before: bool) {
+    let list = if before { x.before.view_of() } else { x.now.view_of() }
+    for i in 0..list.len {
+        match x.covers[i] {
+            .Outside => {}
+            _ if x.is_early(i, before) => out.push(.Some(NOTHING)),
+            .Part => out.push(.None),
+            .Whole => out.push(.Some(x.part(list[i], m))),
+        }
+    }
+}
+
+priv fn Run.at(r: Run, day: i64) -> Option<(f64, f64)> {
+    if day < r.since { return .Some(NOTHING) }
+    let i = day - r.first
+    if i < 0 || i.to_u64() >= r.days.len() { .None } else { r.days[i.to_u64()] }
+}
+
+/// Whether a week's average says more than the days themselves.
+pub fn Board.has_weeks(b: Board) -> bool { b.interval is .Day && b.buckets.len() >= WEEK * 2 }
+
+/// The mean of each day and the six before it, which can lie before the range. A rate is that of the seven days together.
+/// Nothing for a day that is not over, and for the first days of a site.
+pub fn Board.site_weeks(b: Board, x: BoardSite, m: Metric, before: bool = false) -> Vec<Option<f64>> {
+    if !b.has_weeks() { return x.points(m, before) }
+    means([x.run(m, before)], m, b.buckets.len())
+}
+
+/// The same for all sites together. A day counts when it is over for all of them.
+pub fn Board.weeks(b: Board, m: Metric, before: bool = false) -> Vec<Option<f64>> {
+    if !b.has_weeks() { return b.points(m, before) }
+    means([x.run(m, before) for x in b.sites if x.has(m)], m, b.buckets.len())
+}
+
+priv fn means(runs: Vec<Run>, m: Metric, days: u64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for i in 0..days.to_i64() {
+        if sum_at(runs, m, i) is .None { out.push(.None); continue }
+        let (sum, of, count) = (0.0f64, 0.0f64, 0u64)
+        for back in 0..WEEK.to_i64() {
+            let .Some(day) = sum_at(runs, m, i - back) else { continue }
+            if day.1 == 0.0 { continue }
+            sum += day.0
+            of += day.1
+            count += 1
+        }
+        out.push(if count < LEAST_DAYS || of == 0.0 { .None } else { .Some(sum / of) })
+    }
+    out
+}
+
+/// A day of these sites together, or nothing when one of them does not have it.
+priv fn sum_at(runs: Vec<Run>, m: Metric, day: i64) -> Option<(f64, f64)> {
+    let out = NOTHING
+    for r in runs {
+        let .Some(x) = r.at(day) else { return .None }
+        out.0 += x.0
+        out.1 = if m is .Rate { out.1 + x.1 } else { std.num.max(out.1, x.1) }
+    }
+    .Some(out)
+}
+
+/// How far a site is from where it began: 0.5 is half as much again as in its first week of the range. Nothing when that
+/// week had fewer than `GROWTH_FLOOR` visitors (or views, where views are counted), and nothing for a range in hours.
+pub fn Board.growth(b: Board, x: BoardSite, m: Metric, weeks: bool) -> Option<Vec<Option<f64>>> {
+    let length: u64 = match b.interval { .Day => WEEK, .Week => 1, _ => return .None }
+    let first = x.first_full() ?? return .None
+    // At least one more period that is over has to follow.
+    if first + length >= x.covers.len() || !(x.covers[first + length] is .Whole) { return .None }
+    let (sum, of, people) = (0.0f64, 0.0f64, 0u64)
+    for i in first..first + length {
+        let day = x.part(x.now[i], m)
+        sum += day.0
+        of += day.1
+        people += if x.counts_views { x.now[i].views } else { x.now[i].visitors }
+    }
+    if people < GROWTH_FLOOR || sum <= 0.0 || of == 0.0 { return .None }
+    let base = sum / of
+    let list = if weeks { b.site_weeks(x, m) } else { x.points(m) }
+    .Some([match v { .Some(n) => .Some(n / base - 1.0), .None => .None } for v in list])
+}

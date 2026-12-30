@@ -1,0 +1,129 @@
+/// Alerts: a site that sent events steadily has stopped, and when it is back.
+///
+/// A site counts as silent when all of this holds:
+///
+/// - nothing came for two hours or more, all of which this server was running,
+/// - on each of the last seven days `USUAL` events or more came in the same hours, up to one hour ago.
+///
+/// So the question is never "how long is it quiet" but "is it quiet when it never is". A shop that sleeps at night is
+/// not silent at night, one that is closed on Saturdays was closed last Saturday too, and a site with two visits a day
+/// never has twenty events in a part of a day, so it never raises an alarm. The last hour is left out of the
+/// comparison because a day can begin a little later, and clocks change by an hour twice a year.
+namespace ops
+
+priv const QUIET_MS: i64 = 2 * core.HOUR_MS
+priv const SLACK_MS: i64 = core.HOUR_MS
+/// Events in the same hours of every one of the last days.
+priv const USUAL: i64 = 20
+priv const DAYS: i64 = 7
+/// Whoever has been silent for longer has been told, or never was steady.
+priv const OLD_MS: i64 = 2 * core.DAY_MS
+/// Reports asked in one turn.
+priv const TOGETHER: u64 = 20
+
+/// A site that may have stopped, and the time without events that is compared.
+priv struct Suspect { site: core.Site, dataset: u32, last: i64, from: i64, to: i64 }
+
+/// Looks at every site once, and puts one mail for each reader into the outbox when something changed. `up_since` is
+/// when this server started to take events: before that it cannot know. A site whose report fails is looked at again
+/// next time, and does not keep the others.
+///
+/// An event counts from when it happened, but at most from when it arrived (`store.Health.heard`): a clock that runs
+/// ahead neither hides a silence nor ends one early, and an old event that comes late does not end one either.
+pub fn Desk.watch_sites(d: view Desk, s: view store.Store, up_since: i64) -> Round needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out = Round {}
+    if !d.mail.is_on() { return out }
+    let now = now_ms()
+    let all = s.catalog()
+    let known = s.quiet()?
+    let suspects: Vec<Suspect> = []
+    let back: Vec<(core.Site, i64)> = []
+    let over: Vec<u32> = []
+    for q in known { if !all.datasets.any({ x => x.id == q.dataset }) { over.push(q.dataset) } }
+    for x in all.sites {
+        let id = dataset_of(all, x.slug, .Prod)?.id
+        let was = known.find({ q => q.dataset == id })
+        if x.archived {
+            if was is .Some(_) { over.push(id) }
+            continue
+        }
+        let h = s.health(id, 1)?
+        if was is .Some(q) {
+            if h.heard is .Some(at) && at > q.told {
+                over.push(id)
+                back.push((x.clone(), at))
+            }
+            continue
+        }
+        let last = last_sign(h, up_since) ?? continue
+        let from = std.num.max(last, up_since)
+        if now - from < QUIET_MS || now - last > OLD_MS { continue }
+        suspects.push(Suspect { site: x.clone(), dataset: id, last, from: std.num.max(from, now - core.DAY_MS), to: now - SLACK_MS })
+    }
+    let stopped = steady(d, s, suspects, mut out.failed)?
+    if stopped.is_empty() && over.is_empty() { return out }
+    let mails: Vec<(u32, store.NewMail)> = []
+    for (user, c) in s.mail_readers()? {
+        let who = user.access()
+        if !c.alerts || !who.scopes.has(.QueryRead) { continue }
+        let zone = core.Zone.named(c.zone) ?? core.Zone.utc()
+        let gone = [letter.Silence { name: x.site.name.clone(), at: core.clock_text(zone, x.last) } for x in stopped if who.sees(x.site)]
+        let here = [letter.Silence { name: b.0.name.clone(), at: core.clock_text(zone, b.1) } for b in back if who.sees(b.0)]
+        if gone.is_empty() && here.is_empty() { continue }
+        let stop = stop_url(d, s, user.id, .Alerts)
+        let m = mail_of(letter.alert(d.mail.base, gone, here, zone.name, stop), .Alert, user.email, now + TRY_MS)
+        m.stop = stop
+        mails.push((user.id, m))
+    }
+    s.note_quiet([store.Quiet { dataset: x.dataset, since: x.last, told: now } for x in stopped], over, mails)?
+    out.mails = mails.len()
+    out
+}
+
+/// Signs of life are written down since the version that sends alerts. What a site had before the update to it came
+/// before this start.
+priv fn last_sign(h: store.Health, up_since: i64) -> Option<i64> {
+    match (h.heard, h.last_event) {
+        (.Some(at), _) => .Some(at),
+        (.None, .Some(at)) => .Some(std.num.min(at, up_since)),
+        _ => .None,
+    }
+}
+
+/// Those that are never this quiet at this time.
+priv fn steady(d: view Desk, s: view store.Store, all: Vec<Suspect>, mut failed: Vec<Failed>) -> Vec<Suspect> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out: Vec<Suspect> = []
+    let server = core.Access { who: "alerts", scopes: core.Scopes.of([.QueryRead]), sites: [.All] }
+    let at: u64 = 0
+    while at < all.len() {
+        let some = [all[i].clone() for i in at..std.num.min(all.len(), at + TOGETHER)]
+        at += TOGETHER
+        let got = d.query_reports(s, server, [by_hour(x) for x in some])?
+        for i in 0..some.len() {
+            // They share one budget of time, and a large site may have used it up for those after it.
+            let one = if got[i] is .Err(_) && some.len() > 1 { d.query_reports(s, server, [by_hour(some[i])])?[0].clone() } else { got[i].clone() }
+            match one {
+                .Ok(r) => if is_steady(r, some[i]) { out.push(some[i].clone()) },
+                .Err(e) => failed.push(Failed { id: some[i].dataset, what: "site ${some[i].site.slug}", why: e.clone() }),
+            }
+        }
+    }
+    out
+}
+
+/// By the hour, so a part of an hour at either end is not counted. That can only delay an alert.
+priv fn by_hour(x: Suspect) -> core.Query { core.Query { kind: .Trend, measure: "events", interval: .Hour, traffic: .All, sites: [x.site.slug.clone()], from: "9d", tz: .Some("UTC") } }
+
+priv fn is_steady(r: core.Report, x: Suspect) -> bool {
+    let .Trend(t) = r.data else { return false }
+    if t.series.is_empty() { return false }
+    for day in 1..DAYS + 1 {
+        let (from, to) = (x.from - day * core.DAY_MS, x.to - day * core.DAY_MS)
+        let n: i64 = 0
+        for i in 0..t.buckets.len() {
+            if t.buckets[i].from >= from && t.buckets[i].to <= to && t.series[0].points[i] is .Int(k) { n += k }
+        }
+        if n < USUAL { return false }
+    }
+    true
+}

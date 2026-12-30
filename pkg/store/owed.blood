@@ -22,6 +22,16 @@ priv fn hold_login(s: view Store, move one: HeldLogin) {
     }
 }
 
+/// The same while the password is still the one behind `phc`. The writer is held from the look until the sign-in is in
+/// memory, where the next change of the password finds it.
+priv fn hold_checked(s: view Store, move one: HeldLogin, phc: str) -> User needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let w = take_writer(s)?
+    defer give_writer(s, move w)
+    let user = read<User, core.Error>(s) { mut c => user_with(mut c, one.user, phc)? }?
+    hold_login(s, one)
+    user
+}
+
 /// The user behind a sign-in that is not in the file.
 priv fn held_login(s: view Store, hash: str, now: i64) -> Option<u32> {
     s.owed.with { mut o =>

@@ -1,0 +1,51 @@
+/// Where a visitor is, as far as a header of the proxy or the table inside the program says. The address is
+/// looked at and not kept.
+namespace server
+
+pub struct Atlas {
+    /// `.None` when it is turned off or damaged. The country then stays empty.
+    table: Option<geo.Table>
+    damaged: bool
+}
+
+pub fn Atlas.open(cfg: Config) -> Atlas {
+    if !cfg.country_table { return Atlas { table: .None, damaged: false } }
+    match try geo.Table.built_in() {
+        .Ok(t) => Atlas { table: .Some(t), damaged: false },
+        .Err(_) => Atlas { table: .None, damaged: true },
+    }
+}
+
+/// Said once at the start, so that somebody who misses countries finds the reason.
+pub fn Atlas.greet(a: view Atlas, cfg: Config) needs { std.Log } {
+    if a.damaged {
+        std.Log.error("the table of countries is damaged, so events ${if cfg.country_header.is_empty() { "have no country" } else { "have a country only from ${cfg.country_header}" }}. Everything else works. Build the program again, or take another release")
+    } else if a.table is .Some(_) {
+        std.Log.info("countries come from the table of ${geo.DATE}${if cfg.country_header.is_empty() { "" } else { " when ${cfg.country_header} does not name one" }}")
+    }
+}
+
+/// Where countries come from, for a page that has none.
+pub fn Atlas.origin(a: view Atlas, cfg: Config) -> ui.Lands {
+    if a.table is .Some(_) { .Table } else if !cfg.country_header.is_empty() { .Header(cfg.country_header.clone()) } else if a.damaged { .Damaged } else { .Off }
+}
+
+pub fn Atlas.country(a: view Atlas, ip: std.sys.IpAddr) -> str { if a.table is .Some(t) { t.country(ip) } else { "" } }
+
+/// The country of an address that a backend sent as text, or nothing when it is none.
+pub fn Atlas.country_of_text(a: view Atlas, ip: str) -> str {
+    let known: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(ip.trim())
+    match known { .Some(x) => a.country(x), .None => "" }
+}
+
+/// What Cloudflare calls the network Tor. The address is that of a stranger's relay, so its country would be wrong.
+priv const TOR: str = "T1"
+
+/// What the header of the proxy says and what the table says, for `wire.Target`. The table is asked only when the
+/// header is missing or names no country.
+pub fn Atlas.look(a: view Atlas, said: Option<str>, ip: Option<std.sys.IpAddr>) -> (str, str) {
+    let text = (said ?? "").trim()
+    let named = wire.country_code(text)
+    if !named.is_empty() || text.eq_ignore_ascii_case(TOR) { return (named, "") }
+    ("", match ip { .Some(x) => a.country(x), .None => "" })
+}

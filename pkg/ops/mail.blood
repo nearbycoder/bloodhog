@@ -1,0 +1,217 @@
+/// Everything about mails besides sending them: who is invited, who forgot a password, what each user wants to get,
+/// and what an owner may see of the outbox. A task of the server sends what these put into the outbox.
+namespace ops
+
+/// Whether mails can be sent, and what they need to know.
+@derive(Eq, Show)
+pub struct MailSetup {
+    /// `BLOODHOG_URL` without a slash at the end. The only address links in mails begin with: a request can lie about
+    /// its host, and then somebody's new password would go through another server.
+    pub base: str = ""
+    pub from: str = ""
+    /// The variables that still have to be set. Empty when email is on.
+    pub missing: Vec<str> = ["BLOODHOG_NIGHTMAIL_KEY", "BLOODHOG_MAIL_FROM", "BLOODHOG_URL"]
+}
+
+pub fn MailSetup.is_on(m: MailSetup) -> bool { m.missing.is_empty() }
+
+/// One line for pages and commands.
+pub fn MailSetup.text(m: MailSetup) -> str {
+    if m.is_on() { return "Email is on and sent as ${m.from}." }
+    "Email is off. To turn it on, set ${std.text.join(m.missing, " and ")} and restart the server. The README says how, under Email."
+}
+
+pub fn Desk.mail_setup(d: view Desk) -> MailSetup { d.mail.clone() }
+
+priv fn need_mail(d: view Desk) fails { core.Error } {
+    if !d.mail.is_on() { fail core.Error.new(.Conflict, "email is off", "set ${std.text.join(d.mail.missing, " and ")} and restart the server. The README says how, under Email") }
+}
+
+/// How long the server tries to send a mail that has no other limit.
+priv const TRY_MS: i64 = 12 * core.HOUR_MS
+
+priv fn mail_of(l: letter.Letter, kind: store.MailKind, to: str, until: i64) -> store.NewMail {
+    store.NewMail { kind, to: to.clone(), subject: l.subject.clone(), html: l.html.clone(), text: l.text.clone(), until }
+}
+
+/// Adds or changes a user like `set_member`, and mails them when that replaced their password. With `invite` it sends an
+/// email instead of taking a password. The link is in that email only: no answer has it.
+pub fn Desk.set_member(d: view Desk, s: view store.Store, user: store.User, a: MemberArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let email = std.text.ascii_lower_str(a.email.trim())
+    if !a.invite { return set_member(s, user, a, notice_for(d, email))? }
+    let mine = user.access()
+    mine.need(.MembersWrite)?
+    need_mail(d)?
+    if a.password is .Some(_) { fail core.Error.bad("an invitation has no password", "leave the password out: whoever is invited chooses one") }
+    let old = s.users()?.find({ u => u.email == email })
+    if old is .Some(u) && !u.invited { fail core.Error.new(.Conflict, "$email has a password already", "they can choose a new one with 'Forgot your password?' on the sign-in page") }
+    let m = member_of(old, a)?
+    // Before anything is changed: their link would not work.
+    if m.disabled { fail store.shut_out(email) }
+    let secret = store.new_link_secret()?
+    let mail = mail_of(letter.invitation(d.mail.base, user.email, store.INVITE_MS / core.DAY_MS), .Invitation, email, now_ms() + store.INVITE_MS)
+    mail.secret = secret.clone()
+    match old {
+        .Some(u) => {
+            s.update_user(mine.who, u.id, m)?
+            s.invite_again(mine.who, u.id, secret, mail)?
+        }
+        .None => { let _ = s.invite(mine.who, email, m, secret, mail)? }
+    }
+    let out = list_members(s, user)?
+    out.notes.push("an invitation to $email is on its way. The link in it works once, for ${store.INVITE_MS / core.DAY_MS} days")
+    out
+}
+
+/// Takes the wish for a new password. The answer is the same for every address and takes as long: whether there is
+/// such a user is looked up later, by `send_resets`.
+pub fn Desk.forgot_password(d: view Desk, s: view store.Store, email: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    need_mail(d)?
+    s.ask_reset(email)?
+}
+
+/// Writes the mails for those who asked for a new password and have an account. For the task that sends mails.
+pub fn Desk.send_resets(d: view Desk, s: view store.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let base = d.mail.base.clone()
+    let until = now_ms() + store.RESET_MS
+    while s.take_reset({ u => mail_of(letter.new_password(base), .NewPassword, u.email, until) })? {}
+}
+
+/// Tells somebody that their password was changed, where mails can be sent.
+priv fn notice_for(d: view Desk, email: str) -> Option<store.NewMail> needs { std.sys.Clock } {
+    if d.mail.is_on() { .Some(mail_of(letter.password_changed(d.mail.base), .Changed, email, now_ms() + TRY_MS)) } else { .None }
+}
+
+/// Sets the password with the secret of a link from a mail, and ends every session of that user.
+pub fn Desk.use_link(d: view Desk, s: view store.Store, secret: str, password: str) -> store.User needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let user = s.link_user(secret)?
+    s.use_link(secret, password, notice_for(d, user.email))?
+}
+
+/// Changes the password of who is signed in. Every session ends, and the answer is a new one for here.
+pub fn Desk.change_password(d: view Desk, s: view store.Store, user: store.User, current: str, password: str) -> store.Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    s.change_password(user.id, current, password, notice_for(d, user.email))?
+}
+
+// ── What a user wants to get ─────────────────────────────────────────────────────────────────────────
+
+/// Which mails you get. What is left out stays as it is.
+@derive(Eq, Show, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct MailArgs {
+    /// A summary of your sites every Monday morning
+    pub weekly: Option<bool> = .None
+    /// A mail when a site stops sending events, and when it is back
+    pub alerts: Option<bool> = .None
+    /// Time zone of the week and of times in mails, such as Europe/London
+    pub tz: Option<str> = .None
+}
+
+/// The choice of `user`. Before the first one the zone is that of most of their sites.
+pub fn mail_choice(s: view store.Store, user: store.User) -> store.MailChoice needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    s.mail_choice(user.id)? ?? store.MailChoice { zone: usual_zone(s, user.access()) }
+}
+
+priv fn usual_zone(s: view store.Store, who: core.Access) -> str {
+    let counts: Map<str, u64> = Map.new()
+    let best = "UTC"
+    let most: u64 = 0
+    for x in s.catalog().sites {
+        if x.archived || !who.sees(x) { continue }
+        let n = (counts.lookup(x.zone) ?? 0) + 1
+        counts.insert(x.zone.clone(), n)
+        if n > most {
+            most = n
+            best = x.zone.clone()
+        }
+    }
+    best
+}
+
+/// Changes what `user` gets. Nobody chooses for somebody else.
+pub fn Desk.set_mail_choice(d: view Desk, s: view store.Store, user: store.User, a: MailArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let c = mail_choice(s, user)?
+    let was = c.weekly
+    if a.weekly is .Some(x) { c.weekly = x }
+    if a.alerts is .Some(x) { c.alerts = x }
+    if a.tz is .Some(x) { c.zone = x.trim() }
+    let zone = core.Zone.named(c.zone)?
+    // Whoever asks for it on a Wednesday gets the first one next Monday.
+    if c.weekly && !was { c.week = last_due(zone, now_ms()) }
+    if c.weekly || c.alerts { need_mail(d)? }
+    s.set_mail_choice(user.email, user.id, c)?
+    d.show_mail_choice(s, user)?
+}
+
+pub fn Desk.show_mail_choice(d: view Desk, s: view store.Store, user: store.User) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let c = mail_choice(s, user)?
+    let out = core.Answer { head: "mails to ${user.email}", cols: ["mail", "on", "about"], rows: [
+        [.Text("weekly"), .Text(yes_no(c.weekly)), .Text("a summary of the week, on Monday morning in ${c.zone}")],
+        [.Text("alerts"), .Text(yes_no(c.alerts)), .Text("when a site that sent events steadily stops, and when it is back")],
+    ] }
+    if !d.mail.is_on() { out.notes.push(d.mail.text()) }
+    out
+}
+
+priv fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }
+
+/// The kinds of mail that one click can end.
+@derive(Copy, Eq, Show)
+pub enum Stop { Weekly, Alerts }
+
+priv fn stop_word(k: Stop) -> str { match k { .Weekly => "weekly", .Alerts => "alerts" } }
+
+/// The address that ends a kind of mail for somebody. It needs no sign-in, can do nothing else, and stays good.
+pub fn stop_url(d: view Desk, s: view store.Store, user: u32, kind: Stop) -> str {
+    let what = "${stop_word(kind)}-$user"
+    "${d.mail.base}/unsubscribe?u=$what-${s.seal("stop $what")}"
+}
+
+/// Reads the `u` of such an address.
+priv fn read_stop(s: view store.Store, code: str) -> (u32, Stop) fails { core.Error } {
+    let bad = core.Error.new(.NotFound, "this link is not complete", "open the whole link from the mail, or sign in and turn the mails off in the settings")
+    let parts = code.trim().split("-")
+    if parts.len() != 3 { fail bad }
+    let kind: Stop = match parts[0] { "weekly" => .Weekly, "alerts" => .Alerts, _ => fail bad }
+    let id: Option<u32> = try std.num.parse_u32(parts[1])
+    let .Some(user) = id else { fail bad }
+    if !std.crypto.ct_eq(std.bytes.of_str(parts[2]), std.bytes.of_str(s.seal("stop ${parts[0]}-${parts[1]}"))) { fail bad }
+    (user, kind)
+}
+
+/// What such an address would end. Changes nothing: mail programs open links to check them.
+pub fn stop_kind(s: view store.Store, code: str) -> Stop fails { core.Error } { read_stop(s, code)?.1 }
+
+/// Ends a kind of mail. The same answer when it had ended already, or when the user is gone.
+pub fn stop_mails(s: view store.Store, code: str) -> Stop needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let (id, kind) = read_stop(s, code)?
+    if s.mail_choice(id)? is .Some(c) {
+        let is_on = match kind { .Weekly => c.weekly, .Alerts => c.alerts }
+        match kind { .Weekly => c.weekly = false, .Alerts => c.alerts = false }
+        if is_on { s.set_mail_choice("the link in a mail", id, c)? }
+    }
+    kind
+}
+
+// ── The outbox ───────────────────────────────────────────────────────────────────────────────────────
+
+/// The newest mails and what became of them, for who may manage users. No texts and no links.
+pub fn Desk.mail_status(d: view Desk, s: view store.Store, user: store.User, limit: u64 = 20) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    user.access().need(.MembersWrite)?
+    let rows: Vec<Vec<core.Cell>> = []
+    for m in s.mails(limit)? {
+        let state = match m.state { .Waiting => if m.tries == 0 { "waiting" } else { "trying again" }, .Sent => "handed over", .GivenUp => "given up" }
+        rows.push([.Text(core.clock_text(core.Zone.utc(), m.created)), .Text(m.kind.text()), .Text(m.to.clone()), .Text(state), .Text(core.clock_text(core.Zone.utc(), m.at)), core.Cell.count(m.tries), text_cell(m.error)])
+    }
+    let notes: Vec<str> = [d.mail.text()]
+    if !rows.is_empty() { notes.push("'handed over' means the mail service took it. Whether it arrived, only the service knows") }
+    core.Answer { head: "mails of the last 30 days, newest first, times in UTC", notes, cols: ["created", "mail", "to", "state", "since_or_next", "tries", "error"], rows, whole: true }
+}
+
+/// The test mail an owner asks for, complete but not sent.
+pub fn Desk.test_mail(d: view Desk, user: store.User, to: str) -> store.DueMail needs { std.sys.Clock, std.sys.Random } fails { core.Error } {
+    user.access().need(.MembersWrite)?
+    need_mail(d)?
+    let l = letter.test_mail(d.mail.base)
+    store.DueMail { id: 0, mark: store.new_mail_mark()?, kind: .Alert, to: store.clean_email(to)?, subject: l.subject, html: l.html, text: l.text, stop: "", tries: 0, until: now_ms() }
+}

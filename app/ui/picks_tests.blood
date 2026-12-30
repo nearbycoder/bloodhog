@@ -1,0 +1,36 @@
+/// A site keeps its colour whatever happens to the others.
+namespace ui
+
+priv fn read(text: str) -> str { match Picks.read(text) { .Some(p) => p.text(), .None => "nothing" } }
+
+test "picked sites keep their colours when one goes, comes or is replaced" {
+    let p = Picks.of(["shop", "blog", "docs"])
+    assert p.text() == "shop.1~blog.2~docs.3"
+    let less = p.drop("shop")
+    assert less.text() == "blog.2~docs.3" && less.slot_of("docs") == .Some(3) && less.slot_of("shop") is .None
+    assert less.add("app").text() == "blog.2~docs.3~app.1" && less.add("blog") == less
+    assert p.replace("blog", "app").text() == "shop.1~app.2~docs.3" && p.replace("blog", "docs").text() == "shop.1~docs.3"
+    assert p.toggle("docs").toggle("docs") == p
+    assert p.use(["app", "docs", "shop"]).text() == "app.2~docs.3~shop.1"
+    assert p.known(["docs", "x"]).text() == "docs.3" && p.is_same(["docs", "blog", "shop"]) && !p.is_same(["docs", "blog", "app"])
+}
+
+test "picked sites are read from an address as they were written, and nonsense is left out" {
+    for text in ["shop.1~blog.3", "none", "a-b.8"] { assert read(text) == text }
+    assert read("") == "nothing" && read("shop") == "shop.1" && read("shop.9~blog.0") == "shop.1~blog.2"
+    assert read("shop.1~shop.2~blog.1") == "shop.1~blog.2" && read("~~../x.1~<b>.2~ok.4") == "ok.4" && read("!") == "none"
+    let many = Picks.of(["s$i" for i in 0..12])
+    assert many.len() == MAX_PICKS && many.is_full() && many.add("more") == many && many.drop("s2").add("more").slot_of("more") == .Some(3)
+    assert Picks.read(std.text.join(["s$i.1" for i in 0..12], "~")) == .Some(many)
+}
+
+test "the address of a page about many sites holds everything and is read back as it was" {
+    let l = Lens { from: "90d", to: "2026-12-05", metric: "rate", tag: "a&b", picks: Picks.read("shop.3"), smooth: .Some(false), view: "growth", sort: "name", q: "é x" }
+    let url = l.href("/compare")
+    assert Lens.read(form(url.split("?")[1])) == l && url.contains("s=shop.3") && url.contains("avg=day")
+    assert Lens {}.href("/") == "/" && Lens.read(form("metric=visitors")).href("/") == "/"
+    assert l.with(Picks {}).href("/").contains("s=none") && l.site_href("shop") == "/sites/shop?from=90d&to=2026-12-05"
+    assert Lens.read(form("s=none")).picks == Option<Picks>.Some(Picks {})
+    let (few, many) = (Lens {}.weeks(4, 28, false), Lens {}.weeks(5, 28, false))
+    assert !few && many && !Lens {}.weeks(5, 7, false) && !Lens {}.weeks(8, 90, true) && Lens { smooth: .Some(true) }.weeks(1, 7, true)
+}

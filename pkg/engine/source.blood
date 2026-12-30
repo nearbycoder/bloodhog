@@ -61,6 +61,18 @@ pub struct Ask {
     pub seed: u64
 }
 
+/// When the oldest event that is still stored happened, for each part.
+pub fn Ask.first_events(a: Ask) -> Vec<Option<i64>> {
+    let out: Vec<Option<i64>> = []
+    for part in a.parts {
+        let first = std.i64.MAX
+        for g in part.segments { first = std.num.min(first, g.first) }
+        for f in a.fresh { for run in f.runs { if run.dataset == part.dataset.id && run.to > run.from { first = std.num.min(first, fresh_ts(f, run.from)) } } }
+        out.push(if first == std.i64.MAX { .None } else { .Some(first) })
+    }
+    out
+}
+
 /// The fields a plan reads from `Part.outside`, also through the goals of `site`.
 pub fn outside_fields(plan: core.Plan, site: core.Site) -> Vec<core.Field> fails { core.Error } {
     let all = [f.field.clone() for f in plan.where]
@@ -74,7 +86,11 @@ pub fn outside_fields(plan: core.Plan, site: core.Site) -> Vec<core.Field> fails
 }
 
 /// The events a plan is about, in the words of one site.
-priv fn plan_steps(p: core.Plan, site: core.Site) -> Vec<core.Step> fails { core.Error } { if p.kind is .Revenue { money_steps(p, site)? } else { site.steps(p.events)? } }
+priv fn plan_steps(p: core.Plan, site: core.Site) -> Vec<core.Step> fails { core.Error } {
+    if p.kind is .Revenue { return money_steps(p, site)? }
+    if p.own_goals && p.events.any({ e => e is .Goal(name) && !site.goals.any({ g => g.name == name }) }) { return [] }
+    site.steps(p.events)?
+}
 
 priv fn is_outside(f: core.Field) -> bool { f is .Person(_) | .Group(_) | .GroupProp { .. } | .Column(.User) }
 

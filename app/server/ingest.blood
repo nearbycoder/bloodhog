@@ -187,7 +187,8 @@ priv fn store_part(app: view App, req: http.Request, door: store.Door, mut batch
     let sets: Vec<store.Batch> = []
     let accepted = std.mem.replace<Vec<wire.Accepted>>(mut batch.accepted, [])
     for a in move accepted {
-        let wire.Accepted { dataset, event, .. } = a
+        let wire.Accepted { dataset, event, geo_ip } = a
+        if !geo_ip.is_empty() { event.country = app.atlas.country_of_text(geo_ip) }
         match sets.find_index({ s => s.dataset == dataset }) {
             .Some(i) => sets[i].events.push(event),
             .None => sets.push(store.Batch { dataset, events: [event] }),
@@ -236,12 +237,14 @@ priv fn open_events(app: view App, req: http.Request, r: wire.Request, party: u6
     if !named && party == NAMELESS && !trusted && Limits.wait_for_key(door.key.id, size, std.sys.Clock.now()) is .Some(secs) { return .Err(slow_down(secs)) }
     let salts = salts_of(app.store, door.site.slug) catch { e => return .Err(not_stored(app, e)) }
     let fresh = seed() catch { _ => return .Err(wire.busy(5)) }
+    let (country, located) = app.atlas.look(if app.cfg.country_header.is_empty() { .None } else { req.header(app.cfg.country_header) }, ip)
     let target = wire.Target {
         main: door.main.clone(),
         dev: door.dev.clone(),
         trusted,
         ip: match ip { .Some(a) => a.text(), .None => "" },
-        country: if app.cfg.country_header.is_empty() { "" } else { req.header(app.cfg.country_header) ?? "" },
+        country,
+        located,
         salts,
         seed: fresh,
     }

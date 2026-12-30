@@ -1,0 +1,334 @@
+/// What the picked sites come to: their numbers side by side, where they stand among all sites, and shares of where
+/// their visitors come from.
+namespace ui
+
+/// The picked sites, the largest in `m` first.
+priv fn Scene.picked_by(s: Scene, m: core.Metric) -> Vec<u64> {
+    let picked = s.picked()
+    [i for i in s.board.ranked(m) if picked.contains(i)]
+}
+
+/// The largest number of the picked sites, which gets the longest bar.
+priv fn Scene.longest(s: Scene, m: core.Metric) -> f64 {
+    let out: f64 = 0.0
+    for i in s.picked() { if s.can_bar(i, m) { out = std.num.max(out, s.board.sites[i].of_range(m) ?? 0.0) } }
+    out
+}
+
+/// A rate of a few visitors is no length.
+priv fn Scene.can_bar(s: Scene, i: u64, m: core.Metric) -> bool { !(m is .Rate) || s.board.sites[i].rate_base(s.board.sites[i].total) >= FEW }
+
+priv fn Scene.bar(s: Scene, i: u64, m: core.Metric, longest: f64) -> str {
+    if !s.can_bar(i, m) || longest <= 0.0 { return "" }
+    charts.rule((s.board.sites[i].of_range(m) ?? 0.0) / longest, s.slot(i) ?? 1)
+}
+
+/// Views for each visitor. Page loads without a visitor are left out, and so are sites that count views.
+priv fn views_each(sites: Vec<core.BoardSite>) -> Option<f64> {
+    let (views, people) = (0u64, 0u64)
+    for x in sites {
+        if x.counts_views { continue }
+        views += x.total.views.saturating_sub(x.total.loads)
+        people += x.total.visitors
+    }
+    if people == 0 { .None } else { .Some(views.to_f64() / people.to_f64()) }
+}
+
+priv fn each_text(x: Option<f64>) -> str { match x { .Some(n) => std.text.fmt_f64_fixed(n, 2), .None => "" } }
+
+/// The numbers that are compared as bars, without those that no site has.
+priv fn Scene.measures(s: Scene) -> Vec<core.Metric> { [m for m in [core.Metric.Visitors, core.Metric.Views, core.Metric.Conversions, core.Metric.Rate] if s.board.of_range(m) is .Some(_)] }
+
+priv fn totals(mut v: web.View<web.Empty>, s: Scene) {
+    v.section(class: "panel wide totals", label: "Totals and rates") { v =>
+        v.h2 { v => v.text("Totals and rates") }
+        totals_table(mut v, s)
+        // On a phone bars of one kind stand below each other instead.
+        v.div(class: "by-measure") { v => for m in s.measures() { v.div { v => measure(mut v, s, m) } } }
+    }
+}
+
+priv fn totals_table(mut v: web.View<web.Empty>, s: Scene) {
+    let list = s.measures()
+    let people = list.contains(core.Metric.Visitors)
+    v.el("table") { v =>
+        v.el("thead") { v =>
+            v.el("tr") { v =>
+                column_head(mut v, "Site", 1)
+                for m in list {
+                    column_head(mut v, s.label(m), if m is .Views { 1 } else { 2 })
+                    if m is .Visitors { column_head(mut v, "Change", 1) }
+                    if m is .Views && people { column_head(mut v, "Views a visitor", 1) }
+                }
+                v.el("td") { v => say(mut v, "span", "sr", "Take off") }
+            }
+        }
+        v.el("tbody") { v => for i in s.picked_by(s.metric) { totals_row(mut v, s, i, list, people) } }
+        v.el("tfoot") { v =>
+            v.el("tr") { v =>
+                row_head(mut v, "") { v => v.text(all_named(s)) }
+                for m in list {
+                    if !(m is .Views) { say(mut v, "td", "bar-at", "") }
+                    say(mut v, "td", "num", s.value_of_all(m))
+                    if m is .Visitors { v.el("td") { v => delta(mut v, s.delta_of_all(m)) } }
+                    if m is .Views && people { say(mut v, "td", "", each_text(views_each(s.board.sites))) }
+                }
+                v.el("td") { _ => }
+            }
+        }
+    }
+}
+
+priv fn all_named(s: Scene) -> str { if s.board.sites.len() == 1 { "All sites" } else { "All ${s.board.sites.len()} sites" } }
+
+priv fn column_head(mut v: web.View<web.Empty>, text: str, wide: u64) {
+    v.el("th") { v =>
+        v.attr("scope", "col")
+        if wide > 1 { v.attr("colspan", "$wide") }
+        v.text(text)
+    }
+}
+
+priv fn row_head(mut v: web.View<web.Empty>, class: str, body: (mut web.View<web.Empty>) -> ()) {
+    v.el("th", class: class) { v =>
+        v.attr("scope", "row")
+        body(mut v)
+    }
+}
+
+priv fn totals_row(mut v: web.View<web.Empty>, s: Scene, i: u64, list: Vec<core.Metric>, people: bool) {
+    let x = s.board.sites[i]
+    v.el("tr", class: s.mark(i)) { v =>
+        let key = "key c${s.slot(i) ?? 1}"
+        row_head(mut v, "") { v => v.span(class: key) { v => v.link(s.lens.site_href(x.site.slug), class: "n") { v => v.text(x.site.name) } } }
+        for m in list {
+            if !(m is .Views) { v.el("td", class: "bar-at") { v => markup(mut v, "bar-in", s.bar(i, m, s.longest(m))) } }
+            total_cell(mut v, s, i, m)
+            if m is .Visitors { v.el("td") { v => delta(mut v, s.delta(i, m)) } }
+            if m is .Views && people { say(mut v, "td", "", each_text(views_each([x.clone()]))) }
+        }
+        v.el("td", class: "off-at") { v => off_link(mut v, s, i) }
+    }
+}
+
+priv fn total_cell(mut v: web.View<web.Empty>, s: Scene, i: u64, m: core.Metric) {
+    if s.board.sites[i].of_range(m) is .None { say(mut v, "td", "num no", s.absent(i, m)) } else { say(mut v, "td", if s.can_bar(i, m) { "num" } else { "num no" }, s.value(i, m)) }
+}
+
+/// One number of every picked site, the largest first.
+priv fn measure(mut v: web.View<web.Empty>, s: Scene, m: core.Metric) {
+    let longest = s.longest(m)
+    v.h3 { v => v.text(s.label(m)) }
+    v.ul { v =>
+        for i in s.picked_by(m) {
+            let class = "${s.mark(i)} key c${s.slot(i) ?? 1}"
+            v.li(class: class) { v =>
+                say(mut v, "span", "n", s.board.sites[i].site.name)
+                if s.board.sites[i].of_range(m) is .None {
+                    say(mut v, "span", "no", s.absent(i, m))
+                    return
+                }
+                markup(mut v, "bar-in", s.bar(i, m, longest))
+                say(mut v, "b", if s.can_bar(i, m) { "" } else { "no" }, s.value(i, m))
+                delta(mut v, s.delta(i, m))
+            }
+        }
+        v.li(class: "all") { v =>
+            say(mut v, "span", "n", all_named(s))
+            say(mut v, "b", "", s.value_of_all(m))
+            delta(mut v, s.delta_of_all(m))
+        }
+    }
+}
+
+// ── Among all sites ──────────────────────────────────────────────────────────────────────────────────
+
+/// Sites with fewer visitors are left out of the lines, and with fewer sites than this there is no line.
+priv const COUNTED: u64 = 100
+priv const LEAST_SITES: u64 = 10
+
+priv fn among_all(mut v: web.View<web.Empty>, s: Scene) {
+    let all = [i for i in 0..s.board.sites.len() if !s.board.sites[i].counts_views && s.board.sites[i].total.visitors >= COUNTED]
+    let shown = [i for i in s.picked() if all.contains(i)]
+    if all.len() < LEAST_SITES || shown.is_empty() { return }
+    v.section(class: "panel wide stands", label: "Among all sites") { v =>
+        v.div(class: "chart-head") { v =>
+            v.h2 { v => v.text("Among all sites") }
+            say(mut v, "p", "soft tick-key", "one site with $COUNTED visitors or more")
+        }
+        v.el("dl") { v =>
+            standing(mut v, s, all, "Visitors", .Times, .Count, { x => x.of_range(.Visitors) })
+            standing(mut v, s, all, "Change", .Change, .Share, { x => x.change(.Visitors) })
+            standing(mut v, s, all, "Views a visitor", .Even, .Plain, { x => views_each([x.clone()]) })
+            standing(mut v, s, all, s.label(.Rate), .Even, .Share, { x => x.of_range(.Rate) })
+        }
+        let small = [i for i in s.picked() if !all.contains(i) && !s.board.sites[i].counts_views]
+        if !small.is_empty() { say(mut v, "p", "hint", "${s.names_of(small)} had fewer than $COUNTED visitors.") }
+    }
+}
+
+priv fn standing(mut v: web.View<web.Empty>, s: Scene, all: Vec<u64>, name: str, spread: charts.Spread, unit: charts.Unit, of: (core.BoardSite) -> Option<f64>) {
+    let list: Vec<(u64, f64)> = []
+    for i in all { if of(s.board.sites[i]) is .Some(x) { list.push((i, x)) } }
+    if list.len() < LEAST_SITES { return }
+    let dots: Vec<charts.Dot> = []
+    for i in s.picked() {
+        let .Some(mine) = list.find({ x => x.0 == i }) else { continue }
+        let place = 1 + list.count({ x => x.1 > mine.1 })
+        dots.push(charts.Dot { value: mine.1, slot: s.slot(i) ?? 1, mark: .Some(s.ranks[i]), text: "${s.board.sites[i].site.name}, ${stand_text(mine.1, spread, unit)}, $place of ${list.len()}" })
+    }
+    if dots.is_empty() { return }
+    let line = charts.Among { title: name.clone(), all: [x.1 for x in list], dots, spread, unit }.draw()
+    if line.is_empty() { return }
+    say(mut v, "dt", "", name)
+    v.el("dd") { v => markup(mut v, "stand", line) }
+}
+
+priv fn stand_text(x: f64, spread: charts.Spread, unit: charts.Unit) -> str {
+    if !(spread is .Change) { return unit.full(x) }
+    let d = delta_of(.Some(1.0 + x), .Some(1.0), .Visitors)
+    "${if d.way > 0 { "+" } else if d.way < 0 { "-" } else { "" }}${d.text}"
+}
+
+// ── Where visitors come from, and where they are ─────────────────────────────────────────────────────
+
+/// Rows of a table of shares, before the rest is one row.
+priv const MIX_ROWS: u64 = 10
+
+/// One column of shares.
+priv struct Mix {
+    list: Vec<core.Origin>
+    /// Everybody that a share is of. Who came from two places is in both rows and once here.
+    total: u64
+}
+
+priv fn Mix.count(m: Mix, name: core.Slice) -> u64 { match m.list.find({ o => o.name == name }) { .Some(o) => o.visitors, .None => 0 } }
+
+priv fn Mix.of_all(all: (Vec<core.Origin>, u64)) -> Mix { Mix { list: all.0.clone(), total: all.1 } }
+
+/// The names that matter to the picked sites: those with the largest shares, each site counting as much as any other.
+/// Sites with a few visitors have no say, unless there are only such.
+priv fn mix_rows(all: Vec<Mix>) -> Vec<core.Slice> {
+    let some = [m.clone() for m in all if m.total >= FEW]
+    let from = if some.is_empty() { all.clone() } else { some }
+    let sums: Vec<(core.Slice, f64)> = []
+    for m in from {
+        for o in m.list {
+            let part = share(o.visitors, m.total)
+            match sums.find_index({ x => x.0 == o.name }) { .Some(i) => sums[i].1 += part, .None => sums.push((o.name.clone(), part)) }
+        }
+    }
+    sums.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    sums.truncate(MIX_ROWS)
+    [x.0.clone() for x in sums]
+}
+
+/// The step of colour of a share. The legend of the table says where each begins.
+priv const TONES: [(f64, str); 6] = [(0.0, "under 2%"), (0.02, "2 to 10%"), (0.1, "10 to 20%"), (0.2, "20 to 30%"), (0.3, "30 to 40%"), (0.4, "40% or more")]
+
+priv fn tone_of(share: f64) -> u64 {
+    let out: u64 = 0
+    // By the number that is shown, so that no 2% is among those under 2%.
+    let seen = (share * 100.0).round() / 100.0 + 0.0001
+    for i in 0..TONES.len() { if seen >= TONES[i].0 { out = i } }
+    out
+}
+
+/// `0`, `<1%` or `32%`
+priv fn share_of(n: u64, total: u64) -> str {
+    if n == 0 || total == 0 { return "0" }
+    let share = 100.0 * n.to_f64() / total.to_f64()
+    if share < 1.0 { "<1%" } else { "${charts.trimmed(share, 0)}%" }
+}
+
+priv fn sources_by_site(mut v: web.View<web.Empty>, s: Scene) {
+    let mine = [Mix { list: s.board.sites[i].origins.clone(), total: s.board.sites[i].crowd } for i in s.picked()]
+    mix_panel(mut v, s, "Where people come from", "from", mine, mix_rows(mine), Mix.of_all(s.board.sources()), { r => if r is .Is(t) { t.clone() } else { "Direct" } })
+}
+
+priv fn countries_by_site(mut v: web.View<web.Empty>, s: Scene) {
+    let mine = [Mix { list: s.board.sites[i].countries.clone(), total: s.board.sites[i].crowd } for i in s.picked()]
+    // Nothing is known of anybody, as on a server that does not look: then there is nothing to compare.
+    if !mine.any({ m => m.list.any({ o => o.name is .Is(_) }) }) { return }
+    // Who is nowhere comes last, however many they are.
+    let rows = mix_rows(mine)
+    let known = [r.clone() for r in rows if r is .Is(_)]
+    if known.len() < rows.len() { known.push(.Missing) }
+    mix_panel(mut v, s, "Where they are", "in", mine, known, Mix.of_all(s.board.countries()), { r => if r is .Is(t) { country_name(t) } else { "Not known" } })
+}
+
+/// Shares of each picked site beside those of all sites. A site with a few visitors has counts, because 1 of 1 is not 100%.
+priv fn mix_panel(mut v: web.View<web.Empty>, s: Scene, title: str, class: str, mine: Vec<Mix>, rows: Vec<core.Slice>, all: Mix, name: (core.Slice) -> str) {
+    let picked = s.picked()
+    let blind = picked.all({ i => s.board.sites[i].counts_views })
+    let which = "panel wide mix $class"
+    v.section(class: which, label: title) { v =>
+        v.div(class: "chart-head") { v =>
+            v.h2 { v => v.text(title) }
+            if rows.is_empty() { return }
+            // Shares only where there are enough visitors for one.
+            if !mine.any({ m => m.total >= FEW }) {
+                say(mut v, "p", "soft", if blind { "Number of views" } else { "Number of visitors" })
+                return
+            }
+            say(mut v, "p", "soft", if blind { "Share of each site's views" } else { "Share of each site's visitors" })
+            v.p(class: "tones", decorative: true) { v => for i in 0..TONES.len() { let tone = "w$i"; v.span { v => v.span(class: tone) { _ => }; v.text(TONES[i].1) } } }
+        }
+        if rows.is_empty() {
+            nothing(mut v, "No visitors in this time.")
+            return
+        }
+        v.div(class: "scroll") { v =>
+            v.el("table") { v =>
+                v.el("thead") { v =>
+                    v.el("tr") { v =>
+                        v.el("td") { _ => }
+                        for k in 0..picked.len() {
+                            let head = "c${s.slot(picked[k]) ?? 1} ${s.mark(picked[k])}"
+                            v.el("th", class: head) { v =>
+                                v.attr("scope", "col")
+                                say(mut v, "span", "", s.board.sites[picked[k]].site.name)
+                                let what = if s.board.sites[picked[k]].counts_views { "view" } else { "visitor" }
+                                if mine[k].total < FEW { say(mut v, "small", "", core.plural(mine[k].total, what)) } else if what == "view" { say(mut v, "small", "", "of views") }
+                            }
+                        }
+                        v.el("th", class: "all") { v =>
+                            v.attr("scope", "col")
+                            say(mut v, "span", "", "All sites")
+                            if blind && s.board.counts_people() { say(mut v, "small", "", "of visitors") }
+                        }
+                    }
+                }
+                v.el("tbody") { v =>
+                    for r in rows { mix_row(mut v, name(r), mine, all, { m => m.count(r) }) }
+                }
+            }
+        }
+        // They have no share of their own: who came from two of them would count twice in a sum.
+        let more = names_outside(mine, rows)
+        if more > 0 { say(mut v, "p", "more", "and ${charts.grouped(more)} more") }
+    }
+}
+
+/// How many names of these sites are in no row.
+priv fn names_outside(mine: Vec<Mix>, rows: Vec<core.Slice>) -> u64 {
+    let out: Map<str, bool> = Map.new()
+    for m in mine { for o in m.list { if !rows.contains(o.name) { out.insert(slice_text(o.name, ""), true) } } }
+    out.len()
+}
+
+priv fn mix_row(mut v: web.View<web.Empty>, name: str, mine: Vec<Mix>, all: Mix, count: (Mix) -> u64) {
+    v.el("tr") { v =>
+        v.el("th") { v =>
+            v.attr("scope", "row")
+            v.attr("title", name)
+            v.text(name)
+        }
+        for m in mine {
+            let n = count(m)
+            let class = if m.total < FEW { "w0" } else { "w${tone_of(n.to_f64() / m.total.to_f64())}" }
+            say(mut v, "td", class, if m.total < FEW { "$n" } else { share_of(n, m.total) })
+        }
+        say(mut v, "td", "all", if all.total < FEW { "${count(all)}" } else { share_of(count(all), all.total) })
+    }
+}

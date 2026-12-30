@@ -5,6 +5,8 @@ namespace ui
 /// All parts by name, for the one module that holds them.
 pub fn parts(mut b: web.Bundle) {
     b.add(chart_part())
+    b.add(many_part())
+    b.add(find_part())
     b.add(live_part())
     b.add(finder_part())
     b.add(busy_part())

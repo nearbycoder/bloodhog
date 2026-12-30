@@ -1,0 +1,84 @@
+/// A board says for each site what a report about that site alone says.
+namespace engine
+
+/// Without the goal `buy` on the last site.
+priv fn board_ask(c: Case, q: core.Query, views: Vec<u64>, earlier: bool, batch: u64) -> Ask fails { core.Error } {
+    let ask = test_ask(c, q, views, false, batch)?
+    ask.plan.own_goals = true
+    ask.plan.earlier = earlier
+    ask.parts[2].site.goals = [g.clone() for g in ask.parts[2].site.goals if g.name != "buy"]
+    ask
+}
+
+/// The same question to site `i` alone.
+priv fn one_site(c: Case, whole: Ask, i: u64, q: core.Query) -> core.Report fails { core.Error } {
+    let plan = core.Query { events: if i == 2 || q.kind is .Trend { [] } else { q.events.clone() }, ..q.clone() }.check(whole.now)?
+    ask_engine(c, Ask { plan, parts: [whole.parts[i].clone()], ..whole.clone() })?
+}
+
+priv fn cut_text(rows: Vec<(core.Slice, core.Visit)>) -> Vec<str> {
+    let out = ["${std.text.show(k)} ${std.text.show(v)}" for (k, v) in rows]
+    out.sort()
+    out
+}
+
+test "each site of a board has the numbers of its own reports, now and before" {
+    for seed in 41..45 {
+        let c = new_case(seed, 1500, 3, 45)?
+        let r = std.rand.seeded(seed + 500)
+        for _ in 0..12 {
+            let views: Vec<u64> = match r.below(4) { 0 => [0, 1, 2], 1 => [1], _ => [] }
+            let batch = if chance(mut r, 40) { 400_000 } else { 20 + r.below(200) }
+            let where: Vec<str> = if chance(mut r, 30) { ["country=DE|US"] } else { [] }
+            let (from, to) = random_dates(mut r, 45)
+            let interval: core.Interval = if from == "24h" { .Hour } else if chance(mut r, 30) { .Week } else { .Day }
+            let q = core.Query { kind: .Sessions, events: ["@buy"], where, from: from.clone(), to, interval }
+            let ask = board_ask(c, q, views, false, batch)?
+            let old = board_ask(c, q, views, true, batch)?
+            let now = provide { Shelf.Memory(c.stored.blobs) } { board(ask, [.Column(.Referrer), .Column(.Country)])? }
+            let before = provide { Shelf.Memory(c.stored.blobs) } { board(old, [])? }
+            assert now.buckets.len() == before.buckets.len()
+            for i in 0..3 {
+                let .Visits(alone) = one_site(c, ask, i, core.Query { compare: .Previous, ..q.clone() })?.data else { assert false; return }
+                assert now.sites[i].all == alone.total.now && before.sites[i].all == (alone.total.before ?? core.Visit {})
+                // Sites in other zones can have days this one does not. Both ranges have the same places.
+                assert now.sites[i].own == alone.buckets && now.sites[i].places == before.sites[i].places
+                assert [now.sites[i].points[b.to_u64()] for b in now.sites[i].places] == [x.now for x in alone.rows]
+                for b in 0..now.buckets.len() { if !now.sites[i].places.contains(b.to_u32()) { assert now.sites[i].points[b] == core.Visit {} && now.buckets[b].partial } }
+                for k in 0..2 {
+                    let .Visits(split) = one_site(c, ask, i, core.Query { by: .Some(["referrer", "country"][k].clone()), interval: .Auto, ..q.clone() })?.data else { assert false; return }
+                    assert cut_text(now.sites[i].splits[k]) == cut_text([(x.key.clone(), x.now) for x in split.rows])
+                }
+                if views.contains(i) {
+                    assert now.sites[i].people == 0 && !now.sites[i].active.any({ n => n > 0 })
+                    continue
+                }
+                let .Trend(t) = one_site(c, ask, i, core.Query { kind: .Trend, compare: .Previous, ..q.clone() })?.data else { assert false; return }
+                assert core.Cell.count(now.sites[i].people) == t.series[0].total && t.series[0].before == .Some(core.Cell.count(before.sites[i].people))
+                assert [core.Cell.count(now.sites[i].active[b.to_u64()]) for b in now.sites[i].places] == t.series[0].points
+            }
+        }
+    }
+}
+
+test "a board is split only by what a visit has one value of" {
+    let c = new_case(46, 100, 3, 10)?
+    let ask = board_ask(c, core.Query { kind: .Web, from: "7d" }, [], false, 400_000)?
+    let r = provide { Shelf.Memory(c.stored.blobs) } { try { board(ask, [core.Field.parse("page")?])? } }
+    assert r is .Err(e) && e.code is .BadArgument
+}
+
+test "hours of a zone that is half an hour off belong to those of the others, and what only some sites have is not complete" {
+    let c = new_case(47, 100, 3, 10)?
+    let two: Ask = board_ask(c, core.Query { kind: .Sessions, from: "24h", interval: .Hour }, [], false, 400_000)?
+    // London and Kolkata.
+    let ask = Ask { parts: [two.parts[1].clone(), two.parts[2].clone()], ..two.clone() }
+    assert new_axis(ask)?.buckets.len() > 45
+    let a = new_axis(ask, true)?
+    assert a.buckets.len() <= 26 && [b.partial for b in a.buckets.slice(2, 23)] == [false for _ in 2..23]
+    let days = Ask { plan: core.Query { kind: .Trend, from: "7d", interval: .Day }.check(ask.now)?, now: c.now - c.now % core.DAY_MS + 20 * core.HOUR_MS, ..ask.clone() }
+    // At 20:00 it is the next day in Kolkata.
+    let b = new_axis(days)?
+    assert b.buckets.len() == 8 && b.places == [[0, 1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7]]
+    assert [x.partial for x in b.buckets] == [true, false, false, false, false, false, true, true]
+}

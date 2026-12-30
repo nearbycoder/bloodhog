@@ -1,0 +1,20 @@
+# What the image build of the website must not see. Docker reads this file instead of .dockerignore for
+# deploy/site.Dockerfile. It is the same list, but with `site`, without what its pages are made from.
+.git
+.github
+**/.blood
+**/target
+**/node_modules
+**/data
+**/*.db
+**/*.db-*
+**/*.db.*
+**/.env
+**/.env.*
+**/.DS_Store
+site/make
+site/.*
+docs
+tests
+*.md
+deploy/*

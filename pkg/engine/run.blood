@@ -36,9 +36,9 @@ pub fn can_share(a: core.Plan, b: core.Plan) -> bool {
 
 priv fn is_plain_split(p: core.Plan) -> bool { p.kind is .Web | .Sessions && p.by is .Some(f) && !is_outside(f) }
 
-priv fn open(ask: Ask) -> (Axis, Reader) fails { core.Error } {
+priv fn open(ask: Ask, near: bool = false) -> (Axis, Reader) fails { core.Error } {
     if ask.parts.is_empty() { fail core.Error.new(.NotFound, "no site to answer about", "sites lists the sites you may see") }
-    (new_axis(ask)?, new_reader(ask)?)
+    (new_axis(ask, near)?, new_reader(ask)?)
 }
 
 priv fn about_of(ask: Ask, axis: Axis, r: Reader, notes: Vec<str>) -> core.About {

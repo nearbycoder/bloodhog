@@ -7,6 +7,9 @@ priv const TRIM_ROWS: i64 = 2_000
 /// Counts in `health` are kept this long.
 priv const HEALTH_DAYS: i64 = 90
 
+/// How long the list of mails that were sent, or given up, goes back. It has no texts.
+priv const MAIL_DAYS: i64 = 30
+
 /// Runs retention when a new day has begun.
 priv fn trim_daily(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let j = take_jobs(s)?
@@ -17,6 +20,8 @@ priv fn trim_daily(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     let rows = with_writer<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut w =>
         let _ = conn_run(mut w.conn, "DELETE FROM health WHERE day<?", [int(today - HEALTH_DAYS)])?
         let _ = conn_run(mut w.conn, "DELETE FROM login WHERE expires<?", [int(now_ms())])?
+        let _ = conn_run(mut w.conn, "DELETE FROM link WHERE expires<?", [int(now_ms())])?
+        let _ = conn_run(mut w.conn, "DELETE FROM mail WHERE state<>0 AND ended<?", [int(now_ms() - MAIL_DAYS * core.DAY_MS)])?
         conn_rows(mut w.conn, "SELECT id, keep_days FROM dataset WHERE keep_days>0", [])?
     }?
     for r in rows { trim_dataset(s, as_u32(r[0]), month_start(now_ms() - as_int(r[1]) * core.DAY_MS))? }

@@ -238,6 +238,11 @@ pub struct Plan {
     pub cursor: Option<str>
     /// The arguments a cursor belongs to. Give it to `Answer.page`.
     pub tag: str
+    /// Asks about the range before instead, with a period for each one of the range. `compare` only gives totals.
+    pub earlier: bool = false
+    /// Several sites with goals of their own: one that lacks the goal is no mistake, and nobody reached it there. Only
+    /// `engine.board` knows it.
+    pub own_goals: bool = false
 }
 
 pub const MAX_LIMIT: u64 = 500
@@ -394,10 +399,34 @@ pub struct Frame {
 /// Turns the plan's dates into moments. `zone` is `plan.zone`, or else the site's own.
 pub fn Plan.frame(p: Plan, zone: Zone, week: WeekStart, now: i64) -> Frame fails { Error } {
     let range = p.span.resolve(zone, week, now)?
+    if p.earlier { return frame_before(range, buckets(range, zone, p.interval, week, now)?, zone) }
     let before: Option<Range> = match p.compare {
         .None => .None,
         .Previous => .Some(range.previous(zone)),
         .Year => .Some(range.year_before(zone)),
     }
     Frame { range, before, buckets: buckets(range, zone, p.interval, week, now)? }
+}
+
+/// The range before `range` with the same periods moved back, so the first of both are comparable, and so on.
+priv fn frame_before(range: Range, list: Vec<Bucket>, zone: Zone) -> Frame {
+    let before = range.previous(zone)
+    let at = before.from
+    let out: Vec<Bucket> = []
+    for i in 0..list.len() {
+        let end = if i + 1 == list.len() { before.to } else { range.moved_back(zone, list[i].to) }
+        // Clocks that change can put two edges into one moment, and never one before the other.
+        let to = std.num.max(std.num.min(end, before.to), at)
+        out.push(Bucket { from: at, to, label: moved_label(range, zone, list[i]), partial: list[i].partial })
+        at = to
+    }
+    Frame { range: before, before: .None, buckets: out }
+}
+
+/// A week that began before the range keeps the name of its own first day.
+priv fn moved_label(range: Range, zone: Zone, b: Bucket) -> str {
+    let day: Option<std.time.Date> = try std.time.parse_date(b.label)
+    if day is .Some(d) { return std.time.format_date(zone.date(range.moved_back(zone, zone.day_start(d)))) }
+    let at = range.moved_back(zone, b.from)
+    if b.label.len() > 10 { moment_label(zone, at) } else { std.time.format_date(zone.date(at)) }
 }

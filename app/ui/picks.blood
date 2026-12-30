@@ -1,0 +1,173 @@
+/// Which sites are on the chart and in which colour, and what else the address of a page about many sites holds.
+namespace ui
+
+/// Sites on one chart at most. More colours than this cannot be told apart.
+pub const MAX_PICKS: u64 = charts.PICKED
+
+/// A site on the chart. `slot` is its colour, from 1 to `MAX_PICKS`.
+@derive(Eq, Show)
+pub struct Pick { pub slug: str, pub slot: u64 }
+
+/// Sites on the chart, as `s=shop.1~blog.3` in an address. The colour is part of it, so a site keeps its own when
+/// another one goes, on every page and in a shared link.
+@derive(Eq, Show)
+pub struct Picks { pub list: Vec<Pick> = [] }
+
+/// What the address holds when somebody took all sites away. Without `s` a page picks for itself.
+priv const NO_PICKS: str = "none"
+
+/// These sites with the colours from the first on. Only as many as fit.
+pub fn Picks.of(slugs: Vec<str>) -> Picks {
+    let out = Picks {}
+    for s in slugs { out = out.add(s) }
+    out
+}
+
+/// Reads what `Picks.text` wrote. Nothing when the address does not say. Parts that make no sense are left out, and a
+/// colour that is taken or missing becomes the first free one.
+pub fn Picks.read(text: str) -> Option<Picks> {
+    if text.trim().is_empty() { return .None }
+    let out = Picks {}
+    if text == NO_PICKS { return .Some(out) }
+    for part in text.split("~") {
+        let (slug, slot) = pick_parts(part)
+        if !core.is_slug(slug) || out.has(slug) || out.is_full() { continue }
+        let taken = out.list.any({ p => p.slot == slot })
+        if slot == 0 || slot > MAX_PICKS || taken { out = out.add(slug) } else { out.list.push(Pick { slug, slot }) }
+    }
+    .Some(out)
+}
+
+/// The colour is behind the last dot.
+priv fn pick_parts(part: str) -> (str, u64) {
+    let words = part.split(".")
+    let slot: Option<u64> = try std.num.parse_u64(words[words.len() - 1])
+    match slot {
+        .Some(n) if words.len() > 1 => (std.text.join(words.slice(0, words.len() - 1), "."), n),
+        _ => (part.clone(), 0),
+    }
+}
+
+pub fn Picks.text(p: Picks) -> str { if p.list.is_empty() { NO_PICKS.clone() } else { std.text.join(["${x.slug}.${x.slot}" for x in p.list], "~") } }
+
+pub fn Picks.slugs(p: Picks) -> Vec<str> { [x.slug.clone() for x in p.list] }
+pub fn Picks.len(p: Picks) -> u64 { p.list.len() }
+pub fn Picks.is_full(p: Picks) -> bool { p.list.len() >= MAX_PICKS }
+
+/// The colour of a site, or nothing when it is not on the chart.
+pub fn Picks.slot_of(p: Picks, slug: str) -> Option<u64> { match p.list.find({ x => x.slug == slug }) { .Some(x) => .Some(x.slot), .None => .None } }
+
+pub fn Picks.has(p: Picks, slug: str) -> bool { p.slot_of(slug) is .Some(_) }
+
+/// With one more site, in the first free colour. A full chart stays as it is: see `is_full`.
+pub fn Picks.add(p: Picks, slug: str) -> Picks {
+    let out = p.clone()
+    if p.is_full() || p.has(slug) { return out }
+    for slot in 1..MAX_PICKS + 1 {
+        if p.list.any({ x => x.slot == slot }) { continue }
+        out.list.push(Pick { slug: slug.clone(), slot })
+        break
+    }
+    out
+}
+
+pub fn Picks.drop(p: Picks, slug: str) -> Picks { Picks { list: [x.clone() for x in p.list if x.slug != slug] } }
+
+/// What a tick box leads to.
+pub fn Picks.toggle(p: Picks, slug: str) -> Picks { if p.has(slug) { p.drop(slug) } else { p.add(slug) } }
+
+/// Another site in the place and the colour of `old`.
+pub fn Picks.replace(p: Picks, old: str, new: str) -> Picks {
+    if p.has(new) { return p.drop(old) }
+    Picks { list: [if x.slug == old { Pick { slug: new.clone(), slot: x.slot } } else { x.clone() } for x in p.list] }
+}
+
+/// Other sites, such as a whole set. Those that were on the chart before keep their colours.
+pub fn Picks.use(p: Picks, slugs: Vec<str>) -> Picks {
+    let out = Picks { list: [x.clone() for x in p.list if slugs.contains(x.slug)] }
+    for s in slugs { out = out.add(s) }
+    // In the order of the set.
+    Picks { list: [Pick { slug: s.clone(), slot: out.slot_of(s) ?? 0 } for s in slugs if out.has(s)] }
+}
+
+/// Without sites that are gone or that the reader may not see.
+pub fn Picks.known(p: Picks, slugs: Vec<str>) -> Picks { Picks { list: [x.clone() for x in p.list if slugs.contains(x.slug)] } }
+
+/// Whether exactly these sites are on the chart, whatever their colours.
+pub fn Picks.is_same(p: Picks, slugs: Vec<str>) -> bool { p.list.len() == slugs.len() && slugs.all({ s => p.has(s) }) }
+
+// ── What a page about many sites shows ───────────────────────────────────────────────────────────────
+
+/// The overview and the comparison read the same address, so a link from one to the other keeps everything.
+@derive(Eq, Show)
+pub struct Lens {
+    pub from: str = USUAL_RANGE
+    pub to: str = "now"
+    /// A name of `core.METRICS`. Empty is visitors.
+    pub metric: str = ""
+    /// Only sites with this tag.
+    pub tag: str = ""
+    /// Nothing when the address does not say: the page picks for itself.
+    pub picks: Option<Picks> = .None
+    /// Whether lines are averages of 7 days. Nothing when the address does not say: see `Lens.weeks`.
+    pub smooth: Option<bool> = .None
+    /// Another form of the same numbers, such as `growth` or `apart`.
+    pub view: str = ""
+    pub sort: str = ""
+    /// What a list on the page is searched for.
+    pub q: str = ""
+}
+
+pub fn Lens.read(f: web.Form) -> Lens {
+    Lens {
+        from: given(f, "from", USUAL_RANGE),
+        to: given(f, "to", "now"),
+        metric: given(f, "metric", ""),
+        tag: given(f, "tag", ""),
+        picks: Picks.read(given(f, "s", "")),
+        smooth: match given(f, "avg", "") { "week" => .Some(true), "day" => .Some(false), _ => .None },
+        view: given(f, "view", ""),
+        sort: given(f, "sort", ""),
+        q: given(f, "q", ""),
+    }
+}
+
+/// Only what differs from the usual.
+pub fn Lens.pairs(l: Lens) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if l.from != USUAL_RANGE { out.push(("from", l.from.clone())) }
+    if l.to != "now" { out.push(("to", l.to.clone())) }
+    if !l.metric.is_empty() && l.metric != "visitors" { out.push(("metric", l.metric.clone())) }
+    if !l.tag.is_empty() { out.push(("tag", l.tag.clone())) }
+    if l.picks is .Some(p) { out.push(("s", p.text())) }
+    if l.smooth is .Some(on) { out.push(("avg", if on { "week" } else { "day" })) }
+    if !l.view.is_empty() { out.push(("view", l.view.clone())) }
+    if !l.sort.is_empty() { out.push(("sort", l.sort.clone())) }
+    if !l.q.is_empty() { out.push(("q", l.q.clone())) }
+    out
+}
+
+/// Every link of these pages is `Lens { what changes, ..l.clone() }.href(path)`.
+pub fn Lens.href(l: Lens, path: str) -> str { address(path, l.pairs()) }
+
+pub fn Lens.with(l: Lens, p: Picks) -> Lens { Lens { picks: .Some(p.clone()), ..l.clone() } }
+
+/// The range for the pages of one site.
+pub fn Lens.look(l: Lens) -> Look { Look { from: l.from.clone(), to: l.to.clone() } }
+
+/// The page of one site over the same time.
+pub fn Lens.site_href(l: Lens, slug: str) -> str { l.look().href("/sites/$slug") }
+
+/// Whether the lines are averages of 7 days. The address decides when it says so. Else they are from 5 lines on over 28
+/// days or more, where single days are a tangle, but not when there are too few visitors for one: `thin`.
+pub fn Lens.weeks(l: Lens, lines: u64, days: u64, thin: bool) -> bool { l.smooth ?? (lines >= 5 && days >= 28 && !thin) }
+
+/// The buttons for ranges of a page at `path`.
+pub fn Lens.ranges(l: Lens, path: str) -> Vec<Choice> {
+    [Choice { text: RANGES[i].1.clone(), href: Lens { from: RANGES[i].0.clone(), to: "now", ..l.clone() }.href(path), on: l.from == RANGES[i].0 && l.to == "now" } for i in 0..RANGES.len()]
+}
+
+/// What a form of the page has to send along, so that the rest stays as it is. `but` names what its fields hold.
+priv fn keep_lens(mut v: web.View<web.Empty>, l: Lens, but: str) {
+    for (name, value) in l.pairs() { if !but.split(" ").contains(name) { hidden(mut v, name, value) } }
+}

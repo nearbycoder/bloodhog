@@ -6,8 +6,10 @@ namespace store
 /// same form.
 ///
 /// An index with a `WHERE` is never used for reading by `bsqlite`, only kept up to date. `merge.hid` holds properties of
-/// the person who stayed that those of the other one replaced.
-priv const MIGRATIONS: [str; 2] = ["""
+/// the person who stayed that those of the other one replaced. `mail.mark` is the name of a mail for whoever sends it,
+/// `quiet` has the data sets whose silence was told, `dataset.heard` is `Health.heard`. A secret has a small
+/// row of its own, because the end of a long row lies in pages that are given back with their bytes.
+priv const MIGRATIONS: [str; 3] = ["""
 CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 
 CREATE TABLE site(id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, tags TEXT NOT NULL, domains TEXT NOT NULL,
@@ -75,6 +77,17 @@ ALTER TABLE merge ADD COLUMN hid BLOB NOT NULL DEFAULT x'';
 CREATE TABLE apart(a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY(a, b)) WITHOUT ROWID;
 INSERT OR IGNORE INTO apart(a, b) SELECT dataset * 4294967296 + gone, dataset * 4294967296 + kept FROM merge WHERE undone=1;
 INSERT OR IGNORE INTO apart(a, b) SELECT dataset * 4294967296 + kept, dataset * 4294967296 + gone FROM merge WHERE undone=1;
+""", """
+CREATE TABLE mail(id INTEGER PRIMARY KEY, mark TEXT NOT NULL UNIQUE, kind INTEGER NOT NULL, user INTEGER NOT NULL, address TEXT NOT NULL,
+    subject TEXT NOT NULL, html TEXT NOT NULL, text TEXT NOT NULL, stop TEXT NOT NULL, state INTEGER NOT NULL,
+    tries INTEGER NOT NULL, next INTEGER NOT NULL, until INTEGER NOT NULL, error TEXT NOT NULL, created INTEGER NOT NULL, ended INTEGER NOT NULL);
+CREATE INDEX mail_next ON mail(state, next);
+CREATE TABLE mail_secret(mail INTEGER PRIMARY KEY, secret TEXT NOT NULL);
+CREATE TABLE link(hash TEXT PRIMARY KEY, user INTEGER NOT NULL, kind INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE reset_ask(id INTEGER PRIMARY KEY, address TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE mail_choice(user INTEGER PRIMARY KEY, weekly INTEGER NOT NULL, alerts INTEGER NOT NULL, zone TEXT NOT NULL, week TEXT NOT NULL);
+CREATE TABLE quiet(dataset INTEGER PRIMARY KEY, since INTEGER NOT NULL, told INTEGER NOT NULL);
+ALTER TABLE dataset ADD COLUMN heard INTEGER NOT NULL DEFAULT 0;
 """]
 
 /// "bhog". Tells our files from other SQLite files.

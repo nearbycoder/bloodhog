@@ -12,7 +12,10 @@ pub struct Target {
     pub trusted: bool = false
     /// The visitor's address. Used for the daily id and never part of the result.
     pub ip: str = ""
+    /// The country of that address, from a header of the proxy.
     pub country: str = ""
+    /// The same from a table. An event can refuse it.
+    pub located: str = ""
     pub r#region: str = ""
     /// The address or the account is the owner's own.
     pub internal: bool = false
@@ -86,6 +89,7 @@ priv struct Reader {
     target: Target
     key: str
     client_now: Option<i64>
+    historical: bool
 }
 
 pub fn Envelope.read(e: Envelope, request: Request, site: core.Site, target: Target) -> Batch {
@@ -96,7 +100,7 @@ pub fn Envelope.read(e: Envelope, request: Request, site: core.Site, target: Tar
 /// The next events, about `most` bytes of them. Two parts are read like one whole.
 pub fn Envelope.read_next(e: Envelope, request: Request, site: core.Site, target: Target, mut p: Progress, most: u64) -> Batch {
     let out = Batch { historical: e.historical }
-    let reader = Reader { request: request.clone(), site: site.clone(), target: target.clone(), key: e.key.clone(), client_now: e.client_now }
+    let reader = Reader { request: request.clone(), site: site.clone(), target: target.clone(), key: e.key.clone(), client_now: e.client_now, historical: e.historical }
     let bytes: u64 = 0
     while !e.is_done(p) && bytes < most {
         let i = p.next
@@ -194,11 +198,15 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
     let alone = views || (actor.kind is .None && f.session.is_empty())
     let entry = entry_of(f, url, host, screen, source, r.site, rules, hash_routes, alone, no_click)
     let uuid = r.uuid_of(f.uuid, moment.ts, index, mut seen)
-    let country = country_code(f.country)
-    let geo_ip = if !is_client && country.is_empty() && f.ip.len() <= 45 { f.ip.clone() } else { "" }
-    if is_client {
-        country = country_code(to.country)
-    }
+    // With a secret key, or when old events are moved here, the connection is somebody else's, and only what the event
+    // itself names is about the person.
+    let own = !to.trusted && !r.historical && is_own_device(f, r.request, is_client)
+    // What a browser or an app says of itself is a claim.
+    let country = if own && !(source is .Cli) { "" } else { country_code(f.country) }
+    if own && country.is_empty() { country = country_code(if to.country.is_empty() && !f.no_lookup { to.located } else { to.country }) }
+    // For somebody who misses countries. An address that is known and in no country is something else.
+    if own && country.is_empty() && to.ip.is_empty() && !f.no_lookup { seen.add(.NoCountry) }
+    let geo_ip = if !own && country.is_empty() && !f.no_lookup && f.ip.len() <= 45 { f.ip.clone() } else { "" }
 
     let e = core.Event {
         ts: moment.ts,
@@ -221,7 +229,7 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
         path,
         screen,
         country,
-        r#region: if is_client { to.r#region.clone() } else { cut(core.one_line(f.r#region), 16) },
+        r#region: if own && !(source is .Cli) { to.r#region.clone() } else { cut(core.one_line(f.r#region), 16) },
         browser: if agent.browser.is_empty() { browser_name(f.browser) } else { agent.browser.clone() },
         os: if f.os.is_empty() { agent.os.clone() } else { os_name(f.os) },
         device_type: if device_name(f.device_type).is_empty() { agent.device.clone() } else { device_name(f.device_type) },
@@ -297,9 +305,11 @@ priv fn short_id(id: str, mut seen: Tally) -> str {
     id.clone()
 }
 
-priv fn country_code(text: str) -> str {
+/// A country as two capital letters, or nothing. `XX` and `ZZ` are what proxies write when they do not know it.
+pub fn country_code(text: str) -> str {
     if text.len() != 2 || !std.text.is_ascii_alpha(text.byte(0)) || !std.text.is_ascii_alpha(text.byte(1)) { return "" }
-    std.text.ascii_upper_str(text)
+    let code = std.text.ascii_upper_str(text)
+    if code == "XX" || code == "ZZ" { "" } else { code }
 }
 
 priv fn traffic_of(f: Facts, agent: Agent, source: core.Source, internal: bool) -> core.Traffic {

@@ -1,0 +1,5 @@
+/// Which country an address belongs to, from a table inside the program. It asks nobody and keeps nothing.
+Package {
+    name: "geo"
+    caps: []
+}

@@ -44,6 +44,10 @@ pub enum Cmd {
     Tokens(TokensArgs)
     @cli.Command(help: "List, add or change users")
     Members(MembersArgs)
+    @cli.Command(help: "See the mails of the server, send a test, or choose the mails you get")
+    Mail(MailCmdArgs)
+    @cli.Command(help: "Change your own password")
+    Password(PasswordArgs)
     @cli.Command(help: "Copy the database, or check a copy")
     Backup(BackupArgs)
     @cli.Command(help: "Exit with 0 when the server on this machine answers")
@@ -84,6 +88,8 @@ priv fn dispatch(app: App) -> u8
         .Capture(a) => return capture(common, a)?,
         .Tokens(a) => return tokens(common, a)?,
         .Members(a) => return members(common, a)?,
+        .Mail(a) => return mail(common, a)?,
+        .Password(a) => return password(common, a)?,
         .Backup(a) => return backup(common, a)?,
         _ => {},
     }

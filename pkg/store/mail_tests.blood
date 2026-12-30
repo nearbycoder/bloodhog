@@ -1,0 +1,200 @@
+/// The outbox and single use links: what survives, what is sent once, and what is not kept.
+namespace store
+
+priv const HOUR: i64 = 3_600_000
+
+priv fn mail_of(kind: MailKind) -> NewMail {
+    NewMail { kind, to: "eve@example.com", subject: "Hello", html: "<p>html-of-mail $SECRET_MARK</p>", text: "text-of-mail $SECRET_MARK", until: NOON + 86_400_000 }
+}
+
+priv fn go_on(ms: i64) needs { std.sys.Clock.TestControl } { std.sys.Clock.Test.advance(std.time.millis(ms)) }
+
+/// Ann owns everything and Eve is invited with the link `bh_link_first`.
+priv fn with_eve(s: view Store) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let _ = s.setup_token(.Some("setup-token-for-tests"))?
+    let _ = s.setup("setup-token-for-tests", "ann@example.com", "Ann", "a long password")?
+    let mail = mail_of(.Invitation)
+    mail.secret = "bh_link_first"
+    s.invite("ann@example.com", "Eve@Example.com", Member { name: "Eve", role: .Viewer }, "bh_link_first", mail)?
+}
+
+priv fn outcome<T>(r: Result<T, core.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => e.code.name() } }
+
+test "an invited user signs in only after choosing a password, and the link works once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let eve = with_eve(s)?
+        assert s.users()?.find({ u => u.id == eve }) is .Some(u) && u.invited && u.email == "eve@example.com"
+        for guess in ["", "a new password", "bh_link_first"] { assert outcome(try s.login("eve@example.com", guess)) == "unauthorized" }
+        // Looking does not use it up, and a bad password does neither.
+        assert s.link_user("bh_link_first")?.id == eve
+        assert outcome(try s.use_link("bh_link_first", "short", .None)) == "bad_argument"
+        assert outcome(try s.use_link("bh_link_other", "a new password", .None)) == "not_found"
+        let _ = s.use_link("bh_link_first", "a new password", .Some(mail_of(.Changed)))?
+        assert outcome(try s.use_link("bh_link_first", "a third password", .None)) == "not_found"
+        assert !s.login("eve@example.com", "a new password")?.user.invited
+        // A first password needs no notice.
+        assert [m.kind for m in s.mails(9)?] == [MailKind.Invitation]
+    }
+}
+
+test "a link ends with its time, with a newer invitation, and when the user may not sign in" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let eve = with_eve(s)?
+        let again = mail_of(.Invitation)
+        again.secret = "bh_link_second"
+        s.invite_again("ann@example.com", eve, "bh_link_second", again)?
+        assert outcome(try s.link_user("bh_link_first")) == "not_found" && outcome(try s.link_user("bh_link_second")) == "ok"
+        // The first mail had not left yet and would bring a dead link.
+        assert s.mails(9)?.len() == 1
+        s.update_user("ann@example.com", eve, Member { name: "Eve", role: .Viewer, disabled: true })?
+        s.update_user("ann@example.com", eve, Member { name: "Eve", role: .Viewer })?
+        assert outcome(try s.link_user("bh_link_second")) == "not_found" && s.mails(9)?.is_empty()
+        s.invite_again("ann@example.com", eve, "bh_link_third", mail_of(.Invitation))?
+        go_on(INVITE_MS - 1)
+        assert outcome(try s.link_user("bh_link_third")) == "ok"
+        go_on(1)
+        assert outcome(try s.use_link("bh_link_third", "a new password", .None)) == "not_found"
+    }
+}
+
+test "a forgotten password gets a link only where there is a user, at most three an hour, and ends every session" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = with_eve(s)?
+        let old = s.login("ann@example.com", "a long password")?
+        for who in ["nobody@example.com", "Ann@example.com ", "ann@example.com", "ann@example.com", "ann@example.com", "ann@example.com"] { s.ask_reset(who)? }
+        assert outcome(try s.ask_reset("no address")) == "bad_argument"
+        while s.take_reset({ _ => mail_of(.NewPassword) })? {}
+        assert ask(s, "SELECT count(*) FROM link WHERE kind=1")? == 3 && ask(s, "SELECT count(*) FROM reset_ask")? == 0
+        assert ask(s, "SELECT count(*) FROM mail WHERE kind=1")? == 3
+        let secret = ask_text(s, "SELECT secret FROM mail_secret ORDER BY mail DESC LIMIT 1")?
+        assert s.signed_in(old.token)? is .Some(_)
+        let _ = s.use_link(secret, "another password", .Some(mail_of(.Changed)))?
+        assert s.signed_in(old.token)? is .None
+        assert ask(s, "SELECT count(*) FROM link WHERE kind=1")? == 0 && ask(s, "SELECT count(*) FROM mail WHERE kind=2")? == 1
+        assert outcome(try s.login("ann@example.com", "a long password")) == "unauthorized"
+        // A request nobody looked at for an hour is too old to act on.
+        go_on(2 * HOUR)
+        s.ask_reset("ann@example.com")?
+        go_on(HOUR)
+        while s.take_reset({ _ => mail_of(.NewPassword) })? {}
+        assert ask(s, "SELECT count(*) FROM mail WHERE kind=1")? == 3
+    }
+}
+
+test "a password is changed with the current one, which ends the other sessions and earlier links" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = with_eve(s)?
+        let here = s.login("ann@example.com", "a long password")?
+        s.ask_reset("ann@example.com")?
+        let _ = s.take_reset({ _ => mail_of(.NewPassword) })?
+        assert outcome(try s.change_password(here.user.id, "wrong password", "another password", .None)) == "forbidden"
+        assert outcome(try s.change_password(here.user.id, "a long password", "short", .None)) == "bad_argument"
+        assert outcome(try s.change_password(here.user.id, "a long password", "a long password", .None)) == "bad_argument"
+        assert s.signed_in(here.token)? is .Some(_)
+        let new = s.change_password(here.user.id, "a long password", "another password", .Some(mail_of(.Changed)))?
+        assert s.signed_in(here.token)? is .None && s.signed_in(new.token)? is .Some(_)
+        assert ask(s, "SELECT count(*) FROM link WHERE kind=1")? == 0
+        // The mail with that link had not left yet, and does not any more.
+        assert s.mails(9)?.find({ m => m.kind is .NewPassword }) is .Some(m) && m.state is .GivenUp && m.error.contains("link ended")
+        assert ask(s, "SELECT count(*) FROM mail_secret JOIN mail ON mail.id=mail WHERE kind=1")? == 0 && ask(s, "SELECT length(text) FROM mail WHERE kind=1")? == 0
+        // Both are in the audit log, as before.
+        assert ask(s, "SELECT count(*) FROM audit WHERE action='user.password'")? == 1 && ask(s, "SELECT count(*) FROM audit WHERE action='user.login'")? == 3
+    }
+}
+
+test "a new password and the session that comes with it are one step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = with_eve(s)?
+        let here = s.login("ann@example.com", "a long password")?
+        // From now on no session can be written. In two steps the password would be changed all the same, and whoever
+        // changes it in between would not find the session.
+        let w = take_writer(s)?
+        let r = try { for sql in ["DROP TABLE login", "CREATE TABLE login(hash TEXT PRIMARY KEY, user INTEGER NOT NULL, created INTEGER NOT NULL CHECK(created<0), expires INTEGER NOT NULL)"] { let _ = conn_run(mut w.conn, sql, [])? } }
+        give_writer(s, move w)
+        r?
+        let before = ask_text(s, "SELECT password FROM user WHERE id=${here.user.id}")?
+        assert (try s.change_password(here.user.id, "a long password", "another password", .None)).is_err()
+        assert ask_text(s, "SELECT password FROM user WHERE id=${here.user.id}")? == before
+    }
+}
+
+test "a mail keeps its name through every try and a restart, and loses its texts at the end" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let mark = ""
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            let _ = with_eve(s)?
+            let .Some(m) = s.due_mail()? else { fail core.Error.bad("nothing is due", "") }
+            assert m.html == "<p>html-of-mail bh_link_first</p>" && m.text == "text-of-mail bh_link_first" && m.tries == 0
+            mark = m.mark.clone()
+            s.retry_mail(m.id, now_ms() + HOUR, "no answer\nyet")?
+            assert s.due_mail()? is .None
+        }
+        go_on(HOUR)
+        let s = reopen_test()?
+        defer Store.close(move s)
+        let .Some(m) = s.due_mail()? else { fail core.Error.bad("it is lost", "") }
+        assert m.mark == mark && m.text == "text-of-mail bh_link_first" && m.tries == 1
+        assert s.mails(9)?[0].error == "no answer\\nyet"
+        s.end_mail(m.id, "nobody lives there")?
+        let line = s.mails(9)?[0].clone()
+        assert line.state is .GivenUp && line.error == "nobody lives there" && line.tries == 2 && line.at == now_ms()
+        assert s.due_mail()? is .None
+        assert ask(s, "SELECT length(html)+length(text)+length(stop) FROM mail")? == 0 && ask(s, "SELECT count(*) FROM mail_secret")? == 0
+    }
+}
+
+test "the secret of a link is in no file after its mail was sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            let _ = with_eve(s)?
+            // Long texts lie in pages of their own.
+            let long = mail_of(.Changed)
+            long.html = "html-of-mail ".repeat(2_000)
+            long.secret = "bh_link_long"
+            s.note_quiet([], [], [(1, long)])?
+            assert holds(std.sys.Fs.read("/bloodhog.db-wal")?, "bh_link_first")
+            while s.due_mail()? is .Some(m) { s.end_mail(m.id)? }
+            assert [m.state for m in s.mails(9)?] == [MailState.Sent, .Sent]
+            // Also while the server goes on.
+            for file in ["/bloodhog.db", "/bloodhog.db-wal"] { assert !holds(std.sys.Fs.read(file)?, "bh_link_") }
+        }
+        let raw = std.sys.Fs.read("/bloodhog.db")?
+        assert holds(raw, "eve@example.com")
+        assert !holds(raw, "bh_link_first")
+        assert !holds(raw, "bh_link_long")
+        assert !std.sys.Fs.exists("/bloodhog.db-wal")?
+    }
+}
+
+test "a week is dealt with once, and a choice never brings back an earlier one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let eve = with_eve(s)?
+        assert s.mail_choice(eve)? is .None && !s.put_week(eve, "2026-10-05", .Some(mail_of(.Weekly)))?
+        s.set_mail_choice("eve", eve, MailChoice { weekly: true, zone: "Europe/London", week: "2026-09-28" })?
+        assert s.put_week(eve, "2026-10-05", .Some(mail_of(.Weekly)))? && !s.put_week(eve, "2026-10-05", .Some(mail_of(.Weekly)))?
+        assert !s.put_week(eve, "2026-09-28", .Some(mail_of(.Weekly)))?
+        s.set_mail_choice("eve", eve, MailChoice { weekly: false, week: "" })?
+        assert s.mail_readers()?.is_empty() && !s.put_week(eve, "2026-10-12", .None)?
+        s.set_mail_choice("eve", eve, MailChoice { weekly: true, week: "" })?
+        assert s.mail_choice(eve)? is .Some(c) && c.week == "2026-10-05"
+        assert ask(s, "SELECT count(*) FROM mail WHERE kind=3")? == 1
+        s.delete_user("ann@example.com", eve)?
+        assert ask(s, "SELECT count(*) FROM mail")? == 0 && s.mail_choice(eve)? is .None
+    }
+}

@@ -1,0 +1,144 @@
+/// Links that let somebody choose a password: after an invitation, or when it was forgotten. A link works once, and
+/// the file has only the hash of its secret.
+namespace store
+
+/// How long an invitation can be used.
+pub const INVITE_MS: i64 = 7 * 86_400_000
+/// How long the link for a new password can be used.
+pub const RESET_MS: i64 = 3_600_000
+
+/// Links for a new password that one address gets in `RESET_MS`. More are not sent, and nobody is told.
+priv const MAX_RESETS: i64 = 3
+/// Requests that wait to be looked at. More are dropped.
+priv const MAX_ASKS: i64 = 500
+
+@derive(Copy, Eq, Show)
+pub enum LinkKind { Invitation, NewPassword }
+
+priv fn link_code(k: LinkKind) -> i64 { match k { .Invitation => 0, .NewPassword => 1 } }
+
+/// The secret of a new link. Give it to the mail and to nobody else.
+pub fn new_link_secret() -> str needs { std.sys.Random } fails { core.Error } { new_token("bh_link_")? }
+
+priv fn put_link(mut c: Conn, user: u32, kind: LinkKind, secret: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let ms = match kind { .Invitation => INVITE_MS, .NewPassword => RESET_MS }
+    let _ = conn_run(mut c, "INSERT INTO link(hash,user,kind,expires) VALUES(?,?,?,?)", [text(token_hash(secret)), int(user.to_i64()), int(link_code(kind)), int(now_ms() + ms)])?
+}
+
+/// Ends every link of the user, and with it the mails that would still bring one.
+priv fn drop_links(mut c: Conn, user: u32) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let _ = conn_run(mut c, "DELETE FROM link WHERE user=?", [int(user.to_i64())])?
+    end_link_mails(mut c, user)?
+}
+
+/// Adds a user without a password, the link that lets them choose one, and the mail with it.
+pub fn Store.invite(s: view Store, who: str, email: str, member: Member, secret: str, mail: NewMail) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let address = clean_email(email)?
+    change<u32>(s, log_of(who, "user.invite", address, member_text(member)), false) { mut c, mut _ => try {
+        let id = insert_user(mut c, address, "", member)?
+        put_link(mut c, id, .Invitation, secret)?
+        put_mail(mut c, id, mail)?
+        id
+    } }?
+}
+
+/// A link would not work for them.
+pub fn shut_out(email: str) -> core.Error { core.Error.new(.Conflict, "$email may not sign in, so no invitation was sent", "let them sign in first: on the page People, or with members set $email --enabled") }
+
+/// Another invitation for somebody who has not chosen a password yet. The earlier link stops working.
+pub fn Store.invite_again(s: view Store, who: str, id: u32, secret: str, mail: NewMail) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<()>(s, log_of(who, "user.invite", "user $id", "again"), false) { mut c, mut _ => try {
+        let u = user_row(mut c, id)?
+        if !u.invited { fail core.Error.new(.Conflict, "they have a password already", "they can choose a new one on the sign-in page") }
+        if u.disabled { fail shut_out(u.email) }
+        drop_mails(mut c, id)?
+        drop_links(mut c, id)?
+        put_link(mut c, id, .Invitation, secret)?
+        put_mail(mut c, id, mail)?
+    } }?
+}
+
+/// Notes that somebody asked for a new password. It takes the same steps for every address, so neither the answer nor
+/// its time tells who has an account: that is looked up later, by the task that sends mails.
+pub fn Store.ask_reset(s: view Store, email: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let address = clean_email(email)?
+    with_writer<(), core.Error>(s) { mut w =>
+        if conn_int(mut w.conn, "SELECT count(*) FROM reset_ask", [])? >= MAX_ASKS { return }
+        let _ = conn_run(mut w.conn, "INSERT INTO reset_ask(address,at) VALUES(?,?)", [text(address), int(now_ms())])?
+    }?
+}
+
+/// Takes the oldest request. `make` writes the mail with the secret it is given, for somebody who exists, may sign in
+/// and did not get too many already. False when none waits.
+pub fn Store.take_reset(s: view Store, make: (User) -> NewMail from { make }) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let waiting = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "SELECT id, address, at FROM reset_ask ORDER BY id LIMIT 1", [])? }?
+    let .Some(r) = waiting else { return false }
+    let secret = new_link_secret()?
+    with_writer<(), core.Error>(s) { mut w => conn_tx<(), core.Error>(mut w.conn) { mut c =>
+        let _ = conn_run(mut c, "UPDATE reset_ask SET address=zeroblob(length(address)) WHERE id=?", [int(as_int(r[0]))])?
+        let _ = conn_run(mut c, "DELETE FROM reset_ask WHERE id=?", [int(as_int(r[0]))])?
+        let found = conn_first(mut c, "$USER_COLUMNS WHERE email=? AND disabled=0", [text(as_text(r[1]))])?
+        // After an hour without a try nobody waits for the mail any more.
+        if found is .Some(u) && as_int(r[2]) + RESET_MS > now_ms() {
+            let user = user_from(u)?
+            let had = conn_int(mut c, "SELECT count(*) FROM mail WHERE user=? AND kind=? AND created>?", [int(user.id.to_i64()), int(mail_code(.NewPassword)), int(now_ms() - RESET_MS)])?
+            if had < MAX_RESETS {
+                let mail = make(user)
+                mail.secret = secret.clone()
+                put_link(mut c, user.id, .NewPassword, secret)?
+                put_mail(mut c, user.id, mail)?
+            }
+        }
+    }? }?
+    true
+}
+
+priv fn bad_link() -> core.Error { core.Error.new(.NotFound, "this link does not work any more", "it works once and for a limited time. Ask for a new one with 'Forgot your password?' on the sign-in page") }
+
+/// Whose link this is. Reading it does not use it up: mail programs open links to check them.
+pub fn Store.link_user(s: view Store, secret: str) -> User needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let hash = token_hash(secret)
+    read<User, core.Error>(s) { mut c => link_row(mut c, hash)? }?
+}
+
+priv fn link_row(mut c: Conn, hash: str) -> User needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let row = conn_first(mut c, "$USER_COLUMNS WHERE disabled=0 AND id=(SELECT user FROM link WHERE hash=? AND expires>?)", [text(hash), int(now_ms())])?
+    let .Some(r) = row else { fail bad_link() }
+    user_from(r)?
+}
+
+/// Sets the password with a link, which then is used up like every other link of this user. Everybody signed in as them
+/// is signed out. `notice` tells them, unless this is their first password.
+pub fn Store.use_link(s: view Store, secret: str, password: str, notice: Option<NewMail>) -> User needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let hash = token_hash(secret)
+    // Before the costly hash, so that a wrong link costs nothing.
+    let user = read<User, core.Error>(s) { mut c => link_row(mut c, hash)? }?
+    let phc = hash_password(password)?
+    change<User>(s, log_of(user.email, "user.password", "user ${user.id}", "with a link from an email"), false) { mut c, mut _ => try {
+        let u = link_row(mut c, hash)?
+        put_password(s, mut c, u.id, phc)?
+        if notice is .Some(m) && !u.invited { put_mail(mut c, u.id, m)? }
+        u
+    } }?
+}
+
+/// Changes the password of somebody who is signed in and knows the current one. They are signed out everywhere and
+/// signed in again here, in the same step: a password somebody else sets right after this one ends that session too.
+pub fn Store.change_password(s: view Store, id: u32, current: str, password: str, notice: Option<NewMail>) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE id=? AND disabled=0", [int(id.to_i64())])? }?
+    let .Some(r) = row else { fail core.Error.new(.NotFound, "no user $id", "sign in again") }
+    if !is_password(current, as_text(r[8])) { fail core.Error.new(.Forbidden, "the current password is wrong", "type the password you signed in with") }
+    if current == password { fail core.Error.bad("the new password is the current one", "choose another one") }
+    let phc = hash_password(password)?
+    let (token, one) = new_login(id)?
+    let user = change<User>(s, log_of(as_text(r[1]), "user.password", "user $id"), false) { mut c, mut _ => try {
+        // Somebody else may have changed it while this was hashed.
+        let u = user_with(mut c, id, as_text(r[8])) catch { e => fail if e.code is .Unauthorized { core.Error.new(.Conflict, "the password was just changed", "sign in again") } else { e } }
+        put_password(s, mut c, id, phc)?
+        if notice is .Some(m) { put_mail(mut c, id, m)? }
+        insert_login(mut c, one)?
+        add_entry(mut c, login_entry(id), one.created)?
+        u
+    } }?
+    Login { user, token, expires: one.expires }
+}

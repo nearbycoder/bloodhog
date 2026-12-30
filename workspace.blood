@@ -1,5 +1,5 @@
 Workspace {
     toolchain: "0.0.26"
-    members: ["pkg/*", "app/assets", "app/ui", "app/wasm", "app/server", "app/cli", "bench/*"]
+    members: ["pkg/*", "app/assets", "app/ui", "app/wasm", "app/server", "app/cli", "app/site", "bench/*"]
     grants: [Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }]
 }

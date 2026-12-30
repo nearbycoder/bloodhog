@@ -1,0 +1,125 @@
+/// Many sites side by side must say what `overview` says of each, and what is missing.
+namespace ops
+
+priv fn by_slug(b: core.Board, slug: str) -> core.BoardSite fails { core.Error } {
+    match b.sites.find({ x => x.site.slug == slug }) { .Some(x) => x.clone(), .None => fail core.Error.new(.NotFound, slug, "") }
+}
+
+priv fn show(list: Vec<Option<f64>>) -> str { std.text.join([match v { .Some(n) => "${n.to_i64()}", .None => "-" } for v in list], " ") }
+
+test "a board has the numbers of the overview, with a period for each day" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        let b = d.sites_board(s, admin(), BoardArgs { from: "7d" })?
+        assert b.buckets.len() == 7 && b.interval is .Day && b.end(.Visitors) == .Some(core.End { at: 6, open: true })
+        assert b.dates == "2026-09-29 to 2026-10-05 12:00" && b.before_dates == "2026-09-22 to 2026-09-28 12:00"
+        let shop = by_slug(b, "shop")?
+        assert shop.total == core.Tile { visitors: 3, views: 3, conversions: 2 } && shop.total_before == core.Tile { visitors: 1, views: 1 }
+        // The first event of the shop is in the range before, 8 days ago.
+        assert show(shop.points(.Visitors)) == "0 0 0 0 0 0 3" && show(shop.points(.Visitors, true)) == "- - - - - 1 0"
+        assert shop.change(.Visitors) == .Some(2.0) && shop.of_range(.Rate) == .Some(2.0 / 3.0)
+        let blog = by_slug(b, "blog")?
+        assert blog.of_range(.Conversions) is .None && blog.of_range(.Rate) is .None && blog.of_range(.Visitors, true) is .None
+        assert show(blog.points(.Visitors)) == "- - - - - - 1"
+        // Nobody is told apart there, so it has views and is no part of a number of visitors.
+        let kiosk = by_slug(b, "kiosk")?
+        assert kiosk.counts_views && kiosk.of_range(.Visitors) is .None && kiosk.of_range(.Views) == .Some(1.0)
+        assert b.of_range(.Visitors) == .Some(4.0) && b.of_range(.Views) == .Some(5.0) && b.of_range(.Rate) == .Some(2.0 / 3.0)
+        assert [b.sites[i].site.slug.clone() for i in b.ranked(.Visitors)] == ["shop", "blog", "kiosk"]
+        assert b.notes.any({ n => n.contains("kiosk counts views only") }) == false && b.notes.is_empty()
+        let a = d.overview(s, admin(), core.OverviewArgs { from: "7d" })?
+        for x in b.sites { assert core.Cell.count(x.total.views).text() == cell(a, x.site.slug, "views") }
+    }
+}
+
+test "a board is read with the rights of a query and only for sites the caller may see" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        assert [x.site.slug.clone() for x in d.sites_board(s, agent([.Tag("apps")]), BoardArgs {})?.sites] == ["kiosk", "shop"]
+        assert code_of(try { d.sites_board(s, agent([.Slug("blog")]), BoardArgs { sites: ["shop"] })? }) == "not_found"
+        let writer = core.Access { who: "x", scopes: core.Scopes.of([.ConfigRead]), sites: [.All] }
+        assert code_of(try { d.sites_board(s, writer, BoardArgs {})? }) == "forbidden"
+        // All of them count views only.
+        let b = d.sites_board(s, admin(), BoardArgs { sites: ["kiosk"], from: "today" })?
+        assert b.interval is .Hour && b.of_range(.Visitors) is .None && b.of_range(.Views) == .Some(1.0) && b.sites[0].total.loads == 1
+    }
+}
+
+priv fn from(n: u64, who: str, host: str, country: str) -> core.Event {
+    let e = event(n, "$$pageview", who, NOON - n.to_i64() * 1_000)
+    e.country = country.clone()
+    e.entry = .Some(core.Entry { channel: "", referrer: host.clone(), landing: "/" })
+    e
+}
+
+test "sources are shares of each site's own visitors, and countries add up over the sites" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        put(s, make(d, s, "app", "x", [])?, [from(1, "a", "search.example", "DE"), from(2, "b", "search.example", "US"), from(3, "c", "", "DE"), from(4, "d", "news.example", "DE")])?
+        put(s, make(d, s, "docs", "x", [])?, [from(5, "a", "search.example", "DE")])?
+        let _ = make(d, s, "empty", "x", [])?
+        let b = d.sites_board(s, admin(), BoardArgs {})?
+        let app = by_slug(b, "app")?
+        assert app.origins == [core.Origin { name: .Is("search.example"), visitors: 2 }, core.Origin { name: .Missing, visitors: 1 }, core.Origin { name: .Is("news.example"), visitors: 1 }]
+        assert app.share_from(.Is("search.example")) == .Some(0.5) && app.share_from(.Is("other.example")) == .Some(0.0)
+        assert by_slug(b, "empty")?.share_from(.Missing) is .None && by_slug(b, "empty")?.first is .None
+        assert b.countries() == ([core.Origin { name: .Is("DE"), visitors: 4 }, core.Origin { name: .Is("US"), visitors: 1 }], 5)
+        assert app.countries == [core.Origin { name: .Is("DE"), visitors: 3 }, core.Origin { name: .Is("US"), visitors: 1 }] && by_slug(b, "docs")?.countries.len() == 1
+    }
+}
+
+test "a slow board is given again for ten seconds, and only to who may see the same sites" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        // The test clock stands still, so every board counts as slow here and none as slow there.
+        let kept = Boards.new(-1)
+        defer Boards.close(move kept)
+        let fresh = Boards.new()
+        defer Boards.close(move fresh)
+        assert kept.read(d, s, admin(), BoardArgs {})?.of_range(.Views) == .Some(6.0)
+        put(s, dataset_of(s.catalog(), "blog", .Prod)?.id, [event(90, "$$pageview", "new", NOON - 500)])?
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Update, site: "blog", name: .Some("Other name") })?
+        let again = kept.read(d, s, admin(), BoardArgs {})?
+        assert again.of_range(.Views) == .Some(6.0) && by_slug(again, "blog")?.site.name == "Other name"
+        assert fresh.read(d, s, admin(), BoardArgs {})?.of_range(.Views) == .Some(7.0)
+        assert [x.site.slug.clone() for x in kept.read(d, s, agent([.Slug("blog")]), BoardArgs {})?.sites] == ["blog"]
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        assert kept.read(d, s, admin(), BoardArgs {})?.of_range(.Views) == .Some(7.0)
+    }
+}
+
+test "sites of three time zones each keep their own days, and a day that is not theirs is no zero" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        // One visitor an hour for 40 days, the same on every site. At noon in Greenwich it is the 6th in Auckland.
+        let zones: Vec<(str, str)> = [("shop", "Europe/Berlin"), ("docs", "Pacific/Auckland"), ("app", "America/Los_Angeles")]
+        for (slug, tz) in zones {
+            let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Create, site: slug.clone(), tz: .Some(tz.clone()) })?
+            put(s, dataset_of(s.catalog(), slug, .Prod)?.id, [event(i, "$$pageview", "v$i", NOON - i.to_i64() * 3_600_000 - 60_000) for i in 0..960])?
+        }
+        let b = d.sites_board(s, admin(), BoardArgs { from: "7d" })?
+        assert b.buckets.len() == 8
+        assert show(by_slug(b, "shop")?.points(.Visitors)) == "24 24 24 24 24 24 14 -"
+        assert show(by_slug(b, "app")?.points(.Visitors)) == "24 24 24 24 24 24 5 -"
+        assert show(by_slug(b, "docs")?.points(.Visitors)) == "- 24 24 24 24 24 24 1"
+        assert show(b.points(.Visitors)) == "- 72 72 72 72 72 43 -" && b.end(.Visitors) == .Some(core.End { at: 6, open: true })
+        for x in b.sites { for v in x.points(.Visitors, true) { assert !(v == .Some(0.0)) } }
+        // The clocks of Auckland went forward on the 27th, so 71 and not 72 came on that day.
+        let weeks = [v ?? 72.0 for v in d.sites_board(s, admin(), BoardArgs { from: "14d" })?.weeks(.Visitors)]
+        assert weeks.len() == 15 && weeks.all({ v => v > 71.7 && v < 72.01 })
+        assert b.notes.any({ n => n.contains("each site uses its own days") })
+    }
+}

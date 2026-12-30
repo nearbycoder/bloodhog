@@ -1,0 +1,85 @@
+/// Sites that used to send events and stopped. A broken tag is seen by nobody else.
+namespace ui
+
+@derive(Eq, Show)
+pub struct Stopped {
+    pub site: core.Site
+    pub last: i64
+    /// On how many of the `of` days before the last event there were some.
+    pub active: u64
+    pub of: u64
+}
+
+/// How far back habits are looked for, and how many days make one.
+pub const HABIT_RANGE: str = "57d"
+/// The same as a time. Who was silent for longer stopped long ago, and that is no news.
+pub const HABIT_MS: i64 = 57 * core.DAY_MS
+priv const HABIT_DAYS: u64 = 28
+/// A silence as long as this happens by chance less than once in a hundred times.
+priv const CHANCE: f64 = 0.01
+/// Events on a day from which on a day without any is no chance.
+priv const BUSY_DAY: f64 = 20.0
+
+/// The events of these sites by day. Give it only sites without one for a day, so that it is quick.
+pub fn habit_question(slugs: Vec<str>) -> core.Query { core.Query { kind: .Trend, sites: slugs.clone(), from: HABIT_RANGE, measure: "events", by: .Some("site"), interval: .Day, limit: 200 } }
+
+/// Which of the sites are silent for longer than their own habit explains. A site with many events every day is missed
+/// after one day, one with a few every day after two, and one with events every third day after eleven.
+pub fn stopped_sites(all: Vec<(core.Site, Option<i64>)>, habits: Option<core.Report>, now: i64) -> Vec<Stopped> {
+    let .Some(t) = trend_of(habits) else { return [] }
+    let out: Vec<Stopped> = []
+    for (x, last) in all {
+        let .Some(at) = last else { continue }
+        let silent = (now - at) / core.DAY_MS
+        let .Some(one) = t.series.find({ r => r.key == core.Slice.Is(x.slug.clone()) }) else { continue }
+        if silent < 1 { continue }
+        let (active, of, least) = habit_of([c.number() ?? 0.0 for c in one.points])
+        // Three days with events are no habit yet.
+        if active < 4 { continue }
+        // The share of days without events, a little more than was seen: 28 of 28 does not mean that it cannot happen.
+        let without = if least >= BUSY_DAY { CHANCE / 2.0 } else { ((of - active).to_f64() + 0.5) / (of + 1).to_f64() }
+        let chance: f64 = 1.0
+        for _ in 0..silent { chance = chance * without }
+        if chance < CHANCE { out.push(Stopped { site: x.clone(), last: at, active, of }) }
+    }
+    out.sort_by { a, b => b.last.cmp(a.last) }
+    out
+}
+
+/// Days with events among the last ones up to the last with any, how many days that are, and the fewest events of one.
+priv fn habit_of(days: Vec<f64>) -> (u64, u64, f64) {
+    let end: u64 = 0
+    for i in 0..days.len() { if days[i] > 0.0 { end = i + 1 } }
+    let start = end.saturating_sub(HABIT_DAYS)
+    // Before its first event a site had no habit.
+    while start < end && days[start] <= 0.0 { start += 1 }
+    // The last day is cut short when the site stopped within it.
+    let least = if end - start < 7 { 0.0 } else { days[start] }
+    for i in start..end.saturating_sub(1) { least = std.num.min(least, days[i]) }
+    ([i for i in start..end if days[i] > 0.0].len(), end - start, least)
+}
+
+/// Sites that are named at once. The others are behind a click.
+priv const STOPPED_ROWS: u64 = 3
+
+priv fn stopped_list(mut v: web.View<web.Empty>, s: Scene, all: Vec<Stopped>, now: i64) {
+    if all.is_empty() { return }
+    v.section(class: "stopped", label: "Sites that stopped sending") { v =>
+        say(mut v, "strong", "", "${core.plural(all.len(), "site")} stopped sending")
+        v.ul { v => for i in 0..std.num.min(STOPPED_ROWS, all.len()) { stopped_row(mut v, s, all[i], now) } }
+        if all.len() > STOPPED_ROWS {
+            v.el("details") { v =>
+                v.el("summary") { v => v.text("${all.len() - STOPPED_ROWS} more") }
+                v.ul { v => for i in STOPPED_ROWS..all.len() { stopped_row(mut v, s, all[i], now) } }
+            }
+        }
+    }
+}
+
+priv fn stopped_row(mut v: web.View<web.Empty>, s: Scene, x: Stopped, now: i64) {
+    let why = "It had events on ${x.active} of the ${x.of} days before."
+    v.li(title: why) { v =>
+        v.link(s.lens.site_href(x.site.slug)) { v => v.text(x.site.name) }
+        say(mut v, "span", "", " last event ${ago(x.last, now)}")
+    }
+}

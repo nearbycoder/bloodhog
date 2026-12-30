@@ -129,6 +129,13 @@ send a 25
 expect a 25 "after sending"
 ok "events are stored and counted"
 
+# The table of countries is in the program. The address belongs to a registry in Amsterdam.
+said=$(curl -s -m 10 -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -H 'X-Forwarded-For: 193.0.6.139' \
+    -d '{"event":"smoke_country","source":"web","timestamp":"'"$(node -p 'new Date(Date.now() - 1000).toISOString()')"'"}' "$(address a)/v1/events")
+said+=$(cli a query trend --sites smoke --events smoke_country --measure events --interval total --by country --traffic all)
+[[ $said == *'NL|1'* ]] || fail "a visitor from the Netherlands is not there: $said"
+ok "a visitor has a country"
+
 # What a browser gets is compiled into the program.
 page=$(curl -fsS -m 5 "$(address a)/login") || fail "there is no page to sign in"
 for name in style.css ui.wasm; do

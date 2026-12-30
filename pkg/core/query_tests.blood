@@ -97,6 +97,23 @@ test "a frame has the site's own days and the days before" {
     assert f.before == .Some(Range { from: ms("2026-11-28T18:30:00Z")?, to: f.range.from })
 }
 
+test "the range before has a period for each one of the range, up to the same hour" {
+    let p = plan("{\"kind\":\"trend\",\"from\":\"3d\",\"interval\":\"day\",\"compare\":\"previous\"}")?
+    let zone = Zone.named("America/New_York")?
+    // Clocks went back on 1 November: the days before have 25 hours in one of them.
+    let now = ms("2026-11-03T15:00:00Z")?
+    let f = p.frame(zone, .Monday, now)?
+    let old = Plan { earlier: true, ..p.clone() }.frame(zone, .Monday, now)?
+    assert f.before == .Some(old.range) && old.before is .None
+    assert [b.label.clone() for b in old.buckets] == ["2026-10-29", "2026-10-30", "2026-10-31"] && old.buckets[2].partial
+    assert edges(old.buckets) == [ms("2026-10-29T04:00:00Z")?, ms("2026-10-30T04:00:00Z")?, ms("2026-10-31T04:00:00Z")?, ms("2026-10-31T14:00:00Z")?]
+    let hours = Plan { earlier: true, interval: .Hour, span: Span.parse("24h", "now")?, ..p.clone() }.frame(zone, .Monday, now)?
+    assert hours.buckets.len() == 24 && hours.range == Range { from: now - 48 * HOUR_MS, to: now - 24 * HOUR_MS }
+    let weeks = Plan { earlier: true, interval: .Week, span: Span.parse("30d", "now")?, ..p.clone() }
+    let same = Plan { earlier: false, ..weeks.clone() }.frame(zone, .Monday, now)?
+    assert weeks.frame(zone, .Monday, now)?.buckets.len() == same.buckets.len()
+}
+
 test "the command line reads the same query" {
     let q = cli.parse<Query>(["funnel", "--events", "@visit,@signup", "--where", "props.a=1,2", "--where", "country=US", "--by", "country", "--cohort", "first_ever"])?
     assert q.events == ["@visit", "@signup"] && q.where == ["props.a=1,2", "country=US"] && q.by == .Some("country")

@@ -52,6 +52,6 @@ priv fn caller_of(app: view App, req: http.Request) -> Caller needs { std.sys.Fs
 priv fn need_user(c: Caller) -> store.User fails { core.Error } {
     match c.user {
         .Some(u) => u.clone(),
-        .None => fail core.Error.new(.Forbidden, "a token cannot manage tokens or users", "sign in with an email address and a password"),
+        .None => fail core.Error.new(.Forbidden, "a token cannot manage tokens, users or mails", "sign in with an email address and a password"),
     }
 }

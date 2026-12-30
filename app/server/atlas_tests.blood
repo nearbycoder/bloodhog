@@ -1,0 +1,75 @@
+/// Whose country an event gets, from the header and the address of the request to the rows of a report.
+namespace server
+
+/// An address of the RIPE NCC in Amsterdam, and one of a university in Japan.
+priv const DUTCH: str = "193.0.6.139"
+priv const JAPANESE: str = "133.11.0.1"
+
+priv fn from(key: str, address: str, event: str) -> http.TestReq {
+    http.TestReq.post("/i").host(HOST).header("X-Forwarded-For", address).bearer(key).body_text(event)
+}
+
+priv fn view_of(name: str) -> str { "{\"event\":\"$name\",\"source\":\"web\",\"properties\":{\"$$current_url\":\"https://shop.example/\"}}" }
+
+/// What a report split by country says about one event.
+priv fn split(k: Keys, name: str) -> http.TestReq {
+    call("/api/v1/query", k.token, "{\"kind\":\"trend\",\"sites\":[\"shop\"],\"events\":[\"$name\"],\"measure\":\"events\",\"interval\":\"total\",\"by\":\"country\"}")
+}
+
+test "an event has the country of its visitor's address, and never that of a backend" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let japanese = "\"properties\":{\"$$ip\":\"$JAPANESE\"}"
+        let sent = [
+            (from(k.public, DUTCH, view_of("a")), "NL"),
+            (from(k.public, "::ffff:$JAPANESE", view_of("b")), "JP"),
+            (from(k.public, "2001:67c:2e8::1", view_of("c")), "NL"),
+            (from(k.public, "10.0.0.7", view_of("d")), "(none)"),
+            (from(k.public, "x".repeat(900), view_of("e")), "(none)"),
+            (from(k.secret, DUTCH, view_of("f")), "(none)"),
+            (from(k.secret, DUTCH, "{\"event\":\"g\",\"source\":\"server\",$japanese}"), "JP"),
+            (from(k.secret, DUTCH, "{\"event\":\"h\",\"source\":\"server\",\"properties\":{\"$$ip\":\"nonsense\"}}"), "(none)"),
+        ]
+        let reqs = [r.clone() for (r, _) in sent]
+        for i in 0..sent.len() { reqs.push(split(k, "abcdefgh"[i..i + 1])) }
+        let res = play(app, reqs)?
+        for i in 0..sent.len() {
+            assert res[i].status == 200
+            assert body_of(res[sent.len() + i]).ends_with("\n${sent[i].1}|1")
+        }
+    }
+}
+
+test "what the atlas says to each kind of header" {
+    let a = Atlas.open(Config {})
+    let ip = client_ip(DUTCH, 1)
+    assert a.look(.None, ip) == ("", "NL") && a.look(.Some(" de "), ip) == ("DE", "")
+    // The proxy does not know. The table may.
+    for said in ["", "XX", "xx", "ZZ", "Germany", "??"] { assert a.look(.Some(said.clone()), ip) == ("", "NL") }
+    // Behind Tor the address is that of a relay.
+    assert a.look(.Some("T1"), ip) == ("", "") && a.look(.Some("t1"), ip) == ("", "")
+    assert a.look(.None, .None) == ("", "")
+}
+
+test "a page without countries says what is missing on this server, also where only views are counted" {
+    let set: Vec<(Config, str)> = [(test_config(), "The addresses that events come from do not reach this server"), (Config { country_table: false, data: "/off", ..test_config() }, "BLOODHOG_COUNTRY is off"), (Config { country_table: false, country_header: "X-Country", data: "/header", ..test_config() }, "only from the header X-Country")]
+    for (cfg, want) in set {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+            let app = open_app(cfg)?
+            defer App.close(move app)
+            let k = furnish(app)?
+            let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Update, site: "shop", id_mode: .Some(.Views) })?
+            let res = play(app, [browsed(k.public), page_get("/sites/shop", k.cookie)])?
+            assert body_of(res[1]).contains("No country is known for these 3 views.") && body_of(res[1]).contains(want) && !body_of(res[1]).contains("Events from before")
+        }
+    }
+}
+
+test "turned off or damaged, the table says nothing and the header still counts" {
+    for a in [Atlas.open(Config { country_table: false }), Atlas { table: .None, damaged: true }] {
+        let ip = client_ip(DUTCH, 1)
+        assert a.look(.None, ip) == ("", "") && a.look(.Some("DE"), ip) == ("DE", "") && a.country_of_text(DUTCH).is_empty()
+    }
+}

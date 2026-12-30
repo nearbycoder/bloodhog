@@ -11,21 +11,22 @@ pub struct SitePage {
     pub rest: Answers
     /// The inside of the live panel.
     pub live: str
-    /// Every site the reader may see, to go to another one.
-    pub others: Vec<(str, str)>
     /// Environments besides the shown one that got events lately, with how many.
     pub elsewhere: Vec<(core.Env, u64)>
     pub hidden: Hidden = Hidden {}
+    pub lands: Lands = .Table
+    /// Events of the last days that have no country, because their address did not arrive.
+    pub unplaced: u64 = 0
     /// Nothing has ever arrived in this environment.
     pub fresh: bool
     pub note: Option<Note> = .None
 }
 
-priv fn SitePage.blind(p: SitePage) -> bool { p.mode is .Views || is_nameless(p.mode, p.first) }
-priv fn SitePage.path(p: SitePage) -> str { "/sites/${p.site.slug}" }
+pub fn SitePage.blind(p: SitePage) -> bool { p.mode is .Views || is_nameless(p.mode, p.first) }
+pub fn SitePage.path(p: SitePage) -> str { "/sites/${p.site.slug}" }
 
 /// What the rows of a list count.
-priv fn SitePage.crowd(p: SitePage) -> str { if p.blind() { "Views" } else if is_mixed(p.mode, p.first) { "Visitors or views" } else { "Visitors" } }
+pub fn SitePage.crowd(p: SitePage) -> str { if p.blind() { "Views" } else if is_mixed(p.mode, p.first) { "Visitors or views" } else { "Visitors" } }
 
 /// How visitors are told apart, in two or three words.
 pub fn mode_name(m: core.IdMode) -> str {
@@ -38,7 +39,8 @@ pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
             v.div { v =>
                 v.div(class: "title") { v =>
                     v.h1 { v => v.text(p.site.name) }
-                    switcher(mut v, p)
+                    // An archived site is in no comparison.
+                    if !p.site.archived { go(mut v, Lens { from: p.look.from.clone(), to: p.look.to.clone(), picks: .Some(Picks.of([p.site.slug.clone()])) }.href("/compare"), "Compare with other sites", "small") }
                 }
                 v.p(class: "sub") { v =>
                     v.text(std.text.join([d.text() for d in p.site.domains], ", "))
@@ -79,38 +81,18 @@ pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
 @derive(Copy, Eq, Show)
 pub struct Hidden { pub events: u64 = 0, pub of: u64 = 0 }
 
+/// What to do when addresses do not arrive.
+priv const FIX_PROXY: str = "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are."
+
 /// Said once it concerns more than a few events, such as a test from the machine itself.
 priv fn hidden_note(h: Hidden) -> Option<Note> {
     if h.events == 0 || h.events * 20 < h.of { return .None }
     let some = if h.events * 20 >= h.of * 19 { "Visitors cannot be told apart" } else { "Some visitors cannot be told apart" }
     .Some(Note {
         text: "$some, because their address does not reach this server: ${charts.grouped(h.events)} ${core.noun(h.events, "event")} in the last 7 days came without one.",
-        fix: "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are. Until then these events count as views, and each view that reached a goal counts for itself.",
+        fix: "$FIX_PROXY Until then these events count as views, and each view that reached a goal counts for itself.",
     })
 }
-
-priv fn switcher(mut v: web.View<web.Empty>, p: SitePage) {
-    if p.others.len() < 2 { return }
-    v.el("details", class: "pop") { v =>
-        // Opening one closes the others.
-        v.attr("name", "pop")
-        v.el("summary", label: "Go to another site") { v => v.text("Switch site") }
-        v.ul(class: "pop-in") { v =>
-            for i in 0..p.others.len() {
-                let here = p.others[i].0 == p.site.slug
-                v.li { v =>
-                    v.link(p.look.over(p.look.from, p.look.to).plain().href("/sites/${p.others[i].0}"), class: if here { "on" } else { "" }) { v =>
-                        if here { v.attr("aria-current", "page") }
-                        v.text(p.others[i].1)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Range and comparison without what only fits one site.
-priv fn Look.plain(l: Look) -> Look { Look { from: l.from.clone(), to: l.to.clone(), compare: l.compare } }
 
 /// The one row of filters above everything they change.
 priv fn controls(mut v: web.View<web.Empty>, f: Frame, l: Look, path: str, elsewhere: Vec<(core.Env, u64)>) {
@@ -320,7 +302,10 @@ priv fn notes(mut v: web.View<web.Empty>, a: core.About) {
 }
 
 /// How the start of a note tells that it only explains the way of counting, which is the same every day.
-priv const EXPLAINS: [str; 6] = ["visitors without a lasting id", "left out ", "conversions are ", "a goal that is a link", "each site uses its own days", "somebody who used two sites"]
+priv const EXPLAINS: [str; 9] = ["the rate of a day", "a dotted line is", "visitors without a lasting id", "left out ", "conversions are ", "a goal that is a link", "each site uses its own days", "somebody who used two sites", "somebody who came from two places"]
+
+/// Of shares that are more than 100% together.
+priv const TWO_PLACES: str = "somebody who came from two places counts for both, and is one visitor in what a share is of"
 
 priv fn explains(note: str) -> bool { EXPLAINS.any({ e => note.starts_with(e) }) || note.contains("links followed from pages") }
 
@@ -410,7 +395,8 @@ priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<
         }
         v.el("tbody") { v =>
             for r in rows {
-                v.el("tr") { v =>
+                let on = p.look.where.contains(condition(s.field, r.key))
+                v.el("tr", class: if on { "on" } else { "" }) { v =>
                     v.el("th") { v =>
                         v.attr("scope", "row")
                         markup(mut v, "bar", charts.bar(share(r.count, most)))
@@ -487,13 +473,6 @@ priv fn devices(mut v: web.View<web.Empty>, p: SitePage) {
             Split { ask: .Systems, tab: "System", field: "os", missing: UNKNOWN.clone() },
         ])
     }
-}
-
-/// Only behind a proxy that names the country. Without one there is nothing to show, so no panel.
-priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
-    let (rows, _) = rows_of(p.rest.get(.Countries), p.blind())
-    if !any_known(rows) { return }
-    panel(mut v, "Where they are", "places") { v => split_list(mut v, p, Split { ask: .Countries, tab: "Country", field: "country", missing: UNKNOWN.clone() }) }
 }
 
 /// Every goal with its number, and where those who did the chosen one came from.

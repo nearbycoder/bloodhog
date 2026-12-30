@@ -25,9 +25,10 @@ priv struct Goals {
 
 priv fn new_goals(mut r: Reader, ask: Ask, part: Part, range: core.Range, periods: Ruler, facts: Vec<core.Column>) -> Goals needs { Shelf } fails { core.Error } {
     let s = plain_scan(part, range.from, range.to, ask.plan.traffic)
-    let on = !ask.plan.events.is_empty()
+    let steps = plan_steps(ask.plan, part.site)?
+    let on = !steps.is_empty()
     if on {
-        add_steps(mut s, part, part.site.steps(ask.plan.events)?, facts)?
+        add_steps(mut s, part, steps, facts)?
         find_twice(mut r, ask, part, mut s)?
     }
     Goals { on, range, periods: periods.clone(), scan: move s, stray: [] }

@@ -1,0 +1,121 @@
+/// The page that compares sites.
+namespace ui
+
+/// A site with visitors, and where they come from.
+priv fn some_site(slug: str, people: u64, before: u64, orders: u64, tags: str = "", from: Vec<(str, u64)> = []) -> core.BoardSite {
+    let x = shop(slug, people, before, orders)
+    x.site.tags = [t.clone() for t in tags.split(" ") if !t.is_empty()]
+    x.origins = [core.Origin { name: if name.is_empty() { core.Slice.Missing } else { core.Slice.Is(name.clone()) }, visitors: n } for (name, n) in from]
+    for (_, n) in from { x.crowd = std.num.max(x.crowd, n) }
+    x
+}
+
+priv fn html_of(s: Scene, gone: Vec<str> = []) -> str { std.text.from_utf8_lossy(compare_page(Frame { assets: "", at: "/compare", picks: .Some(s.picks.clone()) }, s, gone)) }
+
+priv fn names_in(s: Scene, name: str) -> str { match s.bunches().find({ b => b.name == name }) { .Some(b) => std.text.join(s.slugs_of(b.sites), " "), .None => "none" } }
+
+test "sets are made by size, by what moved, by rate and by tag" {
+    let all: Vec<core.BoardSite> = [
+        some_site("a", 900, 500, 90, "web"), some_site("b", 800, 1200, 400, "web app"), some_site("c", 700, 695, 70, "app"), some_site("d", 600, 400, 60, "solo"),
+        some_site("e", 450, 850, 300, "quiet"), some_site("f", 60, 50, 60, "quiet"), some_site("g", 0, 0, 0, "quiet"),
+    ]
+    let s = scene("s=none", all)
+    assert names_in(s, "Top 5") == "a b c d e"
+    // By how many, not by which share, and five more is chance.
+    assert names_in(s, "Rising") == "a d f" && names_in(s, "Falling") == "b e"
+    // 60 of 60 and 300 of 450 are higher rates, but of too few.
+    assert names_in(s, "Highest conversion rate") == "b a c d"
+    assert names_in(s, "web") == "a b" && names_in(s, "app") == "b c" && names_in(s, "quiet") == "e f"
+    // One site is nothing to compare.
+    assert names_in(s, "solo") == "none"
+}
+
+test "a set of the same sites is offered once, and with nothing before nobody rises" {
+    let s = scene("s=none", [some_site("a", 90, 0, 9, "web"), some_site("b", 80, 0, 8, "web"), some_site("c", 0, 0, 0, "web")])
+    assert [b.title() for b in s.bunches()] == ["All 2 sites"]
+    assert scene("s=none", [some_site("a", 90, 10, 9)]).bunches().is_empty()
+}
+
+test "growth is drawn as averages unless the address says otherwise, and every link holds the sites" {
+    let s = Scene.for_compare(scene("view=growth", [some_site("shop", 900, 500, 90), some_site("blog", 80, 90, 9)]))
+    assert s.seen_as("apart") == "/compare?s=shop.1~blog.2&view=apart" && s.show(.Views).contains("s=shop.1~blog.2")
+    assert !s.can_grow() && html_of(s).contains("This time is too short to show growth.")
+}
+
+test "a site without the number of the page is told apart from one that nobody visited" {
+    let blind = core.BoardSite { counts_views: true, has_goal: false, ..some_site("blind", 0, 0, 0) }
+    let aimless = core.BoardSite { has_goal: false, ..some_site("aimless", 50, 40, 0) }
+    let all: Vec<core.BoardSite> = [some_site("shop", 900, 500, 90), blind.clone(), aimless.clone(), some_site("empty", 0, 0, 0)]
+    let s = scene("s=shop.1~blind.2~aimless.3~empty.4", all)
+    assert s.absent(1, .Visitors) == "counts views only" && s.absent(2, .Rate) == "no goal" && s.absent(3, .Rate) == "no visitors"
+    assert s.with_number() == [0, 2, 3] && [t.slot for t in s.only_known(s.site_lines(.Low)).tracks] == [1, 3, 4] && [t.slot for t in s.only_busy(s.day_strips()).tracks] == [1, 3]
+    let page = html_of(s)
+    assert page.contains("The blind counts views only, so there are no visitors to draw.") && !page.contains("NaN")
+    assert html_of(scene("s=blind.1", all)).contains("This site counts views only") && html_of(scene("s=aimless.1&metric=rate", all)).contains("This site has no goal called convert.")
+}
+
+test "sites of the address that are not there are named, and their names are text" {
+    let s = scene("s=shop.1", [some_site("shop", 9, 5, 1), some_site("blog", 8, 5, 1)])
+    let page = html_of(s, ["<i>gone", "old"])
+    assert page.contains("Left out: &lt;i&gt;gone, old.") && !page.contains("<i>gone")
+    assert !html_of(s).contains("Left out")
+}
+
+test "the origins of a few visitors are numbers and have no say in which rows there are" {
+    let big = Mix { list: some_site("a", 1, 1, 1, "", [("x.example", 60), ("", 40)]).origins, total: 100 }
+    let small = Mix { list: some_site("b", 1, 1, 1, "", [("only.example", 1)]).origins, total: 1 }
+    assert mix_rows([big.clone(), small.clone()]) == [core.Slice.Is("x.example"), core.Slice.Missing] && mix_rows([small.clone()]) == [core.Slice.Is("only.example")]
+    assert names_outside([big.clone(), small.clone()], [core.Slice.Missing]) == 2
+    assert share_of(0, 10) == "0" && share_of(1, 1000) == "<1%" && share_of(16, 1000) == "2%" && share_of(1, 0) == "0"
+    // What is shown as 2% has the colour of 2%.
+    assert tone_of(0.016) == 1 && tone_of(0.014) == 0 && tone_of(0.1) == 2 && tone_of(0.4) == 5 && tone_of(0.0) == 0
+    let s = scene("s=a.1~b.2", [some_site("a", 100, 5, 1, "", [("x.example", 60), ("", 40)]), some_site("b", 1, 0, 1, "", [("only.example", 1)])])
+    let page = html_of(s)
+    assert page.contains("<td class=\"w5\">60%</td>") && page.contains("<small>1 visitor</small>") && page.contains(">only.example</th>") == false && page.contains(">and 1 more</p>")
+}
+
+test "who came from three places is all of them in each, on both pages about many sites" {
+    let x = some_site("shop", 30, 0, 0, "", [("bing.com", 30), ("github.com", 30), ("google.com", 30)])
+    x.countries = [core.Origin { name: .Is(c.clone()), visitors: 30 } for c in ["DE", "FR", "NL"]]
+    let page = html_of(scene("s=shop.1", [x.clone()]))
+    assert page.count("<td class=\"w5\">100%</td>") == 6 && !page.contains("33%")
+    let home = home_of("", [x])
+    assert home.count("<span class=\"part\">100%</span>") == 6 && !home.contains("33.3%")
+}
+
+test "sites that count views have their countries and sources on both pages, and all of them have a number" {
+    let list = [some_site(slug, 0, 0, 0, "", [("google.com", 60)]) for slug in ["shop", "blog"]]
+    for i in 0..2 {
+        list[i].counts_views = true
+        list[i].total.views = 60
+        list[i].countries = [core.Origin { name: .Is("NL"), visitors: 60 }]
+    }
+    let page = html_of(scene("s=shop.1~blog.2&metric=views", list))
+    assert page.contains("Share of each site&#39;s views") && page.count(">100%</td>") == 6 && !page.contains("<td class=\"all\">0</td>")
+    let home = home_of("metric=views", list)
+    assert home.contains("Where they are") && home.contains("Views by country") && home.contains("Netherlands")
+}
+
+test "sites stand among all only where there are enough of them" {
+    let all = [some_site("s$i", 100 + i * 50, 100, 10 + i) for i in 0..12]
+    let page = html_of(scene("s=s11.1~s0.2", all))
+    assert page.contains("Among all sites") && page.contains("The s11, 650, 1 of 12") && page.contains("The s0, 100, 12 of 12")
+    all.truncate(9)
+    assert !html_of(scene("s=s1.1", all)).contains("Among all sites")
+}
+
+test "one site alone is offered others with its tag first, and the only site is told as that" {
+    let all: Vec<core.BoardSite> = [some_site("shop", 90, 5, 1, "web"), some_site("big", 900, 5, 1, "app"), some_site("near", 10, 5, 1, "web")]
+    let page = html_of(scene("s=shop.1", all))
+    let at = page.find("Put The near on the chart") ?? 0
+    assert at > 0 && at < (page.find("Put The big on the chart") ?? 0)
+    assert html_of(scene("s=none", [some_site("shop", 90, 5, 1)])).contains("There is only one site so far")
+    assert html_of(scene("", [])).contains("There is no site yet.")
+}
+
+test "a single day is one date" {
+    let s = scene("", [some_site("shop", 9, 5, 1)])
+    s.board.dates = "2026-12-30 to 2026-12-30"
+    s.board.before_dates = "2026-12-29 to 2026-12-29"
+    assert s.dates() == "Dec 30, against Dec 29"
+}
