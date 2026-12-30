@@ -1,0 +1,86 @@
+/// Serves the website, or asks a running one whether it lives. Two variables set everything:
+/// `BLOODHOG_SITE_DIR`, the folder of the website, and `BLOODHOG_SITE_PORT`.
+namespace site_app
+
+@derive(Copy, cli.Command)
+pub enum Cmd {
+    @cli.Command(help: "Serve the folder BLOODHOG_SITE_DIR [./site] on BLOODHOG_SITE_PORT [8080]")
+    Serve
+    @cli.Command(help: "Exit with 0 when the server on this machine answers")
+    Healthcheck
+}
+
+@derive(Copy, cli.Command)
+@cli.Command(name: "bloodhog-site", version: "0.1.0", about: "The website of bloodhog")
+pub struct App { cmd: Cmd }
+
+/// Why the server could not start or had to stop.
+@derive(Eq, Show)
+pub struct Stop { pub message: str }
+
+priv fn port() -> u16 needs { std.sys.Env } fails { Stop } {
+    let raw = (std.sys.Env.var("BLOODHOG_SITE_PORT") ?? "").trim()
+    if raw.is_empty() { return 8080 }
+    let n = std.num.parse_u64(raw) catch { _ => fail Stop { message: "BLOODHOG_SITE_PORT cannot be '$raw'" } }
+    if n > 65_535 { fail Stop { message: "BLOODHOG_SITE_PORT cannot be '$raw'" } }
+    n.to_u16()
+}
+
+/// Serves until SIGTERM or SIGINT. One thread is enough: every answer is ready in memory.
+priv fn serve()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.Log }
+    fails { Stop }
+{
+    let at = port()?
+    let dir = (std.sys.Env.var("BLOODHOG_SITE_DIR") ?? "").trim()
+    let site = Site.load(if dir.is_empty() { "./site" } else { dir }) catch { BadSite { why } => fail Stop { message: why } }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "cannot watch signals: $e" } }
+    defer { signals.close() ?? () }
+    let (server, handle) = http.BoundServer.bind(.{
+        addr: http.ANY_ADDR,
+        port: at,
+        // 500 clients that ask for everything and read nothing took 160 MB. More wait until one is done.
+        max_conns: 500,
+        drain_ms: 5_000,
+        // No body is ever read, see `refused`, which can only say so when the body is not too large before that.
+        // The proxy must drop an idle connection before we do: Traefik and Go keep them for 90 s.
+        config: .{ max_body: std.u64.MAX, max_head: 16_384, max_headers: 100, read_progress_ms: 10_000, idle_ms: 120_000, write_ms: 30_000, queue_at_cap: true },
+    }) catch { std.sys.IoError { kind, .. } => fail Stop { message: "cannot listen on port $at: $kind" } }
+    defer handle.release()
+    std.Log.info("serving ${site.files.len()} files on port ${handle.port()}")
+    provide { Exchange.OfSite(site), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        server.run_on_signals(signals) catch {
+            std.sys.IoError { kind, .. } => fail Stop { message: "the server failed: $kind" },
+            _ => fail Stop { message: "two routes conflict" },
+        }
+    }
+    std.Log.info("stopped")
+}
+
+priv fn healthcheck() needs { std.sys.Env, http.Client } fails { Stop } {
+    let url = "http://127.0.0.1:${port()?}/healthz"
+    let r = http.Client.get(url) catch { e => fail Stop { message: "$e" } }
+    if r.status != 200 { fail Stop { message: "$url answered ${r.status}" } }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        cli.run<App> { app =>
+            std.sys.Process.ignore_sigpipe()
+            provide { log.Stderr(.{}) } {
+                try {
+                    match app.cmd {
+                        .Serve => serve()?,
+                        .Healthcheck => provide { http.LiteralLookup, tls.Unaudited, http.Client.Reactor(.{ allow_http: true, allow_private_ips: true }) } { healthcheck()? },
+                    }
+                    0
+                } catch {
+                    Stop { message } => {
+                        std.Log.error(message)
+                        1
+                    }
+                }
+            }
+        }
+    }
+}

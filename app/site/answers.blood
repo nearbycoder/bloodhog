@@ -1,0 +1,92 @@
+/// What each request gets. Only the method, the path and the headers about packing and caching are read.
+/// Nothing depends on `Host` or on what a proxy says in `X-Forwarded-` headers.
+namespace site_app
+
+/// Where people sign in to the project's own server.
+priv const LOGIN: str = "https://app.bloodhog.com/login"
+
+/// On every answer. The page loads the counter from the server it advertises, and nothing else from outside.
+priv const SAFETY: [(str, str); 4] = [
+    ("Content-Security-Policy", "default-src 'none'; script-src 'self' https://app.bloodhog.com; connect-src https://app.bloodhog.com; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+    ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+]
+
+/// Refuses what this server never needs, before a byte of a body is read.
+priv fn refused(req: http.Request) -> Option<http.Response> {
+    let head = req.head()
+    if !(head.method is .Get | .Head) { return .Some(http.Response.text(405, "only GET and HEAD\n").with_header("Allow", "GET, HEAD")) }
+    if head.chunked || head.content_length > 0 { return .Some(http.Response.text(413, "send no body\n")) }
+    .None
+}
+
+/// A path is compared as it came: nothing is decoded or tidied up, so there is no second way to write one.
+priv fn answer(site: view Site, req: http.Request) -> http.Response {
+    let path = std.text.from_utf8_lossy(req.path())
+    if path == "/healthz" { return http.Response.text(200, "ok").with_header("Cache-Control", "no-store") }
+    if path == "/login" { return moved(307, LOGIN) }
+    if path == START { return moved(308, "/") }
+    match site.files.get_view(path) {
+        .Some(f) => send(req, f),
+        .None => {
+            let r = body_of(req, site.lost)
+            r.status = 404
+            r
+        }
+    }
+}
+
+priv fn moved(status: u16, to: str) -> http.Response { http.Response.empty(status).with_header("Location", to) }
+
+/// Whether this client gets the packed form.
+priv fn packs(req: http.Request, f: File) -> bool { !f.gz.is_empty() && accepts_gzip(req.header("Accept-Encoding") ?? "") }
+
+priv fn send(req: http.Request, f: File) -> http.Response {
+    let tag = if packs(req, f) { f.gz_tag.clone() } else { f.tag.clone() }
+    let base = match http.check_conditions(req.wire(), req.rx, .None, .Some(tag.clone())) {
+        .Proceed => body_of(req, f),
+        .NotModified => about(http.Response.empty(304), f),
+        .PreconditionFailed => return http.Response.text(412, "the file is another one now\n"),
+    }
+    base.with_header("ETag", tag)
+}
+
+/// The file with everything but its tag, which an answer that is no success must not carry.
+priv fn body_of(req: http.Request, f: File) -> http.Response {
+    let base = if packs(req, f) { http.Response.bytes(200, f.gz.clone()).with_header("Content-Encoding", "gzip") } else { http.Response.bytes(200, f.plain.clone()) }
+    about(base.with_content_type(f.kind), f)
+}
+
+/// What a cache has to know, also with a 304.
+priv fn about(move r: http.Response, f: File) -> http.Response {
+    let out = r.with_header("Cache-Control", f.cache)
+    if f.gz.is_empty() { out } else { out.with_header("Vary", "Accept-Encoding") }
+}
+
+/// Whether an `Accept-Encoding` value names gzip without `q=0`.
+priv fn accepts_gzip(header: str) -> bool {
+    for part in header.split(",") {
+        let bits = part.split(";")
+        if !bits[0].trim().eq_ignore_ascii_case("gzip") { continue }
+        if bits.len() < 2 { return true }
+        // Without its zeros a zero weight is `q=` or `q=.`.
+        let weight = bits[1].trim().lower().replace("0", "")
+        return weight != "q=" && weight != "q=."
+    }
+    false
+}
+
+pub layer Exchange.OfSite(site: view Site): http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        match refused(req) { .Some(r) => .Reply(r), .None => .Proceed }
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(answer(site, req)) }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for (name, value) in SAFETY { head.headers.set(name, value) ?? () }
+    }
+}
