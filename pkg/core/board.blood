@@ -58,6 +58,8 @@ pub struct BoardSite {
     pub since_before: Option<u64>
     /// Largest first. Page loads instead of visitors on a site that counts views.
     pub origins: Vec<Origin>
+    /// Codes such as `DE`, counted in the same way. `.Missing` is a visitor without a known country.
+    pub countries: Vec<Origin> = []
 }
 
 @derive(Eq, Show)
