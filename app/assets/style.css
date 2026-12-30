@@ -383,7 +383,7 @@ input[type=radio], input[type=checkbox] { accent-color: var(--thread); width: 15
   .controls > [data-bw-island=busy] { width: 100%; } .controls .seg { width: 100%; } .seg a { text-align: center; padding: 6px 11px; font-size: 13px; } .controls .seg a { flex: 1 1 auto; padding-inline: 2px; }
   /* Wide fonts need every pixel of a small phone. */
   @media (max-width: 400px) { .seg a { font-size: 12.5px; letter-spacing: -.01em; } .list { font-size: 12.5px; } .list td { padding-left: 4px; } }
-  @media (max-width: 345px) { .list { font-size: 12px; } .list td { padding-left: 3px; } .controls .seg a { padding-inline: 0; font-size: 12px; letter-spacing: -.03em; } }
+  @media (max-width: 345px) { nav.seg { display: flex; } nav.seg a { flex: 1 1 auto; padding-inline: 2px; font-size: 12px; letter-spacing: -.03em; } .list { font-size: 12px; } .list td { padding-left: 3px; } .controls .seg a { padding-inline: 0; font-size: 12px; letter-spacing: -.03em; } }
   .stat { flex-basis: 40%; padding: 10px 12px; } .stat strong { font-size: 21px; }
   .grid { grid-template-columns: minmax(0, 1fr); } .goals-panel, .live-panel, .places { grid-column: auto !important; }
   .globe { margin-inline: -6px; } .spot-no { stroke-width: 1.5; } .land .ring { stroke-width: 7; } .land .spot { stroke-width: 5; } .land .tip i { display: none; }

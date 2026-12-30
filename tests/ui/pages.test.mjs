@@ -82,16 +82,19 @@ test('from the setup token to the first event of a new site', async () => {
 })
 
 test('every page fits wide and narrow, names its fields and breaks no rule of its policy', async () => {
-  for (const width of [1440, 1280, 1024, 768, 390, 360, 320]) {
+  // Once more with letters as wide as on Linux, where it is narrow.
+  for (const [width, wide] of [[1440], [1280], [1024], [768], [390], [360], [320], [390, true], [320, true]]) {
+    await page.wide(wide ?? false)
     await page.look({ width })
     for (const [name, where] of PAGES) {
       await page.go(s.url + where)
       assert.equal(await page.run('location.pathname'), where.split('?')[0], 'still signed in')
-      assert.deepEqual(await page.run(STICKS_OUT), [], `${name} at ${width}`)
+      assert.deepEqual(await page.run(STICKS_OUT), [], `${name} at ${width}${wide ? ' with wide letters' : ''}`)
       if (width === 1440) assert.deepEqual(await page.run(UNCLEAR), [], name)
       if (name === 'not-found') page.problems.length = 0
     }
   }
+  await page.wide(false)
   await page.look()
   clean(page)
 })
