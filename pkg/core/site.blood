@@ -18,6 +18,8 @@ pub enum IdMode {
     Consent
     Persistent
     Cookieless
+    /// Not told apart at all: views are counted, never people
+    Views
 }
 
 @derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
