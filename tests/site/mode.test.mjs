@@ -134,6 +134,17 @@ inChrome('no picture shows the other mode before the chosen one', async () => {
   }
 })
 
+inChrome('a print is light, whatever the screen shows', async () => {
+  for (const chosen of [false, true]) {
+    const p = await open({ dark: !chosen })
+    await p.go(url('/'))
+    if (chosen) await p.click('.mode')
+    await looks(p, dark, 'on the screen')
+    await p.send('Emulation.setEmulatedMedia', { media: 'print', features: [{ name: 'prefers-color-scheme', value: chosen ? 'light' : 'dark' }] })
+    assert.equal(await p.run('getComputedStyle(document.querySelector(".lede")).color'), rgb(light['--ink']), `chosen: ${chosen}`)
+  }
+})
+
 inChrome('the switch works without storage, and a value that is none is no choice', async () => {
   const p = await open()
   await p.go(url('/'))
