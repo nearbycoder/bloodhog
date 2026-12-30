@@ -90,7 +90,10 @@ describe('posthog-node', () => {
       client.identify({ distinctId: 'user_1', properties: { $set: { plan: 'pro' } } })
       client.alias({ distinctId: 'user_1', alias: 'old-1' })
       client.groupIdentify({ groupType: 'company', groupKey: 'acme', properties: { name: 'Acme' } })
+      // Version 4 reads source files first, and its shutdown forgets an error that is not queued yet.
+      const queued = new Promise(done => client.on('capture', m => { if (m.event === '$exception') done() }))
       client.captureException(new Error('payment failed'), 'user_1')
+      await queued
       assert.deepEqual(await client.getAllFlags('user_1'), {})
       await client.shutdown()
       assert.deepEqual(errors, [])
