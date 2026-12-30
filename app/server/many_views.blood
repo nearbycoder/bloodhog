@@ -1,20 +1,33 @@
 /// The pages about many sites, and the field that leads to one of them.
 namespace server
 
-/// The sites of a page, with their numbers. `l` can hold a range that makes no sense, or a tag no site has.
+/// The sites of a page, with their numbers, and what of the address was used. With a range that makes no sense or a tag
+/// that no site has, the page says so and shows the usual.
+priv fn board_or_usual(app: view App, who: core.Access, l: ui.Lens) -> (core.Board, ui.Lens, Option<ui.Note>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let got = try { board_for(app, who, l)? }
+    match move got {
+        .Ok(b) => (move b, l.clone(), .None),
+        .Err(e) => {
+            if e.code != core.Code.BadArgument && e.code != core.Code.NotFound { fail e }
+            let plain = ui.Lens { from: ui.USUAL_RANGE, to: "now", tag: "", ..l.clone() }
+            (board_for(app, who, plain)?, plain, .Some(ui.Note.of(e)))
+        }
+    }
+}
+
 priv fn board_for(app: view App, who: core.Access, l: ui.Lens) -> core.Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     // Several sites are never compared in development.
     app.boards.read(app.desk, app.store, who, ops.BoardArgs { sites: if l.tag.is_empty() { [] } else { ["tag:${l.tag}"] }, from: l.from.clone(), to: l.to.clone() })?
 }
 
 priv fn compare_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let l = ui.Lens.read(query_of(req))
-    let b = board_for(app, user.access(), ui.Lens { tag: "", ..l.clone() })?
+    // All sites can be compared, whatever the overview was limited to.
+    let (b, l, note) = board_or_usual(app, user.access(), ui.Lens { tag: "", ..ui.Lens.read(query_of(req)) })?
     let order = b.ranked(ui.metric_named(l.metric))
     let top = [b.sites[order[i]].site.slug.clone() for i in 0..std.num.min(5, order.len()) if b.sites[order[i]].total.views > 0]
     let s = ui.Scene.new(move b, l, "/compare", top)
     let f = ui.Frame { picks: .Some(s.picks.clone()), ..frame(req, user.email, "compare") }
-    html(req, 200, ui.compare_page(f, s))
+    html(req, 200, ui.compare_page(f, s, note))
 }
 
 priv fn all_sites(app: view App, who: core.Access) -> Vec<core.Site> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

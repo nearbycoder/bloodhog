@@ -1,9 +1,10 @@
 /// Some sites side by side. For now this is where the shared pieces can be seen at work.
 namespace ui
 
-pub fn compare_page(f: Frame, s: Scene) -> Vec<u8> {
+pub fn compare_page(f: Frame, s: Scene, note: Option<Note> = .None) -> Vec<u8> {
     page(f, "Compare") { v =>
         heading(mut v, "Compare", read_days(s.board.dates)) { _ => }
+        notice(mut v, note)
         v.div(class: "controls") { v =>
             segments(mut v, f, "Range", s.lens.ranges(s.path))
             let how = s.smoothing()
