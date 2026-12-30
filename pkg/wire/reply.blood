@@ -1,5 +1,4 @@
-/// What each client path answers. The bodies are what PostHog SDKs read, checked against the SDKs
-/// themselves; see `scripts/record-sdk-bodies.mjs`.
+/// What each client path answers, in the shapes PostHog SDKs read.
 namespace wire
 
 @derive(Eq, Show)
