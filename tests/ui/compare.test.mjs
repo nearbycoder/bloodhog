@@ -99,6 +99,14 @@ test('side by side every site has a plot of its own, over the time before', asyn
   const tops = await page.run(`[...document.querySelectorAll('.plots .my span:first-child')].map(e => e.innerText)`)
   assert.notEqual(tops[0], tops[1], 'each has its own scale')
   assert.equal(await page.run(`document.querySelectorAll('.plots .c9 .l').length >= 2`), true)
+  // Eight small plots have no room for every date.
+  await open(page, '/compare?view=apart&s=amber-shop.1~fjord-notes.2~kelp-docs.3~cedar-radio.4~hazel-chess.5~maple-blog.6~grove-quiz.7~juniper-maps.8')
+  for (const width of [1440, 1024, 768, 390]) {
+    await page.look({ width })
+    const tight = await page.run(`[...document.querySelectorAll('.plots .xa')].filter(e => { const r = [...e.querySelectorAll('text')].map(t => t.getBoundingClientRect()).filter(r => r.width); return r.some((x, i) => i && x.left < r[i - 1].right + 4) }).length`)
+    assert.equal(tight, 0, `dates touch at ${width}`)
+  }
+  await page.look({ width: 1440 })
   clean(page)
 })
 

@@ -19,7 +19,7 @@
 
 /* a plot for each site */
 .plots { display: grid; gap: 18px 26px; margin-top: 14px; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); --names: 0px; } .n2, .n4 { --n: 2; } .n3, .n5, .n6 { --n: 3; } .n7, .n8 { --n: 4; }
-.plots .chart { margin-top: 10px; } .plots .names, .plots .lead { display: none; } .plots h3 { margin: 0; color: var(--ink); font-size: 13px; }
+.plots .chart { margin-top: 10px; } .plots:not(.n1) .xa .odd { display: none; } .plots .names, .plots .lead { display: none; } .plots h3 { margin: 0; color: var(--ink); font-size: 13px; }
 
 /* numbers as bars */
 /* A name gets the whole width, and the cross comes over it when it is needed. */
