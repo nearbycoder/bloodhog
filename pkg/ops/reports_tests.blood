@@ -220,6 +220,10 @@ test "followed links are named as such, and views are never called visitors" {
         let by = d.query(s, admin(), q)?
         assert row(by, "news.example") == "news.example|1" && note(by, "People who got there any other way are not counted")
         assert !note(d.query(s, admin(), core.Query { events: ["$$pageview"], ..q.clone() })?, "links followed")
+        // A list of every place of many sites would be longer than the answer.
+        make(d, s, "links", "docs", ["convert=/a|/b|/c|/d"], .Views)?
+        let many = d.overview(s, admin(), core.OverviewArgs {})?
+        assert note(many, "a goal that is a link counts links followed from pages with the counter") && !note(many, "/play")
         // Nobody can be counted here.
         assert code_of(try d.query(s, admin(), core.Query { measure: "users", ..q.clone() })) != "ok"
     }
