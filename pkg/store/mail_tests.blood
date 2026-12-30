@@ -110,6 +110,24 @@ test "a password is changed with the current one, which ends the other sessions 
     }
 }
 
+test "a new password and the session that comes with it are one step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = with_eve(s)?
+        let here = s.login("ann@example.com", "a long password")?
+        // From now on no session can be written. In two steps the password would be changed all the same, and whoever
+        // changes it in between would not find the session.
+        let w = take_writer(s)?
+        let r = try { for sql in ["DROP TABLE login", "CREATE TABLE login(hash TEXT PRIMARY KEY, user INTEGER NOT NULL, created INTEGER NOT NULL CHECK(created<0), expires INTEGER NOT NULL)"] { let _ = conn_run(mut w.conn, sql, [])? } }
+        give_writer(s, move w)
+        r?
+        let before = ask_text(s, "SELECT password FROM user WHERE id=${here.user.id}")?
+        assert (try s.change_password(here.user.id, "a long password", "another password", .None)).is_err()
+        assert ask_text(s, "SELECT password FROM user WHERE id=${here.user.id}")? == before
+    }
+}
+
 test "a mail keeps its name through every try and a restart, and loses its texts at the end" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let mark = ""
