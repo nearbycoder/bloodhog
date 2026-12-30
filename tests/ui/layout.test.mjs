@@ -71,7 +71,7 @@ const boxes = selector => page.run(`[...document.querySelectorAll(${JSON.stringi
 
 test('the list of all sites keeps its charts beside large sums in two currencies', async () => {
   // Also where the list is about to give up a column.
-  await atEach([...WIDTHS, 1279, 1061, 1060, 861, 761, 760, 621, 620, 320], '/', async width => {
+  await atEach([...WIDTHS, 1380, 1379, 1279, 1100, 1099, 820, 819, 721, 720, 621, 620, 320], '/', async width => {
     const charts = await boxes('.sites .line .spark')
     assert.equal(charts.length, 2)
     for (const c of charts) assert.ok(c.width >= (width < 621 ? 50 : 98), `a chart of ${c.width} px at ${width}`)
@@ -82,6 +82,26 @@ test('the list of all sites keeps its charts beside large sums in two currencies
     if (width > 620) assert.deepEqual(money.map(m => m.text).sort(), ['8,765,432.10 EUR', '9,876,543.21 USD'], `at ${width}`)
     for (const m of money) assert.ok(m.cut <= 0, `${m.text} is cut at ${width}`)
   })
+})
+
+test('the list of all sites is never wider than the page, with large numbers and a wide font', async () => {
+  // The numbers are made larger as in the lists below. Fonts of Linux are about as wide as Verdana.
+  const grow = font => `(() => {
+    document.documentElement.style.fontFamily = ${JSON.stringify(font)}
+    const large = { 'c-change': '▲ 12,458.0%', 'c-sessions': '11,812,345', 'c-views': '14,106,748', 'c-conversions': '1,135,038', 'c-rate': '32.7%', 'c-events': '16,206,108', 'c-errors': '112,345' }
+    const table = document.querySelector('table.sites'), box = table.parentElement.getBoundingClientRect()
+    for (const row of table.tBodies[0].rows) {
+      row.querySelector('.big').firstChild.data = '12,106,748'
+      for (const [name, text] of Object.entries(large)) { const cell = row.querySelector('.' + name); if (cell) cell.textContent = text }
+    }
+    return { page: document.documentElement.scrollWidth - innerWidth, table: Math.round(table.getBoundingClientRect().right - box.right) }
+  })()`
+  for (const font of ['', 'Verdana, "DejaVu Sans", sans-serif']) {
+    await atEach([...WIDTHS, 1400, 1380, 1379, 1366, 1279, 1100, 1099, 820, 819, 721, 720, 621, 620, 360, 320], '/', async width => {
+      const over = await page.run(grow(font))
+      assert.ok(over.page <= 0 && over.table <= 0, `${JSON.stringify(over)} px too wide at ${width} in ${font || 'the font of the system'}`)
+    })
+  }
 })
 
 test('a sum of millions stays within its box, and no box is cut', async () => {
