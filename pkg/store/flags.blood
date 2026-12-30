@@ -54,7 +54,7 @@ pub fn Store.flags(s: view Store, dataset: u32) -> Vec<Flag> { s.held.with { mut
 /// on or gives a rollout, for everybody unless a rollout says less.
 pub fn Store.set_flag(s: view Store, who: str, datasets: Vec<u32>, name: str, edit: core.FlagEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let now = now_ms()
-    change<(), core.Error>(s, log_of(who, "flag.set", name, "${place_text(datasets)} ${flag_text(edit)}"), true) { mut c, mut _ =>
+    change<()>(s, log_of(who, "flag.set", name, "${place_text(datasets)} ${flag_text(edit)}"), true) { mut c, mut _ => try {
         for d in datasets {
             need_dataset(mut c, d)?
             let row = conn_first(mut c, "SELECT enabled, rollout, variants, rules, actor, version FROM feature WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])?
@@ -66,7 +66,7 @@ pub fn Store.set_flag(s: view Store, who: str, datasets: Vec<u32>, name: str, ed
             let actor = match edit.actor { .Some(a) => text(a.text()), .None => old[4].clone() }
             let _ = conn_run(mut c, "INSERT INTO feature(dataset,name,enabled,rollout,variants,rules,actor,version,updated) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset,name) DO UPDATE SET enabled=excluded.enabled, rollout=excluded.rollout, variants=excluded.variants, rules=excluded.rules, actor=excluded.actor, version=excluded.version, updated=excluded.updated", [int(d.to_i64()), text(name), enabled, rollout, variants, rules, actor, int(as_int(old[5]) + 1), int(now)])?
         }
-    }?
+    } }?
 }
 
 priv fn need_dataset(mut c: Conn, d: u32) needs { std.sys.Fs } fails { core.Error } {
@@ -87,10 +87,10 @@ priv fn flag_text(e: core.FlagEdit) -> str {
 
 /// Answers how many of the datasets had the flag.
 pub fn Store.delete_flag(s: view Store, who: str, datasets: Vec<u32>, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<u64, core.Error>(s, log_of(who, "flag.delete", name, place_text(datasets)), true) { mut c, mut _ =>
+    change<u64>(s, log_of(who, "flag.delete", name, place_text(datasets)), true) { mut c, mut _ => try {
         let n: u64 = 0
         for d in datasets { n += conn_run(mut c, "DELETE FROM feature WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])? }
         if n == 0 { fail core.Error.new(.NotFound, "no flag '$name' on these sites", "flags lists them") }
         n
-    }?
+    } }?
 }

@@ -25,11 +25,20 @@ pub fn Store.erase_person(s: view Store, who: str, dataset: u32, raw: str) -> Er
     let at = now_ms()
     let keys = with_writer<Vec<Vec<u8>>, core.Error>(s) { mut w => keys_of_person(mut w, dataset, raw)? }?
     if keys.is_empty() { fail core.Error.new(.NotFound, "no person has this id", "send the exact distinct id, as events shows it") }
-    add_line(erased_path(s.options.path), dataset, at, keys)?
-    begin_erase(s, who, dataset, keys, at)?
+    if (try record_erase(s, who, dataset, keys, at)) is .Err(e) {
+        if !(e.code is .DiskFull) { fail e }
+        // The same rule as for every change by a person: the reserve makes room for it.
+        with_writer<(), core.Error>(s) { mut w => if !w.full { set_full(s, mut w) } }?
+        record_erase(s, who, dataset, keys, at)?
+    }
     let r = try resume_erasures(s)
     let left = with_writer<i64, core.Error>(s) { mut w => conn_int(mut w.conn, "SELECT count(*) FROM erased WHERE done=0", [])? }?
     Erased { ids: keys.len(), pending: r.is_err() || left > 0 }
+}
+
+priv fn record_erase(s: view Store, who: str, dataset: u32, keys: Vec<Vec<u8>>, at: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    add_line(erased_path(s.options.path), dataset, at, keys)?
+    begin_erase(s, who, dataset, keys, at)?
 }
 
 priv fn keys_of_person(mut w: Writer, dataset: u32, raw: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { core.Error } {
@@ -44,11 +53,12 @@ priv fn keys_of_person(mut w: Writer, dataset: u32, raw: str) -> Vec<Vec<u8>> ne
     out
 }
 
-/// One line for each deletion: format, dataset, time, keys.
+/// One line for each deletion: format, dataset, time, keys. The empty line before it ends a line that a full disk
+/// or a crash cut off.
 priv fn add_line(path: str, dataset: u32, at: i64, keys: Vec<Vec<u8>>) needs { std.sys.Fs } fails { core.Error } {
     let fd = open_private(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
-    let line = "1 $dataset $at ${std.text.join([std.enc.hex_str(k) for k in keys], ",")}\n"
+    let line = "\n1 $dataset $at ${std.text.join([std.enc.hex_str(k) for k in keys], ",")}\n"
     std.sys.Fs.write_all(fd, std.bytes.of_str(line)) catch { e => fail io_error(e) }
     std.sys.Fs.sync(fd, .Stable) catch { e => fail io_error(e) }
 }
@@ -60,7 +70,7 @@ priv fn replay_erasures(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sy
     let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { e => fail io_error(e) })
     for line in text.lines() {
         let parts = line.split(" ")
-        // The last line may be cut off by a crash. Its deletion was not promised.
+        // A line may be cut off. Its deletion was not promised.
         if parts.len() != 4 || parts[0] != "1" { continue }
         let dataset = std.num.parse_u64(parts[1]) ?? 0
         let at = std.num.parse_i64(parts[2]) ?? 0

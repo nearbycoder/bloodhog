@@ -7,7 +7,7 @@ priv const FOREVER: i64 = 253_402_300_800_000
 /// Deletes the site. It is gone for everybody when this returns; its events and people are removed
 /// from the file by the next rounds of `Store.maintain`.
 pub fn Store.delete_site(s: view Store, who: str, slug: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "site.delete", slug), true) { mut c, mut _ =>
+    change<()>(s, log_of(who, "site.delete", slug), true) { mut c, mut _ => try {
         let site = int(site_row(mut c, slug)?)
         for r in conn_rows(mut c, "SELECT id FROM dataset WHERE site=?", [site.clone()])? {
             let _ = conn_run(mut c, "INSERT INTO gone(dataset,at,done) VALUES(?,?,0)", [r[0].clone(), int(now_ms())])?
@@ -17,7 +17,7 @@ pub fn Store.delete_site(s: view Store, who: str, slug: str) needs { std.sys.Fs,
         // A link group of one site is none.
         let _ = conn_run(mut c, "DELETE FROM link_group WHERE name IN (SELECT name FROM link_group GROUP BY name HAVING count(*)=1)", [])?
         let _ = conn_run(mut c, "DELETE FROM site WHERE id=?", [site])?
-    }?
+    } }?
 }
 
 /// Removes what deleted sites left. Every step can be repeated.

@@ -20,11 +20,11 @@ priv struct Log { who: str, action: str, target: str, detail: str }
 priv fn log_of(who: str, action: str, target: str, detail: str = "") -> Log { Log { who: who.clone(), action: action.clone(), target: target.clone(), detail: detail.clone() } }
 
 /// Runs `body` in a transaction and writes `log` in the same one. With `settings`, what the writer and
-/// the requests remember about sites is read again afterwards.
-priv fn change<R, E>(s: view Store, log: Log, settings: bool, body: (mut Conn, mut State) -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, E } {
+/// the requests remember about sites is read again afterwards. On a full disk the reserve makes room and `body` runs
+/// once more: this is how people delete something, and nobody should have to ask twice.
+priv fn change<R>(s: view Store, log: Log, settings: bool, body: (mut Conn, mut State) -> Result<R, core.Error> from { body }) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let w = take_writer(s)?
     defer give_writer(s, move w)
-    if w.stale { revive(s, mut w)? }
     // A failure is most often a wrong argument. Only a failed commit makes the caches wrong, and to
     // read them again costs time in a large database.
     errdefer {
@@ -32,7 +32,14 @@ priv fn change<R, E>(s: view Store, log: Log, settings: bool, body: (mut Conn, m
         w.state.folk.moved.clear()
         if !can_read(mut w.conn) { w.stale = true }
     }
-    let out = logged<R, E>(mut w.conn, mut w.state, log, body)?
+    let first = try change_once<R>(s, mut w, log, body)
+    if first is .Err(e) && e.code is .DiskFull {
+        // It may have been found out just now, and then the reserve is gone already.
+        if !w.full { set_full(s, mut w) }
+        w.stale = true
+        first = try change_once<R>(s, mut w, log, body)
+    }
+    let out = first?
     if settings {
         forget_books(mut w)
         load_held(s, mut w.conn)?
@@ -42,7 +49,12 @@ priv fn change<R, E>(s: view Store, log: Log, settings: bool, body: (mut Conn, m
     out
 }
 
-priv fn logged<R, E>(mut c: Conn, mut state: State, log: Log, body: (mut Conn, mut State) -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { core.Error, E } {
+priv fn change_once<R>(s: view Store, mut w: Writer, log: Log, body: (mut Conn, mut State) -> Result<R, core.Error> from { body }) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if w.stale { revive(s, mut w)? }
+    logged<R>(mut w.conn, mut w.state, log, body)?
+}
+
+priv fn logged<R>(mut c: Conn, mut state: State, log: Log, body: (mut Conn, mut State) -> Result<R, core.Error> from { body }) -> R needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let _ = conn_run(mut c, "BEGIN IMMEDIATE", [])?
     errdefer roll_back(mut c)
     add_entry(mut c, log, now_ms())?
@@ -66,7 +78,7 @@ priv fn read<R, E>(s: view Store, body: (mut Conn) -> R from { body } fails E) -
 
 /// Writes down something that changed nothing in the store, such as an export of people.
 pub fn Store.log(s: view Store, who: str, action: str, target: str, detail: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, action, target, detail), false) { mut _, mut _ => () }?
+    change<()>(s, log_of(who, action, target, detail), false) { mut _, mut _ => .Ok(()) }?
 }
 
 /// The audit log, newest first. `before` is the id of the last row the caller has, or 0.

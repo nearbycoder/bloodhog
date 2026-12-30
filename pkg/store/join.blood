@@ -101,7 +101,7 @@ priv fn open_merges(mut c: Conn, dataset: u32, kept: u32) -> Vec<i64> needs { st
 /// they had. The same two people are never joined again by an event.
 pub fn Store.unmerge(s: view Store, who: str, dataset: u32, merge: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let now = now_ms()
-    change<(), core.Error>(s, log_of(who, "person.unmerge", "dataset $dataset", "merge $merge"), false) { mut c, mut state =>
+    change<()>(s, log_of(who, "person.unmerge", "dataset $dataset", "merge $merge"), false) { mut c, mut state => try {
         let found = conn_first(mut c, "SELECT gone, kept, ids, props, hid FROM merge WHERE id=? AND dataset=? AND undone=0", [int(merge), int(dataset.to_i64())])?
         let .Some(r) = found else { fail core.Error.new(.NotFound, "no merge $merge that could be undone", "look the person up to see its merges") }
         let at = book_of(mut c, mut state, dataset)?
@@ -135,7 +135,7 @@ pub fn Store.unmerge(s: view Store, who: str, dataset: u32, merge: i64) needs { 
         for x in apart_from(mut c, dataset, kept)? { if x != gone { keep_apart(mut c, dataset, gone, x)? } }
         keep_apart(mut c, dataset, gone, kept)?
         forget_users(mut state, at, [gone, kept])
-    }?
+    } }?
 }
 
 priv fn id_bytes(ids: Vec<u32>) -> Vec<u8> {

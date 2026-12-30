@@ -44,11 +44,11 @@ priv fn slug_of(v: bsqlite.OwnedVal) -> Option<str> { if v is .Text(_) { .Some(a
 pub fn Store.annotate(s: view Store, who: str, site: Option<str>, ts: i64, note: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let t = note.trim()
     if t.is_empty() || t.len() > MAX_NOTE { fail core.Error.bad("a note has 1 to $MAX_NOTE bytes", "shorten it") }
-    change<i64, core.Error>(s, log_of(who, "annotation.add", site ?? "*"), false) { mut c, mut _ =>
+    change<i64>(s, log_of(who, "annotation.add", site ?? "*"), false) { mut c, mut _ => try {
         let at = site_or_null(mut c, site)?
         let _ = conn_run(mut c, "INSERT INTO annotation(site,ts,text,author,created) VALUES(?,?,?,?,?)", [at, int(ts), text(t), text(who), int(now_ms())])?
         conn_int(mut c, "SELECT last_insert_rowid()", [])?
-    }?
+    } }?
 }
 
 /// The notes in `[from, to)` for these sites and for all sites, oldest first.
@@ -59,9 +59,9 @@ pub fn Store.annotations(s: view Store, slugs: Vec<str>, from: i64, to: i64) -> 
 }
 
 pub fn Store.delete_annotation(s: view Store, who: str, id: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "annotation.delete", "annotation $id"), false) { mut c, mut _ =>
+    change<()>(s, log_of(who, "annotation.delete", "annotation $id"), false) { mut c, mut _ => try {
         if conn_run(mut c, "DELETE FROM annotation WHERE id=?", [int(id)])? == 0 { fail core.Error.new(.NotFound, "no annotation $id", "list them first") }
-    }?
+    } }?
 }
 
 priv fn doc_code(k: DocKind) -> i64 { match k { .Dashboard => 0, .Alert => 1 } }
@@ -74,15 +74,15 @@ pub fn Store.save_doc(s: view Store, who: str, id: i64, kind: DocKind, site: Opt
     if body.len() > MAX_BODY { fail core.Error.new(.TooLarge, "this ${doc_name(kind)} is over ${MAX_BODY / 1_024} KiB", "split it") }
     if (try std.json.Value.parse(body)).is_err() { fail core.Error.bad("the body is not JSON", "send one JSON value") }
     let now = now_ms()
-    change<i64, core.Error>(s, log_of(who, "${doc_name(kind)}.save", title), false) { mut c, mut _ =>
+    change<i64>(s, log_of(who, "${doc_name(kind)}.save", title), false) { mut c, mut _ => try {
         let at = site_or_null(mut c, site)?
         if id == 0 {
             let _ = conn_run(mut c, "INSERT INTO doc(kind,site,name,body,author,created,updated) VALUES(?,?,?,?,?,?,?)", [int(doc_code(kind)), at, text(title), text(body), text(who), int(now), int(now)])?
-            return conn_int(mut c, "SELECT last_insert_rowid()", [])?
+            return .Ok(conn_int(mut c, "SELECT last_insert_rowid()", [])?)
         }
         if conn_run(mut c, "UPDATE doc SET site=?, name=?, body=?, updated=? WHERE id=? AND kind=?", [at, text(title), text(body), int(now), int(id), int(doc_code(kind))])? == 0 { fail no_doc(kind, id) }
         id
-    }?
+    } }?
 }
 
 priv fn no_doc(kind: DocKind, id: i64) -> core.Error { core.Error.new(.NotFound, "no ${doc_name(kind)} $id", "list them first") }
@@ -98,7 +98,7 @@ pub fn Store.set_doc_state(s: view Store, id: i64, state: str) needs { std.sys.F
 }
 
 pub fn Store.delete_doc(s: view Store, who: str, kind: DocKind, id: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "${doc_name(kind)}.delete", "${doc_name(kind)} $id"), false) { mut c, mut _ =>
+    change<()>(s, log_of(who, "${doc_name(kind)}.delete", "${doc_name(kind)} $id"), false) { mut c, mut _ => try {
         if conn_run(mut c, "DELETE FROM doc WHERE id=? AND kind=?", [int(id), int(doc_code(kind))])? == 0 { fail no_doc(kind, id) }
-    }?
+    } }?
 }

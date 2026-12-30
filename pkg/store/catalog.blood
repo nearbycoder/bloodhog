@@ -151,7 +151,7 @@ priv fn next_number(mut c: Conn, name: str) -> i64 needs { std.sys.Fs } fails { 
 pub fn Store.create_site(s: view Store, who: str, slug: str, edit: core.SiteEdit) -> Vec<NewKey> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let keys = [new_token("bhp_")? for _ in ENVS]
     let now = now_ms()
-    change<Vec<NewKey>, core.Error>(s, log_of(who, "site.create", slug), true) { mut c, mut _ =>
+    change<Vec<NewKey>>(s, log_of(who, "site.create", slug), true) { mut c, mut _ => try {
         if conn_int(mut c, "SELECT count(*) FROM site WHERE slug=?", [text(slug)])? > 0 { fail core.Error.new(.Conflict, "there is a site '$slug' already", "choose another id, or use action update") }
         let site = next_number(mut c, "last_site")?
         let blank = core.Site { slug: slug.clone(), name: slug.clone() }
@@ -165,19 +165,19 @@ pub fn Store.create_site(s: view Store, who: str, slug: str, edit: core.SiteEdit
         }
         apply_edit(mut c, site, edit)?
         out
-    }?
+    } }?
 }
 
 /// Changes what `edit` names. `id_mode` and `keep_days` go to the dataset of `env`.
 pub fn Store.update_site(s: view Store, who: str, slug: str, env: core.Env, edit: core.SiteEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "site.update", slug, edit_text(env, edit)), true) { mut c, mut _ =>
+    change<()>(s, log_of(who, "site.update", slug, edit_text(env, edit)), true) { mut c, mut _ => try {
         let site = site_row(mut c, slug)?
         apply_edit(mut c, site, edit)?
         if edit.id_mode is .Some(m) { let _ = conn_run(mut c, "UPDATE dataset SET id_mode=? WHERE site=? AND env=?", [int(id_mode_code(m)), int(site), int(env_code(env))])? }
         if edit.keep_days is .Some(n) { let _ = conn_run(mut c, "UPDATE dataset SET keep_days=? WHERE site=? AND env=?", [int(n.to_i64()), int(site), int(env_code(env))])? }
         let shared = conn_int(mut c, "SELECT count(DISTINCT controller) FROM site JOIN link_group ON link_group.site=site.id WHERE link_group.name=(SELECT name FROM link_group WHERE site=?)", [int(site)])?
         if shared > 1 { fail core.Error.new(.Conflict, "the site shares people with sites of another controller", "take it out of its link group first") }
-    }?
+    } }?
 }
 
 priv fn edit_text(env: core.Env, e: core.SiteEdit) -> str {
@@ -214,10 +214,10 @@ priv fn apply_edit(mut c: Conn, site: i64, e: core.SiteEdit) needs { std.sys.Fs 
 
 /// An archived site takes no events and is left out of `*`. Its data stays.
 pub fn Store.archive_site(s: view Store, who: str, slug: str, archived: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, if archived { "site.archive" } else { "site.restore" }, slug), true) { mut c, mut _ =>
+    change<()>(s, log_of(who, if archived { "site.archive" } else { "site.restore" }, slug), true) { mut c, mut _ => try {
         let site = site_row(mut c, slug)?
         let _ = conn_run(mut c, "UPDATE site SET archived=? WHERE id=?", [flag(archived), int(site)])?
-    }?
+    } }?
 }
 
 priv fn add_key(mut c: Conn, dataset: i64, env: core.Env, kind: core.KeyKind, whole: str, now: i64) -> NewKey needs { std.sys.Fs } fails { core.Error } {
@@ -231,17 +231,17 @@ priv fn add_key(mut c: Conn, dataset: i64, env: core.Env, kind: core.KeyKind, wh
 pub fn Store.rotate_key(s: view Store, who: str, slug: str, env: core.Env, kind: core.KeyKind) -> NewKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let whole = new_token(if kind is .Public { "bhp_" } else { "bhs_" })?
     let now = now_ms()
-    change<NewKey, core.Error>(s, log_of(who, "key.rotate", slug, "${core.wire_name(env)} ${core.wire_name(kind)}"), true) { mut c, mut _ =>
+    change<NewKey>(s, log_of(who, "key.rotate", slug, "${core.wire_name(env)} ${core.wire_name(kind)}"), true) { mut c, mut _ => try {
         let dataset = dataset_row(mut c, slug, env)?
         let _ = conn_run(mut c, "UPDATE ingest_key SET state=1 WHERE dataset=? AND kind=? AND state=0", [int(dataset), int(kind_code(kind))])?
         add_key(mut c, dataset, env, kind, whole, now)?
-    }?
+    } }?
 }
 
 pub fn Store.set_key_state(s: view Store, who: str, key: u32, state: core.KeyState) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "key.${core.wire_name(state)}", "key $key"), true) { mut c, mut _ =>
+    change<()>(s, log_of(who, "key.${core.wire_name(state)}", "key $key"), true) { mut c, mut _ => try {
         if conn_run(mut c, "UPDATE ingest_key SET state=? WHERE id=?", [int(state_code(state)), int(key.to_i64())])? == 0 { fail core.Error.new(.NotFound, "no key $key", "sites lists the keys of a site") }
-    }?
+    } }?
 }
 
 pub fn Store.keys(s: view Store, slug: str) -> Vec<KeyInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -256,7 +256,7 @@ pub fn Store.keys(s: view Store, slug: str) -> Vec<KeyInfo> needs { std.sys.Fs, 
 pub fn Store.set_link_group(s: view Store, who: str, name: str, slugs: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if !core.is_slug(name) { fail core.Error.bad("'${core.one_line(core.clip(name, 64))}' cannot be a group name", "use lower-case letters, digits and -") }
     if slugs.len() == 1 { fail core.Error.bad("a link group needs two sites", "name at least two, or none to end the group") }
-    change<(), core.Error>(s, log_of(who, "link.set", name, std.text.join(slugs, " ")), true) { mut c, mut _ =>
+    change<()>(s, log_of(who, "link.set", name, std.text.join(slugs, " ")), true) { mut c, mut _ => try {
         let _ = conn_run(mut c, "DELETE FROM link_group WHERE name=?", [text(name)])?
         for slug in slugs {
             let site = site_row(mut c, slug)?
@@ -265,7 +265,7 @@ pub fn Store.set_link_group(s: view Store, who: str, name: str, slugs: Vec<str>)
         }
         let owners = conn_int(mut c, "SELECT count(DISTINCT controller) FROM site JOIN link_group ON link_group.site=site.id WHERE link_group.name=?", [text(name)])?
         if owners > 1 { fail core.Error.new(.Forbidden, "these sites have different controllers", "only sites of one controller can share people") }
-    }?
+    } }?
 }
 
 /// The sites of each link group.

@@ -168,11 +168,11 @@ pub fn Store.setup(s: view Store, token: str, email: str, name: str, password: s
     let open = read<bool, core.Error>(s) { mut c => is_setup(mut c, given)? }?
     if !open { fail wrong.clone() }
     let phc = hash_password(password)?
-    let id = change<u32, core.Error>(s, log_of(address, "user.setup", address), false) { mut c, mut _ =>
+    let id = change<u32>(s, log_of(address, "user.setup", address), false) { mut c, mut _ => try {
         if !is_setup(mut c, given)? { fail wrong.clone() }
         let _ = conn_run(mut c, "DELETE FROM meta WHERE k='setup'", [])?
         insert_user(mut c, address, phc, Member { name: name.clone(), role: .Owner })?
-    }?
+    } }?
     open_login(s, id)?
 }
 
@@ -195,37 +195,37 @@ priv fn member_text(m: Member) -> str { "role=${core.wire_name(m.role)} sites=${
 pub fn Store.add_user(s: view Store, who: str, email: str, password: str, member: Member) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let address = clean_email(email)?
     let phc = hash_password(password)?
-    change<u32, core.Error>(s, log_of(who, "user.add", address, member_text(member)), false) { mut c, mut _ => insert_user(mut c, address, phc, member)? }?
+    change<u32>(s, log_of(who, "user.add", address, member_text(member)), false) { mut c, mut _ => try { insert_user(mut c, address, phc, member)? } }?
 }
 
 /// Replaces everything but the address and the password. A disabled user is signed out.
 pub fn Store.update_user(s: view Store, who: str, id: u32, member: Member) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "user.update", "user $id", member_text(member)), false) { mut c, mut _ =>
+    change<()>(s, log_of(who, "user.update", "user $id", member_text(member)), false) { mut c, mut _ => try {
         let _ = user_row(mut c, id)?
         let _ = conn_run(mut c, "UPDATE user SET name=?, role=?, scopes=?, sites=?, disabled=? WHERE id=?", [text(core.clip(core.one_line(member.name), 100)), int(role_code(member.role)), int(member.extra.bits.to_i64()), text(refs_text(member.sites)), flag(member.disabled), int(id.to_i64())])?
         need_owner(mut c)?
         if member.disabled { sign_out_all(s, mut c, id)? }
-    }?
+    } }?
 }
 
 pub fn Store.delete_user(s: view Store, who: str, id: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "user.delete", "user $id"), false) { mut c, mut _ =>
+    change<()>(s, log_of(who, "user.delete", "user $id"), false) { mut c, mut _ => try {
         let _ = user_row(mut c, id)?
         let _ = conn_run(mut c, "DELETE FROM user WHERE id=?", [int(id.to_i64())])?
         need_owner(mut c)?
         sign_out_all(s, mut c, id)?
         let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
-    }?
+    } }?
 }
 
 /// Signs the user out everywhere.
 pub fn Store.set_password(s: view Store, who: str, id: u32, password: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let phc = hash_password(password)?
-    change<(), core.Error>(s, log_of(who, "user.password", "user $id"), false) { mut c, mut _ =>
+    change<()>(s, log_of(who, "user.password", "user $id"), false) { mut c, mut _ => try {
         let _ = user_row(mut c, id)?
         let _ = conn_run(mut c, "UPDATE user SET password=? WHERE id=?", [text(phc), int(id.to_i64())])?
         sign_out_all(s, mut c, id)?
-    }?
+    } }?
 }
 
 priv fn sign_out_all(s: view Store, mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } {
@@ -256,7 +256,7 @@ priv fn open_login(s: view Store, id: u32) -> Login needs { std.sys.Fs, std.sys.
     let now = now_ms()
     let user = read<User, core.Error>(s) { mut c => user_row(mut c, id)? }?
     let one = HeldLogin { hash: token_hash(token), user: id, created: now, expires: now + LOGIN_MS }
-    let written = try change<(), core.Error>(s, login_entry(id), false) { mut c, mut _ => insert_login(mut c, one)? }
+    let written = try change<()>(s, login_entry(id), false) { mut c, mut _ => try { insert_login(mut c, one)? } }
     // Whoever has to make room must be able to sign in.
     if written is .Err(e) { if e.code is .DiskFull { hold_login(s, one) } else { fail e } }
     Login { user, token, expires: now + LOGIN_MS }
@@ -293,12 +293,12 @@ pub fn Store.create_token(s: view Store, who: str, grant: Grant) -> NewToken nee
     let now = now_ms()
     let expires = match grant.days { .Some(d) => now + d.to_i64() * core.DAY_MS, .None => 0 }
     let detail = "scopes=${grant.scopes.text()} sites=${refs_text(grant.sites)}"
-    let token = change<Token, core.Error>(s, log_of(who, "token.create", name, detail), false) { mut c, mut _ =>
+    let token = change<Token>(s, log_of(who, "token.create", name, detail), false) { mut c, mut _ => try {
         let owner: Option<i64> = match grant.user { .Some(u) => .Some(user_row(mut c, u)?.id.to_i64()), .None => .None }
         let _ = conn_run(mut c, "INSERT INTO token(name,hash,scopes,sites,user,created,expires,used,revoked) VALUES(?,?,?,?,?,?,?,0,0)", [text(name), text(token_hash(whole)), int(grant.scopes.bits.to_i64()), text(refs_text(grant.sites)), opt_int(owner), int(now), int(expires)])?
         let .Some(r) = conn_first(mut c, "$TOKEN_COLUMNS WHERE id=last_insert_rowid()", [])? else { fail damaged("token") }
         token_from(r)?
-    }?
+    } }?
     NewToken { token, text: whole }
 }
 
@@ -311,9 +311,9 @@ pub fn Store.tokens(s: view Store) -> Vec<Token> needs { std.sys.Fs, std.sys.Clo
 }
 
 pub fn Store.revoke_token(s: view Store, who: str, id: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<(), core.Error>(s, log_of(who, "token.revoke", "token $id"), false) { mut c, mut _ =>
+    change<()>(s, log_of(who, "token.revoke", "token $id"), false) { mut c, mut _ => try {
         if conn_run(mut c, "UPDATE token SET revoked=1 WHERE id=?", [int(id.to_i64())])? == 0 { fail core.Error.new(.NotFound, "no token $id", "list the tokens") }
-    }?
+    } }?
 }
 
 /// What the bearer of an API token may do, or `.None` for a token that is unknown, revoked or too old.

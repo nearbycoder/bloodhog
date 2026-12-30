@@ -121,7 +121,7 @@ priv fn newest(mut all: Vec<core.Session>, limit: u64) {
 /// Makes the raw id `raw` a person of its own, without properties. The others keep theirs.
 pub fn Store.split_id(s: view Store, who: str, dataset: u32, raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let now = now_ms()
-    change<(), core.Error>(s, log_of(who, "person.split", "dataset $dataset"), false) { mut c, mut state =>
+    change<()>(s, log_of(who, "person.split", "dataset $dataset"), false) { mut c, mut state => try {
         let (id, person) = number_of(mut c, state.folk.secret, dataset, raw)?
         let others = [x for x in ids_of(mut c, dataset, person)? if x != id]
         if others.is_empty() { fail core.Error.new(.Conflict, "this is the only id of its person", "there is nothing to take apart") }
@@ -140,7 +140,7 @@ pub fn Store.split_id(s: view Store, who: str, dataset: u32, raw: str) needs { s
         let _ = conn_run(mut c, "INSERT INTO merge(dataset,gone,kept,ids,props,at,undone) VALUES(?,?,?,?,?,?,1)", [int(dataset.to_i64()), int(id.to_i64()), int(stay.to_i64()), blob(id_bytes([id])), blob(trait_bytes([])), int(now)])?
         keep_apart(mut c, dataset, id, stay)?
         forget_users(mut state, at, [id, person, stay])
-    }?
+    } }?
 }
 
 priv fn forget_users(mut state: State, at: u64, people: Vec<u32>) { for p in people { let _ = state.books[at].users.remove(p) } }
