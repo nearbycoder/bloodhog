@@ -28,16 +28,19 @@ This document is binding. If code needs to differ, change this file in the same 
 | `app/ui`, `app/wasm` | `ui`, `island` | none | pages, and the one WASM module with their four live parts, on blood-web |
 | `app/assets` | `assets` | none | style sheet, icon, blood-web's three small scripts, and `files.blood`, which holds all of them and the module, packed |
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
+| `app/site` | `site_app` | host | the `bloodhog-site` binary, which serves `site/` and is no part of the product |
+| `site/` | | | the website bloodhog.com as static files. `site/make` holds what `index.html` is made from |
 | `js/` | | | the browser counter (`tracker.js`), the only hand-written JavaScript of the product, and its build, which writes `pkg/wire/tracker_js.blood` |
-| `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script |
+| `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script; files with `site` in their name are for the website |
 | `tests/deploy/` | | | the release script against a repository on disk, and whether the files that say how bloodhog runs agree |
 | `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the counter in a real browser, the MCP SDKs, REST and the CLI, checked against a count made in the test |
 | `tests/ui/` | | | the pages in a real headless Chrome with made-up traffic, and `shots.mjs`, which takes pictures of all of them |
+| `tests/site/` | | | the program of the website driven from outside over HTTP: every file, and paths and headers that no browser sends |
 | `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
-`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node, Google Chrome (or `BROWSER=webkit` and the like) and, the first time, npm. It also fails when `tracker_js.blood` is not what `tracker.js` gives or is over its size limit. `node --test tests/deploy/*.test.mjs` needs Node and git. `scripts/ui.sh` runs `tests/ui`; it needs Node and a Chrome. CI runs all of them.
+`scripts/check.sh` runs check, lint and tests, then builds the website's program and runs `tests/site`, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node, Google Chrome (or `BROWSER=webkit` and the like) and, the first time, npm. It also fails when `tracker_js.blood` is not what `tracker.js` gives or is over its size limit. `node --test tests/deploy/*.test.mjs` needs Node and git. `scripts/ui.sh` runs `tests/ui`; it needs Node and a Chrome. CI runs all of them.
 
 `node scripts/build-ui.mjs` writes `app/assets/files.blood` and must run after a change to the style sheet, the live parts, `pkg/charts` or `app/wasm`; it needs `wasm-ld` from LLVM. The result is committed, so building the server needs no second target, and `scripts/check.sh` fails when it is older than its sources.
 
@@ -227,6 +230,20 @@ For sites that want to know where visits come from and what gets used, without f
 - Before `production` moves, the release checks that anyone can pull the image, because a new package on ghcr.io is private. Forks release only when their owner turns it on. Pull requests get a token that can only read.
 - The old container stops before the new one starts, because there is one writer. The new one waits for the data lock. Rolling back is moving `production` to an earlier commit, unless a migration ran.
 - A container can join a network that exists already under a stable alias (`BLOODHOG_NETWORK`, `BLOODHOG_ALIAS`), for hosts with a proxy of their own. On Coolify that network is `coolify` unless another one is named.
+
+## Website
+
+`site/` is bloodhog.com: one page and what it needs. `node site/make/build.mjs` writes `index.html`, `404.html`, `js/sample.js`, `robots.txt` and `sitemap.xml` after a change in `site/make`; the result is committed, and nothing is built later.
+
+`app/site` serves it. It reads the folder into memory at the start and packs the files with gzip, so a request never reaches the disk, and a path either is exactly the name of a file or gets `404.html`. It answers GET and HEAD, reads no body and no header about hosts or proxies. Files have no hash in their name, so browsers ask each time and get a 304; fonts are kept for a year, and a changed font needs a new name. `/login` leads to the server at app.bloodhog.com. A path or a request that is malformed gets a bare 400 from Blood's HTTP library, without the safety headers of all other answers. It sets no `Strict-Transport-Security`: as with bloodhog, that is up to the proxy that does TLS.
+
+`.github/workflows/site.yml` releases it, apart from bloodhog, when a push to `main` changes something of the website. It works like the release above, with these differences:
+
+- The image goes into the package of bloodhog under the tag `site-sha-` and the commit, because a package of its own would start private.
+- The branch is `production-site`. It holds `docker-compose.site.yml` with the image by digest, the licence and a README. Going back means moving that branch to an earlier commit.
+- A fork never releases it.
+
+On Coolify it is an application of its own: Docker Compose, branch `production-site`, file `docker-compose.site.yml`, the domain on port 8080 of the service `site`. It has no settings and no data. `ci.yml` still runs for every push, so a change of the website alone also releases bloodhog again.
 
 ## Operating limits
 

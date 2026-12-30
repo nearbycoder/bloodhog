@@ -43,7 +43,7 @@ test('the repository names no owner: images, addresses and hosts are examples', 
   for (const f of files) {
     const text = read(f)
     assert.doesNotMatch(text, /ghcr\.io\/(?!\$|OWNER)/, f)
-    for (const [host] of text.matchAll(/https?:\/\/[\w.-]+/g)) assert.match(host, /example\.com$|\/\/(github\.com|posthog\.com|127\.0\.0\.1|localhost|bloodhog|ghcr\.io)$/, `${f}: ${host}`)
+    for (const [host] of text.matchAll(/https?:\/\/[\w.-]+/g)) assert.match(host, /example\.com$|\/\/(github\.com|posthog\.com|127\.0\.0\.1|localhost|bloodhog(-site)?|ghcr\.io)$/, `${f}: ${host}`)
   }
 })
 
