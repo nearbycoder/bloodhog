@@ -1,0 +1,105 @@
+# bloodhog design
+
+Self-hosted product analytics for any web app or application, written in Blood. One container, one data volume, many sites, one place to ask questions. Humans use the web UI; agents use the API, CLI or MCP. All four run the same operations.
+
+This document is binding. If code needs to differ, change this file in the same commit and say why.
+
+## Principles
+
+1. **One operation layer.** Every read and write is one typed argument struct and one handler in `pkg/ops`. REST, CLI, MCP and UI are thin adapters over it. No adapter has logic of its own.
+2. **An accepted event is a stored event.** Ingest answers 200 only after a group commit with `synchronous=FULL`.
+3. **No app type in the core.** Meaning comes from goals (`@signup`, `@activate`, `@purchase`) that each site maps to its own events. SaaS, content, commerce, game, mobile, backend and CLI are presets: data, not code paths.
+4. **Honest numbers.** Never add up uniques. Mark incomplete periods. Say what was excluded, capped or sampled. An unreadable segment is an error, never a smaller number.
+5. **Private by default.** No raw IP or full user agent on disk. Query strings are stripped except for allow-listed keys. People are never joined across sites unless the operator puts those sites in a link group.
+6. **Small answers.** Default output for agents is a one-line summary, notes, and a compact table with a cursor.
+7. **Untrusted text is data.** Event names, URLs, titles and error messages come from the public. Escape them in HTML, never place them in tool descriptions, and mark them as data in agent output.
+
+## Layout
+
+| Path | Namespace | Caps | Holds |
+|---|---|---|---|
+| `pkg/core` | `core` | none | ids, event row, `Query` and result types, time zones and day boundaries, errors, scopes, compact table and columnar JSON output |
+| `pkg/wire` | `wire` | none | decode PostHog v0/v1 and native bodies, normalise, clean URLs, user agent and bot marks, channel rules, money |
+| `pkg/engine` | `engine` | none | segment codec, MemTable, kernels: trend, breakdown, funnel, retention, sessions, overlap, lifecycle |
+| `pkg/store` | `store` | Clock, Fs, Stdio, Random | the one SQLite file: hot log, segments, dictionaries, dedupe, identity, metadata, auth, audit, migrations |
+| `pkg/ops` | `ops` | from store | operation structs and handlers, permission checks, query admission |
+| `pkg/charts` | `charts` | none | SVG/HTML string charts used by UI and exports |
+| `app/server` | `server` | host | HTTP, ingest workers, writer, jobs, MCP over HTTP, static assets, UI pages |
+| `app/ui`, `app/wasm` | `ui`, `island` | none | pages and the WASM island on blood-web |
+| `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
+| `js/` | | | the browser tracker, the only hand-written JavaScript |
+| `deploy/` | | | Dockerfile, compose files, smoke test |
+
+Files stay under 800 lines. Packages without caps stay pure so they test fast and can compile to WASM.
+
+## Data model
+
+- **site**: slug, name, tags, domains with optional path prefix, time zone, currency, week start, controller, preset.
+- **dataset** = site + environment (`prod`, `staging`, `dev`), a dense u32. Everything is keyed by dataset. `localhost` and `*.local` traffic goes to `dev` even with the prod key. `dev` never appears in cross-site answers.
+- **key**: public (write only, in clients) or secret (trusted ingest), bound to a dataset. States: active, retired (accepted with a warning), blocked.
+- **event**: `ts` (corrected), `client_ts`, `received_at`, `uuid`, `name`, `aid`, `id_kind` (none, device, user, cookieless), `device`, `session`, `window`, `view`, `g0..g4`, `source`, `trusted`, `traffic` (normal, internal, bot, ci), `privacy` bits, host, path, screen, country, region, browser, os, device type, release, `amount` (i64 minor units, may be negative), `currency`, `txn`, and the cleaned remaining properties.
+- **aid** is the dense per-dataset id of the raw `distinct_id`. A person id is never written on an event; `aid -> person` is applied at query time, so a merge or its undo is one map change.
+- **session** rows hold entry facts (referrer domain, UTM, click id kind, landing path, channel), start, end, views, events, engaged time. 30 minutes idle, 24 hours at most. Server, CLI and import events never open a session.
+- **money**: one count per `(dataset, event name, txn)`; a trusted event beats an untrusted one. Currencies are never added together.
+- **groups**: up to 5 types per site; a slot is never reused.
+
+## Storage
+
+One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted, guarded by an exclusive lock on `/data/bloodhog.lock`. One writer task.
+
+- `hot` is the durable append-only log of events not yet in a segment.
+- `segment` + `seg_col` hold columnar zstd blobs. A segment covers one dataset and one UTC month, sorted by `ts`, at most 65,536 rows and 32 MiB of raw input. Every blob starts with a format version byte. Integer columns support negatives and the full 64-bit range.
+- Dictionaries (event names, property keys, values where needed, distinct ids) are per dataset. Property keys are capped at 1,000 per dataset; the rest go to one overflow column and raise a warning.
+- `dedupe` is keyed by `(dataset, uuid)`, partitioned by receive day, kept 30 days. Check and insert happen in the event's own transaction.
+- An old segment is deleted only when no running query holds a directory version that lists it.
+- No read transaction spans a query. Checkpoint (`TRUNCATE`) at start and after each flush, and on `ResourceLimit` checkpoint and retry.
+- Limits are in bytes as well as rows for the queue, group commit, MemTable, flush and merge.
+- A batch that cannot be stored is split until the bad event is isolated, dropped and counted; it never blocks others.
+- Disk nearly full: refuse ingest with 503 while deletes and reads still work. A reserve file is released to make room.
+- Deleting a person rewrites the segments holding them, removes their id strings, and records a tombstone that is replayed after a restore.
+- Backups: `VACUUM INTO` by the bundled `sqlite3`, then `integrity_check` on the copy.
+- Schema migrations are numbered, run at start in a transaction, and refuse a database newer than the binary.
+
+## Ingest
+
+Paths: `/i/v1/analytics/events` and `/i/v1/ai/events` (PostHog v1); `/batch/`, `/e/`, `/i/v0/e/`, `/capture/`, `/track/`, `/engage/` (v0); `/array/{key}/config` and `/config.js`; `/flags/` and `/decide/`; `/v1/events` (native, same shape as v1). Trailing slash optional.
+
+- Success is `200 {"status":1,"results":{}}`. Overload or full disk is `503` with `Retry-After`. Unknown key is `401`. A bad event inside a good batch is dropped, counted by reason and visible in ingest health.
+- Bodies are sniffed (gzip magic, JSON, base64, form), never trusted by header. At most 20 MiB compressed and 64 MiB inflated, 64 KiB per event (1 MiB for `$exception` and `$ai_*`), with a cap on bytes in flight.
+- CORS is open on ingest paths only, with no credentials.
+- Clock skew is corrected from the send time. Late events update their real day.
+- The client address is the N-th `X-Forwarded-For` entry from the right (`BLOODHOG_PROXY_HOPS`, default 1), used for rate limits, country and bot marks, then discarded.
+
+## Queries
+
+One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel, retention, sessions, web, revenue, errors, overlap, lifecycle), `events` or goals, `measure`, `actor` (person, session, device, group slot), `where`, `by`, `from`, `to`, `interval`, `tz`, `compare`, `limit`, `cursor`. `site` is a normal breakdown column.
+
+- Days, weeks and months use the site's time zone with explicit boundaries, so 23 and 25 hour days are right. Cross-site answers use each site's own days and say so.
+- Bots and internal traffic are excluded by default and counted in a note.
+- Funnels are ordered, with a conversion window. Equal timestamps go in step order; the first of two step-1 matches is kept.
+- Retention defaults to first-ever, at day 1, 7 and 30; unfinished periods are empty, not zero.
+- Admission: bounded concurrency, a deadline and a memory budget per query, in a pool separate from ingest. Cardinality is capped at top N plus `(other)`.
+- No SQL over events in the first release; raw export is available instead.
+
+## Access
+
+- First run prints a one-time setup token (or takes `BLOODHOG_SETUP_TOKEN`). No default password.
+- Passwords use argon2id. Session and API tokens are random and stored only as BLAKE3 hashes. Cookies are `__Host-`, HttpOnly, SameSite=Lax. Cookie-carrying writes need a same-origin check.
+- Tokens carry scopes and a site list. Person data needs `persons:read`, separate from every role. The default agent token can read reports and add annotations only.
+- Destructive operations return a preview and a confirm token first. Every write lands in the audit log with the token's name.
+
+## Agent surface
+
+Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`, `flags`, `flags_write`. Same structs as `/api/v1/*` and the CLI. MCP is stateless over `/mcp` (2025-06-18, 2025-11-25, 2026-07-28) with a bearer token; `bloodhog mcp` bridges stdio. Errors say what to send instead.
+
+## Client side
+
+- The tracker is hand-written JavaScript, because a WASM one measured 15 times larger. It handles SPA routes, bfcache, page leave, consent, GPC, sessions in `localStorage`, retries with stable event ids, errors, and `data-bh-event`. It uses `fetch` with `keepalive`, not `sendBeacon`. Storage names include the site key.
+- `id_mode` per dataset: `consent` (default: cookieless until the app reports consent), `persistent`, or `cookieless`.
+- PostHog SDKs work by changing their host.
+
+## Operating limits
+
+Exactly one replica. Comfortable to about 25 million events on a small VPS; that figure is an estimate until measured there.
+
+bloodhog is an independent project. It is not affiliated with or endorsed by PostHog.

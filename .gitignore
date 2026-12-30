@@ -1,0 +1,11 @@
+.blood/
+target/
+data/
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+.DS_Store
