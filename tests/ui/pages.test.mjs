@@ -81,17 +81,34 @@ test('from the setup token to the first event of a new site', async () => {
   }
 })
 
+test('the sign-in has the typefaces of the website, and the hog looks away while a password is typed', async () => {
+  const p = await b.page({ width: 390, height: 844 })
+  await p.go(`${s.url}/login`)
+  assert.deepEqual(await p.run(`document.fonts.ready.then(f => [...f].filter(x => x.status === 'loaded').map(x => x.family).sort())`), ['Bagel', 'Familjen'])
+  const eyes = () => p.run(`['.eyes', '.lids'].map(e => getComputedStyle(document.querySelector('.hog ' + e)).opacity)`)
+  assert.equal(await p.run('document.activeElement.name'), 'email')
+  assert.deepEqual(await eyes(), ['1', '0'])
+  await p.run(`document.querySelector('input[type=password]').focus()`)
+  assert.deepEqual(await eyes(), ['0', '1'])
+  assert.deepEqual(await p.run(STICKS_OUT), [])
+  clean(p)
+  p.close()
+})
+
 test('every page fits wide and narrow, names its fields and breaks no rule of its policy', async () => {
-  for (const width of [1440, 1280, 1024, 768, 390, 360, 320]) {
+  // Once more with letters as wide as on Linux, where it is narrow.
+  for (const [width, wide] of [[1440], [1280], [1024], [768], [390], [360], [320], [390, true], [320, true]]) {
+    await page.wide(wide ?? false)
     await page.look({ width })
     for (const [name, where] of PAGES) {
       await page.go(s.url + where)
       assert.equal(await page.run('location.pathname'), where.split('?')[0], 'still signed in')
-      assert.deepEqual(await page.run(STICKS_OUT), [], `${name} at ${width}`)
+      assert.deepEqual(await page.run(STICKS_OUT), [], `${name} at ${width}${wide ? ' with wide letters' : ''}`)
       if (width === 1440) assert.deepEqual(await page.run(UNCLEAR), [], name)
       if (name === 'not-found') page.problems.length = 0
     }
   }
+  await page.wide(false)
   await page.look()
   clean(page)
 })
