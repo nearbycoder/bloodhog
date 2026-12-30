@@ -256,11 +256,9 @@ priv fn delete_site(app: view App, req: http.Request, user: store.User, f: web.F
             about = "id"
         }
     }
-    let (notes, token) = preview_of(app, user, a)?
-    // The first note tells programs what to send, and the last one which operation archives.
-    let points = [ui.sentence(n) for n in notes if !n.contains("confirm=") && !n.starts_with("sites_write")]
-    points.push("Pages that still have the script go on working, but nothing they send is stored.")
-    points.push("To hide the site and keep its data, archive it.")
+    // Its notes are for programs. The page says the same in its own words.
+    let (_, token) = preview_of(app, user, a)?
+    let points: Vec<str> = ["Pages that still have the script go on working, but nothing they send is stored.", "To hide the site and keep its data, archive it."]
     let status: u16 = if wrong is .Some(_) { 409 } else { 200 }
     site_settings_view(app, req, user, SiteSay { at: ui.At { open: "delete", note: wrong, field: about, typed: move form_of(req), ..ui.At.new() }, ask: .Some(ui.Confirm { row: "delete", points, token }) }, status)?
 }

@@ -34,7 +34,7 @@ priv fn account_form(app: view App, req: http.Request, user: store.User) -> http
             if e.code.status() >= 500 { fail e.clone() }
             let what = field(f, "do")
             let about = match what {
-                "password" => if e.code is .Unauthorized { "current" } else { "password" },
+                "password" => if e.code is .Unauthorized | .Forbidden { "current" } else { "password" },
                 "token" => if field(f, "name").is_empty() { "name" } else { "" },
                 "tz" => "tz",
                 _ => "",

@@ -191,7 +191,7 @@ priv fn glance(mut v: web.View<web.Empty>, g: ServerState, p: SitesPage) {
     let live = [x.clone() for x in p.items if !x.site.archived]
     let stopped = [x.site.slug.clone() for x in live if x.stopped].len()
     let waiting = [x.site.slug.clone() for x in live if x.last is .None].len()
-    let sites = if stopped > 0 { Fact { dot: "look", text: if stopped == 1 { "1 has stopped" } else { "$stopped have stopped" }, more: "of ${live.len()}" } } else { Fact { dot: if live.is_empty() { "off" } else { "good" }, text: "${live.len()}", more: if waiting == 0 { "All have sent events" } else { "$waiting without an event yet" } } }
+    let sites = if stopped > 0 { Fact { dot: "look", text: if stopped == 1 { "1 has stopped" } else { "$stopped have stopped" }, more: "of ${live.len()}" } } else { Fact { dot: if live.is_empty() { "off" } else { "good" }, text: "${live.len()}", more: if live.is_empty() { "None added yet" } else if waiting == 0 { "All have sent events" } else { "$waiting without an event yet" } } }
     v.nav(class: "slab glance", label: "State of the server") { v =>
         for (name, fact, to) in [("Events", g.events(), "/settings/server#events"), ("Sites", sites.clone(), if stopped > 0 { "/settings?state=stopped" } else { "/settings" }), ("Disk", g.disk(), "/settings/server#disk"), ("Backups", g.backups(), "/settings/server?open=backups#backups"), ("Email", g.email(), "/settings/server#email")] {
             v.link(to) { v =>

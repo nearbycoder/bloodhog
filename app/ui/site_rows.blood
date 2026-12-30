@@ -312,7 +312,9 @@ priv fn delete_form(mut v: web.View<web.Empty>, s: SiteRows) {
             v.div(class: "btns") { v => v.submit("Delete…", class: "button quiet strong") }
             return
         }
-        quest(mut v, true, "Delete ${s.site.name}?", c.points) { v =>
+        let points: Vec<str> = [what_goes(s.arrival.seen)]
+        for x in c.points { points.push(x.clone()) }
+        quest(mut v, true, "Delete ${s.site.name}?", points) { v =>
             hidden(mut v, "confirm", c.token)
             let label = "Type ${s.site.slug} to go on"
             v.div(class: "fl") { v =>
@@ -322,4 +324,21 @@ priv fn delete_form(mut v: web.View<web.Empty>, s: SiteRows) {
             v.link(s.to(), class: "textual") { v => v.text("Cancel") }
         }
     }
+}
+
+/// How much a deletion takes, with the part of each environment where there is more than one.
+priv fn what_goes(seen: Vec<(core.Env, i64, u64)>) -> str {
+    let rest = "all its people, goals, flags and keys go for good."
+    if seen.is_empty() { return "It has no events. ${sentence(rest)}" }
+    let total: u64 = 0
+    for x in seen { total += x.2 }
+    let parts = [ "${charts.grouped(x.2)} in ${env_name(x.0)}" for x in seen ]
+    let split = if parts.len() > 1 { " (${std.text.join(parts, ", ")})" } else { "" }
+    "${charts.grouped(total)} ${core.noun(total, "event")}$split and $rest"
+}
+
+test "what a deletion takes is said in one sentence" {
+    assert what_goes([]) == "It has no events. All its people, goals, flags and keys go for good."
+    assert what_goes([(.Prod, 5, 1_607)]) == "1,607 events and all its people, goals, flags and keys go for good."
+    assert what_goes([(.Prod, 5, 1_607), (.Dev, 5, 3)]) == "1,610 events (1,607 in Production, 3 in Development) and all its people, goals, flags and keys go for good."
 }
