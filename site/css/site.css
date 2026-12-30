@@ -47,6 +47,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 figure { min-width: 0; }
 [hidden] { display: none !important; }
 :focus-visible { outline: 3px solid var(--ring); outline-offset: 3px; border-radius: 6px; }
+/* The text of a filled button is the colour of the ground around it. */
+.paper .button:focus-visible, .top:not([data-tone=ink], [data-tone=blood]) .hub:focus-visible { outline-color: var(--ink); }
 .skip { position: fixed; left: 12px; top: -80px; z-index: 20; background: var(--ink); color: var(--card); padding: 10px 16px; border-radius: 10px; }
 .skip:focus { top: 12px; }
 .fine { font-size: 15px; line-height: 1.4; color: var(--dim); }
@@ -381,7 +383,7 @@ footer .fine { width: 100%; }
   .lacks li { grid-template-columns: 1fr; padding: 11px 0; }
   .end .words { padding-bottom: 10px; padding-right: 26px; }
   .land { stroke-width: 6; }
-  .shed li:nth-child(1) { left: 6%; top: 12%; } .shed li:nth-child(2) { right: 6%; top: 17%; max-width: 44vw; } .shed li:nth-child(3) { left: 9%; bottom: auto; top: 24%; } .shed li:nth-child(4) { right: 4%; bottom: auto; top: 30%; }
+  .shed li:nth-child(1) { left: 6%; top: 12%; } .shed li:nth-child(2) { right: 6%; top: 17%; max-width: 44vw; } .shed li:nth-child(3) { left: 9%; bottom: auto; top: 24%; } .shed li:nth-child(4) { left: 3%; right: auto; bottom: auto; top: 30%; }
   .inside p { font-size: 16px; margin-top: 10px; }
 
   .pin .compare .words { display: block; } .pin .compare .words p { margin-top: 10px; }
@@ -407,6 +409,7 @@ footer .fine { width: 100%; }
 @media (max-width: 370px) {
   .bars li { grid-template-columns: 9.4em 1fr 2em; font-size: 13px; } .bars .bar { height: 14px; }
   .kept td svg { width: 34px; height: 34px; } .kept td span { font-size: 11px; }
+  .cause code { font-size: 9.5px; }
 }
 @media (min-width: 861px) and (max-height: 830px) {
   .hero { min-height: max(100svh, 690px); padding-bottom: 20px; }
