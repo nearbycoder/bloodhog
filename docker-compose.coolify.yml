@@ -5,7 +5,7 @@
 # Every variable set in Coolify reaches the server, so the settings of .env.example work there too.
 services:
   bloodhog:
-    image: ghcr.io/nearbycoder/bloodhog@sha256:06562fb7282bc68f30b6d3d9c39342aaf79679190c89e46fd264832d27ab758e
+    image: ghcr.io/nearbycoder/bloodhog@sha256:f632e5cb9b7abdcef3f84ff8c49acd6ca0673d4bffd786905313a754bc8ac8ab
     restart: unless-stopped
     # Longer than the 5 seconds the server gives open requests.
     stop_grace_period: 30s
