@@ -47,6 +47,8 @@ test "a rate over a week is that of all its visitors, and all sites are added be
 test "a new site has no average before its fourth day, and hours have none at all" {
     let b = board_of([curve([0, 0, 0, 0, 0, 0, 5, 7, 7, 7, 7, 7, 7, 1], level(0, 14), Option<u64>.Some(6))])
     assert line(b.site_weeks(b.sites[0], .Visitors)) == "- - - - - - - - - 6 6 6 6 -"
+    // All sites together begin with the first of them.
+    assert line(b.points(.Visitors))[..13] == "- - - - - - 5" && b.since() == .Some(6)
     let hours = board_of([curve(level(3, 24), level(3, 24))], .Hour)
     assert !hours.has_weeks() && line(hours.weeks(.Visitors)) == line(hours.points(.Visitors))
     assert hours.growth(hours.sites[0], .Visitors, false) is .None

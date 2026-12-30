@@ -103,6 +103,13 @@ pub fn Scene.value(s: Scene, i: u64, m: core.Metric) -> str {
     metric_unit(m).full(n)
 }
 
+/// The number of all sites together, told in the same way.
+pub fn Scene.value_of_all(s: Scene, m: core.Metric) -> str {
+    let .Some(n) = s.board.of_range(m) else { return "none" }
+    let of = s.board.rate_base()
+    if m is .Rate && of < FEW { "${(s.board.of_range(.Conversions) ?? 0.0).to_u64()} of $of" } else { metric_unit(m).full(n) }
+}
+
 /// How a number moved: words, and 1 for up, -1 for down or 0.
 @derive(Eq, Show)
 pub struct Delta { pub text: str = "", pub way: i64 = 0 }
@@ -134,7 +141,10 @@ pub fn Scene.delta(s: Scene, i: u64, m: core.Metric) -> Delta {
 }
 
 /// The change of all sites together.
-pub fn Scene.delta_of_all(s: Scene, m: core.Metric) -> Delta { delta_of(s.board.of_range(m), s.board.of_range(m, true), m) }
+pub fn Scene.delta_of_all(s: Scene, m: core.Metric) -> Delta {
+    if m is .Rate && (s.board.rate_base() < FEW || s.board.rate_base(true) < FEW) { return Delta {} }
+    delta_of(s.board.of_range(m), s.board.of_range(m, true), m)
+}
 
 // ── Charts ───────────────────────────────────────────────────────────────────────────────────────────
 

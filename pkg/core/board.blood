@@ -94,6 +94,13 @@ pub fn BoardSite.value(x: BoardSite, t: Tile, m: Metric) -> Option<f64> {
 /// How many a rate is a share of.
 pub fn BoardSite.rate_base(x: BoardSite, t: Tile) -> u64 { if x.counts_views { t.views } else { t.visitors + t.loads } }
 
+/// The same for all sites that have a goal.
+pub fn Board.rate_base(b: Board, before: bool = false) -> u64 {
+    let out: u64 = 0
+    for x in b.sites { if x.has_goal { out += x.rate_base(if before { x.total_before } else { x.total }) } }
+    out
+}
+
 /// One for each period. Nothing before the first event of the site.
 pub fn BoardSite.points(x: BoardSite, m: Metric, before: bool = false) -> Vec<Option<f64>> {
     let (list, since) = if before { (x.before.view_of(), x.since_before) } else { (x.now.view_of(), x.since) }
@@ -126,7 +133,8 @@ pub fn BoardSite.share_from(x: BoardSite, origin: Slice) -> Option<f64> {
 /// All sites together. Visitors are counted per site: who was on two sites counts on both. Sites without a number for `m`
 /// are not in it, and a rate is that of all sites with a goal together.
 pub fn Board.points(b: Board, m: Metric, before: bool = false) -> Vec<Option<f64>> {
-    [sum_of(b.sites, m, { x => if before { x.before[i] } else { x.now[i] } }) for i in 0..b.buckets.len()]
+    let since = earliest(b.sites, before) ?? 0
+    [if i < since { .None } else { sum_of(b.sites, m, { x => if before { x.before[i] } else { x.now[i] } }) } for i in 0..b.buckets.len()]
 }
 
 pub fn Board.of_range(b: Board, m: Metric, before: bool = false) -> Option<f64> { sum_of(b.sites, m, { x => if before { x.total_before } else { x.total } }) }
@@ -145,11 +153,11 @@ priv fn sum_of(sites: Vec<BoardSite>, m: Metric, tile: (BoardSite) -> Tile) -> O
 /// The first period with data of any site, when it is not the first of the range: the lines begin there.
 pub fn Board.since(b: Board) -> Option<u64> { earliest(b.sites) }
 
-/// The same for some of the sites.
-pub fn earliest(sites: Vec<BoardSite>) -> Option<u64> {
+/// The same for some of the sites, and for the range before.
+pub fn earliest(sites: Vec<BoardSite>, before: bool = false) -> Option<u64> {
     let out: Option<u64> = .None
     for x in sites {
-        let .Some(at) = x.since else { return .None }
+        let .Some(at) = (if before { x.since_before } else { x.since }) else { return .None }
         out = .Some(std.num.min(out ?? at, at))
     }
     out

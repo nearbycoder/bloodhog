@@ -218,7 +218,7 @@ test('a site is found while typing, also by its domain, and nothing found says s
   await page.go(`${s.url}/`)
   const names = `[...document.querySelectorAll('.site')].filter(e => e.offsetParent).map(e => e.innerText)`
   assert.equal((await page.run(names)).length, 8)
-  await page.fill('input[name=q]', 'ferrytimes.ex')
+  await page.fill('main input[name=q]', 'ferrytimes.ex')
   await page.until(`${names}.length === 1`)
   assert.deepEqual(await page.run(names), ['Ferry Times'])
   await page.type('zzz')

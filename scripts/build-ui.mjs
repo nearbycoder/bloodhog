@@ -19,6 +19,7 @@ const read = (path) => readFileSync(join(root, path))
 const files = [
   ['style.css', 'text/css; charset=utf-8', 'app/assets/style.css'],
   ['icon.svg', 'image/svg+xml', 'app/assets/icon.svg'],
+  ['ahead.json', 'application/speculationrules+json', 'app/assets/ahead.json'],
   ['blood-boot.min.js', 'text/javascript; charset=utf-8', 'app/assets/web/blood-boot.min.js'],
   ['blood-net.min.js', 'text/javascript; charset=utf-8', 'app/assets/web/blood-net.min.js'],
   ['blood-tap.min.js', 'text/javascript; charset=utf-8', 'app/assets/web/blood-tap.min.js'],

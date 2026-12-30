@@ -80,6 +80,9 @@ priv fn html(req: http.Request, status: u16, move body: Vec<u8>, secret: bool = 
         .with_header("Referrer-Policy", "same-origin")
         .with_header("Cross-Origin-Opener-Policy", "same-origin")
         .with_header("X-Frame-Options", "DENY")
+        // Browsers that know this load the page of a link while the pointer rests on it, so it is there at the click. Our
+        // pages change nothing when they are read. The page it was loaded for is thrown away with the one it was linked from.
+        .with_header("Speculation-Rules", "\"${assets.base()}/ahead.json\"")
         .with_header("Vary", "Accept-Encoding, Cookie")
         .with_header("Cache-Control", "no-store")
 }

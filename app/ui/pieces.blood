@@ -53,11 +53,11 @@ priv fn delta(mut v: web.View<web.Empty>, d: Delta) {
 priv fn metric_tabs(mut v: web.View<web.Empty>, s: Scene) {
     v.nav(class: "metrics", label: "What the page shows") { v =>
         for m in [core.Metric.Visitors, core.Metric.Views, core.Metric.Conversions, core.Metric.Rate] {
-            let .Some(n) = s.board.of_range(m) else { continue }
+            if s.board.of_range(m) is .None { continue }
             v.link(s.show(m), class: if m == s.metric { "on" } else { "" }) { v =>
                 if m == s.metric { v.attr("aria-current", "true") }
                 say(mut v, "span", "name", if m is .Visitors { "Visitors, counted per site" } else { s.label(m) })
-                say(mut v, "strong", "", metric_unit(m).full(n))
+                say(mut v, "strong", "", s.value_of_all(m))
                 delta(mut v, s.delta_of_all(m))
             }
         }

@@ -218,7 +218,7 @@ priv fn name_score(name: str, q: str) -> Option<(i64, Vec<bool>)> {
     let gaps = end + 1 - n - q.len()
     // Letters far apart are a match by chance.
     if gaps > q.len() * 4 { return .None }
-    .Some((900 - gaps.to_i64() * 20 + (if starts_word(name, n) { 60 } else { 0 }), hit))
+    .Some((900 - gaps.to_i64() * 20 + (if n == 0 { 80 } else if starts_word(name, n) { 60 } else { 0 }), hit))
 }
 
 priv fn same_at(name: str, i: u64, q: str) -> bool {

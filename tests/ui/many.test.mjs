@@ -205,6 +205,17 @@ test('few sites and almost no visitors are shown as what they are', async () => 
   p.close()
 })
 
+test('the page of a link is loaded while the pointer rests on it', async () => {
+  await page.go(`${crowd.url}/compare`)
+  await wait(500)
+  const link = await page.box('.menu a[href^="/reports"]')
+  await page.move(link.x + 5, link.y + 5)
+  await wait(900)
+  await page.after(() => page.click('.menu a[href^="/reports"]'))
+  assert.equal(await page.run(`performance.getEntriesByType('navigation')[0].deliveryType`), 'navigational-prefetch')
+  clean(page)
+})
+
 test('nothing moves for somebody who asked for that', async () => {
   const p = await b.page()
   await signIn(p, crowd.url, OWNER, PASSWORD)
