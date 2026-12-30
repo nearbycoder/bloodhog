@@ -148,8 +148,6 @@ priv fn person_change(app: view App, user: store.User, f: web.Form) -> str needs
             "withdrawn"
         }
         "password" => {
-            // Here the present one is not asked for, so nobody changes their own like this.
-            if std.text.ascii_lower_str(field(f, "email")) == user.email { fail core.Error.new(.Forbidden, "this is your own password", "change it under Your account") }
             let _ = app.desk.set_member(app.store, user, ops.MemberArgs { email: field(f, "email"), password: .Some(f.get("password") ?? "") })?
             "their-password"
         }

@@ -78,6 +78,8 @@ pub fn set_member(s: view store.Store, user: store.User, a: MemberArgs, notice: 
     mine.need(.MembersWrite)?
     let email = std.text.ascii_lower_str(a.email.trim())
     let old = s.users()?.find({ u => u.email == email })
+    // Whoever found an open browser could keep the account, if the present password was not asked for.
+    if a.password is .Some(_) && old is .Some(u) && u.id == user.id { fail core.Error.new(.Forbidden, "this is your own password", "change it with the present one: under Your account, with bloodhog password --as YOU, or with POST /api/v1/password") }
     let m = member_of(old, a)?
     match old {
         .Some(u) => {

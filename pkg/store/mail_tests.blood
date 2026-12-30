@@ -39,6 +39,35 @@ test "an invited user signs in only after choosing a password, and the link work
     }
 }
 
+test "an owner who has not chosen a password yet does not count as the one who is left" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let eve = with_eve(s)?
+        let ann = (s.users()?.find({ u => u.id != eve }) ?? return assert false).clone()
+        s.update_user("ann@example.com", eve, Member { name: "Eve", role: .Owner })?
+        assert outcome(try s.update_user("ann@example.com", ann.id, Member { name: "Ann", role: .Viewer })) == "conflict"
+        assert outcome(try s.update_user("ann@example.com", ann.id, Member { name: "Ann", role: .Owner, disabled: true })) == "conflict"
+        assert outcome(try s.delete_user("ann@example.com", ann.id)) == "conflict"
+        assert s.login("ann@example.com", "a long password")?.user.role is .Owner
+        // Once she has one, the two can change places.
+        let _ = s.use_link("bh_link_first", "a new password", .None)?
+        s.update_user("eve@example.com", ann.id, Member { name: "Ann", role: .Viewer })?
+        assert outcome(try s.delete_user("ann@example.com", eve)) == "conflict"
+    }
+}
+
+test "an owner who was only invited can be taken back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let eve = with_eve(s)?
+        s.update_user("ann@example.com", eve, Member { name: "Eve", role: .Owner })?
+        s.delete_user("ann@example.com", eve)?
+        assert s.users()?.len() == 1
+    }
+}
+
 test "a link ends with its time, with a newer invitation, and when the user may not sign in" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let s = open_test()?

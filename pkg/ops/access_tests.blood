@@ -31,6 +31,9 @@ test "a token never gives more than its user has, now or later" {
         assert code_of(try create_token(s, his, TokenArgs { name: "x", scopes: ["sites:write"] })) == "forbidden"
         assert code_of(try list_members(s, his)) == "forbidden"
         assert code_of(try set_member(s, his, MemberArgs { email: "bob@example.com", role: .Some(.Owner) })) == "forbidden"
+        // One's own password needs the present one, which nobody is asked for here.
+        assert code_of(try set_member(s, same, MemberArgs { email: "Ann@example.com", password: .Some("another long one") })) == "forbidden"
+        let _ = s.login("ann@example.com", "correct horse battery")?
         let wide = create_token(s, his, TokenArgs { name: "wide", sites: ["*"] })?.rows[0][0].text()
         let sees = s.bearer(wide)? ?? { fail core.Error.new(.Internal, "no bearer", "") }
         assert [r[0].text() for r in d.sites(s, sees, core.SitesArgs {})?.rows] == ["blog"]
