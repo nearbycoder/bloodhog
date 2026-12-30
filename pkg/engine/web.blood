@@ -1,8 +1,9 @@
 /// Visits by period or by value: visitors, bounces, length, engaged time, and how many reached a goal.
 ///
-/// A visit belongs to the period it began in. Fields a visit has one value of, such as channel or country,
-/// are read from the visit. Any other field, such as page, puts a visit under each value its events have,
-/// and then views and engaged time are those of the events with that value.
+/// A visit belongs to the period it began in, and a goal to the one its event happened in: see goals.blood.
+/// Fields a visit has one value of, such as channel or country, are read from the visit. Any other field, such as
+/// page, puts a visit under each value its events have, and then views and engaged time are those of the events with
+/// that value.
 namespace engine
 
 /// What the rows of one cut add up to. Visits are read in batches and forgotten after each, so only this and `Sums`
@@ -46,8 +47,12 @@ priv struct Sweep {
     visits: Visits
     /// Began in the batch and passes the filters a visit can answer.
     inside: Vec<bool>
-    /// Did the goal.
-    goal: Vec<bool>
+    /// Began outside the range, reached the goal inside it and passes the same filters. Only its goal counts.
+    late: Vec<bool>
+    /// Goals of visits that are `inside` or `late`, by visit: those of visit `v` are `hits[heads[v]..heads[v + 1]]`. No
+    /// `heads` when there are none.
+    hits: Vec<Reached>
+    heads: Vec<u32>
     /// Some event of it passed the other filters.
     counted: Vec<bool>
     /// For each cut the one value or period of each visit. Empty when events have the value.
@@ -244,22 +249,32 @@ priv fn add_up(mut r: Reader, ask: Ask, axis: Axis, earlier: bool, tell: bool, m
         let range = if earlier && axis.frames[i].before is .Some(b) { b } else { axis.frames[i].range }
         let periods = if earlier { single_ruler(range) } else { ruler(axis, i) }
         let facts = round_facts(p, cuts, part)?
-        // People whose goal belongs to their last visit before it, which is in an older batch.
-        let open = Set.new<u32>()
+        let goals = new_goals(mut r, ask, part, range, periods, facts)?
         let loose: u64 = 0
         let before = out.all.loads
         for b in batches(ask, part, range)? {
-            let x = read_sweep(mut r, ask, i, range, b, facts, tell, mut open)?
-            for c in mut cuts { x.own.push(own_codes(x.visits, periods, facts, part.site.slug, mut c)) }
-            count_sweep(mut r, ask, mut x, b, mut cuts, mut out)?
-            loose += add_visits(part.dataset.id_mode is .Views, x, mut cuts, mut out)
-            spend(r, sweep_size(x) + sums_size(out, cuts))?
+            loose += add_batch(mut r, ask, i, b, facts, tell, mut goals, mut cuts, mut out)?
         }
+        for b in credit_batches(ask, part, range, goals)? {
+            if !goals.stray.is_empty() { let _ = add_batch(mut r, ask, i, b, facts, false, mut goals, mut cuts, mut out)? }
+        }
+        add_strays(mut r, ask, part, mut goals, facts, mut cuts, mut out)?
         // Events that name no page load are one each, so those with a view say more.
         if loose > 0 { out.loose.push((part.site.slug.clone(), if out.all.loads > before { out.all.loads - before } else { loose })) }
         out.crowd += part.people.len()
     }
     out
+}
+
+/// Reads one batch of visits and adds it to the rows. Answers what `add_visits` does.
+priv fn add_batch(mut r: Reader, ask: Ask, i: u64, b: Batch, facts: Vec<core.Column>, tell: bool, mut goals: Goals, mut cuts: Vec<Cut>, mut out: Sums) -> u64 needs { Shelf } fails { core.Error } {
+    let part = ask.parts[i]
+    let x = read_sweep(mut r, ask, i, b, facts, tell, mut goals)?
+    for c in mut cuts { x.own.push(own_codes(x.visits, goals.periods, facts, part.site.slug, mut c)) }
+    count_sweep(mut r, ask, mut x, b, mut cuts, mut out)?
+    let loose = add_visits(part.dataset.id_mode is .Views, x, mut cuts, mut out)
+    spend(r, sweep_size(x) + goals_size(goals) + sums_size(out, cuts))?
+    loose
 }
 
 priv fn sums_size(x: Sums, cuts: Vec<Cut>) -> u64 {
@@ -268,7 +283,7 @@ priv fn sums_size(x: Sums, cuts: Vec<Cut>) -> u64 {
     n
 }
 
-priv fn sweep_size(x: Sweep) -> u64 { x.visits.size() + x.inside.len() * (3 + 4 * x.own.len()) }
+priv fn sweep_size(x: Sweep) -> u64 { x.visits.size() + x.inside.len() * (3 + 4 * x.own.len()) + x.hits.len() * 12 + x.heads.len() * 4 }
 
 /// The visit columns the filters, the cuts and the goal read.
 priv fn round_facts(p: core.Plan, cuts: Vec<Cut>, part: Part) -> Vec<core.Column> fails { core.Error } {
@@ -279,14 +294,26 @@ priv fn round_facts(p: core.Plan, cuts: Vec<Cut>, part: Part) -> Vec<core.Column
     out
 }
 
-/// Reads the visits that began in the batch.
-priv fn read_sweep(mut r: Reader, ask: Ask, i: u64, range: core.Range, b: Batch, facts: Vec<core.Column>, tell: bool, mut open: Set<u32>) -> Sweep needs { Shelf } fails { core.Error } {
+/// Reads the visits that began in the batch, and which of them reached the goal.
+priv fn read_sweep(mut r: Reader, ask: Ask, i: u64, b: Batch, facts: Vec<core.Column>, tell: bool, mut goals: Goals) -> Sweep needs { Shelf } fails { core.Error } {
     let part = ask.parts[i]
     let own = core.Range { from: b.from, to: b.to }
-    let visits = read_visits(mut r, ask, part, b.from, b.to, facts, if tell && b.share == 0 { .Some(own) } else { .None }, b, true)?
+    let visits = read_visits(mut r, ask, part, b.since, b.to, facts, if tell && b.share == 0 { .Some(own) } else { .None }, b, true)?
     let n = visits.stays.len()
-    let x = Sweep { part: i, inside: visits_inside(visits, own, ask.plan.where, facts), visits: move visits, goal: Vec.filled<bool>(n, false), counted: Vec.filled<bool>(n, false), own: [] }
-    if !ask.plan.events.is_empty() { mark_goals(mut r, ask, range, b, facts, mut x, mut open)? }
+    let passes = visits_passing(visits, ask.plan.where, facts)
+    let range = goals.range
+    let inside: Vec<bool> = Vec.with_capacity<bool>(n)
+    let late: Vec<bool> = Vec.with_capacity<bool>(n)
+    for v in 0..n {
+        let start = visits.stays[v].start
+        let here = start >= b.from && start < b.to
+        let counts = start >= range.from && start < range.to
+        inside.push(passes[v] && here && counts)
+        // Those outside the range are seen by several batches, and count in the one that is next to them.
+        late.push(goals.on && passes[v] && !counts && (here || (start < range.from && b.from == range.from) || (start >= range.to && b.to == range.to)))
+    }
+    let x = Sweep { part: i, visits: move visits, inside: move inside, late: move late, hits: [], heads: [], counted: Vec.filled<bool>(n, false), own: [] }
+    if goals.on { find_goals(mut r, ask, b, mut x, mut goals)? }
     x
 }
 
@@ -297,9 +324,9 @@ priv fn own_codes(v: Visits, periods: Ruler, facts: Vec<core.Column>, site: str,
     if is_site(f) { Vec.filled<u32>(v.stays.len(), c.words.find(site)) } else { fact_codes(v, facts, f, mut c.words) }
 }
 
-/// The visits that began in `range` and pass the filters a visit can answer.
-priv fn visits_inside(v: Visits, range: core.Range, where: Vec<core.Filter>, facts: Vec<core.Column>) -> Vec<bool> {
-    let out = [x.start != NEVER && x.start >= range.from && x.start < range.to for x in v.stays]
+/// The visits that pass the filters a visit can answer.
+priv fn visits_passing(v: Visits, where: Vec<core.Filter>, facts: Vec<core.Column>) -> Vec<bool> {
+    let out = [x.start != NEVER for x in v.stays]
     for f in where {
         if !is_visit_field(f.field) { continue }
         let at = facts.find_index({ c => f.field == core.Field.Column(c) }) ?? 0
@@ -328,44 +355,12 @@ priv fn place_in(ruler: Ruler, ts: i64) -> u32 {
     if after == 0 || after > ruler.places.len() { 0 } else { ruler.places[after - 1] }
 }
 
-priv fn mark_goals(mut r: Reader, ask: Ask, range: core.Range, b: Batch, facts: Vec<core.Column>, mut x: Sweep, mut open: Set<u32>) needs { Shelf } fails { core.Error } {
-    let part = ask.parts[x.part]
-    for person in open.items_view().to_vec() {
-        if x.visits.last_of(person.to_u64(), std.i64.MAX) is .Some(v) {
-            x.goal[v] = true
-            let _ = open.remove(person)
-        }
-    }
-    let s = plain_scan(part, std.num.max(range.from, b.from - core.SESSION_MAX_MS), b.to + core.SESSION_MAX_MS, ask.plan.traffic)
-    add_steps(mut s, part, part.site.steps(ask.plan.events)?, facts)?
-    for piece in pieces(ask, part, s.from, s.to) {
-        select(mut r, ask, part, x.visits, s, piece)?
-        if r.pick.is_empty() { continue }
-        read_own(mut r, ask, part, x.visits)?
-        let blind = part.dataset.id_mode is .Views
-        if !blind { load(mut r, ask, part, [C_AID, C_TS])? }
-        for i in 0..r.pick.len() {
-            if r.who[i] != NOBODY && x.visits.stays[r.who[i].to_u64()].start != NEVER {
-                x.goal[r.who[i].to_u64()] = true
-                continue
-            }
-            if blind { continue }
-            let row = r.pick[i].to_u64()
-            let ts = r.lanes[lane_of(r, C_TS)].wide[row]
-            let aid = id_at(r.lanes[lane_of(r, C_AID)], row)
-            // Each event without a visit is looked at once, in the batch of its own time.
-            if aid == 0 || ts < b.from || ts >= b.until { continue }
-            let person = person_of(part, aid)?
-            if x.visits.last_of(person, ts) is .Some(v) { x.goal[v] = true } else if b.from > range.from { let _ = open.insert(person.to_u32()) }
-        }
-    }
-}
-
 /// Finds out which visits count, and adds their views and times to the rows.
 priv fn count_sweep(mut r: Reader, ask: Ask, mut x: Sweep, b: Batch, mut cuts: Vec<Cut>, mut out: Sums) needs { Shelf } fails { core.Error } {
     let others = [f.clone() for f in ask.plan.where if is_event_field(f.field)]
     if others.is_empty() {
         for v in 0..x.inside.len() {
+            if x.late[v] { x.counted[v] = true }
             if !x.inside[v] { continue }
             x.counted[v] = true
             out.all.views += x.visits.stays[v].views
@@ -401,7 +396,8 @@ priv struct Pass {
 /// `others` count.
 priv fn read_events_of(mut r: Reader, ask: Ask, mut x: Sweep, b: Batch, others: Vec<core.Filter>, mut cuts: Vec<Cut>, mut out: Sums) needs { Shelf } fails { core.Error } {
     let part = ask.parts[x.part]
-    let s = plain_scan(part, b.from, b.to + core.SESSION_MAX_MS, ask.plan.traffic)
+    let from = if x.late.contains(true) { b.since - core.SESSION_MAX_MS } else { b.from }
+    let s = plain_scan(part, from, b.to + core.SESSION_MAX_MS, ask.plan.traffic)
     add_filters(mut s, part, others, [])?
     let engaged = part.keys.find_index({ k => k == core.P_ENGAGED_MS }) ?? 0
     let n = x.inside.len()
@@ -415,7 +411,7 @@ priv fn read_events_of(mut r: Reader, ask: Ask, mut x: Sweep, b: Batch, others: 
         select(mut r, ask, part, x.visits, s, piece)?
         if r.pick.is_empty() { continue }
         read_own(mut r, ask, part, x.visits)?
-        keep_inside(mut r, x.inside)
+        keep_wanted(mut r, x)
         if r.pick.is_empty() { continue }
         load(mut r, ask, part, [C_NAME])?
         if engaged != 0 { load(mut r, ask, part, [C_PROPS + engaged.to_u32()])? }
@@ -423,7 +419,12 @@ priv fn read_events_of(mut r: Reader, ask: Ask, mut x: Sweep, b: Batch, others: 
         let time = if engaged == 0 { NO_LANE } else { lane_of(r, C_PROPS + engaged.to_u32()) }
         // What each event adds.
         let adds: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(r.pick.len())
-        for row in r.pick { adds.push((if s.kinds[id_at(r.lanes[name], row.to_u64())] is .View { 1 } else { 0 }, if time == NO_LANE { 0 } else { positive(r.lanes[time], row.to_u64()) })) }
+        for i in 0..r.pick.len() {
+            let row = r.pick[i]
+            // Of a visit that began outside the range only the goal counts.
+            if !x.inside[r.who[i].to_u64()] { adds.push((0, 0)); continue }
+            adds.push((if s.kinds[id_at(r.lanes[name], row.to_u64())] is .View { 1 } else { 0 }, if time == NO_LANE { 0 } else { positive(r.lanes[time], row.to_u64()) }))
+        }
         if !others.is_empty() { add_events(r.who, adds, mut x, mut cuts, mut out) }
         for q in mut passes {
             split(mut r, ask, part, x.visits, q.look, mut cuts[q.cut].words)?
@@ -454,16 +455,19 @@ priv fn read_events_of(mut r: Reader, ask: Ask, mut x: Sweep, b: Batch, others: 
             let _ = q.pairs.add(slot.to_u64(), v)
         }
         let sums = std.mem.replace(mut cuts[q.cut].sums, new_rows())
-        q.pairs.each { at, v => add_visit(mut sums.list[at], x, v, blind, out.crowd, at, mut sums.people, mut sums.goals) }
+        q.pairs.each { at, v =>
+            add_visit(mut sums.list[at], x, v, blind, out.crowd, at, mut sums.people)
+            sums.list[at].converted += new_goals_of(x, v, blind, out.crowd, at, mut sums.goals)
+        }
         cuts[q.cut].sums = move sums
     }
 }
 
 /// Drops the selected events of visits that do not count. `r.who` has their visits.
-priv fn keep_inside(mut r: Reader, inside: Vec<bool>) {
+priv fn keep_wanted(mut r: Reader, x: Sweep) {
     let kept: u64 = 0
     for i in 0..r.pick.len() {
-        if r.who[i] == NOBODY || !inside[r.who[i].to_u64()] { continue }
+        if r.who[i] == NOBODY || !(x.inside[r.who[i].to_u64()] || x.late[r.who[i].to_u64()]) { continue }
         r.pick[kept] = r.pick[i]
         r.mask[kept] = r.mask[i]
         r.who[kept] = r.who[i]
@@ -494,25 +498,31 @@ priv fn add_visits(blind: bool, x: Sweep, mut cuts: Vec<Cut>, mut out: Sums) -> 
     let loose: u64 = 0
     for v in 0..x.counted.len() {
         if !x.counted[v] { continue }
-        if x.visits.stays[v].loose && !blind { loose += 1 }
-        add_visit(mut out.all, x, v, blind, out.crowd, 0, mut out.people, mut out.goals)
+        if x.visits.stays[v].loose && x.inside[v] && !blind { loose += 1 }
+        add_visit(mut out.all, x, v, blind, out.crowd, 0, mut out.people)
+        out.all.converted += new_goals_of(x, v, blind, out.crowd, 0, mut out.goals)
     }
     for k in 0..cuts.len() {
         if x.own[k].is_empty() { continue }
         for v in 0..x.counted.len() {
             if !x.counted[v] { continue }
+            if cuts[k].by is .None { add_period_goals(mut cuts[k].sums, x, v, blind, out.crowd) }
             let slot = slot_of(cuts[k].slots, x.own[k][v].to_u64())
-            if slot != NOWHERE { add_visit(mut cuts[k].sums.list[slot.to_u64()], x, v, blind, out.crowd, slot.to_u64(), mut cuts[k].sums.people, mut cuts[k].sums.goals) }
+            if slot == NOWHERE || (cuts[k].by is .None && !x.inside[v]) { continue }
+            let at = slot.to_u64()
+            grow_to(mut cuts[k].sums.list, at + 1, core.Visit {})
+            add_visit(mut cuts[k].sums.list[at], x, v, blind, out.crowd, at, mut cuts[k].sums.people)
+            if !(cuts[k].by is .None) { cuts[k].sums.list[at].converted += new_goals_of(x, v, blind, out.crowd, at, mut cuts[k].sums.goals) }
         }
     }
     loose
 }
 
-/// A visitor counts once in each row, for the goal too. Where nobody is told apart each page load counts for itself.
-priv fn add_visit(mut sum: core.Visit, x: Sweep, v: u64, blind: bool, crowd: u64, at: u64, mut people: Uniq, mut goals: Uniq) {
+/// A visitor counts once in each row. Where nobody is told apart each page load counts for itself.
+priv fn add_visit(mut sum: core.Visit, x: Sweep, v: u64, blind: bool, crowd: u64, at: u64, mut people: Uniq) {
+    if !x.inside[v] { return }
     let s = x.visits.stays[v]
     if blind || s.loose {
-        if x.goal[v] { sum.converted += 1 }
         if s.views > 0 { sum.loads += 1 }
         return
     }
@@ -521,7 +531,5 @@ priv fn add_visit(mut sum: core.Visit, x: Sweep, v: u64, blind: bool, crowd: u64
     sum.duration_ms += ms.to_u64()
     if s.views == 1 && s.actions == 0 && ms < core.BOUNCE_MS { sum.bounced += 1 }
     if s.person == NOBODY { return }
-    let person = crowd + s.person.to_u64()
-    if people.add(at, person) { sum.visitors += 1 }
-    if x.goal[v] && goals.add(at, person) { sum.converted += 1 }
+    if people.add(at, crowd + s.person.to_u64()) { sum.visitors += 1 }
 }

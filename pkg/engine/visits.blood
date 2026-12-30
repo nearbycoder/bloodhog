@@ -123,18 +123,23 @@ priv struct Batch {
     to: i64
     /// Later visits are not asked who began them. The newest batch goes a day beyond the range.
     until: i64
+    /// Visits are complete from here on. Before `from` only where all visits have to be there at once.
+    since: i64
     share: u64 = 0
     of: u64 = 1
 }
+
+@inline
+priv fn in_share(b: Batch, id: u64) -> bool { b.of == 1 || (std.rand.splitmix_mix(id) >> 32) % b.of == b.share }
 
 /// Splits the visits of a range so that no batch is about more than `Ask.batch` events, newest first. A batch has whole
 /// days, and its visits have events a day further out.
 priv fn batches(ask: Ask, part: Part, range: core.Range) -> Vec<Batch> fails { core.Error } {
     let day = core.SESSION_MAX_MS
     let blind = part.dataset.id_mode is .Views
-    let whole = Batch { from: range.from, to: range.to, until: range.to + day }
+    let whole = Batch { from: range.from, to: range.to, until: range.to + day, since: range.from }
     // Whether an event is such a goal depends on its visit, which can be in any batch.
-    if !blind { for step in part.site.steps(ask.plan.events)? { for m in step.any { if m.where.any({ f => f.field is .Column(c) && c.is_session() }) { return [whole] } } } }
+    if !blind { for step in part.site.steps(ask.plan.events)? { for m in step.any { if m.where.any({ f => f.field is .Column(c) && c.is_session() }) { return [Batch { since: range.from - CREDIT_MS, ..whole }] } } } }
     let most = std.num.max(std.num.min(ask.batch, ask.memory / BATCH_BYTES), 1)
     let all = pieces(ask, part, range.from - day, range.to + day)
     let rows: u64 = 0
@@ -159,7 +164,8 @@ priv fn batches(ask: Ask, part: Part, range: core.Range) -> Vec<Batch> fails { c
             sum += events[end + 1]
         }
         let to = range.to - (at - 1).to_i64() * day
-        let one = Batch { from: if end == days { range.from } else { range.to - end.to_i64() * day }, to, until: if at == 1 { range.to + day } else { to } }
+        let from = if end == days { range.from } else { range.to - end.to_i64() * day }
+        let one = Batch { from, to, since: from, until: if at == 1 { range.to + day } else { to } }
         let of = if blind { (sum + most - 1) / most } else { 1 }
         for share in 0..of { out.push(Batch { share, of, ..one }) }
         at = end + 1
@@ -216,7 +222,7 @@ fn Visits.last_of(v: Visits, person: u64, ts: i64) -> Option<u64> {
 /// Reads the visits that began in `[from, to)`. Their events may lie a day further out on both sides, the
 /// longest a visit can last. Visits that began earlier or later are there too but may be cut short. `trace` keeps which
 /// visit each event belongs to, for `read_own`.
-priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>, tell: Option<core.Range> = .None, batch: Batch = Batch { from: 0, to: 0, until: std.i64.MAX }, trace: bool = false) -> Visits needs { Shelf } fails { core.Error } {
+priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>, tell: Option<core.Range> = .None, batch: Batch = Batch { from: 0, to: 0, until: std.i64.MAX, since: 0 }, trace: bool = false) -> Visits needs { Shelf } fails { core.Error } {
     let v = new_visits(facts, ask.seed)
     let s = plain_scan(part, from - core.SESSION_MAX_MS, to + core.SESSION_MAX_MS, ask.plan.traffic)
     s.tell = tell
@@ -238,7 +244,7 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
         if keep { path.visits = Vec.filled<u32>((r.pick[r.pick.len() - 1] - r.pick[0]).to_u64() + 1, 0) }
         for i in 0..r.pick.len() {
             let id = visit_id(part, r.lanes, of, r.pick[i].to_u64())
-            if id == 0 || (batch.of > 1 && (std.rand.splitmix_mix(id) >> 32) % batch.of != batch.share) { continue }
+            if id == 0 || !in_share(batch, id) { continue }
             r.pick[kept] = r.pick[i]
             kept += 1
             let at = v.index.add(id)

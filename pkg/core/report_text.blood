@@ -190,7 +190,7 @@ priv fn visit_cells(now: Visit, before: Option<Visit>, goal: bool, compare: bool
         // Without visits it is the time of each view.
         Cell.mean(now.engaged_ms.to_f64() / 1000.0, if now.sessions == 0 { now.views } else { now.sessions }),
     ]
-    if goal { add_cells(mut out, [Cell.count(now.converted), Cell.share(now.converted, now.visitors + now.loads)]) }
+    if goal { add_cells(mut out, [Cell.count(now.converted), Cell.rate(now.converted, now.visitors + now.loads)]) }
     if compare {
         let old: Cell = match before { .Some(b) => Cell.count(b.visitors), .None => .Empty }
         out.push(old.clone())
@@ -220,6 +220,7 @@ priv fn visits_table(v: Visits, a: About, p: Plan) -> Table {
         let blind = v.total.now.loads
         out.notes.push(if blind == 0 { "converted are visitors that did $g" } else { "converted are visitors that did $g, each once, and page loads without a visitor that led to it. rate is their share of all visitors and of the ${plural(blind, "page load")} without one" })
     }
+    if goal && v.rows.any({ r => r.now.converted > r.now.visitors + r.now.loads }) { out.notes.push("a goal counts when it happened, also when the visit began before that or is not known, so converted can be more than came. Then there is no rate") }
     // The order is by a number that no column has.
     if p.by is .Some(_) && v.rows.len() > 1 && v.total.now.visitors > 0 && v.total.now.loads > 0 { out.notes.push("largest first, by visitors and page loads without a visitor together") }
     push_capped(mut out, v.values, by_name(p))

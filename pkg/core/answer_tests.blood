@@ -67,6 +67,7 @@ test "unknown is not zero" {
     assert a.to_text() == "x\na|b|c|d|e|f\n|0|1.5|12.3%|-19.99 EUR|"
     assert a.to_json() == "{\"head\":\"x\",\"notes\":[],\"cols\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\"],\"rows\":[[null,0,1.5,0.1234,\"-19.99 EUR\",null]]}"
     assert Cell.share(1, 0) == .Empty && Cell.mean(4.0, 0) == .Empty && Cell.share(1, 4) == .Share(0.25)
+    assert Cell.rate(1, 0) == .Empty && Cell.rate(5, 4) == .Empty && Cell.rate(4, 4) == .Share(1.0) && Cell.rate(0, 4) == .Share(0.0)
     assert Cell.Real(100.0).text() == "100" && Cell.Real(-0.001).text() == "0" && Cell.Share(1.0).text() == "100%"
 }
 

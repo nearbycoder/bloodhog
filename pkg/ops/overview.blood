@@ -130,7 +130,7 @@ priv fn line_cells(l: Line, zone: core.Zone) -> Vec<core.Cell> {
         if l.blind { .Empty } else { core.Cell.count(l.now.sessions) },
         core.Cell.count(l.now.views),
         if l.has_goal { core.Cell.count(l.converted) } else { .Empty },
-        if l.has_goal { core.Cell.share(l.converted, crowd(l) + if l.blind { 0 } else { l.now.loads }) } else { .Empty },
+        if l.has_goal { core.Cell.rate(l.converted, crowd(l) + if l.blind { 0 } else { l.now.loads }) } else { .Empty },
         cash,
         core.Cell.count(l.events),
         core.Cell.count(l.errors),

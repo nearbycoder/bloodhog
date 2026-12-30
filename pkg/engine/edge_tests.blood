@@ -334,3 +334,71 @@ test "page loads and visits are counted in little memory, however many there are
         }
     }
 }
+
+priv fn put(mut w: World, at: i64, name: u32, aid: u32, session: u64, view: str, referrer: str, source: core.Source) {
+    let row = loose_row(at, name, view, if source is .Server { "" } else { "/" }, referrer, source)
+    row.ids.aid = aid
+    row.ids.session = session
+    if aid != 0 { row.event.id_kind = .User }
+    w.rows.push(row)
+}
+
+test "a goal without a visit in the range counts once, under the visit before it or under its own values" {
+    let day = core.DAY_MS
+    let w = World { rows: [], parts: 1, days: 60 }
+    // Paid by a backend that knows the person: ten days after their visit, twice, and somebody who never came.
+    put(mut w, 30 * day, 1, 21, 1, "", "news.example", .Web)
+    put(mut w, 40 * day + 10, 10, 21, 0, "", "", .Server)
+    put(mut w, 41 * day + 10, 10, 21, 0, "", "", .Server)
+    put(mut w, 40 * day + 20, 10, 22, 0, "", "", .Server)
+    // Somebody whose only visit is older than thirty days before the range.
+    put(mut w, 2 * day, 1, 23, 2, "", "news.example", .Web)
+    put(mut w, 40 * day + 30, 10, 23, 0, "", "", .Server)
+    // A page load without a visitor, opened before midnight, that reaches the goal twice after it.
+    put(mut w, 40 * day - 5_000, 1, 0, 0, "v1", "blog.example", .Web)
+    put(mut w, 40 * day + 5_000, 10, 0, 0, "v1", "", .Web)
+    put(mut w, 40 * day + 6_000, 10, 0, 0, "v1", "", .Web)
+    // One that stays inside, and one after the range that tells nothing about it.
+    put(mut w, 40 * day + 7_000, 1, 0, 0, "v2", "blog.example", .Web)
+    put(mut w, 40 * day + 8_000, 10, 0, 0, "v2", "", .Web)
+    put(mut w, 42 * day - 9_000, 1, 0, 0, "v3", "blog.example", .Web)
+    put(mut w, 42 * day + 9_000, 10, 0, 0, "v3", "", .Web)
+    w.rows.sort_by { a, b => a.event.ts.cmp(b.event.ts) }
+    let c = Case { world: w, stored: store_world(w, 5)?, now: START + 60 * day }
+    let base = core.Query { kind: .Web, events: ["play"], from: "2026-11-10", to: "2026-11-11", tz: .Some("UTC") }
+    for batch in [400_000u64, 3, 1] {
+        let .Visits(v) = ask_engine(c, test_ask(c, core.Query { by: .Some("referrer"), ..base.clone() }, [], false, batch)?)?.data else { assert false; return }
+        assert v.total.now == core.Visit { views: 2, converted: 5, loads: 2 }
+        let rows = [("${x.key.text([])}", x.now.converted, x.now.loads) for x in v.rows]
+        rows.sort_by { a, b => a.0.cmp(b.0) }
+        assert rows == [("(none)", 2, 0), ("blog.example", 2, 2), ("news.example", 1, 0)]
+        let .Visits(pages) = ask_engine(c, test_ask(c, core.Query { by: .Some("page"), ..base.clone() }, [], false, batch)?)?.data else { assert false; return }
+        assert [(x.key.clone(), x.now.converted, x.now.views) for x in pages.rows] == [(core.Slice.Is("/"), 3, 2), (core.Slice.Missing, 2, 0)]
+        let .Visits(some) = ask_engine(c, test_ask(c, core.Query { where: ["referrer=news.example"], ..base.clone() }, [], false, batch)?)?.data else { assert false; return }
+        assert some.total.now == core.Visit { converted: 1 }
+        // By day a goal is where it happened: the person who paid on both days is in both.
+        let .Visits(days) = ask_engine(c, test_ask(c, core.Query { kind: .Sessions, interval: .Day, ..base.clone() }, [], false, batch)?)?.data else { assert false; return }
+        assert [x.now.converted for x in days.rows] == [5, 1] && days.total.now.converted == 5
+        let .Trend(t) = ask_engine(c, test_ask(c, core.Query { kind: .Trend, measure: "conversions", interval: .Day, ..base.clone() }, [], false, batch)?)?.data else { assert false; return }
+        assert t.series[0].points == [core.Cell.Int(5), core.Cell.Int(1)] && t.series[0].total == core.Cell.Int(5)
+    }
+}
+
+test "a site that counts views gives a goal to the page load it names, and one that names none to nobody" {
+    let day = core.DAY_MS
+    let w = World { rows: [], parts: 1, days: 12 }
+    for (at, name, view, from, source) in [
+        (10 * day - 5_000, 1u32, "v1", "news.example", core.Source.Web), (10 * day + 5_000, 10, "v1", "", .Web), (10 * day + 6_000, 10, "v1", "", .Server),
+        (10 * day + 7_000, 10, "", "", .Server), (10 * day + 8_000, 10, "", "", .Server),
+    ] { w.rows.push(loose_row(at, name, view, if view.is_empty() { "" } else { "/" }, from, source)) }
+    let c = Case { world: w, stored: store_world(w, 5)?, now: START + 12 * day }
+    let q = core.Query { kind: .Web, events: ["play"], by: .Some("referrer"), from: "2026-10-11", to: "2026-10-11", tz: .Some("UTC") }
+    for batch in [400_000u64, 2, 1] {
+        let .Visits(v) = ask_engine(c, test_ask(c, q, [0], false, batch)?)?.data else { assert false; return }
+        assert v.total.now == core.Visit { converted: 3 }
+        let rows = [(x.key.clone(), x.now.converted) for x in v.rows]
+        assert rows == [(core.Slice.Missing, 2), (core.Slice.Is("news.example"), 1)]
+        let .Trend(t) = ask_engine(c, test_ask(c, core.Query { kind: .Trend, measure: "conversions", interval: .Total, by: .None, ..q.clone() }, [0])?)?.data else { assert false; return }
+        assert t.series[0].total == core.Cell.Int(3)
+    }
+}

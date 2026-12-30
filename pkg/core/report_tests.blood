@@ -97,7 +97,11 @@ test "visits show averages for each session and a conversion rate" {
     let v = Visits { buckets: [], rows: [VisitRow { key: .Is("/"), now: one, before: .Some(Visit { visitors: 8 }) }, VisitRow { key: .Is("/new"), now: Visit {} }], total: VisitRow { key: .All, now: one }, goal: .Some("@signup") }
     let a = answer("{\"kind\":\"web\",\"events\":[\"@signup\"],\"by\":\"page\",\"compare\":\"previous\"}", ["shop"], .Visits(v))?
     assert a.to_text().ends_with("page|visitors|views|sessions|bounced|avg_s|engaged_s|converted|rate|before|change\n/|10|30|20|25%|30|4.5|2|20%|8|25%\n/new|0|0|0||||0|||")
-    assert has_note(a, "10 visitors, 20 sessions, 30 views") && a.public
+    assert has_note(a, "10 visitors, 20 sessions, 30 views") && a.public && !has_note(a, "there is no rate")
+    // More reached the goal than came: their visits began before the range.
+    let late = VisitRow { key: .All, now: Visit { visitors: 1, views: 1, sessions: 1, converted: 5 } }
+    let b = answer("{\"kind\":\"web\",\"events\":[\"@signup\"]}", ["shop"], .Visits(Visits { buckets: [], rows: [late.clone()], total: late, goal: .Some("@signup") }))?
+    assert b.to_text().ends_with("|5|") && has_note(b, "there is no rate")
 }
 
 test "revenue shows gross, refunds and net for each currency" {

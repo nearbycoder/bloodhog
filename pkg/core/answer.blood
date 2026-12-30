@@ -48,6 +48,10 @@ pub fn Cell.share(part: u64, whole: u64) -> Cell {
     if whole == 0 { .Empty } else { .Share(part.to_f64() / whole.to_f64()) }
 }
 
+/// The share of `crowd` that reached a goal. `Empty` when more reached it than are in the crowd: then some of them came
+/// before the range and are not in it, and the share is not known.
+pub fn Cell.rate(reached: u64, crowd: u64) -> Cell { if reached > crowd { .Empty } else { Cell.share(reached, crowd) } }
+
 /// The average of `sum` over `count`, or `Empty` over nothing.
 pub fn Cell.mean(sum: f64, count: u64) -> Cell {
     if count == 0 { .Empty } else { .Real(sum / count.to_f64()) }

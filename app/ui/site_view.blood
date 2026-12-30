@@ -355,7 +355,7 @@ priv fn split_list(mut v: web.View<web.Empty>, p: SitePage, s: Split) {
         return
     }
     let (rows, values) = rows_of(p.rest.get(s.ask), p.blind())
-    if !rows.any({ r => r.count > 0 }) {
+    if rows.is_empty() {
         nothing(mut v, "Nothing in this range.")
         return
     }
@@ -372,8 +372,9 @@ priv fn slice_text(k: core.Slice, missing: str) -> str {
     match k { .Is(s) => s.clone(), .Missing => missing.clone(), .Other => "Everything else", _ => "All" }
 }
 
-/// A share as text. A share of nobody is not known, which is not the same as 0%.
-priv fn rate_text(part: u64, whole: u64) -> str { if whole == 0 { "–" } else { charts.Unit.Share.full(share(part, whole)) } }
+/// A share as text. A share of nobody is not known, which is not the same as 0%. Neither is one of fewer than reached
+/// the goal: the others came before the range.
+priv fn rate_text(part: u64, whole: u64) -> str { if whole == 0 || part > whole { "–" } else { charts.Unit.Share.full(share(part, whole)) } }
 
 priv fn share(part: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() } }
 
@@ -489,8 +490,9 @@ priv fn goals(mut v: web.View<web.Empty>, p: SitePage) {
             if p.rest.get(.Goals) is .None { return }
         }
         let crowd = (crowd_of(p.mode, p.first) ?? 0).to_f64()
-        // Events of a backend have no source, so there is nothing to split them by.
-        if is_quiet(p.first) {
+        // Events of a backend have no source, so there is nothing to split them by. A goal of a page that was opened
+        // before the range still has one.
+        if is_quiet(p.first) && !any_known(best_of(p.rest.get(.Sources), p.blind())) {
             goal_table(mut v, p, crowd, chosen)
             return
         }
@@ -506,7 +508,7 @@ priv fn goal_table(mut v: web.View<web.Empty>, p: SitePage, crowd: f64, chosen: 
         v.el("thead") { v =>
             v.el("tr") { v =>
                 column(mut v, "Goal")
-                column(mut v, if crowd > 0.0 { p.crowd() } else { "People" })
+                column(mut v, if crowd > 0.0 || p.blind() { p.crowd() } else { "People" })
                 column(mut v, "Change")
                 if crowd > 0.0 { column(mut v, "Rate") }
             }
@@ -527,7 +529,7 @@ priv fn goal_table(mut v: web.View<web.Empty>, p: SitePage, crowd: f64, chosen: 
                     }
                     say(mut v, "td", "", if figure.now is .None { "–" } else { charts.Unit.Count.full(n) })
                     say(mut v, "td", "soft", change_text(figure))
-                    if crowd > 0.0 { say(mut v, "td", "soft", if figure.now is .None { "" } else { charts.Unit.Share.full(n / crowd) }) }
+                    if crowd > 0.0 { say(mut v, "td", "soft", if figure.now is .None { "" } else { rate_text(n.to_u64(), crowd.to_u64()) }) }
                 }
             }
         }
@@ -543,7 +545,7 @@ priv fn goal_sources(mut v: web.View<web.Empty>, p: SitePage, goal: str) {
     let rows = best_of(p.rest.get(.Sources), p.blind())
     if rows.is_empty() {
         let none = goal_figure(p.rest, "@$goal", false).now == .Some(0.0)
-        nothing(mut v, if none { "Nobody reached this goal in this range." } else { "Not known: nothing that reached this goal belongs to a visit or a page of this range." })
+        nothing(mut v, if none { "Nobody reached this goal in this range." } else { "Not known: nothing that reached this goal belongs to a visit or a page." })
         return
     }
     let most = rows[0].hits
@@ -558,7 +560,7 @@ priv fn goal_sources(mut v: web.View<web.Empty>, p: SitePage, goal: str) {
                         row_name(mut v, p, s, r.key)
                     }
                     say(mut v, "td", "", charts.grouped(r.hits))
-                    say(mut v, "td", "soft of", "of ${charts.grouped(r.count)}")
+                    say(mut v, "td", "soft of", if r.hits > r.count { "" } else { "of ${charts.grouped(r.count)}" })
                 }
             }
         }

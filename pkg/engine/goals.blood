@@ -1,0 +1,202 @@
+/// Goals of visits: which visit gets the credit, and what counts when it began outside the range or there is none.
+///
+/// A goal counts in a range, and in a period of it, when its event happened there. That is the rule of a trend of
+/// conversions, so both have the same number. The row it counts in is that of its visit, also when that began before the
+/// range; such a visit adds nothing but its goal.
+namespace engine
+
+/// An event that reached the goal. `who` did it, `NOBODY` when it does not say.
+@derive(Copy)
+priv struct Reached { visit: u32, who: u32, period: u32 }
+
+/// One that has no visit in the batches read so far. `row` is its `row_key`, `id` that of its page load or 0.
+@derive(Copy)
+priv struct Stray { row: u64, id: u64, who: u32, period: u32 }
+
+/// The goals of one part in one range.
+priv struct Goals {
+    on: bool
+    range: core.Range
+    periods: Ruler
+    /// The events that reach the goal, without payments that count under another event.
+    scan: Scan
+    stray: Vec<Stray>
+}
+
+priv fn new_goals(mut r: Reader, ask: Ask, part: Part, range: core.Range, periods: Ruler, facts: Vec<core.Column>) -> Goals needs { Shelf } fails { core.Error } {
+    let s = plain_scan(part, range.from, range.to, ask.plan.traffic)
+    let on = !ask.plan.events.is_empty()
+    if on {
+        add_steps(mut s, part, part.site.steps(ask.plan.events)?, facts)?
+        find_twice(mut r, ask, part, mut s)?
+    }
+    Goals { on, range, periods: periods.clone(), scan: move s, stray: [] }
+}
+
+priv fn goals_size(g: Goals) -> u64 { g.stray.len() * 24 + g.scan.twice.size() }
+
+/// Puts the goals of the batch into `x.hits`. An event that names no visit goes to the last one its person began before.
+priv fn find_goals(mut r: Reader, ask: Ask, b: Batch, mut x: Sweep, mut g: Goals) needs { Shelf } fails { core.Error } {
+    let part = ask.parts[x.part]
+    let blind = part.dataset.id_mode is .Views
+    settle_strays(mut x, mut g)
+    g.scan.from = std.num.max(g.range.from, b.from - core.SESSION_MAX_MS)
+    g.scan.to = std.num.min(g.range.to, b.to + core.SESSION_MAX_MS)
+    // The goals of the range have been read once its visits have. An older batch only has visits to give them to.
+    let some: Vec<Piece> = if b.from >= g.range.from && g.scan.from < g.scan.to { pieces(ask, part, g.scan.from, g.scan.to) } else { [] }
+    for piece in some {
+        select(mut r, ask, part, x.visits, g.scan, piece)?
+        if r.pick.is_empty() { continue }
+        read_when(mut r, ask, part, g.periods)?
+        read_own(mut r, ask, part, x.visits)?
+        load(mut r, ask, part, if blind { [C_TS] } else { [C_AID, C_TS] })?
+        // Ids of page loads are long, so they are read only where one is not known.
+        if blind && r.who.any({ v => v == NOBODY || x.visits.stays[v.to_u64()].start == NEVER }) { load_visit_columns(mut r, ask, part)? }
+        let of = visit_lanes(r)
+        for i in 0..r.pick.len() {
+            let row = r.pick[i].to_u64()
+            let aid = if blind { 0 } else { id_at(r.lanes[of.aid], row) }
+            let who = if aid == 0 { NOBODY } else { person_of(part, aid)?.to_u32() }
+            let period = r.when[i]
+            if r.who[i] != NOBODY && x.visits.stays[r.who[i].to_u64()].start != NEVER {
+                add_hit(mut x, r.who[i].to_u64(), who, period)
+                continue
+            }
+            // Each event without a visit is looked at once, in the batch of its own time.
+            let ts = r.lanes[of.ts].wide[row]
+            if ts < b.from || ts >= b.until { continue }
+            if blind {
+                let id = visit_id(part, r.lanes, of, row)
+                if in_share(b, id) { g.stray.push(Stray { row: row_key(r.piece, row), id, who, period }) }
+            } else if who != NOBODY {
+                if x.visits.last_of(who.to_u64(), ts) is .Some(v) { add_hit(mut x, v, who, period) } else { g.stray.push(Stray { row: row_key(r.piece, row), id: 0, who, period }) }
+            }
+        }
+        spend(r, sweep_size(x) + goals_size(g))?
+    }
+    order_hits(mut x)
+}
+
+/// Gives goals of newer batches to visits of this one.
+priv fn settle_strays(mut x: Sweep, mut g: Goals) {
+    let kept: u64 = 0
+    for i in 0..g.stray.len() {
+        let s = g.stray[i]
+        let at: Option<u64> = if s.id == 0 { x.visits.last_of(s.who.to_u64(), std.i64.MAX) } else { x.visits.index.find(s.id) }
+        if at is .Some(v) && x.visits.stays[v].start != NEVER {
+            add_hit(mut x, v, s.who, s.period)
+            continue
+        }
+        g.stray[kept] = s
+        kept += 1
+    }
+    g.stray.truncate(kept)
+}
+
+priv fn add_hit(mut x: Sweep, visit: u64, who: u32, period: u32) {
+    if x.inside[visit] || x.late[visit] { x.hits.push(Reached { visit: visit.to_u32(), who, period }) }
+}
+
+/// Sorts the goals by visit and period, and forgets visits from outside the range without one.
+priv fn order_hits(mut x: Sweep) {
+    let n = x.late.len()
+    if x.hits.is_empty() {
+        x.late = Vec.filled<bool>(n, false)
+        return
+    }
+    x.hits.sort_by { a, b => if a.visit != b.visit { a.visit.cmp(b.visit) } else { a.period.cmp(b.period) } }
+    x.heads = Vec.filled<u32>(n + 1, 0)
+    for h in x.hits { x.heads[h.visit.to_u64() + 1] += 1 }
+    for v in 0..n {
+        if x.heads[v + 1] == 0 { x.late[v] = false }
+        x.heads[v + 1] += x.heads[v]
+    }
+}
+
+/// How many the goals of visit `v` add to row `at`: each visitor once, and a page load without a visitor once.
+priv fn new_goals_of(x: Sweep, v: u64, blind: bool, crowd: u64, at: u64, mut goals: Uniq) -> u64 {
+    if x.heads.is_empty() { return 0 }
+    let (from, to) = (x.heads[v].to_u64(), x.heads[v + 1].to_u64())
+    if from == to { return 0 }
+    if blind || x.visits.stays[v].loose { return 1 }
+    let out: u64 = 0
+    for i in from..to { if x.hits[i].who != NOBODY && goals.add(at, crowd + x.hits[i].who.to_u64()) { out += 1 } }
+    out
+}
+
+/// The same for rows that are periods.
+priv fn add_period_goals(mut sums: Rows, x: Sweep, v: u64, blind: bool, crowd: u64) {
+    if x.heads.is_empty() { return }
+    let from = x.heads[v].to_u64()
+    for i in from..x.heads[v + 1].to_u64() {
+        let h = x.hits[i]
+        let at = h.period.to_u64()
+        let is_new = if blind || x.visits.stays[v].loose { i == from || x.hits[i - 1].period != h.period } else { h.who != NOBODY && sums.goals.add(at, crowd + h.who.to_u64()) }
+        if is_new { count_goal(mut sums, h.period) }
+    }
+}
+
+priv fn count_goal(mut sums: Rows, slot: u32) {
+    grow_to(mut sums.list, slot.to_u64() + 1, core.Visit {})
+    sums.list[slot.to_u64()].converted += 1
+}
+
+/// The visits before the range that can still get the credit for a goal in it. None are read twice.
+priv fn credit_batches(ask: Ask, part: Part, range: core.Range, g: Goals) -> Vec<Batch> fails { core.Error } {
+    if g.stray.is_empty() || part.dataset.id_mode is .Views { return [] }
+    let all = batches(ask, part, core.Range { from: range.from - CREDIT_MS, to: range.from })?
+    // With all visits at once these were there already.
+    if all.any({ b => b.since < b.from }) { return [] }
+    [Batch { until: std.num.min(b.until, b.to), ..b } for b in all]
+}
+
+/// Counts the goals that belong to no visit. Each has only its own event, so its row is that of the values there.
+priv fn add_strays(mut r: Reader, ask: Ask, part: Part, mut g: Goals, facts: Vec<core.Column>, mut cuts: Vec<Cut>, mut out: Sums) needs { Shelf } fails { core.Error } {
+    if g.stray.is_empty() { return }
+    let rows = Index.new()
+    for x in g.stray { let _ = rows.add(x.row) }
+    let blind = part.dataset.id_mode is .Views
+    g.scan.from = g.range.from
+    g.scan.to = g.range.to
+    add_filters(mut g.scan, part, ask.plan.where, facts)?
+    let looks: Vec<Option<Look>> = []
+    for c in cuts { looks.push(if c.on && c.by is .Some(f) { .Some(look_for(part, f, facts)?) } else { .None }) }
+    // Page loads are numbered from 0 here, so they need sets of their own.
+    let loads = Index.new()
+    let seen = [Uniq.new() for _ in cuts]
+    let seen_all = Uniq.new()
+    for piece in pieces(ask, part, g.range.from, g.range.to) {
+        select(mut r, ask, part, Visits.none(), g.scan, piece)?
+        keep_rows(mut r, rows)
+        if r.pick.is_empty() { continue }
+        read_when(mut r, ask, part, g.periods)?
+        load_visit_columns(mut r, ask, part)?
+        let of = visit_lanes(r)
+        let who: Vec<u64> = []
+        for row in r.pick { who.push(if blind { loads.add(visit_id(part, r.lanes, of, row.to_u64())) } else { out.crowd + person_of(part, id_at(r.lanes[of.aid], row.to_u64()))? }) }
+        for w in who { if (if blind { seen_all.add(0, w) } else { out.goals.add(0, w) }) { out.all.converted += 1 } }
+        for k in 0..cuts.len() {
+            if !cuts[k].on { continue }
+            if looks[k] is .Some(look) { split(mut r, ask, part, Visits.none(), look, mut cuts[k].words)? }
+            for i in 0..who.len() {
+                let slot = if cuts[k].by is .None { r.when[i] } else { slot_of(cuts[k].slots, r.codes[i].to_u64()) }
+                if slot == NOWHERE { continue }
+                if (if blind { seen[k].add(slot.to_u64(), who[i]) } else { cuts[k].sums.goals.add(slot.to_u64(), who[i]) }) { count_goal(mut cuts[k].sums, slot) }
+            }
+        }
+        spend(r, goals_size(g) + rows.size() + loads.size() + sums_size(out, cuts))?
+    }
+}
+
+/// Drops the selected events that are not in `rows`.
+priv fn keep_rows(mut r: Reader, rows: Index) {
+    let kept: u64 = 0
+    for i in 0..r.pick.len() {
+        if rows.find(row_key(r.piece, r.pick[i].to_u64())) is .None { continue }
+        r.pick[kept] = r.pick[i]
+        r.mask[kept] = r.mask[i]
+        kept += 1
+    }
+    r.pick.truncate(kept)
+    r.mask.truncate(kept)
+}

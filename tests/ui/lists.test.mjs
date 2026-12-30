@@ -110,3 +110,40 @@ test('pages that only sent their time are not among those a list leaves out', as
   assert.deepEqual([rows.length, more], [10, 'and 1,090 more'])
   assert.deepEqual(page.problems.splice(0), [])
 })
+
+test('a goal counts on the day it happened, in every number and list, also when the visit began the day before', async () => {
+  const day = 86_400_000, midnight = Math.floor(Date.now() / day) * day - 3 * day
+  const [before, after] = [midnight - day, midnight].map(t => new Date(t).toISOString().slice(0, 10))
+  for (const mode of ['views', 'persistent']) {
+    const site = `late-${mode}`, key = await s.site(site, { id_mode: mode, domains: ['lists.example'], tz: 'UTC', goals: ['convert=buy'] })
+    await send(key, Array.from({ length: 10 }, (_, i) => {
+      const view = crypto.randomUUID(), from = i < 6 ? 'large.example.org' : 'small.example.org'
+      const who = mode === 'views' ? {} : { distinct_id: crypto.randomUUID(), session_id: crypto.randomUUID() }
+      const at = (event, ms) => ({ ...load('/', from, event, {}, view), ...who, timestamp: new Date(midnight + ms).toISOString() })
+      // Ten come before midnight. One reaches the goal at once and five after midnight.
+      return [at('$pageview', -20_000), ...i === 9 ? [at('buy', -5_000)] : [], ...i < 5 ? [at('buy', 20_000)] : []]
+    }).flat())
+    for (const [date, reached, from, share, of] of [[before, 1, 'small.example.org', '25.0%', 'of 4'], [after, 5, 'large.example.org', '–', '']]) {
+      const what = `${mode} on ${date}`, range = { sites: [site], from: date, to: date }
+      const ask = async (q, col) => { const a = await s.op('query', { ...range, events: ['@convert'], ...q }); return a.rows.map(r => r[a.cols.indexOf(col)]).filter(n => n) }
+      assert.deepEqual(await ask({ kind: 'web' }, 'converted'), [reached], what)
+      assert.deepEqual(await ask({ kind: 'web', by: 'referrer' }, 'converted'), [reached], what)
+      assert.deepEqual(await ask({ kind: 'trend', measure: 'conversions', interval: 'total' }, 'conversions'), [reached], what)
+      const all = await s.op('overview', range)
+      assert.equal(all.rows[0][all.cols.indexOf('conversions')], reached, what)
+
+      await page.go(`${s.url}/sites/${site}?from=${date}&to=${date}`)
+      const shown = await page.run(`({
+        number: [...document.querySelectorAll('.stat')].find(e => e.textContent.includes('@convert')).querySelector('strong').textContent,
+        goal: document.querySelector('.goals tbody td').textContent,
+        sources: [...document.querySelectorAll('.goals-panel .pair > :last-child tbody tr')].map(r => [...r.cells].map(c => c.textContent.trim())),
+      })`)
+      assert.deepEqual(shown, { number: String(reached), goal: String(reached), sources: [[from, String(reached), of]] }, what)
+      // A day with nothing but a goal of a site that counts views looks like one of a backend, which has no lists.
+      if (mode === 'views' && date === after) continue
+      const rows = await page.run(`[...[...document.querySelectorAll('.tab')].find(e => e.querySelector('thead th')?.textContent === 'Source').querySelectorAll('tbody tr')].map(r => [...r.cells].map(c => c.textContent.trim()))`)
+      assert.deepEqual(rows.filter(r => r[2] !== '0').map(r => [r[0], ...r.slice(2)]), [[from, String(reached), share]], what)
+    }
+  }
+  assert.deepEqual(page.problems.splice(0), [])
+})
