@@ -152,7 +152,7 @@ test('every country fits on the map, and its box stays in the window', async () 
 
 test('where no country is known the page says why, and shows no empty map', async () => {
   await page.go(`${s.url}/sites/nowhere`)
-  assert.match(await page.text('.places'), /No country is known for these 3 visitors\.\s+The address of visitors does not reach this server\. The proxy in front of it has to send X-Forwarded-For/)
+  assert.match(await page.text('.places'), /No country is known for these 3 visitors\.\s+The addresses that events come from do not reach this server\. The proxy in front of it has to send X-Forwarded-For/)
   assert.equal(await page.run(`document.querySelectorAll('.world').length`), 0)
 })
 

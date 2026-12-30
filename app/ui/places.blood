@@ -26,7 +26,7 @@ priv fn why_nowhere(p: SitePage) -> str {
         .Off => "This server does not look countries up, because BLOODHOG_COUNTRY is off.",
         .Damaged => "The table of countries in this program is damaged. Take another release.",
         .Header(name) => "This server takes the country only from the header $name, and no event came with one.",
-        .Table if p.unplaced > 0 => "The address of visitors does not reach this server. $FIX_PROXY",
+        .Table if p.unplaced > 0 => "The addresses that events come from do not reach this server. $FIX_PROXY",
         .Table => "The country is worked out when an event arrives. Events from before this server could do that have none, and never get one, because the address they came from is not kept. An address of a private network has none either.",
     }
 }

@@ -126,16 +126,27 @@ test('totals say what a site does not have, and the last row is all sites', asyn
   clean(page)
 })
 
-test('shares of every site add up, beside those of all sites', async () => {
+test('a share is the same as on the page of the site, beside those of all sites', async () => {
   await open(page, `/compare?s=amber-shop.1~kelp-docs.2`)
-  for (const css of ['.mix.from', '.mix.in']) {
-    const table = await page.run(`[...document.querySelectorAll('${css} tbody tr')].map(r => [...r.cells].map(c => c.innerText))`)
-    for (const k of [1, 2, 3]) {
-      const sum = table.reduce((n, r) => n + (parseFloat(r[k]) || 0), 0)
-      assert.ok(sum > 88 && sum < 106, `${css} column ${k}: ${sum}`)
-    }
-  }
+  const table = css => page.run(`[...document.querySelectorAll('${css} tbody tr')].map(r => [...r.cells].map(c => c.innerText))`)
+  const from = await table('.mix.from'), lands = await table('.mix.in')
   assert.deepEqual((await texts(page, '.mix.from thead th')), ['Amber Shop', 'Kelp Docs', 'All sites'])
+  // Who came from two places is in both rows, so a column can add up to more than 100%, but no share is larger.
+  for (const rows of [from, lands]) {
+    assert.ok(rows.flatMap(r => r.slice(1)).every(x => /^(0|<1%|\d+%)$/.test(x) && parseFloat(x.replace('<', '')) <= 100), JSON.stringify(rows))
+  }
+  for (const [k, slug] of [[1, 'amber-shop'], [2, 'kelp-docs']]) {
+    await open(page, `/sites/${slug}`)
+    const map = await page.run(`Object.fromEntries([...document.querySelectorAll('.land > svg > title')].map(e => [e.textContent.split(', ')[0], parseFloat(e.textContent.split(', ').at(-1))]))`)
+    let seen = 0
+    for (const row of lands) {
+      if (!(row[0] in map)) continue
+      const shown = row[k] === '<1%' ? 0.5 : parseFloat(row[k])
+      assert.ok(Math.abs(shown - map[row[0]]) <= 0.56, `${row[0]} is ${row[k]} on Compare and ${map[row[0]]}% on the page of ${slug}`)
+      seen++
+    }
+    assert.ok(seen > 2, `${slug}: ${JSON.stringify(map)}`)
+  }
   clean(page)
 })
 

@@ -54,7 +54,7 @@ test "what the atlas says to each kind of header" {
 }
 
 test "a page without countries says what is missing on this server, also where only views are counted" {
-    let set: Vec<(Config, str)> = [(test_config(), "The address of visitors does not reach this server"), (Config { country_table: false, data: "/off", ..test_config() }, "BLOODHOG_COUNTRY is off"), (Config { country_table: false, country_header: "X-Country", data: "/header", ..test_config() }, "only from the header X-Country")]
+    let set: Vec<(Config, str)> = [(test_config(), "The addresses that events come from do not reach this server"), (Config { country_table: false, data: "/off", ..test_config() }, "BLOODHOG_COUNTRY is off"), (Config { country_table: false, country_header: "X-Country", data: "/header", ..test_config() }, "only from the header X-Country")]
     for (cfg, want) in set {
         provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
             let app = open_app(cfg)?
