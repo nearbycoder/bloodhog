@@ -133,6 +133,8 @@ pub fn Span.resolve(s: Span, z: Zone, week: WeekStart, now: i64) -> Range fails 
         .YearStart => z.day_start(std.time.Date { month: 1, day: 1, ..today }),
         .On(d) => z.day_end(d),
     }
+    // No event is older, and arithmetic on such times, as for the range before, must stay far from its limits.
+    if from < 0 - DAY_MS { fail Error.bad("the range starts before 1970", "send a later from") }
     if from >= now { fail Error.bad("the range starts in the future", "send an earlier from; now is ${moment_label(z, now)}") }
     if from >= end { fail Error.bad("from is not before to", "swap from and to, or leave out to for a range up to now") }
     Range { from, to: std.num.min(end, now) }
