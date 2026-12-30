@@ -31,8 +31,8 @@ test "a week lists its sites with the largest first, then what moved and where v
     let sites: Vec<SiteWeek> = [SiteWeek { name: "Blog", now: 90, before: 100 }, SiteWeek { name: "Shop", now: 1_200, before: 1_000 }, SiteWeek { name: "Docs", now: 4, before: 0 }, SiteWeek { name: "App", now: 7, before: 7 }]
     let l = weekly(BASE, Week { dates: "2026-09-28 to 2026-10-04", zone: "Europe/London", sites, sources: [("google", 800), ("direct", 90)] }, "$BASE/unsubscribe?u=1")
     assert l.subject == "Your week: 4 sites, 2026-09-28 to 2026-10-04"
-    let shop: Option<u64> = try l.text.find("- Shop: 1,200 visitors, +20% change")
-    let blog: Option<u64> = try l.text.find("- Blog: 90 visitors, -10% change")
+    let shop: Option<u64> = try l.text.find("- Shop: 1,200 visitors, +20%")
+    let blog: Option<u64> = try l.text.find("- Blog: 90 visitors, -10%")
     assert shop is .Some(a) && blog is .Some(b) && a < b
     assert l.text.contains("Up most\n- Shop: 200 visitors more (+20%)\n- Docs: 4 visitors more (new)\n")
     assert l.text.contains("Down most\n- Blog: 10 visitors fewer (-10%)\n")
@@ -43,7 +43,7 @@ test "a week lists its sites with the largest first, then what moved and where v
 test "sites that count views say so, and few sites need no list of movers" {
     let l = weekly(BASE, Week { dates: "d", zone: "UTC", sites: [SiteWeek { name: "Kiosk", now: 1, before: 2, views: true }], sources: [] }, "")
     assert l.subject == "Kiosk: 1 view last week"
-    assert l.text.contains("- Kiosk: 1 view, -50% change") && !l.text.contains("Down most") && !l.text.contains("Stop these mails")
+    assert l.text.contains("- Kiosk: 1 view, -50%") && !l.text.contains("Down most") && !l.text.contains("Stop these mails")
     let many = [SiteWeek { name: "s$i", now: i, before: 1 } for i in 0..45u64]
     assert weekly(BASE, Week { dates: "d", zone: "UTC", sites: many, sources: [] }, "").text.contains("5 more sites with fewer visitors are not listed.")
 }

@@ -23,11 +23,12 @@ This document is binding. If code needs to differ, change this file in the same 
 | `pkg/engine` | `engine` | none | segment codec, MemTable, kernels: trend, breakdown, funnel, retention, sessions, overlap, lifecycle |
 | `pkg/store` | `store` | Clock, Fs, Stdio, Random | the one SQLite file: hot log, segments, dictionaries, dedupe, identity, metadata, auth, audit, migrations |
 | `pkg/ops` | `ops` | from store | operation structs and handlers, permission checks, query admission |
+| `pkg/letter` | `letter` | none | what each mail says, in HTML and in plain text made of the same blocks |
 | `pkg/charts` | `charts` | none | SVG/HTML string charts used by UI and exports |
-| `app/server` | `server` | host | HTTP, the two worker pools, jobs, signing in, MCP over HTTP, static assets, UI pages |
+| `app/server` | `server` | host | HTTP, the two worker pools, jobs, signing in, the mailer, MCP over HTTP, static assets, UI pages |
 | `app/ui`, `app/wasm` | `ui`, `island` | none | pages, and the one WASM module with their four live parts, on blood-web |
 | `app/assets` | `assets` | none | style sheet, icon, blood-web's three small scripts, and `files.blood`, which holds all of them and the module, packed |
-| `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
+| `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `mail`, `healthcheck` |
 | `js/` | | | the browser counter (`tracker.js`), the only hand-written JavaScript of the product, and its build, which writes `pkg/wire/tracker_js.blood` |
 | `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script |
 | `tests/deploy/` | | | the release script against a repository on disk, and whether the files that say how bloodhog runs agree |
@@ -143,7 +144,10 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 - First run prints a one-time setup token (or takes `BLOODHOG_SETUP_TOKEN`). Without a user, each start prints a new one and the old one stops working. No default password.
 - Passwords use argon2id. Session and API tokens are random and stored only as BLAKE3 hashes. Cookies are `__Host-`, HttpOnly, SameSite=Lax. Cookie-carrying writes need a same-origin check.
 - Only a signed-in user makes, lists and revokes tokens and changes users: a token can never make another one. A token never gives more than its user has, now or later. Nobody has `persons:read` until it is granted by name, not even the first user.
-- Sign-in is limited to 10 tries a minute for each address, then answers 429.
+- Sign-in is limited to 10 tries a minute for each address, then answers 429. Choosing and changing a password count as well, because each costs the same hash. Asking for a link has its own limit: 5 at once, then one a minute.
+- A link that sets a password works once, holds 256 random bits and is stored only as a hash. Looking at its page does not use it up, because mail programs open links. A new password ends all sessions and all links of the user; API tokens stay, because they belong to machines and are listed where they can be revoked.
+- `Forgot your password?` does the same work for every address: it writes down that somebody asked, and the mailer looks later whether there is such a user. So neither the answer nor its time tells who has an account.
+- Mails, tests of them, and everybody's own choices need a signed-in user like tokens do, and MCP has no tool for them: a stolen token must not be able to send mails.
 - Tokens carry scopes and a site list. Person data needs `persons:read`, separate from every role. The default agent token can read reports and add annotations only.
 - A site that is linked to sites the caller may not see says only that there are some. A link group is named after one of its sites, so its name is hidden then, too.
 - Destructive operations return a preview and a confirm token first. Every write lands in the audit log with the token's name.
@@ -162,13 +166,26 @@ Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`
 - `X-Forwarded-For` is the only source of a client address. Without a proxy that sets it there is no limit by address, no country and no cookieless id, because `pkg/http` does not tell the address of a connection. A site that counts visitors then counts views: its page loads are told apart by `view`, so views, pages, sources and goals stay right, and a note in every answer, on the site's page, on its install page and once in the log says what is missing. Such events carry the warning `no_address`.
 - On SIGTERM it takes no more connections, finishes open requests for up to 5 seconds, ends the pools, then the jobs, and closes the store last.
 - A second server on the same data waits for the lock (`BLOODHOG_LOCK_WAIT_S`, 60) and listens only then.
-- Settings come from the environment, and the options of `serve` win: `PORT` or `BLOODHOG_PORT`, `BLOODHOG_DATA`, `BLOODHOG_URL`, `BLOODHOG_SETUP_TOKEN`, `BLOODHOG_PROXY_HOPS`, `BLOODHOG_COUNTRY_HEADER`, `BLOODHOG_SECURE_COOKIES`, `BLOODHOG_LOCK_WAIT_S`, `BLOODHOG_INGEST_WORKERS`, `BLOODHOG_QUERY_WORKERS`, `BLOODHOG_QUERIES`, `BLOODHOG_QUERY_MB`, `BLOODHOG_IP_PER_SEC`, `BLOODHOG_IP_BURST`, `BLOODHOG_KEY_PER_SEC`, `BLOODHOG_KEY_BURST`, `BLOODHOG_BACKUP_KEEP`. A value that cannot be read stops the start and is named.
+- Settings come from the environment, and the options of `serve` win: `PORT` or `BLOODHOG_PORT`, `BLOODHOG_DATA`, `BLOODHOG_URL`, `BLOODHOG_SETUP_TOKEN`, `BLOODHOG_PROXY_HOPS`, `BLOODHOG_COUNTRY_HEADER`, `BLOODHOG_SECURE_COOKIES`, `BLOODHOG_LOCK_WAIT_S`, `BLOODHOG_INGEST_WORKERS`, `BLOODHOG_QUERY_WORKERS`, `BLOODHOG_QUERIES`, `BLOODHOG_QUERY_MB`, `BLOODHOG_IP_PER_SEC`, `BLOODHOG_IP_BURST`, `BLOODHOG_KEY_PER_SEC`, `BLOODHOG_KEY_BURST`, `BLOODHOG_BACKUP_KEEP`, `BLOODHOG_NIGHTMAIL_KEY`, `BLOODHOG_MAIL_FROM`, `BLOODHOG_NIGHTMAIL_URL`. A value that cannot be read stops the start and is named, but the key is not repeated.
 
 The CLI reads its address and token from `BLOODHOG_URL` and `BLOODHOG_TOKEN`, or from the file `login` writes with mode 0600. Secrets come from a hidden prompt or stdin, never from the command line. It exits with 0 when the server did it, 1 when the server refused, and 3 when there was no usable answer.
 
+## Email
+
+- Optional, through the API of Nightmail and nothing else. SMTP would need a second client and a password with more rights. Without `BLOODHOG_NIGHTMAIL_KEY`, `BLOODHOG_MAIL_FROM` and `BLOODHOG_URL` it is off, and pages and commands say in one line what is missing (`MailSetup.text`).
+- Links use `BLOODHOG_URL` only. The `Host` header comes from whoever asks, and a link made from it would send the secret there.
+- **Outbox.** A mail is a row of `mail`, written in the transaction of what it tells about, so neither exists without the other. One task sends them one after the other; no request waits for it except the test. The secret of a link is in a small table of its own, and the text has a placeholder: a row with a long text spreads over pages that cannot all be overwritten. At the end the secret is overwritten and deleted, the texts are emptied, and the log of the database is cut.
+- Each mail has one `Idempotency-Key` from the start and the same body at every try. The service then sends it once, also when its answer was lost or the server was killed in between.
+- `courier.blood` turns every answer into one of three: taken, later, never. Later is what can change by itself (429, 5xx, `IDEMPOTENCY_IN_PROGRESS`, no connection). Waits double from 30 s to an hour, and `Retry-After` can only make them longer; it holds up all mails, because it is about the key. Each error has its fix in words, and the key is taken out of whatever the service said.
+- TLS is Blood's own client: 1.3 only, roots of the system, names and dates checked, no redirects. Blood calls it unaudited, and the documentation says so. No setting weakens it. Plain HTTP is allowed to a loopback address, for tests.
+- **Weekly summary.** Off until a user asks for it. `mail_choice.week` holds the last week that was dealt with and is moved forward in the transaction that writes the mail, so a week is sent once, whatever restarts or runs twice.
+- **Alerts.** Off until a user asks. The rule is in `pkg/ops/silence.blood`: quiet for two hours while this server ran, and never quiet in these hours on the last seven days (20 events or more each day). A threshold in hours alone would either wake people for small sites every night or notice a shop too late. `quiet` holds the sites that were reported, so each is told once, and once when it is back.
+- The link that ends a kind of mail is a keyed hash over the user and the kind. It is stored nowhere, needs no sign-in and can do nothing else. `POST` ends it without the check for the same origin, as RFC 8058 wants, and `GET` only shows a button.
+- Subjects and names are one line, and everything goes to the service as JSON, so nothing from outside can add a header. HTML is escaped in one place, `letter.escape`. The mark in the mail is drawn with a table cell, because many programs hide pictures from elsewhere.
+
 ## Pages
 
-- Addresses: `/` (all sites), `/sites/{site}`, `/sites/{site}/install`, `/sites/{site}/settings`, `/new`, `/reports`, `/settings` (API tokens), `/settings/people`, `/setup`, `/login`. Range, filters, environment and the chosen number are in the query string, so every view can be kept and shared. `/ui/...` answers parts of a page to its own script.
+- Addresses: `/` (all sites), `/sites/{site}`, `/sites/{site}/install`, `/sites/{site}/settings`, `/new`, `/reports`, `/settings` (API tokens), `/settings/people`, `/settings/email`, `/settings/account`, `/setup`, `/login`, `/forgot`, `/password` (from a mail), `/unsubscribe` (from a mail). Range, filters, environment and the chosen number are in the query string, so every view can be kept and shared. `/ui/...` answers parts of a page to its own script.
 - The query pool answers them, so a page never delays an event. Pages call `pkg/ops` like an agent does, with the rights of the signed-in user. `pkg/ops/board.blood` adds what an answer in text cannot give: several reports in one slot, where a refused one costs only its own panel and those that differ only in how they are split are read together, and typed facts about a site.
 - **Every page is complete without a script.** Links and forms do everything; each chart has its numbers as a table. The module (93 KB packed) adds four parts: values of a chart by pointer and arrow keys, the live panel, finding a site while typing, and a sign that a page is loading. Copy buttons come from blood-web.
 - A form posts to its own page and is refused unless `Origin` or `Sec-Fetch-Site` says it comes from there. When it worked the reader is sent on; when not, the page returns with what was typed, except a password. Deleting a site and making a key ask once more with the confirm token of `sites_write`.

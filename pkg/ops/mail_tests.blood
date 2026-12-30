@@ -145,7 +145,7 @@ test "the weekly summary comes once, on Monday morning of its reader, with the s
         go_to(NOON + 7 * DAY)
         assert d.send_weeks(s)? == 1 && d.send_weeks(s)? == 0
         let hers = sent(s)?[0].text.clone()
-        assert hers.contains("- shop: 1 visitor, -50% change") && hers.contains("- news.example: 2 visitors") && hers.contains("- blog: 1 visitor") && hers.contains("- kiosk: 0 views, -100% change")
+        assert hers.contains("- shop: 1 visitor, -50%") && hers.contains("- news.example: 2 visitors") && hers.contains("- blog: 1 visitor") && hers.contains("- kiosk: 0 views, -100%")
         // A week later nothing happened in either week, and nobody gets an empty mail.
         go_to(NOON + 21 * DAY)
         assert d.send_weeks(s)? == 0 && s.mail_choice(ann.id)? is .Some(c) && c.week == "2026-10-26"

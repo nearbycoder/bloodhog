@@ -121,7 +121,8 @@ priv fn push_text(mut out: str, b: Block) {
         .Button { text, url } => out.push("${core.one_line(text)}:\n${core.one_line(url)}\n\n"),
         .Table { cols, rows } => {
             for r in rows {
-                let cells = [if cols[i].is_empty() { core.one_line(r[i]) } else { "${core.one_line(r[i])} ${std.text.ascii_lower_str(cols[i])}" } for i in 1..r.len() if !r[i].is_empty()]
+                // A number needs the name of its column, `+20%` or `new` does not.
+                let cells = [if cols[i].is_empty() || r[i].byte(0) < '0' || r[i].byte(0) > '9' { core.one_line(r[i]) } else { "${core.one_line(r[i])} ${std.text.ascii_lower_str(cols[i])}" } for i in 1..r.len() if !r[i].is_empty()]
                 out.push("- ${core.one_line(r[0])}: ${std.text.join(cells, ", ")}\n")
             }
             out.push("\n")
