@@ -28,13 +28,14 @@ This document is binding. If code needs to differ, change this file in the same 
 | `app/ui`, `app/wasm` | `ui`, `island` | none | pages and the WASM island on blood-web |
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
 | `js/` | | | the browser tracker, the only hand-written JavaScript |
-| `deploy/` | | | Dockerfile, compose files, smoke test |
+| `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script |
+| `tests/deploy/` | | | the release script against a repository on disk, and whether the files that say how bloodhog runs agree |
 | `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the MCP SDKs, REST and the CLI, checked against a count made in the test |
 | `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
-`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node and, the first time, npm.
+`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node and, the first time, npm. `node --test tests/deploy/*.test.mjs` needs Node and git. CI runs all three.
 
 Files stay under 800 lines. Packages without caps stay pure so they test fast and can compile to WASM.
 
@@ -170,9 +171,17 @@ For sites that want to know where visits come from and what gets used, without f
 
 ## Release and deploy
 
-- Images are built, smoke-tested and published to ghcr.io by GitHub Actions. Servers only pull; they never compile.
-- A push to `main` that passes every check publishes an image tagged with its commit, then moves the `production` branch to a commit whose compose file pins that image by digest. Coolify watches `production` through its signed push webhook, so a failed build never deploys and no Coolify credential is stored in GitHub.
+- `scripts/build.sh DIR` builds everything a release holds into one folder: the program, and `assets/` beside it with the module of the web pages and its compressed forms. The Dockerfile copies that folder to `/opt/bloodhog`, so what a page needs has to be in it.
+- Images are built, smoke-tested and published to ghcr.io by GitHub Actions, on native amd64 and arm64 machines. Servers only pull; they never compile. The end-to-end tests run with the program taken out of the image, and the image that is published is the one that was tested, not a second build.
+- `BLOOD_CPU=generic`, because Blood's own default dies with SIGILL on servers without AVX2 or ARMv8.2. The compiler's archive is checked against a hash in `scripts/install-blood.sh`.
+- The image is `debian:trixie-slim`, runs as 10001:10001 and works on a read-only disk without capabilities. It has `sqlite3` for whoever has to look into the database; bloodhog itself does not use it.
+- A push to `main` that passes every check publishes an image tagged `sha-` and its commit, then moves the `production` branch to a commit whose compose files pin that image by digest. Coolify watches `production` through its signed push webhook, so a failed build never deploys and no Coolify credential is stored in GitHub. There is no `latest` tag.
+- `production` holds the compose files, `.env.example`, the licence and `docs/self-hosting.md`, and no source. A push that brings workflow files needs a permission that `GITHUB_TOKEN` cannot have, and a small branch shows at a glance what runs. Each release is one commit on top of the last one and names its source commit, so nothing is forced, and an old run cannot undo a newer release.
+- Everybody can run the branch `production`, not only its owner. On other branches the compose file builds the image, and no file names a registry or an owner.
+- GitHub starts no workflow for a push made with `GITHUB_TOKEN`, but sends the repository's webhooks. GitHub documents the first and not the second, so the first release has to be watched.
+- Before `production` moves, the release checks that anyone can pull the image, because a new package on ghcr.io is private. Forks release only when their owner turns it on. Pull requests get a token that can only read.
 - The old container stops before the new one starts, because there is one writer. The new one waits for the data lock. Rolling back is moving `production` to an earlier commit, unless a migration ran.
+- A container can join a network that exists already under a stable alias (`BLOODHOG_NETWORK`, `BLOODHOG_ALIAS`), for hosts with a proxy of their own. On Coolify that network is `coolify` unless another one is named.
 
 ## Operating limits
 

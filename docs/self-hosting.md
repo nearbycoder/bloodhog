@@ -1,0 +1,207 @@
+# Running bloodhog
+
+One container, one volume, no other service. Exactly one copy may run on a volume: a second one waits for the first to end.
+
+You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is enough to start; big reports take up to 256 MB each, two at a time. The disk holds the database, two copies of it, and 64 MB in reserve.
+
+- [Start](#start)
+- [First login](#first-login)
+- [A proxy in front](#a-proxy-in-front)
+- [Coolify](#coolify)
+- [Backup](#backup)
+- [Restore](#restore)
+- [Upgrade and going back](#upgrade-and-going-back)
+- [When something is wrong](#when-something-is-wrong)
+- [Releases from your own repository](#releases-from-your-own-repository)
+
+## Start
+
+The branch `production` holds the compose files with the newest image that passed every check, named by its digest:
+
+```sh
+git clone --branch production --single-branch REPOSITORY-URL bloodhog
+cd bloodhog
+docker compose up -d
+```
+
+It listens on `127.0.0.1:8080`, so only the machine itself can reach it until a proxy is in front.
+
+Settings go into `.env` beside the compose file. [`.env.example`](../deploy/.env.example) lists all of them; none is required.
+
+To build the image yourself, clone the main branch and run `docker compose -f deploy/docker-compose.yml up -d --build`. That needs about 4 GB of memory.
+
+## First login
+
+There is no default password. While there is no user, each start writes a new setup token to the log:
+
+```sh
+docker compose logs bloodhog | grep 'setup token'
+```
+
+Use it once to make the first user, who owns the installation. The command asks for the token and for a new password:
+
+```sh
+docker compose exec bloodhog bloodhog login http://127.0.0.1:8080 --setup --email you@example.com
+```
+
+You are now signed in inside the container, until it is replaced. After that, leave out `--setup`. Make a site and send an event:
+
+```sh
+docker compose exec bloodhog bloodhog sites-write create my-app --preset saas --domains example.com
+docker compose exec bloodhog bloodhog capture hello --url http://127.0.0.1:8080 --key THE-PUBLIC-KEY
+docker compose exec bloodhog bloodhog overview
+```
+
+You can also choose the setup token yourself with `BLOODHOG_SETUP_TOKEN`. Remove it afterwards; it does nothing once there is a user.
+
+Nobody may read data about single people until it is granted by name, not even the owner:
+
+```sh
+docker compose exec bloodhog bloodhog members set you@example.com --as you@example.com --grant persons:read
+```
+
+## A proxy in front
+
+bloodhog speaks plain HTTP. A proxy has to end TLS, because the sign-in cookie works over HTTPS only. The proxy must
+
+- pass the `Host` header on,
+- **add** the visitor's address at the end of `X-Forwarded-For`. This is the only way the server learns it. Limits by address, countries and the daily ids of visitors without consent need it.
+- accept bodies of 20 MB,
+- close idle connections after less than 120 seconds.
+
+`BLOODHOG_PROXY_HOPS` says how many proxies add to that header: 1 for one proxy, 2 for a CDN in front of it. If the number is too high, visitors can invent their address. If it is too low, everybody has the address of your CDN.
+
+Set `BLOODHOG_URL` to the address people use.
+
+**On the host**, point the proxy to `127.0.0.1:8080`. For Caddy:
+
+```
+stats.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+For nginx, inside `server { ... }`:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    client_max_body_size 20m;
+}
+```
+
+**In a container**, let bloodhog join the network of the proxy. Put this into `.env`:
+
+```sh
+BLOODHOG_NETWORK=proxy
+BLOODHOG_NETWORK_EXTERNAL=true
+BLOODHOG_ALIAS=bloodhog
+```
+
+`proxy` stands for the name that `docker network ls` shows. The network must exist. The proxy then reaches the server at `http://bloodhog:8080`, and that name stays the same when the container is replaced. Choose another alias if two installations share a network.
+
+## Coolify
+
+Use a **Docker Compose application from this Git repository**, not a pasted compose file: only the first can follow a branch.
+
+1. New resource from the Git repository, branch `production`, build strategy **Compose**, base directory `/`, Docker Compose location `/docker-compose.coolify.yml`.
+2. In **Environment Variables**, set `BLOODHOG_URL` to `https://stats.example.com`. Every other setting of `.env.example` works here too.
+3. In **Domains**, give the service `bloodhog` the address `https://stats.example.com:8080`. The port is that of the container; visitors use 443.
+4. Deploy, and read the setup token in the logs. For the first login, open a terminal in the container and run `bloodhog login http://127.0.0.1:8080 --setup --email you@example.com`.
+
+The container joins the network `coolify` under the name `bloodhog`. If your own proxy handles the traffic instead, leave Domains empty and set `BLOODHOG_NETWORK` to the network of that proxy. It must exist before the deployment.
+
+**Deploy each release by itself.** If the repository is connected through a GitHub App in Coolify, there is nothing to do. Otherwise open **Webhooks** in Coolify, copy the GitHub address and set a secret. In the GitHub repository choose Settings, Webhooks, Add webhook: that address, content type `application/json`, the same secret, only the push event. GitHub calls it for every branch, and Coolify acts on `production` only.
+
+Coolify pulls the new image first, then stops the old container and starts the new one. That is a gap of a few seconds, in which clients get an error and send their events again.
+
+These steps come from Coolify's documentation and source. They were not yet clicked through on a real server.
+
+## Backup
+
+The server copies its database once a day to `/data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`). Each copy gets its name only after everything in it was read back. To make one now, and to check any copy:
+
+```sh
+docker compose exec bloodhog bloodhog backup
+docker compose exec bloodhog bloodhog backup --check /data/backups/bloodhog-20260101-030000.db
+```
+
+**These copies are on the same disk.** They help against mistakes, not against losing the machine, so take them away regularly:
+
+```sh
+docker compose cp bloodhog:/data/backups ./
+docker compose cp bloodhog:/data/bloodhog.db.erased ./    # exists once a person was deleted
+```
+
+- Never copy `bloodhog.db` itself while the server runs. That copy can be broken.
+- Keep `bloodhog.db.erased` with the copies. It lists, as hashes, who was deleted, so that restoring an older copy does not bring them back.
+- Do not back up `bloodhog.db.salts`. It holds the secrets of the daily ids and is deleted day by day; a copy would make old days linkable. A tool that archives the whole volume takes it along, so point it at `backups` instead.
+- A copy holds everything, including password hashes and data about people. Store it accordingly.
+
+## Restore
+
+```sh
+docker compose stop
+docker compose run --rm --entrypoint sh bloodhog -euc '
+  mkdir before-restore
+  for f in bloodhog.db bloodhog.db-wal bloodhog.db-shm; do [ ! -e $f ] || mv $f before-restore/; done
+  cp backups/bloodhog-20260101-030000.db bloodhog.db'
+docker compose start
+```
+
+Move all three files: an old `-wal` file beside another database would damage it. Leave `bloodhog.db.erased` where it is. Delete `before-restore` when all is well.
+
+On a new machine, start once so that the volume exists, stop, and send the copy in from outside:
+
+```sh
+docker compose run --rm -T --entrypoint sh bloodhog -euc '
+  rm -f bloodhog.db bloodhog.db-wal bloodhog.db-shm; umask 077; cat >bloodhog.db' <bloodhog-20260101-030000.db
+docker compose run --rm -T --entrypoint sh bloodhog -euc 'umask 077; cat >bloodhog.db.erased' <bloodhog.db.erased
+```
+
+A site deleted after the copy was made comes back with it. Delete it again.
+
+## Upgrade and going back
+
+Make a backup, then:
+
+```sh
+git pull
+docker compose up -d
+```
+
+The old server finishes what it has, for at most 5 seconds, and the new one starts when the data is free.
+
+To go back, check out an earlier commit of `production` and run `docker compose up -d`. This does not work across a release that changed the database: an older program refuses a newer database and says so. Restore the copy from before the upgrade then.
+
+If you deploy from your own repository, going back means moving its branch:
+
+```sh
+git fetch origin production
+git push --force origin origin/production~1:production
+```
+
+The next push to main releases again.
+
+## When something is wrong
+
+| You see | It means |
+|---|---|
+| `no user yet: sign up with the setup token` | Normal before the [first login](#first-login) |
+| `cannot use /data/bloodhog.lock: Permission denied` | A folder of the host is mounted in place of the volume and belongs to somebody else: `chown 10001:10001 FOLDER` |
+| The new container starts but does not get ready | Another one still holds the data. It waits 60 seconds (`BLOODHOG_LOCK_WAIT_S`), then gives up |
+| `/readyz` answers 503, `/healthz` 200 | The disk is full. Reading and deleting still work. Ingest goes on by itself once there is room |
+| Many `429` answers | `BLOODHOG_PROXY_HOPS` is too low, so all visitors share the address of your CDN and with it one limit |
+| The container stops at once with exit code 132 | An image built with another `BLOOD_CPU` than `generic` on an older processor |
+
+The image has `sqlite3` for looking into the database. Only read with it: `docker compose exec bloodhog sqlite3 -readonly /data/bloodhog.db`.
+
+## Releases from your own repository
+
+`.github/workflows/ci.yml` needs no secret. On each push to main that passes everything it publishes the image to `ghcr.io/OWNER/REPOSITORY` and moves `production`. In a fork it does so only after you set the repository variable `BLOODHOG_RELEASE` to `true`.
+
+The first release stops with an error on purpose: a new package on ghcr.io is private, and servers could not pull it. Open the package on GitHub, set its visibility to public, and re-run the failed job. In a private repository this check is left out, and each server needs `docker login ghcr.io`.
+
+GitHub starts no workflow for a push that was made with the token of a workflow. That rule is about workflows; webhooks of the repository are still sent. This is known behaviour but not spelled out in GitHub's documentation, so look at **Recent deliveries** of the webhook after your first release. If there is none for the branch `production`, press Deploy in Coolify.
