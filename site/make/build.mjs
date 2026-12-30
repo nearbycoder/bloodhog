@@ -15,7 +15,8 @@ export const SITES = [
   ['harbor-shop', 'Harbor Shop', 's7'], ['kite', 'Kite', 's6'], ['quiz-evening', 'Quiz Evening', 's5'],
 ]
 const series = SITES.map(([slug]) => data.views[slug].map(r => r[1]))
-// As the Compare page does it: averages of 7 days against the week that ends on the first day. Today is left out.
+// Averages of 7 days against the week that ends on the first day. Today is left out. The Compare page takes the first
+// 7 days of the range instead, so its lines begin a week later.
 const growth = SITES.map(([slug], k) => {
   const all = [...data.before[slug], ...series[k]], week = i => all.slice(i, i + 7).reduce((a, b) => a + b)
   return Array.from({ length: 27 }, (_, i) => +((week(i) / week(0) - 1) * 100).toFixed(1))

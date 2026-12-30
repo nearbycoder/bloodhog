@@ -151,7 +151,7 @@ docker compose up -d</code></pre><button type="button" class="copy" hidden>Copy<
   <div class="stage">
     <div class="words">
       <h2>Your agent has the same nose.</h2>
-      <p>The MCP server, the REST API and the command line run the same operations as the pages. Answers are short tables that say what was left out.</p>
+      <p>The MCP server, the REST API and the command line run the same operations, and count like the pages. Answers are short tables that say what was left out.</p>
       <p>A token for an agent reads reports. It cannot see single people unless you allow it.</p>
       <div class="code" data-copy><pre tabindex="0" aria-label="Command that connects Claude Code"><code>claude mcp add --transport http bloodhog \
   https://stats.example.com/mcp \
@@ -174,7 +174,7 @@ docker compose up -d</code></pre><button type="button" class="copy" hidden>Copy<
     <ul class="shed" aria-label="Not stored"><li>203.0.113.7</li><li>Mozilla/5.0 (X11; Linux x86_64; rv:133.0)</li><li>cookie</li><li>?email=ann@example.com</li></ul>
     <div class="inside" data-fig="night">
       <h2>It forgets your visitors every night.</h2>
-      <p>Until somebody says yes, their id is good for one day. The secret that made it is deleted after, and nobody can make that id again.</p>
+      <p>Until somebody says yes, their id is good for one day. The secret that made it is deleted a day later, and then nobody can make that id again.</p>
       <p>No cookies. No full address and no browser string on disk. Or choose to count views only, and follow nobody at all.</p>
     </div>
   </div>
@@ -186,16 +186,16 @@ docker compose up -d</code></pre><button type="button" class="copy" hidden>Copy<
   <div class="stage">
     <div class="words">
       <h2>One container. One file.</h2>
-      <p class="big-p">Everything is in one SQLite file on your disk. Put a proxy with TLS in front and it takes events from the internet.</p>
+      <p class="big-p">All events are in one SQLite file on your disk. Put a proxy with TLS in front and it takes events from the internet.</p>
       <div class="go"><a class="button" href="https://github.com/nearbycoder/bloodhog">Get it on GitHub</a><a class="quiet" href="https://github.com/nearbycoder/bloodhog/blob/main/docs/self-hosting.md">Read the self-hosting guide</a></div>
     </div>
     <div class="code tall" data-copy><pre tabindex="0" aria-label="Commands to start bloodhog"><code>git clone --branch production --single-branch \
   https://github.com/nearbycoder/bloodhog.git
 cd bloodhog
 docker compose up -d
-docker compose logs bloodhog | grep 'setup token'</code></pre><button type="button" class="copy" hidden>Copy</button><p>Then open <b>http://127.0.0.1:8080</b> and enter the token.</p></div>
+docker compose logs bloodhog | grep 'setup token'</code></pre><button type="button" class="copy" hidden>Copy</button><p>Then open <b>http://127.0.0.1:8080</b> in Chrome and enter the token.</p></div>
     <dl class="facts">
-      <div><dt>105 MB</dt><dd>is about what 5 million events took on a laptop.</dd></div>
+      <div><dt>105 MB</dt><dd>is about what 5 million made-up events took on a laptop, packed.</dd></div>
       <div><dt>1 GB</dt><dd>of memory is enough to start, on amd64 or arm64.</dd></div>
       <div><dt>On disk, then OK</dt><dd>A client hears "stored" only after the event is.</dd></div>
     </dl>
