@@ -86,8 +86,8 @@ if (WebAssembly.Module.imports(wasm).length) throw new Error('the module asks fo
 
 // Comments and line breaks of the style sheet are for its authors.
 const small = (css) => css.toString().replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s*\n\s*/g, '')
-// A page without inline styles needs a class for each place of the box beside a point of a chart.
-const places = Array.from({ length: 51 }, (_, i) => `.x${i}{--at:${i / 50}}`).join('')
+// A page without inline styles needs a class for each place of the box beside a point of a chart or a country.
+const places = Array.from({ length: 51 }, (_, i) => `.x${i}{--at:${i / 50}}.y${i}{--down:${i / 50}}`).join('')
 const all = files.map(([name, kind, path]) => [name, kind, name === 'style.css' ? Buffer.from(small(read(path)) + places) : read(path)])
 all.push(['ui.wasm', 'application/wasm', module])
 
