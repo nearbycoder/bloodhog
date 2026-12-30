@@ -117,9 +117,10 @@ test('the list can be used with keys alone', async () => {
   await page.key('ArrowUp')
   await page.key('ArrowLeft')
   assert.equal(await page.run(now), all[0])
-  await page.key('ArrowDown')
-  await page.key('ArrowDown')
-  const name = all[2 * wide]
+  // One that is not picked yet.
+  const before = await picked(page), row = all.findIndex((name, i) => i > 0 && i % wide === 0 && !(name in before)) / wide
+  for (let i = 0; i < row; i++) await page.key('ArrowDown')
+  const name = all[row * wide]
   await page.after(() => page.key('x'))
   assert.equal((await picked(page))[name], 'c6')
   assert.equal(await page.run(now), name, 'the focus is where it was')
@@ -263,7 +264,7 @@ test('few sites and almost no visitors are shown as what they are', async () => 
     assert.equal(await p.run(`!!document.querySelector('#rising, #falling, .changes')`), false)
     assert.doesNotMatch(await p.text('main'), /\d%/)
     assert.match(await p.text('.metrics a:nth-child(4) strong'), /^\d of \d$/)
-    assert.deepEqual(await p.run(`[...document.querySelectorAll('#where .bare b')].map(e => +e.innerText).reduce((a, b) => a + b)`), 12)
+    assert.deepEqual(await p.run(`[...document.querySelectorAll('#where .bare b')].map(e => +e.innerText).reduce((a, b) => a + b, +(/not known: (\\d+)/.exec(document.querySelector('#where').innerText)?.[1] ?? 0))`), 12)
   })
   await inside('one', async (p, url) => {
     await p.go(url)
