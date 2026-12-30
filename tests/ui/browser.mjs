@@ -98,11 +98,11 @@ export class Page {
     })
   }
 
-  /** A headless Chrome says so in its name and counts as a bot. `person` leaves that out. */
-  async look({ width = 1440, height = 900, dark = false, script = true, person = false } = {}) {
+  /** A headless Chrome says so in its name and counts as a bot. `person` leaves that out. `scale` is dots for each pixel. */
+  async look({ width = 1440, height = 900, dark = false, script = true, person = false, scale = width < 600 ? 2 : 1 } = {}) {
     this.width = width
     if (person) await this.send('Network.setUserAgentOverride', { userAgent: (await this.run('navigator.userAgent')).replace('Headless', '') })
-    await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: width < 600 ? 2 : 1, mobile: width < 600 })
+    await this.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile: width < 600 })
     await this.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: dark ? 'dark' : 'light' }] })
     await this.send('Emulation.setScriptExecutionDisabled', { value: !script })
   }
