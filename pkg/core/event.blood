@@ -312,3 +312,6 @@ pub fn is_passive(name: str) -> bool {
         _ => false,
     }
 }
+
+/// Whether the event shows that somebody was there. A nightly invoice from a server does not.
+pub fn is_active(name: str, source: Source) -> bool { !(source is .Server) && !is_passive(name) }

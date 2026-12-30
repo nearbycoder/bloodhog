@@ -244,6 +244,20 @@ pub fn buckets(r: Range, z: Zone, by: Interval, week: WeekStart, now: i64) -> Ve
     out
 }
 
+/// Where `count` periods in a row begin, the first being the one `ms` is in, and where the last ends:
+/// `count + 1` moments. A day the zone skipped begins and ends at the same moment. For looking past
+/// the end of a range, as retention does. `by` is a day, a week or a month.
+pub fn period_starts(ms: i64, count: u64, z: Zone, by: Interval, week: WeekStart) -> Vec<i64> requires by is .Day | .Week | .Month {
+    let first = z.date(ms)
+    let day = match by { .Week => week_of(first, week), .Month => month_of(first), _ => first }
+    let out: Vec<i64> = Vec.with_capacity<i64>(count + 1)
+    for i in 0..count + 1 {
+        let n = i.to_i64()
+        out.push(z.day_start(match by { .Week => std.time.add_days(day, n * 7), .Month => std.time.add_months(day, n), _ => std.time.add_days(day, n) }))
+    }
+    out
+}
+
 priv fn push_bucket(mut out: Vec<Bucket>, r: Range, from: i64, to: i64, move label: str, now: i64) fails { Error } {
     if out.len() == MAX_BUCKETS {
         fail Error.new(.TooExpensive, "more than $MAX_BUCKETS periods in this range", "send a longer interval, such as day, week or month, or a shorter range")

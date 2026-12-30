@@ -52,6 +52,7 @@ test "a bounce is one short view with nothing done" {
     assert !Session { end: 10_000, ..s.clone() }.bounced()
     assert !Session { views: 0, ..s.clone() }.bounced()
     assert is_passive("$$web_vitals") && !is_passive("$$pageview") && is_view("$$screen")
+    assert is_active("$$pageview", .Web) && !is_active("$$web_vitals", .Web) && !is_active("invoice", .Server) && is_active("deploy", .Cli)
 }
 
 test "the size of an event counts everything a client can make long" {

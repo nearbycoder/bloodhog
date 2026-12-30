@@ -124,3 +124,20 @@ test "auto picks a readable interval, and windows read as durations" {
     assert parse_duration("window", "30m")? == 1_800_000 && parse_duration("window", "2w")? == 14 * DAY_MS
     for bad in ["", "m", "0d", "5", "5y", "1.5h"] { assert (try parse_duration("window", bad)).is_err() }
 }
+
+test "periods in a row match the buckets and go on after now" {
+    let now = ms("2026-11-10T12:00:00Z")?
+    let r = Range { from: ms("2026-10-20T15:00:00Z")?, to: now }
+    for name in ["America/New_York", "Asia/Kathmandu"] {
+        let z = Zone.named(name)?
+        for by in [Interval.Day, Interval.Week, Interval.Month] {
+            let list = buckets(r, z, by, .Sunday, now)?
+            let at = period_starts(r.from, list.len() + 2, z, by, .Sunday)
+            assert at.len() == list.len() + 3 && at[0] <= r.from && at[list.len()] >= now
+            for i in 1..list.len() { assert at[i] == list[i].from }
+            for i in 1..at.len() { assert at[i] > at[i - 1] }
+        }
+    }
+    let apia = period_starts(ms("2011-12-29T12:00:00Z")?, 3, Zone.named("Pacific/Apia")?, .Day, .Monday)
+    assert apia[1] == apia[2] && apia[3] - apia[2] == DAY_MS
+}
