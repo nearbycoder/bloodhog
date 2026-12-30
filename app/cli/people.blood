@@ -204,6 +204,7 @@ priv fn account(common: Common, a: AccountArgs) -> u8
     fails { CliError, std.sys.IoError }
 {
     if a.all && a.action != .End { fail CliError { code: 1, why: core.Error.bad("--all belongs to 'account end'", "write account end --all") } }
+    if a.action is .End && a.all == a.value.is_some() { fail CliError { code: 1, why: core.Error.bad("which sign-in?", "write account end ID, or account end --all. account sign-ins shows the ids") } }
     match a.action {
         .SignIns => as_user(common, a.email, "/api/v1/sign-ins", .None, [])?,
         // The one this command makes ends with it.
