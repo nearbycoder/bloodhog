@@ -16,3 +16,10 @@ node scripts/build-ui.mjs --check
 blood check --frozen
 blood lint
 blood test --frozen "$@"
+
+# The website from outside. Left out when only some tests are asked for.
+[ $# = 0 ] || exit 0
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+blood build app/site --frozen -o "$out/bloodhog-site"
+BLOODHOG_SITE_BIN="$out/bloodhog-site" node --test tests/site/*.test.mjs
