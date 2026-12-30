@@ -70,11 +70,12 @@ priv fn site_answers(app: view App, who: core.Access, f: ops.SiteFacts, look: ui
     let elsewhere: Vec<(core.Env, u64)> = []
     let fresh = true
     let hidden = ui.Hidden {}
+    let unplaced: u64 = 0
     for a in f.arrived {
-        if a.env == look.env { fresh = a.last is .None; hidden = ui.Hidden { events: a.hidden, of: a.stored } } else if a.stored > 0 { elsewhere.push((a.env, a.stored)) }
+        if a.env == look.env { fresh = a.last is .None; hidden = ui.Hidden { events: a.hidden, of: a.stored }; unplaced = a.unplaced } else if a.stored > 0 { elsewhere.push((a.env, a.stored)) }
     }
     let live = live_of(app, who, site, mode, look.env, zone)?
-    ui.SitePage { site, mode, look: look.clone(), metric, first: move first, rest: move rest, live, elsewhere, hidden, fresh }
+    ui.SitePage { site, mode, look: look.clone(), metric, first: move first, rest: move rest, live, elsewhere, hidden, fresh, lands: app.atlas.origin(app.cfg), unplaced }
 }
 
 priv fn live_of(app: view App, who: core.Access, site: core.Site, mode: core.IdMode, env: core.Env, zone: core.Zone) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

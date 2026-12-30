@@ -292,6 +292,21 @@ test "an app says where somebody is, and a backend that passes on a page view do
     assert land_by("", "node", "$page\"$$geoip_country_code\":\"PT\",")? == "PT"
 }
 
+test "it is counted when no address says where a visitor is, in every mode" {
+    for mode in [core.IdMode.Views, .Cookieless, .Consent, .Persistent] {
+        let to = target(mode)
+        to.country = ""
+        // An address of no country, such as one of a private network, is no fault of a proxy.
+        assert read_as(post("/i"), web(""), to)?.warnings.count(.NoCountry) == 0
+        to.ip = ""
+        assert read_as(post("/i"), web(""), to)?.warnings.count(.NoCountry) == 1
+        let backend = read_as(post("/i"), "{\"event\":\"a\",\"source\":\"server\",\"distinct_id\":\"u\"}", to)?
+        assert backend.warnings.count(.NoCountry) == 0
+        to.country = "SE"
+        assert read_as(post("/i"), web(""), to)?.warnings.count(.NoCountry) == 0
+    }
+}
+
 test "events moved here from elsewhere keep their country and do not get that of whoever moves them" {
     let to = target(.Persistent)
     let body = "{\"historical_migration\":true,\"batch\":[{\"event\":\"a\",\"distinct_id\":\"u\",\"properties\":{\"$$lib\":\"web\",\"$$geoip_country_code\":\"FR\"}},{\"event\":\"b\",\"distinct_id\":\"u\",\"properties\":{\"$$lib\":\"web\"}}]}"

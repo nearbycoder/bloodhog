@@ -53,6 +53,20 @@ test "what the atlas says to each kind of header" {
     assert a.look(.None, .None) == ("", "")
 }
 
+test "a page without countries says what is missing on this server, also where only views are counted" {
+    let set: Vec<(Config, str)> = [(test_config(), "The address of visitors does not reach this server"), (Config { country_table: false, data: "/off", ..test_config() }, "BLOODHOG_COUNTRY is off"), (Config { country_table: false, country_header: "X-Country", data: "/header", ..test_config() }, "only from the header X-Country")]
+    for (cfg, want) in set {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+            let app = open_app(cfg)?
+            defer App.close(move app)
+            let k = furnish(app)?
+            let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Update, site: "shop", id_mode: .Some(.Views) })?
+            let res = play(app, [browsed(k.public), page_get("/sites/shop", k.cookie)])?
+            assert body_of(res[1]).contains("No country is known for these 3 views.") && body_of(res[1]).contains(want) && !body_of(res[1]).contains("Events from before")
+        }
+    }
+}
+
 test "turned off or damaged, the table says nothing and the header still counts" {
     for a in [Atlas.open(Config { country_table: false }), Atlas { table: .None, damaged: true }] {
         let ip = client_ip(DUTCH, 1)

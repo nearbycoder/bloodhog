@@ -204,6 +204,8 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
     // What a browser or an app says of itself is a claim.
     let country = if own && !(source is .Cli) { "" } else { country_code(f.country) }
     if own && country.is_empty() { country = country_code(if to.country.is_empty() && !f.no_lookup { to.located } else { to.country }) }
+    // For somebody who misses countries. An address that is known and in no country is something else.
+    if own && country.is_empty() && to.ip.is_empty() && !f.no_lookup { seen.add(.NoCountry) }
     let geo_ip = if !own && country.is_empty() && !f.no_lookup && f.ip.len() <= 45 { f.ip.clone() } else { "" }
 
     let e = core.Event {

@@ -33,6 +33,8 @@ pub enum Warn {
     NoSalt
     /// Cookieless, but no proxy said where the visitor is, so nobody could be told apart.
     NoAddress
+    /// Sent by a visitor's own device, but neither a proxy nor a header said where it is, so it has no country.
+    NoCountry
 }
 
 /// How often each warning came up, in the order they first did.

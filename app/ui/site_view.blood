@@ -14,6 +14,9 @@ pub struct SitePage {
     /// Environments besides the shown one that got events lately, with how many.
     pub elsewhere: Vec<(core.Env, u64)>
     pub hidden: Hidden = Hidden {}
+    pub lands: Lands = .Table
+    /// Events of the last days that have no country, because their address did not arrive.
+    pub unplaced: u64 = 0
     /// Nothing has ever arrived in this environment.
     pub fresh: bool
     pub note: Option<Note> = .None
@@ -78,13 +81,16 @@ pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
 @derive(Copy, Eq, Show)
 pub struct Hidden { pub events: u64 = 0, pub of: u64 = 0 }
 
+/// What to do when addresses do not arrive.
+priv const FIX_PROXY: str = "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are."
+
 /// Said once it concerns more than a few events, such as a test from the machine itself.
 priv fn hidden_note(h: Hidden) -> Option<Note> {
     if h.events == 0 || h.events * 20 < h.of { return .None }
     let some = if h.events * 20 >= h.of * 19 { "Visitors cannot be told apart" } else { "Some visitors cannot be told apart" }
     .Some(Note {
         text: "$some, because their address does not reach this server: ${charts.grouped(h.events)} ${core.noun(h.events, "event")} in the last 7 days came without one.",
-        fix: "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are. Until then these events count as views, and each view that reached a goal counts for itself.",
+        fix: "$FIX_PROXY Until then these events count as views, and each view that reached a goal counts for itself.",
     })
 }
 

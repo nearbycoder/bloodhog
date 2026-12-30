@@ -9,6 +9,28 @@ pub fn country_places(rows: Vec<(str, u64)>, href: (str) -> str) -> Vec<charts.P
     [charts.Place { code: code.clone(), name: country_name(code), count, href: href(code) } for (code, count) in rows]
 }
 
+/// Where this server has countries from.
+@derive(Eq, Show)
+pub enum Lands {
+    /// The table that is part of the program
+    Table
+    /// Only this header of the proxy
+    Header(str)
+    Damaged
+    Off
+}
+
+/// Why no event has a country, with what to do about it.
+priv fn why_nowhere(p: SitePage) -> str {
+    match p.lands {
+        .Off => "This server does not look countries up, because BLOODHOG_COUNTRY is off.",
+        .Damaged => "The table of countries in this program is damaged. Take another release.",
+        .Header(name) => "This server takes the country only from the header $name, and no event came with one.",
+        .Table if p.unplaced > 0 => "The address of visitors does not reach this server. $FIX_PROXY",
+        .Table => "The country is worked out when an event arrives. Events from before this server could do that have none, and never get one, because the address they came from is not kept. An address of a private network has none either.",
+    }
+}
+
 priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
     let s = Split { ask: .Countries, tab: "Country", field: "country", missing: UNKNOWN.clone() }
     let report = p.rest.get(.Countries)
@@ -27,7 +49,7 @@ priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
             return
         }
         if known.is_empty() {
-            nothing(mut v, "No country is known for ${if total == 1 { "this" } else { "these" }} ${charts.grouped(total)} ${p.noun(total)}.", "The country is worked out when an event arrives. Events from before this server could do that have none, and never get one, because the address they came from is not kept.")
+            nothing(mut v, "No country is known for ${if total == 1 { "this" } else { "these" }} ${charts.grouped(total)} ${p.noun(total)}.", why_nowhere(p))
             return
         }
         v.div(class: "where") { v =>
