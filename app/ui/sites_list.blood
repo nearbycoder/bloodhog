@@ -28,6 +28,8 @@ priv fn Sift.is_on(s: Sift) -> bool { !s.q.is_empty() || !s.tag.is_empty() || !s
 
 /// Stands for a site without any tag. No tag begins like this.
 priv const NO_TAG: str = "-"
+/// With this many sites or fewer there are no filters.
+priv const FEW_LISTED: u64 = 7
 /// Sites at once. Everything is one click further.
 priv const LISTED: u64 = 40
 
@@ -53,7 +55,8 @@ pub struct SitesPage {
 }
 
 /// Whether the sites have boxes: there is something the reader may do with several.
-pub fn SitesPage.picks(p: SitesPage) -> bool { p.may_edit && !many_choices(p.sift.state == "archived", p.may_archive).is_empty() }
+/// Who looks for one setting is asked for one site.
+pub fn SitesPage.picks(p: SitesPage) -> bool { p.sift.to.is_empty() && p.may_edit && !many_choices(p.sift.state == "archived", p.may_archive).is_empty() }
 
 pub fn sites_page(f: Frame, r: Rail, p: SitesPage) -> Vec<u8> {
     settings_page(f, r, "Settings") { v =>
@@ -69,7 +72,7 @@ pub fn sites_page(f: Frame, r: Rail, p: SitesPage) -> Vec<u8> {
             return
         }
         let wanted = setting_named(p.sift.to)
-        if !wanted.is_empty() { v.p(class: "tell") { v => v.text("Choose the site. Its name leads to “$wanted”.${if p.may_edit && !many_word(p.sift.to).is_empty() { " Or tick several, and change all of them at once." } else { "" }}") } }
+        if !wanted.is_empty() { v.p(class: "tell") { v => v.el("strong") { v => v.text(match p.sift.to { "delete" => "Delete which site?", "archive" => "Archive which site?", _ => "$wanted: of which site?" }) } } }
         v.div(class: "slab", id: "list") { v => sites_table(mut v, p) }
     }
 }
@@ -97,6 +100,8 @@ priv fn sites_table(mut v: web.View<web.Empty>, p: SitesPage) {
     found.sort_by { a, b => if a.stopped != b.stopped { if a.stopped { .Less } else { .Greater } } else { std.text.ascii_lower_str(a.site.name).cmp(std.text.ascii_lower_str(b.site.name)) } }
     let gone = [x.site.slug.clone() for x in p.items if x.site.archived].len()
     let here = p.items.len() - gone
+    // A list that is seen at a glance needs no filters.
+    let few = p.items.len() <= FEW_LISTED && !s.is_on()
     v.el("form", class: "sift", role: "search") { v =>
         v.attr("method", "get")
         v.attr("action", "/settings")
@@ -104,8 +109,9 @@ priv fn sites_table(mut v: web.View<web.Empty>, p: SitesPage) {
             v.h2 { v => v.text(if s.state == "archived" && gone == 0 { "Archived sites" } else if s.is_on() { "${found.len()} of ${core.plural(if s.state == "archived" { gone } else { here }, if s.state == "archived" { "archived site" } else { "site" })}" } else { core.plural(here, "site") }) }
             if s.is_on() { v.link("/settings", class: "textual") { v => v.text("Clear") } }
         }
+        if few { return }
         if !s.to.is_empty() { hidden(mut v, "to", s.to) }
-        v.el("input", label: "Find a site") { v =>
+        v.el("input", label: "Find a site", autofocus: !s.to.is_empty()) { v =>
             v.attr("type", "search")
             v.attr("name", "q")
             v.attr("placeholder", "Name, domain or tag")
@@ -198,7 +204,7 @@ priv fn many_bar(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem>,
             if n > 0 { v.text("$n picked${if far > 0 { ", $far not in this list" } else { "" }}") }
         }
         let options = many_choices(p.sift.state == "archived", p.may_archive)
-        let what = if p.what.is_empty() { many_word(p.sift.to) } else { p.what.clone() }
+        let what = p.what.clone()
         v.div(class: "with") { v =>
             filter_by(mut v, "what", "What to change", what, options)
             v.submit("Next", class: "button")

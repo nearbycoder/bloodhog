@@ -40,7 +40,7 @@ pub fn settings_page(f: Frame, r: Rail, title: str, body: (mut web.View<web.Empt
             v.el("details", class: "where") { v =>
                 v.el("summary") { v =>
                     v.span(class: "at") { v =>
-                        say(mut v, "span", "soft", "Settings / ")
+                        say(mut v, "span", "soft", if r.here == "trouble" { "Settings" } else { "Settings / " })
                         say(mut v, "strong", "", match r.site { .Some(s) => s.name.clone(), .None => here_name(r.here) })
                     }
                     icon(mut v, DOWN, "chev")
@@ -59,7 +59,7 @@ pub fn settings_page(f: Frame, r: Rail, title: str, body: (mut web.View<web.Empt
     }
 }
 
-priv fn here_name(here: str) -> str { match here { "account" => "Your account", "people" => "People", "server" => "Server", "find" => "Find", _ => "Sites" } }
+priv fn here_name(here: str) -> str { match here { "account" => "Your account", "people" => "People", "server" => "Server", "find" => "Find", "trouble" => "", _ => "Sites" } }
 
 /// Looks like a field and leads to the one search there is. The script opens it in place.
 priv fn find_link(mut v: web.View<web.Empty>) {

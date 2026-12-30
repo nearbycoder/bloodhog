@@ -41,8 +41,8 @@ test "a refused form comes back open, with what was typed and the reason at the 
         let res = play(app, [
             page_post("/sites/shop/settings", "do=dates&row=dates&tz=Mars%2FBase&week_start=sunday&currency=EUR", k.cookie),
             page_post("/sites/shop/settings", "do=dates&row=dates&tz=Europe%2FLondon&week_start=sunday&currency=gold", k.cookie),
-            page_post("/sites/shop/settings", "do=goal&row=goal-new&goal=signup&event=other", k.cookie),
-            page_post("/settings/account", "do=password&row=password&current=not+the+password&password=a+new+long+password", k.cookie),
+            page_post("/sites/shop/settings", "do=goal&row=add-goal&goal=signup&event=other", k.cookie),
+            page_post("/settings/account/password", "row=password&current=not+the+password&password=a+new+long+password", k.cookie),
             page_post("/settings/account", "do=token&row=token&name=&purpose=own&scope=query%3Aread&days=30", k.cookie),
             page_post("/settings/people", "do=add&row=add&email=ann%40example.com&role=editor&password=a+long+password", k.cookie),
         ])?
@@ -108,7 +108,7 @@ test "old addresses lead to the new pages" {
         let res = play(app, [page_get("/sites/shop/install", k.cookie), page_get("/sites/shop/install?ok=site", k.cookie), page_get("/settings/email", k.cookie), page_get("/settings/people?open=me", k.cookie)])?
         assert [where_to(res[i]) for i in 0..3] == ["/sites/shop/settings?open=tag#install", "/sites/shop/settings?open=tag&first=1", "/settings/server#email"]
         let mine = body_of(res[3])
-        assert mine.contains("<details id=\"person-ann_40example_com\" class=\"opt cols\" name=\"rows\" open")
+        assert mine.contains("<details id=\"person-ann_40example_2Ecom\" class=\"opt cols\" name=\"rows\" open")
     }
 }
 
@@ -140,7 +140,7 @@ test "a password set for somebody else signs them out, and nobody changes their 
         let _ = ops.set_member(app.store, app.store.users()?[0], ops.MemberArgs { email: "bob@example.com", password: .Some("another password") })?
         let bob = "__Host-bh_session=${app.store.login("bob@example.com", "another password")?.token}"
         let res = play(app, [
-            page_post("/settings/people", "do=password&row=person-bob_40example_com-password&email=bob%40example.com&password=short", k.cookie),
+            page_post("/settings/people", "do=password&row=person-bob_40example_2Ecom-password&email=bob%40example.com&password=short", k.cookie),
             page_post("/settings/people", "do=password&email=bob%40example.com&password=a+better+password", k.cookie),
             page_post("/settings/people", "do=password&email=ann%40example.com&password=a+better+password", k.cookie),
             page_get("/", bob),

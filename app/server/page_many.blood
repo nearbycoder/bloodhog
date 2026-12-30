@@ -43,7 +43,7 @@ priv fn many_change(app: view App, user: store.User, slugs: Vec<str>, mut page: 
     let a = many_args(page.what, slugs, page.at.typed)?
     if go {
         match try { app.desk.change_sites(app.store, who, core.SitesWriteArgs { confirm: .Some(field(page.at.typed, "confirm")), ..a.clone() })? } {
-            .Ok(c) => { if c.done { return .Some("/settings?ok=${match page.what { "archive" => "many-archived", "restore" => "many-restored", _ => "many" }}&n=${c.moved()}") } }
+            .Ok(c) => { if c.done { return .Some("/settings?ok=${match page.what { "archive" => "many-archived", "restore" => "many-restored", what => "many-$what" }}&n=${c.moved()}") } }
             .Err(e) => { if e.code is .NeedsConfirm { page.note = .Some(too_late()) } else { fail e.clone() } }
         }
     }

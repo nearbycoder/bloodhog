@@ -19,7 +19,7 @@ pub struct Account {
     pub tokens: core.Answer
     pub origin: str
     /// Ids of sites and tags, to choose from while typing.
-    pub scope_hints: Vec<str> = []
+    pub scope_hints: Vec<(str, str)> = []
     /// The new token, shown this once, and its name.
     pub fresh: str = ""
     pub fresh_name: str = ""
@@ -37,14 +37,14 @@ priv const ACCOUNT: str = "/settings/account"
 
 pub fn account_page(f: Frame, r: Rail, a: Account) -> Vec<u8> {
     settings_page(f, r, "Your account") { v =>
-        top(mut v, "Your account", false, { _ => }) { v => act(mut v, "/logout", "", "") { v => v.submit("Sign out", class: "button quiet") } }
+        top(mut v, "Your account", false, { _ => }) { _ => }
         told(mut v, a.note)
         if !a.fresh.is_empty() { fresh_token(mut v, a) }
         sec(mut v, "account", "Account", "") { v => about_you(mut v, a) }
-        sec(mut v, "sign-ins", "Where you are signed in", "Each ends by itself after 30 days. Times in ${a.zone}.") { v => sign_in_rows(mut v, a) }
+        sec(mut v, "sign-ins", "Where you are signed in", "Times in ${a.zone}.") { v => sign_in_rows(mut v, a) }
         sec(mut v, "tokens", "API tokens", "For agents, scripts and the command line.") { v => token_rows(mut v, a) }
         sec(mut v, "mails", "Mail to you", if a.mail_on { "To ${a.email}. Each has a link that ends it." } else { "" }) { v => mail_rows(mut v, a) }
-        suggestions(mut v, "scopes", a.scope_hints)
+        reach_words(mut v, a.scope_hints)
         suggestions(mut v, "zones", core.zone_names())
     }
 }
@@ -70,7 +70,7 @@ priv fn about_you(mut v: web.View<web.Empty>, a: Account) {
         more_said(mut v, "$does${if a.mine.has(.PersonsRead) { " You also see single events and who sent them." } else { "" }}")
     }
     row(mut v, a.at, Opt { id: "password", name: "Password", help: "Everywhere else you are signed out. Tokens go on working." }, { v => say(mut v, "span", "soft", "At least 10 characters") }) { v =>
-        row_form(mut v, a.at, "password", ACCOUNT, "password") { v =>
+        row_form(mut v, a.at, "password", "$ACCOUNT/password", "") { v =>
             // For password managers, which save the pair.
             v.el("input") { v =>
                 v.attr("type", "hidden")
@@ -86,8 +86,34 @@ priv fn about_you(mut v: web.View<web.Empty>, a: Account) {
     }
 }
 
+/// This browser and the newest others. More of them are rarely looked at.
 priv fn sign_in_rows(mut v: web.View<web.Empty>, a: Account) {
-    for x in a.sign_ins {
+    let here = [x.clone() for x in a.sign_ins if x.here]
+    let others = [x.clone() for x in a.sign_ins if !x.here]
+    let shown = if others.len() > NEWEST + 1 { NEWEST } else { others.len() }
+    sign_in_list(mut v, a, here)
+    sign_in_list(mut v, a, [others[i].clone() for i in 0..shown])
+    if shown < others.len() {
+        v.el("details", class: "older") { v =>
+            v.el("summary") { v =>
+                v.text("${others.len() - shown} more")
+                icon(mut v, DOWN, "chev")
+            }
+            v.div { v => sign_in_list(mut v, a, [others[i].clone() for i in shown..others.len()]) }
+        }
+    }
+    if !others.is_empty() {
+        act(mut v, "$ACCOUNT#sign-ins", "sign-out-others", "pad btns") { v =>
+            v.submit("Sign out everywhere else", class: "button quiet low")
+            aside(mut v, "If one of these is not you, change your password too. Tokens go on working.")
+        }
+    }
+}
+
+priv const NEWEST: u64 = 3
+
+priv fn sign_in_list(mut v: web.View<web.Empty>, a: Account, list: Vec<SignIn>) {
+    for x in list {
         let id = "sign-in-${x.id}"
         v.div(class: "opt fix act", id: id) { v =>
             say(mut v, "span", "l", if x.here { "This browser" } else { "Another browser" })
@@ -97,19 +123,13 @@ priv fn sign_in_rows(mut v: web.View<web.Empty>, a: Account) {
             }
             v.div(class: "do") { v =>
                 if x.here { act(mut v, "/logout", "", "") { v => v.submit("Sign out", class: "textual", label: "Sign out here") } } else {
-                    act(mut v, ACCOUNT, "sign-out", "") { v =>
+                    act(mut v, "$ACCOUNT#sign-ins", "sign-out", "") { v =>
                         hidden(mut v, "id", x.id)
                         let label = "Sign out the browser of ${moment_text(x.since, a.zone)}"
                         v.submit("Sign out", class: "textual", label: label)
                     }
                 }
             }
-        }
-    }
-    if a.sign_ins.len() > 1 {
-        act(mut v, ACCOUNT, "sign-out-others", "pad btns") { v =>
-            v.submit("Sign out everywhere else", class: "button quiet low")
-            aside(mut v, "If one of these is not you, change your password too. Tokens go on working.")
         }
     }
 }
@@ -174,12 +194,13 @@ priv fn token_rows(mut v: web.View<web.Empty>, a: Account) {
 
 priv fn token_form(mut v: web.View<web.Empty>, a: Account) {
     let at = a.at
-    row_form(mut v, at, "token", ACCOUNT, "token") { v =>
+    if a.fresh.is_empty() { spot(mut v, "fresh") }
+    row_form(mut v, at, "token", "$ACCOUNT#fresh", "token") { v =>
         v.div(class: "fl") { v =>
             entry(mut v, at, "token", "name", "What uses it", "", Entry { place: "Claude Code on my laptop", needed: true })
-            entry(mut v, at, "token", "sites", "Sites", "", Entry { more: "ids or tag:NAME", place: "all", list: "scopes", size: "m" })
             entry(mut v, at, "token", "days", "Stops after", "", Entry { size: "s", pick: [("", "Never"), ("30", "30 days"), ("90", "90 days"), ("365", "One year")] })
         }
+        reach(mut v, at, "token", "", a.scope_hints)
         let chosen = at.value("token", "purpose", "ask")
         v.el("fieldset", class: "picks-one") { v =>
             v.el("legend", class: "lab") { v => v.text("What it may do") }
@@ -212,12 +233,20 @@ priv fn may_said(scopes: str) -> str {
     if names.len() == 2 { "${names[0]} and ${lower_first(names[1])}" } else { names[0].clone() }
 }
 
-/// `30 Dec 2026` of `2026-12-30 08:15`
-priv fn date_said(text: str) -> str {
-    let d = text.split(" ")[0].split("T")[0].split("-")
-    let month = if d.len() == 3 { std.num.parse_u64(d[1]) ?? 0 } else { 0 }
-    if month == 0 || month > 12 { return text.clone() }
-    "${std.num.parse_u64(d[2]) ?? 0} ${MONTHS[month - 1]} ${d[0]}"
+/// `2026-12-30 08:15`, which is what the operations write in UTC, as `30 Dec 2026` in another zone, and with the time when
+/// `clock` is set. A text that is no such time stays as it is.
+pub fn time_said(text: str, zone: str, clock: bool) -> str {
+    let numbers = [std.num.parse_u64(x) ?? 99_999 for x in text.replace(" ", "-").replace(":", "-").split("-")]
+    if numbers.len() != 5 || numbers.any({ n => n == 99_999 }) { return text.clone() }
+    let (.Some(month), .Some(day)) = (std.time.Month.check(numbers[1].to_u8()), std.time.Day.check(numbers[2].to_u8())) else { return text.clone() }
+    let ms = std.time.days_from_civil(std.time.Date { year: numbers[0].to_i32(), month, day }) * core.DAY_MS + (numbers[3] * 60 + numbers[4]).to_i64() * 60_000
+    if clock { moment_text(ms, zone) } else { day_text(ms, zone) }
+}
+
+test "times of the operations are read in the zone of the reader" {
+    assert time_said("2026-12-30 23:15", "Europe/Berlin", true) == "31 Dec 2026, 00:15"
+    assert time_said("2026-12-30 23:15", "UTC", false) == "30 Dec 2026"
+    assert time_said("never", "UTC", true) == "never" && time_said("", "UTC", true) == ""
 }
 
 priv fn token_row(mut v: web.View<web.Empty>, a: Account, i: u64) {
@@ -230,20 +259,20 @@ priv fn token_row(mut v: web.View<web.Empty>, a: Account, i: u64) {
     row(mut v, a.at, Opt { id: id.clone(), name: name.clone(), under: if owner == a.email || owner.is_empty() { "" } else { "of $owner" }, verb: "Open", class: "cols", full: true }, { v =>
         say(mut v, "span", "", may_said(cell_at(t, i, "scopes")))
         say(mut v, "span", "", sites_said(cell_at(t, i, "sites")))
-        say(mut v, "span", "soft", "${if used.is_empty() { "Never used" } else { "Used ${date_said(used)}" }}${if until.is_empty() { "" } else { ", until ${date_said(until)}" }}")
+        say(mut v, "span", "soft", "${if used.is_empty() { "Never used" } else { "Used ${time_said(used, a.zone, false)}" }}${if until.is_empty() { "" } else { ", until ${time_said(until, a.zone, false)}" }}")
     }) { v =>
         v.el("dl", class: "facts-of") { v =>
             for (key, value) in [("Owner", if owner == a.email { "" } else { owner.clone() }), ("Rights", cell_at(t, i, "scopes").replace(",", ", ")), ("Made", cell_at(t, i, "created")), ("Last used", or_text(used, "never")), ("Works until", or_text(until, "somebody revokes it"))] {
                 if value.is_empty() { continue }
                 v.div { v =>
                     say(mut v, "dt", "", key)
-                    say(mut v, "dd", "", if key == "Made" || (key == "Last used" && !used.is_empty()) || (key == "Works until" && !until.is_empty()) { "$value UTC" } else { value })
+                    say(mut v, "dd", "", time_said(value, a.zone, true))
                 }
             }
         }
-        act(mut v, ACCOUNT, "revoke", "") { v =>
+        act(mut v, "$ACCOUNT#tokens", "revoke", "") { v =>
             hidden(mut v, "id", cell_at(t, i, "id"))
-            quest(mut v, true, "Revoke this token?", ["Whatever uses it stops working at once. It cannot be brought back."]) { v =>
+            quest(mut v, true, "Revoke this token?", ["Whatever uses it stops working at once. It cannot be brought back."], false) { v =>
                 let label = "Revoke $name"
                 v.div(class: "btns") { v => v.submit("Revoke it", class: "button strong", label: label) }
             }
@@ -253,7 +282,10 @@ priv fn token_row(mut v: web.View<web.Empty>, a: Account, i: u64) {
 
 priv fn fresh_token(mut v: web.View<web.Empty>, a: Account) {
     v.section(class: "once new-token", id: "fresh", role: "status", label: "The new token") { v =>
-        v.h2 { v => v.text("The token for ${a.fresh_name}") }
+        v.h2 { v =>
+            answer_here(mut v)
+            v.text("The token for ${a.fresh_name}")
+        }
         v.p { v => v.text("It is shown this once and is not stored. Paste this into a terminal to connect Claude Code:") }
         copyable(mut v, mcp_command(a.origin, a.fresh), "Command for Claude Code")
         folded(mut v, "Only the token", false) { v => copyable(mut v, a.fresh, "New token") }

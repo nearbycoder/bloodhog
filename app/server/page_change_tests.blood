@@ -100,17 +100,17 @@ test "a goal is tried without a name and without being saved" {
         let k = furnish(app)?
         let now = "{\"api_key\":\"${k.secret}\",\"batch\":[{\"event\":\"sign_up\",\"distinct_id\":\"u1\"},{\"event\":\"sign_up\",\"distinct_id\":\"u2\"}]}"
         assert statuses(play(app, [post("/batch/", now)])?) == [200]
-        let try_it = "do=goal&row=goal-new&goal=&test=rule&event="
+        let try_it = "do=goal&row=add-goal&goal=&test=rule&event="
         let res = play(app, [
             page_post(SHOP, "${try_it}sign_up", k.cookie),
             page_post(SHOP, "${try_it}signup", k.cookie),
-            page_post(SHOP, "do=goal&row=goal-new&goal=&test=link&event=%2Fdocs%2F*&link=https%3A%2F%2Fshop.example%2Fdocs%2Fa", k.cookie),
-            page_post(SHOP, "do=goal&row=goal-new&goal=&test=link&event=%2Fdocs%2F*&link=https%3A%2F%2Fshop.example%2Fblog", k.cookie),
+            page_post(SHOP, "do=goal&row=add-goal&goal=&test=link&event=%2Fdocs%2F*&link=https%3A%2F%2Fshop.example%2Fdocs%2Fa", k.cookie),
+            page_post(SHOP, "do=goal&row=add-goal&goal=&test=link&event=%2Fdocs%2F*&link=https%3A%2F%2Fshop.example%2Fblog", k.cookie),
             page_post(SHOP, "$try_it", k.cookie),
         ])?
         assert statuses(res) == [200, 200, 200, 200, 400]
         assert body_of(res[0]).contains("Counts 2 events of the last 28 days") && body_of(res[0]).contains("value=\"sign_up\"")
-        assert body_of(res[1]).contains("No event is called “signup” so far.") && body_of(res[1]).contains("Did you mean")
+        assert body_of(res[1]).contains("No event is called “signup” so far.") && body_of(res[1]).contains("Did you mean this one?") && body_of(res[1]).contains(">Use sign_up<")
         assert body_of(res[2]).contains("Yes, a click on it counts") && body_of(res[2]).contains("a page of the same domain") && !body_of(res[3]).contains("Yes, a click on it counts")
         assert goals_of(app) == ["signup=joined"]
     }
@@ -139,8 +139,8 @@ test "many sites change after a preview, and only with its token" {
         // Another value, or more sites, is another change.
         let wrong = play(app, [page_post(CHANGE, "do=apply&what=tags&sites=blog%2Cdocs&add=summer&take=&confirm=$token", k.cookie), page_post(CHANGE, "do=apply&what=tags&sites=blog%2Cdocs%2Cwiki&add=spring&take=&confirm=$token", k.cookie), page_post(CHANGE, "do=apply&$form", k.cookie)])?
         assert wrong.all({ r => r.status == 409 && body_of(r).contains("Nothing was done.") }) && tags_now(app, "docs") == "text" && tags_now(app, "wiki") == "text"
-        let done = play(app, [page_post(CHANGE, "do=apply&$form&confirm=$token", k.cookie), page_get("/settings?ok=many&n=1", k.cookie)])?
-        assert where_to(done[0]) == "/settings?ok=many&n=1" && tags_now(app, "docs") == "text spring" && body_of(done[1]).contains("1 site")
+        let done = play(app, [page_post(CHANGE, "do=apply&$form&confirm=$token", k.cookie), page_get("/settings?ok=many-tags&n=1", k.cookie)])?
+        assert where_to(done[0]) == "/settings?ok=many-tags&n=1" && tags_now(app, "docs") == "text spring" && body_of(done[1]).contains("1 site")
     }
 }
 
@@ -245,7 +245,7 @@ test "a copy is made from the page, and the page says when it failed" {
         let res = play(app, [page_get("/settings/server", k.cookie), page_post("/settings/server", "do=copy&row=backups", k.cookie), page_get("/settings/server?ok=copied&row=backups", k.cookie)])?
         assert statuses(res) == [200, 303, 200] && where_to(res[1]) == "/settings/server?ok=copied&row=backups#backups"
         assert body_of(res[0]).contains("Enlarge the volume") && !body_of(res[2]).contains("Enlarge the volume")
-        assert body_of(res[2]).contains("bloodhog-20261005-120000.db") && body_of(res[2]).contains("Running since 5 Oct 2026, 12:00 UTC")
+        assert body_of(res[2]).contains("bloodhog-20261005-120000.db") && body_of(res[2]).contains("Running since 5 Oct 2026, 12:00")
     }
 }
 

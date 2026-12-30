@@ -23,6 +23,8 @@ pub struct GoalTried {
     /// Events that fit any part, each once.
     pub events: u64
     pub parts: Vec<TriedPart>
+    /// The whole rule.
+    pub rule: Vec<core.Match> = []
     /// What the site sends, most frequent first, and how many more names there are.
     pub known: Vec<str> = []
     pub others: u64 = 0
@@ -43,6 +45,7 @@ priv fn part_rule(m: core.Match) -> str { goal_rule(core.Goal { name: "x", any: 
 priv fn goal_tried(mut v: web.View<web.Empty>, id: str, t: GoalTried, now: i64) {
     let class = if t.events > 0 { "tried" } else { "tried none-yet" }
     v.div(class: class, role: "status") { v =>
+        answer_here(mut v)
         let days = "the last ${t.days} days"
         let only_links = t.parts.all({ p => p.link })
         if t.events > 0 {
@@ -76,16 +79,21 @@ priv fn tried_part(mut v: web.View<web.Empty>, t: GoalTried, p: TriedPart, days:
     if p.last is .None && p.all == 0 {
         v.p(class: "warn") { v => v.el("strong") { v => v.text("No event is called “$name” so far.") } }
         v.p { v =>
-            if !p.similar.is_empty() {
-                v.text("Did you mean ")
-                names_in(mut v, p.similar, " or ")
-                v.text("? ")
-            } else if !t.known.is_empty() {
+            if !p.similar.is_empty() { v.text(if p.similar.len() == 1 { "Did you mean this one? " } else { "Did you mean one of these? " }) } else if !t.known.is_empty() {
                 v.text("This site sends ")
                 names_in(mut v, t.known, if t.others == 0 { " and " } else { ", " })
                 v.text(if t.others > 0 { " and ${core.plural(t.others, "other name")}. " } else { ". " })
             }
             v.text("If your app will send it later, save it as it is.")
+        }
+        if !p.similar.is_empty() {
+            v.div(class: "btns") { v =>
+                for other in p.similar {
+                    // The same rule with this name. The button puts it into the field and tests again.
+                    let any = [if m == p.rule { core.Match { event: other.clone(), ..m.clone() } } else { m.clone() } for m in t.rule]
+                    press(mut v, "Use $other", "button quiet low", "use", goal_rule(core.Goal { name: "x", any }), true)
+                }
+            }
         }
         return
     }

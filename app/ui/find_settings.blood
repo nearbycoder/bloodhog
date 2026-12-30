@@ -6,7 +6,7 @@ priv const OF_SITE: [(str, str, str); 18] = [
     ("/sites/*/settings", "Settings", "general"),
     ("/sites/*/settings?open=name#name", "Name", "title rename call"),
     ("/sites/*/settings?open=domains#domains", "Domains", "url address host subdomain source referrer"),
-    ("/sites/*/settings?open=tags#tags", "Tags", "group label"),
+    ("/sites/*/settings?open=tags#tags", "Tags", "group label change"),
     ("/sites/*/settings?open=dates#dates", "Time zone, week and currency", "timezone day dates clock monday sunday start money euro dollar"),
     ("/sites/*/settings?open=mode#mode", "Telling visitors apart", "privacy cookie consent banner gdpr id ip persistent unique tracking storage"),
     ("/sites/*/settings?open=keep#keep", "Delete old events", "keep days retention privacy how long"),
@@ -15,7 +15,7 @@ priv const OF_SITE: [(str, str, str); 18] = [
     ("/sites/*/settings?open=env-dev#env-dev", "Development", "test environment events localhost"),
     ("/sites/*/settings?open=controller#controller", "Responsible for the data", "controller company owner legal"),
     ("/sites/*/settings#goals", "Goals", "convert conversion event link"),
-    ("/sites/*/settings?open=goal-new#goal-new", "Add a goal", "new convert conversion event link test try"),
+    ("/sites/*/settings?open=add-goal#add-goal", "Add a goal", "new convert conversion event link test try"),
     ("/sites/*/settings#keys", "Keys", "public secret rotate replace revoke block old api"),
     ("/sites/*/settings?open=tag#tag", "Script for your pages", "install snippet code website posthog"),
     ("/sites/*/settings#install", "Install", "first event refused arrive curl backend posthog"),
@@ -36,8 +36,8 @@ priv const OF_YOU: [(str, str, str); 9] = [
 ]
 
 priv const OF_OWNERS: [(str, str, str); 10] = [
-    ("/settings/people", "People and roles", "users members team access"),
-    ("/settings/people?open=add#add", "Add or invite somebody", "new user member person invitation withdraw"),
+    ("/settings/people", "People and roles", "users members team access remove delete user withdraw invitation"),
+    ("/settings/people?open=add#add", "Add or invite somebody", "new user member person invitation"),
     ("/settings/server", "Server", "state health"),
     ("/settings/server#disk", "Disk and database", "space size full free"),
     ("/settings/server?open=backups#backups", "Backups", "copy copies restore export make now"),
@@ -53,12 +53,12 @@ pub fn settings_for(may: core.Scopes) -> Vec<FindSetting> {
     let out: Vec<FindSetting> = []
     for i in 0..OF_SITE.len() {
         let id = setting_word(OF_SITE[i].0)
-        let needs: core.Scope = match id { "archive" | "delete" => core.Scope.SitesWrite, "name" | "domains" | "tags" | "dates" | "mode" | "keep" | "controller" | "goal-new" | "env-staging" | "env-dev" => .ConfigWrite, _ => .ConfigRead }
+        let needs: core.Scope = match id { "archive" | "delete" => core.Scope.SitesWrite, "name" | "domains" | "tags" | "dates" | "mode" | "keep" | "controller" | "add-goal" | "env-staging" | "env-dev" => .ConfigWrite, _ => .ConfigRead }
         if may.has(needs) { out.push(as_setting(OF_SITE[i])) }
     }
     for i in 0..OF_YOU.len() { out.push(as_setting(OF_YOU[i])) }
     if may.has(.SitesWrite) { out.push(FindSetting { to: "/new", name: "Add a site", words: "new create" }) }
-    if may.has(.ConfigWrite) { out.push(FindSetting { to: "/settings?what=tags#list", name: "Change many sites at once", words: "bulk several all" }) }
+    if may.has(.ConfigWrite) { out.push(FindSetting { to: "/settings?what=tags#list", name: "Change many sites at once", words: "bulk several all tags" }) }
     if may.has(.MembersWrite) { for i in 0..OF_OWNERS.len() { out.push(as_setting(OF_OWNERS[i])) } }
     out
 }

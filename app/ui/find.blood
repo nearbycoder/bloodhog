@@ -20,6 +20,8 @@ pub struct FindProps {
     /// Adds to the chart instead of going to the site.
     pub adds: bool = false
     pub label: str = "Go to a site"
+    /// What the empty field shows, where the label is too long for a phone.
+    pub short: str = ""
     /// The address of the page, which `/go` reads.
     pub at: str = ""
     /// `s` of the page as it is shown, or empty on a page without picks.
@@ -380,7 +382,7 @@ priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
         v.el("input", key: "q", label: p.label) { v =>
             v.attr("type", "search")
             v.attr("name", "q")
-            v.attr("placeholder", p.label)
+            v.attr("placeholder", if p.short.is_empty() { p.label } else { p.short })
             v.attr("autocomplete", "off")
             v.attr("spellcheck", "false")
             v.attr("role", "combobox")

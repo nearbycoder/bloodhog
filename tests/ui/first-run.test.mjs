@@ -118,10 +118,10 @@ test('a try on localhost shows up as development, and not among the real numbers
 test('a view appears with its source, and a click on the play link counts for that source', async () => {
   // The old address of the install page still leads there.
   await page.go(`${s.url}/sites/tiny-game/install`)
-  await openRow(page, 'goal-new')
-  await page.fill('#goal-new input[name=goal]', 'convert')
-  await page.fill('#goal-new input[name=event]', '/play')
-  await page.after(() => page.click('#goal-new .button'))
+  await openRow(page, 'add-goal')
+  await page.fill('#add-goal input[name=goal]', 'convert')
+  await page.fill('#add-goal input[name=event]', '/play')
+  await page.after(() => page.click('#add-goal .button'))
   assert.match(await page.text('#goal-convert'), /Saved\. Open pages count it within 10 minutes/)
 
   await visit(NEWS, false)

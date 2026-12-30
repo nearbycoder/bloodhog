@@ -122,22 +122,26 @@ test('on a phone the bar for many sites covers nothing until something is ticked
 })
 
 test('a goal is tried before it is saved', async () => {
-  const site = `${s.url}/sites/fieldnotes/settings?open=goal-new`
-  const rule = async text => { await page.go(site); await page.fill('#f-goal-new-event', text); await page.after(() => page.run(`document.querySelector('#goal-new [name=test]').click()`)) }
+  const site = `${s.url}/sites/fieldnotes/settings?open=add-goal`
+  const rule = async text => { await page.go(site); await page.fill('#f-add-goal-event', text); await page.after(() => page.run(`document.querySelector('#add-goal [name=test]').click()`)) }
   await rule('sign_up')
-  assert.match(await page.text('#goal-new .tried'), /Counts [\d,]+ events? of the last 28 days/)
-  assert.equal(await page.run(`document.querySelector('#f-goal-new-event').value`), 'sign_up')
+  assert.match(await page.text('#add-goal .tried'), /Counts [\d,]+ events? of the last 28 days/)
+  assert.equal(await page.run(`document.querySelector('#f-add-goal-event').value`), 'sign_up')
   await rule('signup')
-  assert.match(await page.text('#goal-new .tried'), /No event is called “signup” so far\.[\s\S]*Did you mean sign_up/)
+  assert.match(await page.text('#add-goal .tried'), /No event is called “signup” so far\.[\s\S]*Did you mean this one/)
+  // The button takes the name that is sent, and tests again.
+  await page.after(() => page.click('#add-goal [name=use]'))
+  assert.match(await page.text('#add-goal .tried'), /Counts [\d,]+ events?/)
+  assert.equal(await page.run(`document.querySelector('#f-add-goal-event').value`), 'sign_up')
   await rule('/docs/*')
   // Enter in the field of the link tries it and does not save.
-  await page.fill('#goal-new .try', 'https://fieldnotes.example/docs/start')
+  await page.fill('#add-goal .try', 'https://fieldnotes.example/docs/start')
   await page.after(() => page.key('Enter'))
-  assert.match(await page.text('#goal-new .tried'), /Yes, a click on it counts/)
+  assert.match(await page.text('#add-goal .tried'), /Yes, a click on it counts/)
   assert.equal(await page.run(`document.querySelector('#goals').innerText.includes('Saved')`), false)
   // What was tried is not saved yet, so closing the row asks.
   await page.run(`window.asked = 0; window.confirm = () => (window.asked++, true); 0`)
-  await page.click('#goal-new > summary')
+  await page.click('#add-goal > summary')
   assert.equal(await page.run('window.asked'), 1)
   clean(page)
 })
@@ -147,7 +151,6 @@ test('an old key is blocked after a question, and then it is listed as blocked',
   await page.go(to)
   await page.after(() => page.run(`document.querySelector('[aria-label="Replace the public key of Staging"]').click()`))
   await page.after(() => page.click('#key-staging-public .quest .button'))
-  await page.run(`document.querySelector('#keys details').open = true`)
   await page.after(() => page.run(`document.querySelector('#keys .past button').click()`))
   assert.match(await page.text('#keys .quest'), /cannot be/i)
   await page.after(() => page.run(`document.querySelector('#keys .quest .button').click()`))

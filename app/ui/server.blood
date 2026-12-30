@@ -41,6 +41,8 @@ pub struct ServerState {
 pub struct Fact { dot: str, text: str, more: str = "" }
 
 priv const LITTLE: u64 = 1_073_741_824
+/// Where it says how a copy is brought back.
+priv const RESTORE: str = "https://github.com/nearbycoder/bloodhog/blob/main/docs/self-hosting.md#restore"
 /// Copies are made once a day.
 priv const LATE_MS: i64 = 2 * 86_400_000
 
@@ -56,7 +58,7 @@ pub fn size_text(n: u64) -> str {
 
 pub fn ServerState.events(s: ServerState) -> Fact {
     if !s.ready { return Fact { dot: "bad", text: "Not stored", more: sentence(s.why) } }
-    match s.newest { .Some(at) => Fact { dot: "good", text: "Taken", more: "The last one ${ago(at, s.now)}" }, .None => Fact { dot: "off", text: "None yet", more: "The server is ready for them" } }
+    match s.newest { .Some(at) => Fact { dot: "good", text: "Arriving", more: "The last one ${ago(at, s.now)}" }, .None => Fact { dot: "off", text: "None yet", more: "The server is ready for them" } }
 }
 
 pub fn ServerState.disk(s: ServerState) -> Fact {
@@ -103,13 +105,14 @@ pub struct ServerPage {
     pub sent: Option<Note> = .None
     /// Whether the reader may make a copy.
     pub may_copy: bool = false
+    pub zone: str = "UTC"
 }
 
 pub fn server_page(f: Frame, r: Rail, p: ServerPage) -> Vec<u8> {
     let s = p.state
     settings_page(f, r, "Server") { v =>
         top(mut v, "Server", false, { _ => }) { _ => }
-        sec(mut v, "state", "State", "") { v =>
+        sec(mut v, "state", "State", "Times in ${p.zone}.") { v =>
             fact_row(mut v, "events", "Events", s.events())
             fact_row(mut v, "disk", "Disk", s.disk())
             backup_row(mut v, p)
@@ -119,7 +122,7 @@ pub fn server_page(f: Frame, r: Rail, p: ServerPage) -> Vec<u8> {
             }
             fixed(mut v, "version", "Version") { v =>
                 v.text(s.version)
-                more_said(mut v, "${if s.since > 0 { "Running since ${moment_text(s.since, "UTC")} UTC. " } else { "" }}It never calls home, so it does not know whether there is a newer one.")
+                if s.since > 0 { more_said(mut v, "Running since ${moment_text(s.since, p.zone)}") }
             }
         }
         sec(mut v, "email", "Email", "For invitations, new passwords, weekly summaries and alerts.") { v => if s.mail_on { mail_on(mut v, p) } else { mail_off(mut v, s) } }
@@ -148,7 +151,7 @@ priv fn backup_row(mut v: web.View<web.Empty>, p: ServerPage) {
             v.ul(class: "copies") { v =>
                 for c in s.copies {
                     v.li { v =>
-                        say(mut v, "span", "", "${moment_text(c.at, "UTC")} UTC")
+                        say(mut v, "span", "", moment_text(c.at, p.zone))
                         say(mut v, "span", "size", size_text(c.bytes))
                         say(mut v, "code", "", c.file)
                     }
@@ -169,7 +172,12 @@ priv fn backup_row(mut v: web.View<web.Empty>, p: ServerPage) {
         v.p(class: "hlp") { v =>
             v.text("How many are kept is set with ")
             say(mut v, "code", "", "BLOODHOG_BACKUP_KEEP")
-            v.text(". docs/self-hosting.md says how to bring one back.")
+            v.text(". ")
+            v.el("a") { v =>
+                v.attr("href", RESTORE)
+                v.attr("rel", "noreferrer")
+                v.text("How to bring one back")
+            }
         }
     }
 }
@@ -211,15 +219,15 @@ priv fn mail_on(mut v: web.View<web.Empty>, p: ServerPage) {
         v.span(class: "soft too") { v => v.text("Set with "); say(mut v, "code", "", "BLOODHOG_MAIL_FROM") }
     }
     row(mut v, p.at, Opt { id: "test", name: "Send a test", help: "It waits for the answer of the mail service, up to 15 seconds, and shows it here.", verb: "Open" }, { v => if p.sent is .None { v.text("To any address") } }) { v =>
-        if p.sent is .Some(n) { if n.good { v.p(class: "outcome") { v => saved_text(mut v, n.text); more_said(mut v, n.fix) } } }
+        if p.sent is .Some(n) { if n.good { v.p(class: "outcome") { v => answer_here(mut v); saved_text(mut v, n.text); more_said(mut v, n.fix) } } }
         row_form(mut v, p.at, "test", "/settings/server", "test") { v => line(mut v, "Send the test") { v => entry(mut v, p.at, "test", "to", "Address", p.to, Entry { kind: "email", needed: true, size: "m" }) } }
     }
     let lost = s.lost()
     let count = s.mails.rows.len()
-    row(mut v, p.at, Opt { id: "mails", name: "Mails of 30 days", help: "“Handed over” means that the mail service took it. Whether it arrived, only the service knows.", verb: "Show", full: true }, { v => if count == 0 { v.text("None yet") } else { v.text("$count written"); if lost > 0 { say(mut v, "span", "warn", "$lost could not be sent") } } }) { v => mail_table(mut v, s.mails) }
+    row(mut v, p.at, Opt { id: "mails", name: "Mails of 30 days", help: "“Handed over” means that the mail service took it. Whether it arrived, only the service knows.", verb: "Show", full: true }, { v => if count == 0 { v.text("None yet") } else { v.text("$count written"); if lost > 0 { say(mut v, "span", "warn", "$lost could not be sent") } } }) { v => mail_table(mut v, s.mails, p.zone) }
 }
 
-priv fn mail_table(mut v: web.View<web.Empty>, a: core.Answer) {
+priv fn mail_table(mut v: web.View<web.Empty>, a: core.Answer, zone: str) {
     if a.rows.is_empty() {
         v.p { v => v.text("Nothing was written yet.") }
         return
@@ -229,7 +237,7 @@ priv fn mail_table(mut v: web.View<web.Empty>, a: core.Answer) {
             let state = cell_at(a, i, "state")
             let why = cell_at(a, i, "error")
             v.li { v =>
-                say(mut v, "span", "soft when", "${cell_at(a, i, "created")} UTC")
+                say(mut v, "span", "soft when", time_said(cell_at(a, i, "created"), zone, true))
                 say(mut v, "span", "", "${capital(cell_at(a, i, "mail"))} to ${cell_at(a, i, "to")}")
                 v.span(class: if state == "given up" { "bad" } else { "" }) { v => v.text(if state == "given up" { "Could not be sent" } else { capital(state) }) }
                 if !why.is_empty() { say(mut v, "span", "why", sentence(why)) }

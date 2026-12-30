@@ -16,11 +16,17 @@ priv fn day_text(ms: i64, zone: str) -> str {
     "${d.day.to_u64()} ${MONTHS[d.month.to_u64() - 1]} ${d.year}"
 }
 
+/// Where a new secret key is shown. Until there is one, the form that makes it stands for the place.
+priv const NEW_SECRET: str = "new-secret"
+
 priv fn key_rows(mut v: web.View<web.Empty>, s: SiteRows) {
     sec(mut v, "keys", "Keys", "A public key is in the code of your site and can only send events. A secret key is for your servers, and what it sends is trusted.") { v =>
         if !s.secret.is_empty() {
-            v.div(class: "pad once", role: "status") { v =>
-                v.p { v => v.el("strong") { v => v.text("The new secret key") } }
+            v.div(class: "pad once", id: NEW_SECRET, role: "status") { v =>
+                v.p { v =>
+                    answer_here(mut v)
+                    v.el("strong") { v => v.text("The new secret key") }
+                }
                 v.p { v => v.text("It is shown this once and is not stored. Copy it now, and keep it on your servers: in a page everybody could read it.") }
                 copyable(mut v, s.secret, "New secret key")
             }
@@ -47,12 +53,15 @@ priv fn key_row(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
     v.div(class: if made { "opt fix act lit" } else { "opt fix act" }, id: id) { v =>
         key_name(mut v, k)
         v.span(class: "v") { v =>
+            // There is no row to open here, so the keyboard goes to what is said.
+            if made { answer_here(mut v) }
             say(mut v, "code", "whole", k.text)
             if made { saved_text(mut v, s.at.said) } else if k.made > 0 { more_said(mut v, "Since ${day_text(k.made, s.site.zone)}") }
         }
         v.div(class: "do") { v =>
             if s.may_keys {
-                act(mut v, s.to(), "rotate", "") { v =>
+                act(mut v, "${s.to()}#$id", "rotate", "") { v =>
+                    hidden(mut v, "row", id)
                     hidden(mut v, "env", core.wire_name(k.env))
                     hidden(mut v, "key", core.wire_name(k.kind))
                     let label = "Replace the ${core.wire_name(k.kind)} key of ${env_name(k.env)}"
@@ -67,17 +76,20 @@ priv fn key_row(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
                 }
             }
         }
+        if s.at.failed(id) { if s.at.note is .Some(x) { v.div(class: "under") { v => problem(mut v, x, "e-$id") } } }
         if s.asks(id) is .Some(c) {
             v.div(class: "under") { v =>
-                act(mut v, s.to(), "rotate", "") { v =>
+                if !public && s.secret.is_empty() { spot(mut v, NEW_SECRET) }
+                act(mut v, "${s.to()}#${if public { id.clone() } else { NEW_SECRET.clone() }}", "rotate", "") { v =>
+                    hidden(mut v, "row", id)
                     let points: Vec<str> = ["The one you have is still accepted until you block it, so nothing breaks.", if public { "Put the new one into your site, then block the old one." } else { "The new one is shown once, right after this." }]
-                    quest(mut v, false, "Make a new ${core.wire_name(k.kind)} key for ${env_name(k.env)}?", points) { v =>
+                    quest(mut v, false, "Make a new ${core.wire_name(k.kind)} key for ${env_name(k.env)}?", points, true) { v =>
                         hidden(mut v, "env", core.wire_name(k.env))
                         hidden(mut v, "key", core.wire_name(k.kind))
                         hidden(mut v, "confirm", c.token)
                         v.div(class: "btns") { v =>
                             v.submit("Make the new key", class: "button")
-                            v.link("${s.to()}#$id", class: "textual") { v => v.text("Cancel") }
+                            cancel(mut v, s.to(), id)
                         }
                     }
                 }
@@ -98,6 +110,7 @@ priv fn old_key(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
     v.div(class: if just { "opt fix act past lit" } else { "opt fix act past" }, id: id) { v =>
         key_name(mut v, k)
         v.span(class: "v") { v =>
+            if just { answer_here(mut v) }
             say(mut v, "code", "whole", k.text)
             v.text(" ")
             if just { saved_text(mut v, s.at.said) } else { say(mut v, "span", if blocked { "soft too" } else { "warn too" }, if blocked { "Blocked" } else { "Old, still accepted" }) }
@@ -105,7 +118,7 @@ priv fn old_key(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
         }
         v.div(class: "do") { v =>
             if s.may_keys && !blocked {
-                act(mut v, s.to(), "block", "") { v =>
+                act(mut v, "${s.to()}#$id", "block", "") { v =>
                     hidden(mut v, "row", id)
                     hidden(mut v, "id", "${k.id}")
                     let label = "Block the old ${core.wire_name(k.kind)} key of ${env_name(k.env)}"
@@ -116,16 +129,16 @@ priv fn old_key(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
         if s.at.failed(id) { if s.at.note is .Some(x) { v.div(class: "under") { v => problem(mut v, x, "e-$id") } } }
         if s.asks(id) is .Some(c) {
             v.div(class: "under") { v =>
-                act(mut v, s.to(), "block", "") { v =>
+                act(mut v, "${s.to()}#$id", "block", "") { v =>
                     let came = if n == 0 { "No event came with an old key of ${env_name(k.env)} in the last 7 days." } else { "${charts.grouped(n)} ${core.noun(n, "event")} came with an old key of ${env_name(k.env)} in the last 7 days. ${if n == 1 { "It" } else { "They" }} would have been refused." }
                     let points: Vec<str> = [came, "Look for it in your pages and apps first. What still uses it is not counted from now on.", "A blocked key cannot be allowed again."]
-                    quest(mut v, true, "Block this old ${core.wire_name(k.kind)} key?", points) { v =>
+                    quest(mut v, true, "Block this old ${core.wire_name(k.kind)} key?", points, true) { v =>
                         hidden(mut v, "row", id)
                         hidden(mut v, "id", "${k.id}")
                         hidden(mut v, "confirm", c.token)
                         v.div(class: "btns") { v =>
                             v.submit("Block it", class: "button strong")
-                            v.link("${s.to()}#$id", class: "textual") { v => v.text("Cancel") }
+                            cancel(mut v, s.to(), id)
                         }
                     }
                 }
@@ -145,7 +158,9 @@ priv fn new_key(mut v: web.View<web.Empty>, s: SiteRows) {
     }
     if lacking.is_empty() { return }
     row(mut v, s.at, Opt { id: "key-new", name: "Make a key", help: "One that is missing. A secret key is needed only when a server of yours sends events.", verb: "Open", class: "plus" }, { _ => }) { v =>
-        row_form(mut v, s.at, "key-new", s.to(), "key-new") { v => line(mut v, "Make the key") { v => entry(mut v, s.at, "key-new", "which", "For", "", Entry { size: "m", pick: lacking.clone() }) } }
+        let taken = match s.ask { .Some(c) => c.row.ends_with("-secret"), .None => !s.secret.is_empty() }
+        if !taken { spot(mut v, NEW_SECRET) }
+        row_form(mut v, s.at, "key-new", "${s.to()}#$NEW_SECRET", "key-new") { v => line(mut v, "Make the key") { v => entry(mut v, s.at, "key-new", "which", "For", "", Entry { size: "m", pick: lacking.clone() }) } }
     }
 }
 
@@ -161,14 +176,14 @@ priv fn curl_text(origin: str, key: str) -> str {
 }
 
 priv fn install(mut v: web.View<web.Empty>, s: SiteRows) {
-    sec(mut v, "install", "Install", "Its key is public: it can only send events, never read them.") { v =>
+    sec(mut v, "install", "Install", "") { v =>
         let key = match s.keys.find({ k => k.env is .Prod && k.kind is .Public && k.state is .Active }) { .Some(k) => k.text.clone(), .None => "" }
         if key.is_empty() {
             v.div(class: "pad") { v =>
                 v.p { v => v.el("strong") { v => v.text("This site has no active public key.") } }
                 say(mut v, "p", "soft", "Without one, no page can send events.")
                 if s.may_keys {
-                    act(mut v, s.to(), "key-new", "btns") { v =>
+                    act(mut v, "${s.to()}#keys", "key-new", "btns") { v =>
                         hidden(mut v, "row", "key-new")
                         hidden(mut v, "which", "prod public")
                         v.submit("Make a key", class: "button")
@@ -191,7 +206,7 @@ priv fn install(mut v: web.View<web.Empty>, s: SiteRows) {
             }
             v.p(class: "hlp") { v =>
                 v.text("To count who follows a link to your app or a shop, ")
-                v.link("${s.to()}?open=goal-new#goals") { v => v.text("set a goal") }
+                v.link("${s.to()}?open=add-goal#goals") { v => v.text("set a goal") }
                 v.text(" for its address. The place it leads to needs no tag.")
             }
         }

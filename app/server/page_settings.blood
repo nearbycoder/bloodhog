@@ -23,12 +23,15 @@ priv fn tags_of(app: view App, who: core.Access) -> Vec<str> {
     out
 }
 
-/// What a list of sites can be made of: ids, and tags as `tag:NAME`.
-priv fn scope_hints(app: view App, who: core.Access) -> Vec<str> {
-    let out = ["tag:$t" for t in tags_of(app, who)]
-    for x in app.store.catalog().sites { if who.sees(x) && !x.archived { out.push(x.slug.clone()) } }
+/// What a list of sites can be made of: tags as `tag:NAME`, and ids with the names of the sites.
+priv fn scope_hints(app: view App, who: core.Access) -> Vec<(str, str)> {
+    let out = [("tag:$t", t.clone()) for t in tags_of(app, who)]
+    for x in app.store.catalog().sites { if who.sees(x) && !x.archived { out.push((x.slug.clone(), x.name.clone())) } }
     out
 }
+
+/// The time zone for everything that is about the server and not about one site.
+priv fn zone_of(app: view App, user: store.User) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { ops.mail_choice(app.store, user)?.zone }
 
 priv fn sites_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     sites_list(app, req, user, ui.Sift.read(query_of(req)), [], "", said(req), 200)?
@@ -98,7 +101,7 @@ priv fn server_state(app: view App, user: store.User) -> ui.ServerState needs { 
 
 priv fn server_view(app: view App, req: http.Request, user: store.User, move at: ui.At, to: str, sent: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     owners_only(user)?
-    let page = ui.ServerPage { state: server_state(app, user)?, at: move at, to: if to.is_empty() { user.email.clone() } else { to.clone() }, sent: sent.clone(), may_copy: user.access().scopes.has(.Export) }
+    let page = ui.ServerPage { state: server_state(app, user)?, at: move at, to: if to.is_empty() { user.email.clone() } else { to.clone() }, sent: sent.clone(), may_copy: user.access().scopes.has(.Export), zone: zone_of(app, user)? }
     html(req, status, ui.server_page(frame(req, user.email, "settings"), rail_of(app, user, "server")?, page))
 }
 

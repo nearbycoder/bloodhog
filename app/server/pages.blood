@@ -36,6 +36,8 @@ priv const R_EMAIL: u32 = 429
 priv const R_SEEK: u32 = 430
 priv const R_MANY: u32 = 431
 priv const R_MANY_FORM: u32 = 432
+priv const R_PASSWORD_PAGE: u32 = 433
+priv const R_PASSWORD_FORM: u32 = 434
 /// Parts of a page, asked for by its script. Every number from here on is one.
 priv const R_PIECE: u32 = 450
 priv const R_LIVE: u32 = 450
@@ -44,7 +46,7 @@ priv const R_ROWS: u32 = 452
 priv const R_FIND: u32 = 453
 priv const R_ASSET: u32 = 460
 
-priv const PAGE_PATHS: [(http.Method, str, u32); 37] = [
+priv const PAGE_PATHS: [(http.Method, str, u32); 39] = [
     (.Get, "/", R_HOME),
     (.Get, "/login", R_LOGIN_PAGE),
     (.Post, "/login", R_LOGIN_FORM),
@@ -68,6 +70,9 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 37] = [
     (.Post, "/settings/people", R_PEOPLE_FORM),
     (.Get, "/settings/account", R_ACCOUNT),
     (.Post, "/settings/account", R_ACCOUNT_FORM),
+    // An address of its own, because only this form counts as a try to sign in.
+    (.Get, "/settings/account/password", R_PASSWORD_PAGE),
+    (.Post, "/settings/account/password", R_PASSWORD_FORM),
     (.Get, "/settings/server", R_SERVER_PAGE),
     (.Post, "/settings/server", R_SERVER_PAGE_FORM),
     (.Get, "/settings/email", R_EMAIL),
@@ -98,10 +103,15 @@ priv const PAGE_RULES: str = "default-src 'none'; style-src 'self'; script-src '
 priv struct Elsewhere { to: str }
 
 /// A secret on the page keeps it out of compression, whose size could tell it apart.
-priv fn html(req: http.Request, status: u16, move body: Vec<u8>, secret: bool = false) -> http.Response {
+priv fn html(req: http.Request, status: u16, move body: Vec<u8>, secret: bool = false) -> http.Response { sent_as(req, "text/html; charset=utf-8", status, move body, secret) }
+
+/// Text for a script of ours. Names of sites are in it as they were typed, so no browser may take it for a page.
+priv fn plain(req: http.Request, text: str) -> http.Response { sent_as(req, "text/plain; charset=utf-8", 200, std.bytes.of_str(text), false) }
+
+priv fn sent_as(req: http.Request, kind: str, status: u16, move body: Vec<u8>, secret: bool) -> http.Response {
     let packed = !secret && body.len() > 1_024 && accepts_gzip(req.header("Accept-Encoding") ?? "")
     let base = if packed { http.Response.bytes(status, std.compress.gzip.compress_level(body, 4)).with_header("Content-Encoding", "gzip") } else { http.Response.bytes(status, move body) }
-    base.with_content_type("text/html; charset=utf-8")
+    base.with_content_type(kind)
         .with_header("Content-Security-Policy", PAGE_RULES)
         .with_header("Referrer-Policy", "same-origin")
         .with_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -130,7 +140,7 @@ priv fn lost_page(_app: view App, req: http.Request) -> http.Response {
 /// What is refused before a worker is taken.
 priv fn page_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
     let (bucket, what): (Bucket, str) = match meta.route_id {
-        R_LOGIN_FORM | R_SETUP_FORM | R_CHOOSE_FORM | R_ACCOUNT_FORM => (.SignIn, "too many tries to sign in"),
+        R_LOGIN_FORM | R_SETUP_FORM | R_CHOOSE_FORM | R_PASSWORD_FORM => (.SignIn, "too many tries to sign in"),
         R_FORGOT_FORM => (.Forgot, "too many requests for a new password"),
         _ => return .None,
     }
@@ -183,16 +193,24 @@ priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) ->
         core.Error { code, message, fix } => {
             let e = core.Error { code, message, fix }
             if e.code is .Internal | .Corrupt | .DiskFull { std.Log.error("${text_of(req.path())}: ${e.message}. ${e.fix}") }
-            if piece { html(req, e.code.status(), []) } else { html(req, e.code.status(), ui.trouble_page(frame(req, name_of(app, req), ""), e)) }
+            if piece { html(req, e.code.status(), []) } else { html(req, e.code.status(), trouble(app, req, e)) }
         }
     }
 }
 
-/// The address of who is signed in, for a page that only says what went wrong.
-priv fn name_of(app: view App, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let t = cookie_token(req, app.cfg.secure_cookies) ?? return ""
-    let user: Option<store.User> = app.store.signed_in(t) ?? .None
-    match user { .Some(u) => u.email.clone(), .None => "" }
+/// Who is signed in, if anybody is.
+priv fn user_of(app: view App, req: http.Request) -> Option<store.User> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let t = cookie_token(req, app.cfg.secure_cookies) ?? return .None
+    app.store.signed_in(t) ?? .None
+}
+
+/// A page that only says what went wrong. Among the settings it keeps their navigation.
+priv fn trouble(app: view App, req: http.Request, e: core.Error) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(u) = user_of(app, req) else { return ui.trouble_page(frame(req, "", ""), e) }
+    let f = frame(req, u.email, "")
+    if !ui.on_settings(f.path()) { return ui.trouble_page(f, e) }
+    let rail: Option<ui.Rail> = try rail_of(app, u, "trouble")
+    match rail { .Some(r) => ui.trouble_page(frame(req, u.email, "settings"), e, .Some(r)), .None => ui.trouble_page(f, e) }
 }
 
 priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
@@ -239,6 +257,8 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
         R_MANY_FORM => many_form(app, req, user)?,
         R_ACCOUNT => account_view(app, req, user, at_of(req), said_aside(req), "", "", 200)?,
         R_ACCOUNT_FORM => account_form(app, req, user)?,
+        R_PASSWORD_PAGE => see("/settings/account?open=password#password"),
+        R_PASSWORD_FORM => password_form(app, req, user)?,
         R_PEOPLE => people_view(app, req, user, at_of(req), said_aside(req), 200)?,
         R_PEOPLE_FORM => people_form(app, req, user)?,
         R_SERVER_PAGE => server_view(app, req, user, at_of(req), "", .None, 200)?,
@@ -250,7 +270,7 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
 
 /// What a form did, told on the page after it: in the row that was changed when the address names one, else on top. The
 /// address holds only a word of this list.
-priv const DONE: [(str, str); 32] = [
+priv const DONE: [(str, str); 38] = [
     ("saved", "Saved"),
     ("mode", "Saved. Open pages follow within 10 minutes"),
     ("goal", "Saved. Earlier events count too"),
@@ -280,9 +300,15 @@ priv const DONE: [(str, str); 32] = [
     ("ended-others", "Every other browser is signed out."),
     ("withdrawn", "The invitation is withdrawn, and its link does not work any more."),
     ("copied", "Made and checked just now"),
-    ("many", "N changed."),
-    ("many-archived", "N archived. The filter “Archived” shows them."),
-    ("many-restored", "N take events again."),
+    ("many-tags", "The tags of N are changed."),
+    ("many-mode", "How visitors are told apart is changed for N."),
+    ("many-keep", "When old events are deleted is changed for N."),
+    ("many-tz", "The time zone of N is changed."),
+    ("many-week", "The start of the week is changed for N."),
+    ("many-currency", "The currency of N is changed."),
+    ("many-preset", "The missing goals are added to N."),
+    ("many-archived", "Archived: N. The filter “Archived” shows them."),
+    ("many-restored", "Events are taken again for N."),
 ]
 
 priv fn done_text(req: http.Request) -> str {
@@ -292,12 +318,8 @@ priv fn done_text(req: http.Request) -> str {
     ""
 }
 
-/// `N changed` as `12 sites are changed`.
-priv fn counted_text(text: str, n: u32) -> str {
-    let sites = core.plural(n.to_u64(), "site")
-    if text.starts_with("N take") { return text.replace("N take", "$sites ${if n == 1 { "takes" } else { "take" }}") }
-    text.replace("N ", "$sites ${if n == 1 { "is" } else { "are" }} ")
-}
+/// `The tags of N` as `The tags of 12 sites`.
+priv fn counted_text(text: str, n: u32) -> str { text.replace("N ", "${core.plural(n.to_u64(), "site")} ").replace("N.", "${core.plural(n.to_u64(), "site")}.") }
 
 priv fn said(req: http.Request) -> Option<ui.Note> {
     let text = done_text(req)

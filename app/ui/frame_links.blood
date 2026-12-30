@@ -22,7 +22,7 @@ pub fn Frame.link_to(f: Frame, path: str) -> str {
     if here.starts_with("/sites/") { l.look().href(path) } else { path.clone() }
 }
 
-priv fn on_settings(path: str) -> bool { path == "/settings" || path == "/new" || path.starts_with("/settings/") || path.starts_with("/sites/") && path.ends_with("/settings") }
+pub fn on_settings(path: str) -> bool { path == "/settings" || path == "/new" || path.starts_with("/settings/") || path.starts_with("/sites/") && path.ends_with("/settings") }
 
 /// The field in the frame.
 pub fn Frame.find(f: Frame) -> FindProps {
@@ -30,6 +30,7 @@ pub fn Frame.find(f: Frame) -> FindProps {
     let out = FindProps { at: f.at.clone(), tail: l.look().href("") }
     if on_settings(f.path()) {
         out.label = "Find a setting or a site"
+        out.short = "Find"
         out.tail = "/settings"
     }
     let .Some(picks) = f.picks else { return out }

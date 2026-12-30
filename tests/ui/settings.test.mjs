@@ -86,10 +86,10 @@ test('one row is open at a time, and a changed one is not closed without a quest
 })
 
 test('a goal is added, gets another name, is removed and put back', async () => {
-  await page.go(`${s.url}${KITE}?open=goal-new#goal-new`)
-  await page.fill('#f-goal-new-goal', 'booked')
-  await page.fill('#f-goal-new-event', 'booking_done')
-  await page.after(() => page.click('#goal-new .button'))
+  await page.go(`${s.url}${KITE}?open=add-goal#add-goal`)
+  await page.fill('#f-add-goal-goal', 'booked')
+  await page.fill('#f-add-goal-event', 'booking_done')
+  await page.after(() => page.click('#add-goal .button'))
   assert.match(await page.text('#goal-booked'), /@booked[\s\S]*booking_done[\s\S]*Saved/)
   await openRow(page, 'goal-booked')
   await page.until(`document.activeElement.id === 'f-goal-booked-goal'`)
@@ -127,18 +127,18 @@ test('a wrong password is said at the field it was typed into', async () => {
   await page.fill('#f-password-current', 'not my password')
   await page.fill('#f-password-password', 'a new long password')
   await page.after(() => page.click('#password .button'))
-  assert.match(await page.text('#password .err'), /current password is wrong/)
+  assert.match(await page.text('#password .err'), /This is not your password/)
   await page.until(`document.activeElement.id === 'f-password-current'`)
   assert.deepEqual(await page.run(`[...document.querySelectorAll('#password input[type=password]')].map(e => e.value)`), ['', ''])
   page.problems.length = 0
 })
 
 test('a name that another goal has is refused', async () => {
-  await page.go(`${s.url}/sites/fieldnotes/settings?open=goal-new`)
-  await page.fill('#f-goal-new-goal', 'signup')
-  await page.fill('#f-goal-new-event', 'something_else')
-  await page.after(() => page.click('#goal-new .button'))
-  assert.match(await page.text('#goal-new .err'), /there is a goal signup already/i)
+  await page.go(`${s.url}/sites/fieldnotes/settings?open=add-goal`)
+  await page.fill('#f-add-goal-goal', 'signup')
+  await page.fill('#f-add-goal-event', 'something_else')
+  await page.after(() => page.click('#add-goal .button'))
+  assert.match(await page.text('#add-goal .err'), /there is a goal signup already/i)
   page.problems.length = 0
 })
 

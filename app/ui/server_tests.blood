@@ -22,11 +22,11 @@ test "the server has a colour only when somebody should look" {
     assert ServerState { copying: true, ..server_in(.None, 1, 0, 2) }.backups().text == "Being made now"
 }
 
-priv fn state_of(until: Option<i64>, mail: str) -> str { person_state(PersonLine { email: "eve@example.com", role: "viewer", sites: "*", invited: .Some(Invited { until, mail: mail.clone() }) }).1 }
+priv fn state_of(until: Option<i64>, mail: str) -> str { person_state(PersonLine { email: "eve@example.com", role: "viewer", sites: "*", invited: .Some(Invited { until, mail: mail.clone() }) }, "UTC").1 }
 
 test "an invitation says where it stands, and never that a mail arrived" {
     assert state_of(.Some(0), "sent") == "Invited until 1 Jan 1970" && state_of(.None, "sent") == "Invitation ran out" && state_of(.Some(0), "given up") == "Invitation not sent"
-    assert person_state(PersonLine { email: "eve@example.com", role: "viewer", sites: "*", off: true }).1 == "Cannot sign in"
+    assert person_state(PersonLine { email: "eve@example.com", role: "viewer", sites: "*", off: true }, "UTC").1 == "Cannot sign in"
     let line = PersonLine { email: "eve@example.com", role: "viewer", sites: "*", invited: .Some(Invited { until: .None, mail: "given up", why: "the address does not exist" }) }
     let page = text_of(people_page(frame(), Rail { here: "sites", sites: 2 }, People { list: [line], mail_on: true, at: At.new() }))
     assert page.contains("The invitation could not be sent.") && page.contains("The address does not exist.") && page.contains("value=\"withdraw\"")

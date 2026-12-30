@@ -3,7 +3,7 @@ namespace server
 
 priv fn login_view(app: view App, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if ops.needs_setup(app.store)? { return see("/setup") }
-    if !name_of(app, req).is_empty() { return see("/") }
+    if user_of(app, req) is .Some(_) { return see("/") }
     html(req, 200, ui.login_page(frame(req, "", ""), ui.Gate { next: ui.safe_next(query_of(req).get("next") ?? "/"), note: said(req) }))
 }
 

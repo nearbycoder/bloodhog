@@ -53,5 +53,5 @@ priv fn go_view(app: view App, req: http.Request, user: store.User) -> http.Resp
 /// The list of the field. The names come first, because they are there at once, and the numbers after them.
 priv fn find_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let text = if query_of(req).get("numbers") is .Some(_) { ui.find_numbers(board_for(app, user.access(), ui.Lens {})?) } else { "${ui.find_names(all_sites(app, user.access())?)}${ui.setting_lines(ui.settings_for(user.access().scopes))}" }
-    html(req, 200, std.bytes.of_str(text))
+    plain(req, text)
 }

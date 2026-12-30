@@ -27,6 +27,15 @@ pub fn At.read(f: web.Form, said: str) -> At {
 
 pub fn At.failed(a: At, row: str) -> bool { a.note is .Some(_) && a.open == row }
 
+/// Whether the reason is nowhere on `page`, because it has no such row.
+pub fn At.is_unsaid(a: At, page: Vec<u8>) -> bool {
+    if a.note is .None { return false }
+    let mark = std.bytes.of_str(" id=\"e-${a.open}\"")
+    let start = mark[0]
+    for i in 0..page.len().saturating_sub(mark.len()) { if page[i] == start && page.view_range(i, i + mark.len()) == mark.view_of() { return false } }
+    true
+}
+
 /// The form of this row came back without being saved: refused, tested or with a question.
 priv fn At.held(a: At, row: str) -> bool { a.open == row && (a.note is .Some(_) || a.kept) }
 
@@ -147,9 +156,10 @@ priv fn sec(mut v: web.View<web.Empty>, id: str, title: str, about: str, body: (
     }
 }
 
-/// The form of a row. Its message stands on top when it is about no field in particular.
+/// The form of a row. Its message stands on top when it is about no field in particular. The page that answers comes back to
+/// the row, unless `to` names another place.
 priv fn row_form(mut v: web.View<web.Empty>, at: At, id: str, to: str, what: str, body: (mut web.View<web.Empty>) -> ()) {
-    act(mut v, to, what, "stack") { v =>
+    act(mut v, if to.contains("#") { to.clone() } else { "$to#$id" }, what, "stack") { v =>
         hidden(mut v, "row", id)
         if at.failed(id) && at.field.is_empty() { if at.note is .Some(n) { problem(mut v, n, "e-$id") } }
         body(mut v)
@@ -256,10 +266,12 @@ priv fn tick(mut v: web.View<web.Empty>, id: str, kind: str, name: str, value: s
     }
 }
 
-/// A question before something that cannot be undone, or that others notice. `red` when data goes.
-priv fn quest(mut v: web.View<web.Empty>, red: bool, title: str, points: Vec<str>, body: (mut web.View<web.Empty>) -> ()) {
+/// A question before something that cannot be undone, or that others notice. `red` when data goes, and `asked` when it is
+/// the answer to a form and not there from the start.
+priv fn quest(mut v: web.View<web.Empty>, red: bool, title: str, points: Vec<str>, asked: bool, body: (mut web.View<web.Empty>) -> ()) {
     v.div(class: if red { "quest red" } else { "quest" }, role: "group", label: title) { v =>
         v.p(class: "qt") { v =>
+            if asked { answer_here(mut v) }
             if red { icon(mut v, ALERT) }
             v.el("strong") { v => v.text(title) }
         }
@@ -267,6 +279,18 @@ priv fn quest(mut v: web.View<web.Empty>, red: bool, title: str, points: Vec<str
         body(mut v)
     }
 }
+
+/// Marks what the reader waits for: the answer to the form that led here. The script puts the keyboard on it.
+priv fn answer_here(mut v: web.View<web.Empty>) {
+    v.attr("data-answer", "")
+    v.attr("tabindex", "-1")
+}
+
+/// The same place on every page that `id` is asked for on, so that a form can lead to it before it is known what comes.
+priv fn spot(mut v: web.View<web.Empty>, id: str) { v.div(class: "spot", id: id) { _ => } }
+
+/// The way out of a question: the same page without it. Only a fragment would lead nowhere, because the browser is there already.
+priv fn cancel(mut v: web.View<web.Empty>, to: str, row: str) { v.link("$to?open=$row#$row", class: "textual") { v => v.text("Cancel") } }
 
 /// Something folded inside a row or a page, with its own summary.
 priv fn folded(mut v: web.View<web.Empty>, title: str, open: bool, body: (mut web.View<web.Empty>) -> ()) {

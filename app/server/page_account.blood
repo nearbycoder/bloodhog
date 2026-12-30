@@ -24,7 +24,13 @@ priv fn account_view(app: view App, req: http.Request, user: store.User, move at
         owner: who.scopes.has(.MembersWrite),
         sign_ins: [ui.SignIn { id: x.id.clone(), since: x.created, until: x.expires, here: x.here } for x in ops.sign_ins(app.store, user, this_sign_in(app, req))?],
     }
-    html(req, status, ui.account_page(frame(req, user.email, "settings"), rail_of(app, user, "account")?, page), !fresh.is_empty())
+    let (f, rail) = (frame(req, user.email, "settings"), rail_of(app, user, "account")?)
+    let out = ui.account_page(f, rail, page)
+    if page.at.is_unsaid(out) {
+        page.note = page.at.note.clone()
+        out = ui.account_page(f, rail, page)
+    }
+    html(req, status, move out, !fresh.is_empty())
 }
 
 /// The token of who asks, to tell this browser from the others.
@@ -38,12 +44,24 @@ priv fn account_form(app: view App, req: http.Request, user: store.User) -> http
             if e.code.status() >= 500 { fail e.clone() }
             let what = field(f, "do")
             let about = match what {
-                "password" => if e.code is .Unauthorized | .Forbidden { "current" } else { "password" },
-                "token" => if field(f, "name").is_empty() { "name" } else { "" },
+                "token" => if field(f, "name").is_empty() { "name" } else if e.message.contains("site") { "sites" } else { "" },
                 "tz" | "name" => what.clone(),
                 _ => "",
             }
-            account_view(app, req, user, ui.At { open: field(f, "row"), note: .Some(ui.Note.of(e)), field: about, typed: move f, ..ui.At.new() }, if form_of(req).get("row") is .None { .Some(ui.Note.of(e)) } else { .None }, "", "", e.code.status())?
+            account_view(app, req, user, ui.At { open: field(f, "row"), note: .Some(ui.Note.of(e)), field: about, typed: move f, ..ui.At.new() }, .None, "", "", e.code.status())?
+        }
+    }
+}
+
+priv fn password_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let f = form_of(req)
+    match try { app.desk.change_password(app.store, user, f.get("current") ?? "", f.get("password") ?? "")? } {
+        .Ok(l) => enter(app, l, "/settings/account?ok=changed&row=password#password"),
+        .Err(e) => {
+            if e.code.status() >= 500 { fail e.clone() }
+            let wrong = e.code is .Unauthorized | .Forbidden
+            let note = if wrong { ui.Note { text: "This is not your password.", fix: "Type the one you sign in with." } } else { ui.Note.of(e) }
+            account_view(app, req, user, ui.At { open: "password", note: .Some(note), field: if wrong { "current" } else { "password" }, ..ui.At.new() }, .None, "", "", e.code.status())?
         }
     }
 }
@@ -64,7 +82,6 @@ priv fn account_change(app: view App, req: http.Request, user: store.User, f: we
             let _ = ops.end_other_sign_ins(app.store, user, this_sign_in(app, req))?
             return see("$to?ok=ended-others#sign-ins")
         }
-        "password" => return enter(app, app.desk.change_password(app.store, user, f.get("current") ?? "", f.get("password") ?? "")?, "$to?ok=changed&row=password#password"),
         "token" => {
             let text = new_token(app, user, f)?
             return account_view(app, req, user, ui.At.new(), .None, text, field(f, "name"), 200)?
@@ -90,8 +107,29 @@ priv fn new_token(app: view App, user: store.User, f: web.Form) -> str needs { s
     let scopes = ui.token_scopes(field(f, "purpose"), f.all("scope"), user.access().scopes)
     // An empty list would mean the usual ones, which is not what an empty form says.
     if scopes.is_empty() { fail core.Error.bad("the token may do nothing", "tick at least one right") }
-    let a = ops.create_token(app.store, user, ops.TokenArgs { name: field(f, "name"), scopes, sites: words(field(f, "sites")), days: number_in(f, "days", "the number of days")? })?
+    let a = ops.create_token(app.store, user, ops.TokenArgs { name: field(f, "name"), scopes, sites: sites_in(app, user, f, [])?, days: number_in(f, "days", "the number of days")? })?
     a.rows[0][0].text()
+}
+
+/// The sites somebody or a token may see, as the form says it. One that is not there is most likely a typing mistake, and
+/// would let nobody see anything. `had` stays also when its site is gone.
+priv fn sites_in(app: view App, user: store.User, f: web.Form, had: Vec<core.SiteRef>) -> Vec<str> fails { core.Error } {
+    let named = words(field(f, "sites"))
+    for x in f.all("site") { if !named.contains(x) { named.push(x.clone()) } }
+    if field(f, "reach") == "all" || named.is_empty() && f.get("reach") is .None { return ["*"] }
+    if named.is_empty() { fail core.Error.bad("no site is chosen", "tick a site or a tag, or choose all sites") }
+    let who = user.access()
+    let (ids, tags) = ([x.slug.clone() for x in app.store.catalog().sites if who.sees(x)], tags_of(app, who))
+    for x in named {
+        if x == "*" || ids.contains(x) || had.any({ r => r.text() == x }) { continue }
+        let is_tag = x.starts_with("tag:")
+        let word = if is_tag { x[4..].clone() } else { x.clone() }
+        if is_tag && tags.contains(word) { continue }
+        let near = core.closest(word, if is_tag { tags } else { ids })
+        let fix = if near.is_empty() { if is_tag { "give a site this tag first" } else { "add the site first" } } else { "did you mean ${std.text.join([if is_tag { "tag:$n" } else { n.clone() } for n in near], " or ")}?" }
+        fail core.Error.bad(if is_tag { "no site has the tag “${core.clip(word, 60)}”" } else { "there is no site “${core.clip(word, 60)}”" }, fix)
+    }
+    named
 }
 
 // ── People ───────────────────────────────────────────────────────────────────────────────────────────
@@ -101,8 +139,14 @@ priv fn people_view(app: view App, req: http.Request, user: store.User, move at:
     let list = [person_line(p) for p in ops.people(app.store, user)?]
     // A link that says how to see single events leads to one's own row.
     if at.open == "me" { at.open = ui.person_id(user.email) }
-    let page = ui.People { list, mail_on: app.desk.mail_setup().is_on(), scope_hints: scope_hints(app, user.access()), at: move at, note: note.clone() }
-    html(req, status, ui.people_page(frame(req, user.email, "settings"), rail_of(app, user, "people")?, page))
+    let page = ui.People { list, mail_on: app.desk.mail_setup().is_on(), scope_hints: scope_hints(app, user.access()), at: move at, note: note.clone(), zone: zone_of(app, user)? }
+    let (f, rail) = (frame(req, user.email, "settings"), rail_of(app, user, "people")?)
+    let out = ui.people_page(f, rail, page)
+    if page.at.is_unsaid(out) {
+        page.note = page.at.note.clone()
+        out = ui.people_page(f, rail, page)
+    }
+    html(req, status, move out)
 }
 
 priv fn person_line(p: ops.Person) -> ui.PersonLine {
@@ -169,9 +213,8 @@ priv fn save_person(app: view App, user: store.User, f: web.Form, add: bool, inv
     let known = app.store.users()?.find({ u => u.email == email })
     if add && known is .Some(_) { fail core.Error.new(.Conflict, "$email is here already", "change them in the list") }
     let role: Option<core.Role> = .Some(match field(f, "role") { "owner" => .Owner, "admin" => .Admin, "editor" => .Editor, _ => .Viewer })
-    // The field says "all" while it is empty.
-    let sites = words(field(f, "sites"))
-    let a = ops.MemberArgs { email: email.clone(), role, sites: .Some(if sites.is_empty() { ["*"] } else { sites }) }
+    let had: Vec<core.SiteRef> = match known { .Some(u) => u.sites.clone(), .None => [] }
+    let a = ops.MemberArgs { email: email.clone(), role, sites: .Some(sites_in(app, user, f, had)?) }
     if invite { a.invite = true } else if add { a.password = f.get("password") } else {
         // Other scopes somebody was granted stay as they are.
         let grant: Vec<str> = match known { .Some(u) => [x.clone() for x in u.extra.text().split(",") if !x.is_empty() && x != "persons:read"], .None => [] }

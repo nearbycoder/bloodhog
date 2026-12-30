@@ -75,7 +75,7 @@ pub fn many_page(f: Frame, r: Rail, p: ManyPage) -> Vec<u8> {
         v.div(class: "slab change") { v =>
             // Nothing has to be typed to archive a site, so its preview is there at once.
             if has_fields(p.what) {
-                act(mut v, MANY, "", "pad stack asks") { v =>
+                act(mut v, "$MANY#preview", "", "pad stack asks") { v =>
                     keep_picks(mut v, p)
                     if p.at.failed("many") && p.at.field.is_empty() { if p.at.note is .Some(n) { problem(mut v, n, "e-many") } }
                     many_fields(mut v, p)
@@ -148,19 +148,19 @@ priv fn many_question(mut v: web.View<web.Empty>, p: ManyPage) {
     let n = [x.moves for x in p.sites if x.moves].len()
     let gone: u64 = 0
     for x in p.sites { gone += x.deletes }
-    v.div(class: "pad") { v =>
-        act(mut v, MANY, "", "") { v =>
+    v.div(class: "pad", id: "preview") { v =>
+        act(mut v, "$MANY#preview", "", "") { v =>
             keep_picks(mut v, p)
             for name in ["add", "take", "id_mode", "keep", "tz", "week_start", "currency", "preset"] { if p.at.typed.get(name) is .Some(x) { hidden(mut v, name, x) } }
             if n == 0 {
                 v.div(class: "quest") { v =>
-                    v.p { v => v.el("strong") { v => v.text(if p.sites.any({ x => !x.refused.is_empty() }) { "None of these sites can be changed like this." } else { "All of these sites have this already. Nothing changes." }) } }
+                    v.p { v => answer_here(mut v); v.el("strong") { v => v.text(if p.sites.any({ x => !x.refused.is_empty() }) { "None of these sites can be changed like this." } else { "All of these sites have this already. Nothing changes." }) } }
                     if !has_fields(p.what) { v.div(class: "btns") { v => to_list(mut v) } }
                 }
                 return
             }
             let title = "$n ${if n == 1 { "site changes" } else { "sites change" }}${others_said(p)}"
-            quest(mut v, gone > 0, title, many_points(p, gone)) { v =>
+            quest(mut v, gone > 0, title, many_points(p, gone), true) { v =>
                 hidden(mut v, "confirm", p.token)
                 v.div(class: "btns") { v =>
                     let class = if gone > 0 { "button strong go-on" } else { "button go-on" }

@@ -49,6 +49,7 @@ priv fn site_settings_view(app: view App, req: http.Request, user: store.User, m
     let q = query_of(req)
     let SiteSay { at, note, secret, ask, tried } = move say
     let hidden = !secret.is_empty() || ask is .Some(_)
+    let was = q.get("was") ?? ""
     let page = ui.SiteRows {
         site: f.site.clone(),
         sets: f.sets.clone(),
@@ -71,7 +72,8 @@ priv fn site_settings_view(app: view App, req: http.Request, user: store.User, m
         may_delete: who.scopes.has(.SitesWrite),
         at: move at,
         note,
-        removed: q.get("was") ?? "",
+        // An address that somebody made up says nothing here.
+        removed: if app.desk.is_sealed(removal(user, f.site.slug, was), q.get("sure") ?? "") { was } else { "" },
         secret,
         ask,
         origin: origin_of(app, req),
@@ -80,8 +82,18 @@ priv fn site_settings_view(app: view App, req: http.Request, user: store.User, m
         stopped: match state { .Some(x) => x.state is .Stopped, .None => false },
         first: q.get("first") is .Some(_),
     }
-    html(req, status, ui.site_rows_page(page_of, rail_of(app, user, "sites", .Some(page.rail()))?, page), hidden)
+    let rail = rail_of(app, user, "sites", .Some(page.rail()))?
+    let out = ui.site_rows_page(page_of, rail, page)
+    // The row can be gone by now, or be one that this reader has not.
+    if page.at.is_unsaid(out) {
+        page.note = page.at.note.clone()
+        out = ui.site_rows_page(page_of, rail, page)
+    }
+    html(req, status, move out, hidden)
 }
+
+/// What the address after the removal of a goal vouches for.
+priv fn removal(user: store.User, slug: str, rule: str) -> str { "removed\n${user.email}\n$slug\n$rule" }
 
 /// Those that came in time. The page never waits long for them.
 priv fn goal_numbers(app: view App, who: core.Access, slug: str) -> Vec<(str, u64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -101,7 +113,7 @@ priv fn site_form(app: view App, req: http.Request, user: store.User) -> http.Re
         .Err(e) => {
             if e.code.status() >= 500 || e.code is .NotFound && f.get("row") is .None { fail e.clone() }
             let row = field(f, "row")
-            let note: Option<ui.Note> = .Some(ui.Note.of(e))
+            let note: Option<ui.Note> = .Some(if field(f, "do") == "goal" { ui.goal_note(e, field(f, "event")) } else { ui.Note.of(e) })
             let about = wrong_field(f)
             // A form without a row says it on top.
             if row.is_empty() { return site_settings_view(app, req, user, SiteSay { at: ui.At.new(), note }, e.code.status())? }
@@ -226,16 +238,21 @@ priv fn save_or_ask(app: view App, req: http.Request, user: store.User, f: web.F
 
 priv fn too_late() -> ui.Note { ui.Note { text: "The question was too old, or something has changed since. Nothing was done.", fix: "Answer it once more." } }
 
-/// A site by its id, or by its name when only one is called that.
+/// A site by its id, or by its name when only one is called that. Nothing tells of a site that the reader does not see.
 priv fn site_called(app: view App, user: store.User, text: str) -> str fails { core.Error } {
     if text.is_empty() { fail core.Error.bad("no site was named", "type the name or the id of one") }
     let who = user.access()
-    let all = app.store.catalog().sites
+    let all = [x.clone() for x in app.store.catalog().sites if who.sees(x)]
     if all.any({ x => x.slug == text }) { return text.clone() }
     let low = std.text.ascii_lower_str(text)
-    let named = [x.slug.clone() for x in all if who.sees(x) && std.text.ascii_lower_str(x.name) == low]
+    let named = [x.slug.clone() for x in all if std.text.ascii_lower_str(x.name) == low]
     if named.len() > 1 { fail core.Error.bad("several sites are called $text", "type the id of one: ${std.text.join(named, ", ")}") }
-    if named.is_empty() { text.clone() } else { named[0].clone() }
+    if named.is_empty() {
+        let near = core.closest(text, [x.name.clone() for x in all])
+        if near.is_empty() { near = [x.name.clone() for x in all if core.closest(text, [x.slug.clone()]).len() == 1] }
+        fail core.Error.new(.NotFound, "no site is called “${core.clip(text, 80)}”", if near.is_empty() { "type the name or the id of one" } else { "did you mean ${std.text.join([near[i].clone() for i in 0..std.num.min(near.len(), 3)], " or ")}?" })
+    }
+    named[0].clone()
 }
 
 /// Asks first, because a blocked key cannot be allowed again.
@@ -257,6 +274,12 @@ priv fn block_key(app: view App, req: http.Request, user: store.User, f: web.For
 /// A goal that gets another name is the same goal: the old name goes in the same step.
 priv fn save_goal(app: view App, req: http.Request, user: store.User, f: web.Form, move a: core.SitesWriteArgs) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let name = field(f, "goal").replace("@", "")
+    // The button that takes a name the site does send.
+    if f.get("use") is .Some(rule) {
+        let other = f.clone()
+        other.set("event", rule)
+        return try_goal(app, req, user, other)?
+    }
     let (rule, old) = (field(f, "event"), field(f, "old"))
     if rule.is_empty() { fail core.Error.bad("the goal has no event", "name the event that reaches it, or where a link leads") }
     if f.get("test") is .Some(_) { return try_goal(app, req, user, f)? }
@@ -275,8 +298,8 @@ priv fn try_goal(app: view App, req: http.Request, user: store.User, f: web.Form
     let t = app.desk.test_goal(app.store, user.access(), slug_in(req), .Prod, goal, field(f, "link"))?
     let parts = [ui.TriedPart { rule: p.rule.clone(), events: p.events, all: p.all, last: p.last, link: p.link, similar: p.similar.clone(), values: p.values.clone() } for p in t.parts]
     let (by, near): (Option<str>, Option<str>) = match t.tried { .Some(x) => (x.by.clone(), x.near.clone()), .None => (.None, .None) }
-    let tried = ui.GoalTried { events: t.events, parts, known: t.known.clone(), others: t.others, days: ops.GOAL_DAYS, link: field(f, "link"), by, near, no_domain: app.store.catalog().sites.any({ x => x.slug == slug_in(req) && !x.domains.any({ d => !d.host.starts_with("*") }) }) }
-    site_settings_view(app, req, user, SiteSay { at: ui.At { open: field(f, "row"), kept: true, typed: form_of(req), ..ui.At.new() }, tried: .Some(tried) }, 200)?
+    let tried = ui.GoalTried { events: t.events, parts, rule: goal.any.clone(), known: t.known.clone(), others: t.others, days: ops.GOAL_DAYS, link: field(f, "link"), by, near, no_domain: app.store.catalog().sites.any({ x => x.slug == slug_in(req) && !x.domains.any({ d => !d.host.starts_with("*") }) }) }
+    site_settings_view(app, req, user, SiteSay { at: ui.At { open: field(f, "row"), kept: true, typed: f.clone(), ..ui.At.new() }, tried: .Some(tried) }, 200)?
 }
 
 /// The page after it offers to put the goal back, so its rule goes along.
@@ -286,7 +309,7 @@ priv fn drop_goal(app: view App, req: http.Request, user: store.User, f: web.For
     let was = match all.find({ g => g.name == name }) { .Some(g) => g.text(), .None => "" }
     a.goals = ["$name="]
     let _ = app.desk.sites_write(app.store, user.access(), a)?
-    see("${ui.address("/sites/${a.site}/settings", [("was", was)])}#goals")
+    see("${ui.address("/sites/${a.site}/settings", [("was", was.clone()), ("sure", app.desk.seal(removal(user, a.site, was)))])}#goals")
 }
 
 /// The preview of a change that asks first: its notes and the token that allows it.
@@ -312,12 +335,16 @@ priv fn new_key(app: view App, req: http.Request, user: store.User, f: web.Form)
     a.env = ui.env_of(field(f, "env"))
     a.key = if field(f, "key") == "secret" { .Secret } else { .Public }
     let row = key_row_id(a.env, a.key)
-    if field(f, "confirm").is_empty() {
-        let (_, token) = preview_of(app, user, a)?
-        return site_settings_view(app, req, user, SiteSay { at: ui.At { open: row.clone(), ..ui.At.new() }, ask: .Some(ui.Confirm { row, points: [], token }) }, 200)?
+    let late: Option<ui.Note> = .None
+    if !field(f, "confirm").is_empty() {
+        match try { give_key(app, req, user, core.SitesWriteArgs { confirm: .Some(field(f, "confirm")), ..a.clone() }, "key")? } {
+            .Ok(r) => return r,
+            .Err(e) => { if e.code is .NeedsConfirm { late = .Some(too_late()) } else { fail e.clone() } }
+        }
     }
-    a.confirm = .Some(field(f, "confirm"))
-    give_key(app, req, user, a, "key")?
+    let (_, token) = preview_of(app, user, a)?
+    let status: u16 = if late is .Some(_) { 409 } else { 200 }
+    site_settings_view(app, req, user, SiteSay { at: ui.At { open: row.clone(), note: late, ..ui.At.new() }, ask: .Some(ui.Confirm { row, points: [], token }) }, status)?
 }
 
 /// For an environment and a kind that has none, so nothing else changes and nobody has to be asked.

@@ -50,6 +50,33 @@ priv fn condition_verb(c: core.Cond) -> str {
     }
 }
 
+/// What an event can be asked for besides its properties, in the list of what can be written.
+priv const GOAL_FIELDS: str = "only from Germany. Others are page, source, channel, referrer, landing, browser, os, device_type, release and utm_source"
+
+/// Why a goal cannot be read, for somebody who typed it. `rule` is what they typed.
+pub fn goal_note(e: core.Error, rule: str) -> Note {
+    if e.message.starts_with("cannot read the goal") { return Note { text: "This cannot be read as an event or a link.", fix: "What you can write is below." } }
+    if !e.message.starts_with("no field '") { return Note.of(e) }
+    let name = e.message.split("'")[1].clone()
+    // The same rule with the prefix that is missing. It is only shown when it can be read.
+    let better = rule.replace("{$name", "{props.$name").replace(",$name", ",props.$name")
+    let good = !name.is_empty() && (try core.Goal.parse("x=$better")) is .Ok(_)
+    if e.fix.starts_with("did you mean ") {
+        let near = e.fix.split("?")[0].replace("did you mean ", "").replace(", ", " or ")
+        return Note { text: "There is no field “$name”.", fix: "Did you mean $near?${if good { " For a property of the event write $better." } else { "" }}" }
+    }
+    if good { Note { text: "“$name” is a property of the event.", fix: "Write $better" } } else { Note { text: "There is no field “$name”.", fix: "What you can write is below." } }
+}
+
+priv fn note_of(rule: str) -> Note { match (try core.Goal.parse("a=$rule")) { .Ok(_) => Note { text: "" }, .Err(e) => goal_note(e, rule) } }
+
+test "a condition without its prefix is shown as it should be" {
+    assert note_of("sign_up{plan=gold}") == Note { text: "“plan” is a property of the event.", fix: "Write sign_up{props.plan=gold}" }
+    assert note_of("paid{props.a=1,plan!=gold}").fix == "Write paid{props.a=1,props.plan!=gold}"
+    assert note_of("paid{contry=DE}").fix == "Did you mean country? For a property of the event write paid{props.contry=DE}."
+    assert note_of("paid{").text == "This cannot be read as an event or a link."
+}
+
 /// The rule of a goal without its name, as it is written.
 pub fn goal_rule(g: core.Goal) -> str { g.text()[g.name.len() + 1..].clone() }
 

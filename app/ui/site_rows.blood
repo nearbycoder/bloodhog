@@ -186,7 +186,11 @@ priv fn visitors(mut v: web.View<web.Empty>, s: SiteRows) {
                 visitor_choice(mut v, .Some(mode_of(s.at.value("mode", "id_mode", core.wire_name(mode)))), .Some(mode))
                 v.div(class: "btns") { v =>
                     v.submit("Save", class: "button")
-                    aside(mut v, "For new events: stored ones stay as they are. Open pages follow within 10 minutes. The law of your visitors’ country decides about a banner, not bloodhog.")
+                    aside(mut v, "Counts for new events only.")
+                }
+                folded(mut v, "What else to know", false) { v =>
+                    aside(mut v, "Events that are stored stay as they are, and open pages follow within 10 minutes.")
+                    aside(mut v, "The law of your visitors’ country decides about a banner, not bloodhog.")
                 }
             }
         }
@@ -214,12 +218,12 @@ priv fn keep_entry(mut v: web.View<web.Empty>, s: SiteRows, row: str, keep: u32)
 
 priv fn keep_question(mut v: web.View<web.Empty>, s: SiteRows, row: str, c: Confirm) {
     let days = s.at.typed.get("keep") ?? ""
-    quest(mut v, true, "Delete events older than $days days?", c.points) { v =>
+    quest(mut v, true, "Delete events older than $days days?", c.points, true) { v =>
         for name in ["keep", "id_mode"] { if s.at.typed.get(name) is .Some(x) { hidden(mut v, name, x) } }
         hidden(mut v, "confirm", c.token)
         v.div(class: "btns") { v =>
             v.submit("Delete them and save", class: "button strong")
-            v.link("${s.to()}#$row", class: "textual") { v => v.text("Cancel") }
+            cancel(mut v, s.to(), row)
         }
     }
 }
@@ -282,7 +286,7 @@ priv fn linked_list(mut v: web.View<web.Empty>, s: SiteRows) {
         for (slug, name) in s.links.linked {
             v.li { v =>
                 v.link("/sites/$slug/settings") { v => v.text(name) }
-                act(mut v, s.to(), "unlink", "") { v =>
+                act(mut v, "${s.to()}#linked", "unlink", "") { v =>
                     hidden(mut v, "row", "linked")
                     hidden(mut v, "which", slug)
                     let label = "Take $name out"
@@ -316,7 +320,7 @@ priv fn goal_rows(mut v: web.View<web.Empty>, s: SiteRows) {
         }
         for g in s.site.goals { goal_row(mut v, s, g) }
         if !s.may_edit { return }
-        row(mut v, s.at, Opt { id: "goal-new", name: "Add a goal", help: "Give an event, or a link that somebody follows, a name.", verb: "Open", class: "plus" }, { _ => }) { v => goal_form(mut v, s, "goal-new", .None) }
+        row(mut v, s.at, Opt { id: "add-goal", name: "Add a goal", help: "Give an event, or a link that somebody follows, a name.", verb: "Open", class: "plus" }, { _ => }) { v => goal_form(mut v, s, "add-goal", .None) }
         row(mut v, s.at, Opt { id: "preset", name: "Add the usual goals", help: "Adds what is missing. Goals you have stay as they are.", verb: "Open", class: "plus" }, { v => say(mut v, "span", "soft", "Of a shop, a game, an app and more") }) { v =>
             row_form(mut v, s.at, "preset", to, "preset") { v => line(mut v, "Add") { v => entry(mut v, s.at, "preset", "preset", "Kind of site", "", Entry { quiet: true, pick: [(p.clone(), preset_text(p)) for p in s.presets] }) } }
         }
@@ -324,8 +328,8 @@ priv fn goal_rows(mut v: web.View<web.Empty>, s: SiteRows) {
 }
 
 priv fn put_back(mut v: web.View<web.Empty>, to: str, g: core.Goal) {
-    act(mut v, to, "goal", "pad back") { v =>
-        hidden(mut v, "row", "goal-new")
+    act(mut v, "$to#add-goal", "goal", "pad back") { v =>
+        hidden(mut v, "row", "add-goal")
         hidden(mut v, "goal", g.name)
         hidden(mut v, "event", goal_rule(g))
         v.p { v =>
@@ -342,13 +346,14 @@ priv fn goal_row(mut v: web.View<web.Empty>, s: SiteRows, g: core.Goal) {
     let name = "@${g.name}"
     let help = if main { "The goal that is compared between sites." } else { "Reports know it by this name." }
     // Left out when the counts did not come in time.
-    let count = match s.counts.find({ c => c.0 == g.name }) { .Some(c) => if c.1 == 0 { "none in 28 days" } else { "${charts.grouped(c.1)} in 28 days" }, .None => "" }
+    let count = match s.counts.find({ c => c.0 == g.name }) { .Some(c) => if c.1 == 0 { "None in 28 days" } else { "${charts.grouped(c.1)} in 28 days" }, .None => "" }
     row_if(mut v, s.may_edit, s.at, Opt { id: id.clone(), name, help, side: count, class: "goal" }, { v =>
         goal_said(mut v, g)
         if main { more_said(mut v, "Compared between sites") }
     }) { v =>
         goal_form(mut v, s, id, .Some(g.clone()))
-        act(mut v, s.to(), "goal-off", "btns") { v =>
+        act(mut v, "${s.to()}#$id", "goal-off", "btns") { v =>
+            hidden(mut v, "row", id)
             hidden(mut v, "goal", g.name)
             let label = "Remove the goal ${g.name}"
             v.submit("Remove this goal", class: "textual bad", label: label)
@@ -370,9 +375,9 @@ priv fn goal_form(mut v: web.View<web.Empty>, s: SiteRows, id: str, g: Option<co
             press(mut v, "Test", "button quiet", "test", "rule", true)
         }
         if s.at.open == id { if s.tried is .Some(t) { goal_tried(mut v, id, t, s.arrival.now) } }
-        folded(mut v, "What you can write", false) { v =>
+        folded(mut v, "What you can write", s.at.failed(id) && s.at.field == "event" && !s.at.value(id, "event", "").is_empty()) { v =>
             v.el("dl", class: "how") { v =>
-                for (code, text) in [("sign_up", "an event your app sends"), ("/play", "a click on a link to this page"), ("/docs/*", "a link to any page below it"), ("store.example/app/7", "a link to another site"), ("buy|donate", "one or the other"), ("paid{props.plan=pro}", "only when the plan is pro")] {
+                for (code, text) in [("sign_up", "an event your app sends"), ("/play", "a click on a link to this page"), ("/docs/*", "a link to any page below it"), ("store.example/app/7", "a link to another site"), ("buy|donate", "one or the other"), ("paid{props.plan=pro}", "only when the property plan is pro"), ("paid{country=DE}", GOAL_FIELDS)] {
                     v.div { v =>
                         v.el("dt") { v => v.code { v => v.text(code) } }
                         say(mut v, "dd", "", text)
@@ -394,7 +399,7 @@ priv fn end_rows(mut v: web.View<web.Empty>, s: SiteRows) {
                     if s.at.done == "archive" { saved_text(mut v, s.at.said) }
                     v.text("It takes no events and is left out of the lists. Its data is still here.")
                 }
-                act(mut v, to, "restore", "do") { v => v.submit("Take events again", class: "button quiet low") }
+                act(mut v, "$to#archive", "restore", "do") { v => v.submit("Take events again", class: "button quiet low") }
             }
         } else {
             row(mut v, s.at, Opt { id: "archive", name: "Archive", help: "It takes no events and leaves the lists. The data stays, and you can bring it back.", verb: "Open" }, { v => v.text("Stop counting, keep the data") }) { v =>
@@ -417,14 +422,14 @@ priv fn delete_form(mut v: web.View<web.Empty>, s: SiteRows) {
         }
         let points: Vec<str> = [what_goes(s.arrival.seen)]
         for x in c.points { points.push(x.clone()) }
-        quest(mut v, true, "Delete ${s.site.name}?", points) { v =>
+        quest(mut v, true, "Delete ${s.site.name}?", points, true) { v =>
             hidden(mut v, "confirm", c.token)
             let label = "Type ${s.site.slug} to go on"
             v.div(class: "fl") { v =>
                 entry(mut v, s.at, "delete", "id", label, "", Entry { size: "m", needed: true })
                 v.submit("Delete it for good", class: "button strong")
             }
-            v.link(s.to(), class: "textual") { v => v.text("Cancel") }
+            cancel(mut v, s.to(), "delete")
         }
     }
 }

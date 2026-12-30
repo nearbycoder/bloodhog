@@ -39,7 +39,7 @@
 
   // A link to a row on the same page opens it.
   const arrive = () => {
-    const at = location.hash.length > 1 && document.getElementById(decodeURIComponent(location.hash.slice(1)))
+    const at = target()
     if (at && at.matches('details.opt') && !at.open && !at.matches('.lit')) at.open = true
   }
   addEventListener('hashchange', arrive)
@@ -120,11 +120,40 @@
   // What the preview says is about the values it was made with.
   document.querySelector('.asks')?.addEventListener('input', () => all('.go-on').forEach((b) => { b.disabled = true }))
 
-  // After a change the keyboard goes on where it was.
+  // The page that answers a form begins where the last one was, as long as the row it is about is in view there.
+  // Without this the browser goes to the row by its name in the address.
+  const PLACE = 'bloodhog-place', page = () => location.pathname.replace(/\/password$/, '')
+  const keep = () => { try { sessionStorage.setItem(PLACE, JSON.stringify([page(), scrollY, Date.now()])) } catch {} }
+  document.addEventListener('submit', (e) => { if (e.target.method === 'post' && !e.defaultPrevented) keep() })
+  document.addEventListener('click', (e) => { if (e.target.closest?.('.quest a.textual')) keep() })
+  let place
+  try { place = JSON.parse(sessionStorage.getItem(PLACE)); sessionStorage.removeItem(PLACE) } catch {}
+  if (place && (place[0] !== page() || Date.now() - place[2] > 30_000)) place = undefined
+  const inView = (e) => {
+    const r = e.getBoundingClientRect(), s = getComputedStyle(document.documentElement), top = parseFloat(s.scrollPaddingTop) || 0, bottom = innerHeight - (parseFloat(s.scrollPaddingBottom) || 0)
+    return r.top >= top - 1 && (r.bottom <= bottom || r.top <= bottom / 2 && r.height > bottom - top)
+  }
+  const target = () => location.hash.length > 1 && document.getElementById(decodeURIComponent(location.hash.slice(1)))
+  const goBack = () => {
+    const at = target()
+    if (!place || !at) return
+    scrollTo({ top: place[1], behavior: 'instant' })
+    if (!inView(at.querySelector('summary') ?? at)) at.scrollIntoView({ behavior: 'instant' })
+  }
+  goBack()
+
+  // After a change the keyboard goes on where it was: in what is wrong, else on the answer, else in the row.
   const ready = () => {
     arrive()
+    goBack()
     const wrong = document.querySelector('.opt [aria-invalid=true]')
     if (wrong) return wrong.focus()
+    const said = document.querySelector('[data-answer]')
+    if (said) {
+      const all = said.closest('.quest, .once') ?? said
+      if (!inView(all)) all.scrollIntoView({ block: all.offsetHeight > innerHeight * .7 ? 'start' : 'nearest', behavior: 'instant' })
+      return said.focus({ preventScroll: true })
+    }
     const open = document.querySelector('.opt[open]')
     if (open) return enter(open)
     document.querySelector('.opt.lit > summary')?.focus({ preventScroll: true })

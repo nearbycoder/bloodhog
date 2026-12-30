@@ -20,7 +20,7 @@ test "an owner invites somebody, who chooses a password with the link, once" {
         defer App.close(move app)
         let k = furnish(app)?
         let add = play_with_mail(app, [page_get("/settings/people", k.cookie), page_post("/settings/people", "do=add&email=eve%40example.com&role=viewer&sites=*&password=", k.cookie), page_get("/settings/people?ok=invited", k.cookie)])?
-        assert statuses(add) == [200, 303, 200] && where_to(add[1]) == "/settings/people?ok=invited&row=person-eve_40example_com#person-eve_40example_com"
+        assert statuses(add) == [200, 303, 200] && where_to(add[1]) == "/settings/people?ok=invited&row=person-eve_40example_2Ecom#person-eve_40example_2Ecom"
         assert body_of(add[2]).contains("Invited until 12 ") && body_of(add[2]).contains("Send a new invitation")
         let secret = secret_in(deliver(app)[0].text)
         assert secret.starts_with("bh_link_") && !body_of(add[2]).contains(secret)
@@ -99,10 +99,10 @@ test "somebody changes their own password with the current one, stays signed in 
         let k = furnish(app)?
         let other = app.store.login("ann@example.com", "a long password")?
         let res = play(app, [
-            page_post("/settings/account", "do=password&row=password&current=wrong+password&password=a+new+long+password", k.cookie),
-            page_post("/settings/account", "do=password&row=password&current=a+long+password&password=short", k.cookie),
-            page_post("/settings/account", "do=password&row=password&current=a+long+password&password=a+new+long+password", k.cookie, "https://evil.example"),
-            page_post("/settings/account", "do=password&row=password&current=a+long+password&password=a+new+long+password", k.cookie),
+            page_post("/settings/account/password", "row=password&current=wrong+password&password=a+new+long+password", k.cookie),
+            page_post("/settings/account/password", "row=password&current=a+long+password&password=short", k.cookie),
+            page_post("/settings/account/password", "row=password&current=a+long+password&password=a+new+long+password", k.cookie, "https://evil.example"),
+            page_post("/settings/account/password", "row=password&current=a+long+password&password=a+new+long+password", k.cookie),
             page_get("/", "__Host-bh_session=${other.token}"),
         ])?
         assert res[0].status >= 400 && res[0].status < 500 && res[1].status == 400 && res[2].status == 403 && res[3].status == 303 && res[4].status == 303

@@ -31,9 +31,10 @@ pub struct People {
     pub list: Vec<PersonLine>
     /// Whether invitations can be sent.
     pub mail_on: bool = false
-    pub scope_hints: Vec<str> = []
+    pub scope_hints: Vec<(str, str)> = []
     pub at: At
     pub note: Option<Note> = .None
+    pub zone: str = "UTC"
 }
 
 priv const PEOPLE: str = "/settings/people"
@@ -51,13 +52,17 @@ priv fn role_said(key: str) -> (str, str) {
     (key.clone(), "")
 }
 
-/// The id of somebody's row. An address has signs that an id cannot have.
-pub fn person_id(email: str) -> str { "person-${url_part(email).replace("%", "_").replace(".", "_").replace("~", "_")}" }
+/// The id of somebody's row. Signs that an id should not have are written as `_` and two digits, each in its own way: two
+/// people never share a row.
+pub fn person_id(email: str) -> str {
+    let out = url_part(email).replace("_", "%5F").replace(".", "%2E").replace("~", "%7E").replace("-", "%2D")
+    "person-${out.replace("%", "_")}"
+}
 
 pub fn people_page(f: Frame, r: Rail, p: People) -> Vec<u8> {
     settings_page(f, r, "People") { v =>
         let waiting = [x.me for x in p.list if x.invited is .Some(_)].len()
-        top(mut v, "People", false, { v => v.text("${p.list.len()} ${if p.list.len() == 1 { "person" } else { "people" }}${if waiting > 0 { ", $waiting invited" } else { "" }}") }) { _ => }
+        top(mut v, "People", false, { v => if waiting > 0 { v.text("$waiting invited") } }) { _ => }
         told(mut v, p.note)
         v.div(class: "slab") { v =>
             let next = if p.mail_on { "They get a mail with a link" } else { "Email is off, so you pass a first password on yourself" }
@@ -71,7 +76,7 @@ pub fn people_page(f: Frame, r: Rail, p: People) -> Vec<u8> {
             }
             for x in p.list { person(mut v, p, x) }
         }
-        suggestions(mut v, "scopes", p.scope_hints)
+        reach_words(mut v, p.scope_hints)
     }
 }
 
@@ -83,18 +88,11 @@ priv fn role_choice(mut v: web.View<web.Empty>, p: People, id: str, now: str) {
     }
 }
 
-/// `*` is every site and shown as an empty field that says so.
-priv fn sites_entry(mut v: web.View<web.Empty>, p: People, id: str, now: str) {
-    entry(mut v, p.at, id, "sites", "Sites", if now == "*" { "" } else { now.replace(" ", ", ") }, Entry { more: "ids or tag:NAME, separated by commas", place: "all", list: "scopes" })
-}
-
 priv fn new_person(mut v: web.View<web.Empty>, p: People) {
     row_form(mut v, p.at, "add", PEOPLE, "add") { v =>
-        v.div(class: "fl") { v =>
-            entry(mut v, p.at, "add", "email", "Email address", "", Entry { kind: "email", needed: true })
-            sites_entry(mut v, p, "add", "*")
-        }
+        entry(mut v, p.at, "add", "email", "Email address", "", Entry { kind: "email", needed: true })
         role_choice(mut v, p, "add", "viewer")
+        reach(mut v, p.at, "add", "*", p.scope_hints)
         if p.mail_on {
             folded(mut v, "Set a first password instead", p.at.failed("add") && p.at.field == "password") { v =>
                 entry(mut v, p.at, "add", "password", "First password", "", Entry { kind: "password", fill: "new-password", size: "m", help: "At least 10 characters. No mail is sent then, so tell them yourself." })
@@ -107,11 +105,11 @@ priv fn new_person(mut v: web.View<web.Empty>, p: People) {
 }
 
 /// Dot and words for the state of somebody.
-priv fn person_state(x: PersonLine) -> (str, str) {
+priv fn person_state(x: PersonLine, zone: str) -> (str, str) {
     if x.off { return ("off", "Cannot sign in") }
     let .Some(i) = x.invited else { return ("good", if x.me { "You" } else { "Can sign in" }) }
     if i.mail == "given up" { return ("look", "Invitation not sent") }
-    match i.until { .Some(at) => ("off", "Invited until ${day_text(at, "UTC")}"), .None => ("look", "Invitation ran out") }
+    match i.until { .Some(at) => ("off", "Invited until ${day_text(at, zone)}"), .None => ("look", "Invitation ran out") }
 }
 
 priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
@@ -124,7 +122,7 @@ priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
         }
         say(mut v, "span", "", sites_said(x.sites))
         v.span { v =>
-            let (kind, text) = person_state(x)
+            let (kind, text) = person_state(x, p.zone)
             dot(mut v, kind)
             v.text(text)
         }
@@ -133,7 +131,7 @@ priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
         row_form(mut v, p.at, id, PEOPLE, "save") { v =>
             hidden(mut v, "email", x.email)
             role_choice(mut v, p, id, x.role)
-            v.div(class: "fl") { v => sites_entry(mut v, p, id, x.sites) }
+            reach(mut v, p.at, id, x.sites, p.scope_hints)
             tick(mut v, "$id-persons", "checkbox", "persons", "yes", p.at.ticked(id, "persons", "yes", x.sees_persons), "May see single events and who sent them", "No role includes this, not even owner.", "persons:read")
             if !x.me { tick(mut v, "$id-off", "checkbox", "off", "yes", p.at.ticked(id, "off", "yes", x.off), "Cannot sign in any more", "Signs them out everywhere, and their tokens stop.") }
             v.div(class: "btns") { v => v.submit("Save", class: "button") }
@@ -141,7 +139,7 @@ priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
         // Your own is changed where the present one is asked for.
         if !x.me {
             folded(mut v, "Set a new password for them", p.at.failed("$id-password")) { v =>
-                row_form(mut v, p.at, "$id-password", PEOPLE, "password") { v =>
+                row_form(mut v, p.at, "$id-password", "$PEOPLE#$id", "password") { v =>
                     hidden(mut v, "email", x.email)
                     line(mut v, "Set it") { v => entry(mut v, p.at, "$id-password", "password", "New password", "", Entry { kind: "password", fill: "new-password", size: "m", needed: true }) }
                     aside(mut v, "At least 10 characters. They are signed out everywhere. Tell them the new one yourself.")
@@ -153,14 +151,15 @@ priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
 
 /// Where the invitation stands, and what can be done about it.
 priv fn invited(mut v: web.View<web.Empty>, p: People, x: PersonLine, i: Invited) {
+    let id = person_id(x.email)
     v.div(class: "quest") { v =>
-        let until = match i.until { .Some(at) => "Its link works once, until ${moment_text(at, "UTC")} UTC.", .None => "" }
+        let until = match i.until { .Some(at) => "Its link works once, until ${moment_text(at, p.zone)}.", .None => "" }
         if i.mail == "given up" {
             v.p { v => v.el("strong") { v => v.text("The invitation could not be sent.") } }
             if !i.why.is_empty() { v.p { v => v.text(sentence(i.why)) } }
         } else if i.until is .None {
             v.p { v => v.el("strong") { v => v.text("The invitation ran out before they chose a password.") } }
-            if i.asked > 0 { v.p { v => v.text("It was written on ${day_text(i.asked, "UTC")}.") } }
+            if i.asked > 0 { v.p { v => v.text("It was written on ${day_text(i.asked, p.zone)}.") } }
         } else if i.mail == "waiting" {
             v.p { v => v.el("strong") { v => v.text("The invitation is about to go out.") } }
             v.p { v => v.text(if i.why.is_empty() { until } else { "The last try failed: ${lower_first(sentence(i.why))}" }) }
@@ -170,12 +169,12 @@ priv fn invited(mut v: web.View<web.Empty>, p: People, x: PersonLine, i: Invited
         }
         v.div(class: "btns") { v =>
             if p.mail_on && !x.off {
-                act(mut v, PEOPLE, "again", "") { v =>
+                act(mut v, "$PEOPLE#$id", "again", "") { v =>
                     hidden(mut v, "email", x.email)
                     v.submit("Send a new invitation", class: "button quiet low")
                 }
             }
-            act(mut v, PEOPLE, "withdraw", "") { v =>
+            act(mut v, "$PEOPLE#$id", "withdraw", "") { v =>
                 hidden(mut v, "email", x.email)
                 let label = "Withdraw the invitation of ${x.email}"
                 v.submit("Withdraw it", class: "textual bad", label: label)

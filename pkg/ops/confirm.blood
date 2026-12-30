@@ -33,3 +33,8 @@ priv fn preview(d: view Desk, head: str, move notes: Vec<str>, what: str) -> cor
     for n in notes { all.push(n.clone()) }
     core.Answer { head: "preview: $head", notes: all }
 }
+
+/// Vouches for a text that goes through an address and comes back, for as long as a confirm token.
+pub fn Desk.seal(d: view Desk, what: str) -> str needs { std.sys.Clock } { confirm_token(d, "seal\n$what") }
+
+pub fn Desk.is_sealed(d: view Desk, what: str, seal: str) -> bool needs { std.sys.Clock } { (try check_confirm(d, seal, "seal\n$what")) is .Ok(_) }
