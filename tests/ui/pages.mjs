@@ -2,7 +2,7 @@
 export const PAGES = [
   ['sites', '/'],
   ['site', '/sites/fieldnotes'],
-  ['site-views', '/sites/orbit-drop'],
+  ['site-views', '/sites/ferry-times'],
   ['site-shop-24h', '/sites/harbor-shop?from=24h'],
   ['site-backend', '/sites/tidepool'],
   ['site-empty', '/sites/new-idea'],

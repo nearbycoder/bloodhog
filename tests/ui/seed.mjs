@@ -23,11 +23,11 @@ const LANDS = [['US', 9], ['DE', 5], ['GB', 4], ['NL', 2], ['BR', 2], ['IN', 3],
 export const SITES = [
   { slug: 'fieldnotes', name: 'Fieldnotes', domains: ['fieldnotes.example', 'app.fieldnotes.example'], tags: ['product'], preset: 'saas', id_mode: 'persistent', kind: 'saas', per: 90, grow: 2.2 },
   { slug: 'lantern', name: 'Paper Lantern', domains: ['lantern.example'], tags: ['writing'], preset: 'content', id_mode: 'persistent', kind: 'blog', per: 70, grow: 1.1 },
-  { slug: 'orbit-drop', name: 'Orbit Drop', domains: ['orbitdrop.example'], tags: ['games'], id_mode: 'views', goals: ['play=play_click', 'convert=play_click'], kind: 'views', per: 120, grow: 1.6 },
+  { slug: 'ferry-times', name: 'Ferry Times', domains: ['ferrytimes.example'], tags: ['travel'], id_mode: 'views', goals: ['book=book_click', 'convert=book_click'], kind: 'views', per: 120, grow: 1.6 },
   { slug: 'harbor-shop', name: 'Harbor Shop', domains: ['harbor.example'], tags: ['shop'], preset: 'commerce', id_mode: 'persistent', kind: 'shop', per: 40, grow: 0.8 },
   { slug: 'tidepool', name: 'Tidepool API', tags: ['product', 'backend'], preset: 'backend', kind: 'backend', per: 25, grow: 1.3 },
-  { slug: 'kite', name: 'Kite', domains: ['kite.example'], tags: ['games'], id_mode: 'views', kind: 'views', per: 18, grow: 0.6 },
-  { slug: 'mosslight', name: 'Mosslight', domains: ['mosslight.example'], tags: ['games'], preset: 'game', id_mode: 'persistent', kind: 'blog', per: 9, grow: 3 },
+  { slug: 'kite', name: 'Kite', domains: ['kite.example'], tags: ['travel'], id_mode: 'views', kind: 'views', per: 18, grow: 0.6 },
+  { slug: 'quiz-evening', name: 'Quiz Evening', domains: ['quizevening.example'], tags: ['games'], preset: 'game', id_mode: 'persistent', kind: 'blog', per: 9, grow: 3 },
   { slug: 'new-idea', name: 'New idea', domains: ['idea.example'], kind: 'empty', per: 0, grow: 1 },
 ]
 
@@ -35,7 +35,7 @@ const PAGES = {
   saas: [['/', 10], ['/pricing', 5], ['/docs/getting-started', 4], ['/docs/import', 2], ['/blog/why-plain-text', 3], ['/changelog', 1]],
   blog: [['/', 4], ['/on-slow-software', 7], ['/a-year-of-notes', 5], ['/lamps', 3], ['/about', 2], ['/reading-list-for-people-who-never-finish-books-and-would-like-to', 2]],
   shop: [['/', 6], ['/lamps', 5], ['/lamps/brass-harbor', 4], ['/cart', 2], ['/checkout', 1]],
-  views: [['/', 12], ['/how-to-play', 3], ['/updates', 2]],
+  views: [['/', 12], ['/routes', 3], ['/updates', 2]],
 }
 
 function weighted(d, list) {
@@ -85,7 +85,7 @@ function visit(site, d, who, start, out, now) {
   for (let n = 0; n < views; n++) {
     put('$pageview', { $current_url: `https://${host}${page}${n === 0 ? tag : ''}`, $referrer: n === 0 ? from : `https://${host}/`, engaged_ms: 3_000 + d.upto(60_000) })
     if (site.kind === 'views' && d.chance(from.includes('reddit') ? 0.55 : 0.3)) {
-      put('play_click', { $current_url: `https://${host}${page}${n === 0 ? tag : ''}`, $referrer: n === 0 ? from : `https://${host}/` })
+      put('book_click', { $current_url: `https://${host}${page}${n === 0 ? tag : ''}`, $referrer: n === 0 ? from : `https://${host}/` })
       break
     }
     page = weighted(d, pages)

@@ -97,12 +97,12 @@ test('every page fits wide and narrow, names its fields and breaks no rule of it
 })
 
 test('a site that counts views never speaks of visitors and has no report it cannot answer', async () => {
-  await page.go(`${s.url}/sites/orbit-drop`)
+  await page.go(`${s.url}/sites/ferry-times`)
   const text = await page.text('main')
   assert.doesNotMatch(text, /visitor|bounce|visits|people/i)
   assert.match(text, /Views\s+[\d,]{4,}/)
   assert.match(text, /Views per day/)
-  await page.go(`${s.url}/reports?kind=retention&site=orbit-drop&e=play_click`)
+  await page.go(`${s.url}/reports?kind=retention&site=ferry-times&e=book_click`)
   assert.match(await page.text('main'), /views only/)
   page.problems.length = 0
   await page.go(`${s.url}/sites/fieldnotes`)
@@ -161,14 +161,14 @@ test('a site is found while typing, also by its domain, and nothing found says s
   await page.go(`${s.url}/`)
   const names = `[...document.querySelectorAll('.site')].filter(e => e.offsetParent).map(e => e.innerText)`
   assert.equal((await page.run(names)).length, 8)
-  await page.fill('input[name=q]', 'orbitdrop.ex')
+  await page.fill('input[name=q]', 'ferrytimes.ex')
   await page.until(`${names}.length === 1`)
-  assert.deepEqual(await page.run(names), ['Orbit Drop'])
+  assert.deepEqual(await page.run(names), ['Ferry Times'])
   await page.type('zzz')
   await page.until(`${names}.length === 0`)
   assert.match(await page.text('main'), /no site|nothing/i)
   await page.after(() => page.key('Enter'))
-  assert.match(await page.run('location.search'), /q=orbitdrop\.exzzz/)
+  assert.match(await page.run('location.search'), /q=ferrytimes\.exzzz/)
   clean(page)
 })
 
