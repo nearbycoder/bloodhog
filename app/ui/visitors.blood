@@ -47,8 +47,8 @@ priv fn way_stores(m: core.IdMode) -> str {
     }
 }
 
-/// `used` is what the site does now. A new site has none.
-priv fn visitor_choice(mut v: web.View<web.Empty>, chosen: core.IdMode, used: Option<core.IdMode>) {
+/// `used` is what the site does now. A new site has none, and for several sites there may be nothing chosen.
+priv fn visitor_choice(mut v: web.View<web.Empty>, chosen: Option<core.IdMode>, used: Option<core.IdMode>) {
     aside(mut v, "Mia opens your site twice on Monday and once more on Thursday. How many people was that?")
     v.el("fieldset", class: "ways") { v =>
         v.el("legend", class: "sr") { v => v.text("Telling visitors apart") }
@@ -65,7 +65,7 @@ priv fn visitor_choice(mut v: web.View<web.Empty>, chosen: core.IdMode, used: Op
                     v.attr("name", "id_mode")
                     v.attr("value", core.wire_name(w.mode))
                     v.attr("aria-describedby", about)
-                    if w.mode == chosen { v.attr("checked", "") }
+                    if chosen == .Some(w.mode) { v.attr("checked", "") }
                 }
                 v.label { v =>
                     v.attr("for", id)

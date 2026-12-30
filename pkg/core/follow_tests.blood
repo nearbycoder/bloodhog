@@ -1,0 +1,18 @@
+/// The same answers as `fits` in js/tracker.js gives on a page.
+namespace core
+
+test "a link counts for a place by its host, path and the query the goal names" {
+    let yes: [(str, str); 12] = [
+        ("/play", "/play"), ("/play", "https://shop.example/play/?from=menu#top"), ("/play", "http://www.shop.example/play"),
+        ("/docs/*", "/docs/setup"), ("/docs*", "/docs"), ("store.example/app/7", "https://www.store.example/app/7/"),
+        ("https://store.example/", "store.example"), ("store.example/app?id=1", "https://store.example/app?x=2&id=1"),
+        ("steam://run/7", "steam://run/7"), ("/a b", "/a%20b"), ("/play#two", "/play#two"), ("//cdn.example/x", "https://cdn.example/x"),
+    ]
+    assert std.text.join(["${x.0} ${x.1}" for x in yes if !takes_link(x.0, x.1, "shop.example")], ", ") == ""
+    let no: [(str, str); 9] = [
+        ("/play", "/playground"), ("/play", "/play/2"), ("/play", "https://blog.example/play"), ("/docs/*", "/docs"),
+        ("store.example/app?id=1", "https://store.example/app?id=12"), ("store.example/app?id=1", "https://store.example/app"),
+        ("steam://run/7", "steam://run/8"), ("steam://run/7", "https://run/7"), ("/play#two", "/play"),
+    ]
+    assert std.text.join(["${x.0} ${x.1}" for x in no if takes_link(x.0, x.1, "shop.example")], ", ") == ""
+}

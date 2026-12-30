@@ -25,13 +25,18 @@ pub struct Pulse {
     told_hidden: std.sync.Atomic<bool>
     /// Whether a test mail is on its way.
     testing: std.sync.Atomic<bool>
+    /// Whether a copy of the database is being made.
+    copying: std.sync.Atomic<bool>
+    /// Why the last copy failed, until one works.
+    no_copy: std.sync.Mutex<Option<(i64, core.Error)>>
 }
 
-pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0), ending: std.sync.Atomic.new(false), told_hidden: std.sync.Atomic.new(false), testing: std.sync.Atomic.new(false) } }
+pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0), ending: std.sync.Atomic.new(false), told_hidden: std.sync.Atomic.new(false), testing: std.sync.Atomic.new(false), copying: std.sync.Atomic.new(false), no_copy: std.sync.Mutex.new(.None) } }
 
 pub fn Pulse.close(move p: Pulse) {
-    let Pulse { health, .. } = move p
+    let Pulse { health, no_copy, .. } = move p
     let _ = std.sync.Mutex.into_inner(move health)
+    let _ = std.sync.Mutex.into_inner(move no_copy)
 }
 
 pub fn Pulse.end(p: Pulse) { p.ending.store(true, .Release) }
@@ -40,6 +45,16 @@ pub fn Pulse.is_ending(p: Pulse) -> bool { p.ending.load(.Acquire) }
 /// False while another test mail is on its way. Each one holds a worker until the service answers.
 pub fn Pulse.start_test(p: Pulse) -> bool { !p.testing.swap(true, .AcqRel) }
 pub fn Pulse.end_test(p: Pulse) { p.testing.store(false, .Release) }
+
+/// False while another copy is being made.
+pub fn Pulse.start_copy(p: Pulse) -> bool { !p.copying.swap(true, .AcqRel) }
+pub fn Pulse.end_copy(p: Pulse, failed: Option<core.Error>) needs { std.sys.Clock } {
+    let now = now_ms()
+    p.no_copy.with { mut old => old = match failed { .Some(e) => .Some((now, e.clone())), .None => .None } }
+    p.copying.store(false, .Release)
+}
+pub fn Pulse.is_copying(p: Pulse) -> bool { p.copying.load(.Acquire) }
+pub fn Pulse.failed_copy(p: Pulse) -> Option<(i64, core.Error)> { p.no_copy.with { mut old => old.clone() } }
 
 /// True once, for the first event whose visitor came without an address.
 pub fn Pulse.is_first_hidden(p: Pulse) -> bool {

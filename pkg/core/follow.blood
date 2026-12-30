@@ -1,0 +1,56 @@
+/// Whether following a link counts for a goal that is a place, such as `/play` or `store.example/app/*`. The browser
+/// counter decides that on the page (`fits` in js/tracker.js). This says the same for an address somebody tries while
+/// writing the goal.
+namespace core
+
+/// An address the way both sides of the comparison are written.
+priv struct Place {
+    /// Host and path. A scheme that is not the web's is part of it.
+    at: str
+    query: Vec<(str, str)>
+    hash: str
+}
+
+/// `page` is the host of the page with the link, for addresses that begin with `/`.
+priv fn place_of(text: str, page: str) -> Place {
+    let t = text.trim()
+    let whole = if t.starts_with("//") { "https:$t" } else if t.starts_with("/") { "https://$page$t" } else if t.contains("://") { t.clone() } else { "https://$t" }
+    let (before, hash) = halves(whole, "#")
+    let (address, query) = halves(before, "?")
+    let (scheme, rest) = halves(address, "://")
+    let (host, path) = halves(rest, "/")
+    let low = std.text.ascii_lower_str(scheme)
+    let web = low == "http" || low == "https"
+    let name = if web { std.text.ascii_lower_str(host) } else { host.clone() }
+    if web && name.starts_with("www.") { name = name[4..].clone() }
+    for port in [":80", ":443"] { if web && name.ends_with(port) { name = name[..name.len() - port.len()].clone() } }
+    let tail = plain(path, false)
+    while tail.ends_with("/") { tail = tail[..tail.len() - 1].clone() }
+    let pairs: Vec<(str, str)> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let (key, value) = halves(part, "=")
+        pairs.push((plain(key, true), plain(value, true)))
+    }
+    Place { at: "${if web { "" } else { "$low:" }}$name${if tail.is_empty() { "" } else { "/$tail" }}", query: pairs, hash }
+}
+
+/// The text before the first `sep` and after it.
+priv fn halves(s: str, sep: str) -> (str, str) {
+    let at: Option<u64> = try s.find(sep)
+    match at { .Some(i) => (s[..i].clone(), s[i + sep.len()..].clone()), .None => (s.clone(), "") }
+}
+
+/// A browser writes other letters as `%C3%A9`, somebody who types does not.
+priv fn plain(s: str, form: bool) -> str {
+    let out = ""
+    if form { std.enc.push_percent_decode_form_lossy(mut out, s) } else { std.enc.push_percent_decode_lossy(mut out, s) }
+    out
+}
+
+/// Whether a click on a link to `address` counts for `target`. `page` is the host the link is on.
+pub fn takes_link(target: str, address: str, page: str) -> bool {
+    let (want, here) = (place_of(target, page), place_of(address, page))
+    let fits = if want.at.ends_with("*") { here.at.starts_with(want.at[..want.at.len() - 1]) } else { here.at == want.at }
+    fits && (want.hash.is_empty() || want.hash == here.hash) && want.query.all({ q => here.query.find({ x => x.0 == q.0 }) is .Some(x) && x.1 == q.1 })
+}

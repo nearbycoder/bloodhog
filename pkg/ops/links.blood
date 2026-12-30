@@ -1,0 +1,49 @@
+/// Sites that share people, as a page draws them: who is in the group, and who could join.
+namespace ops
+
+@derive(Eq, Show)
+pub struct LinkFacts {
+    /// The other sites of the group that the caller may see.
+    pub linked: Vec<core.Site>
+    /// How many more there are.
+    pub hidden: u64
+    /// Whether the caller may change the group. That needs `links:write` and sight of all of it.
+    pub can_change: bool
+    /// Sites that are not in it, each with why it cannot join, or an empty text.
+    pub others: Vec<(core.Site, str)>
+}
+
+pub fn Desk.link_facts(_d: view Desk, s: view store.Store, who: core.Access, slug: str) -> LinkFacts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    let all = s.catalog()
+    let site = all.sites[who.one(slug, all.sites)?].clone()
+    let groups = s.link_groups()
+    let mine: Vec<str> = match groups.find({ g => g.1.contains(slug) }) { .Some(g) => g.1.clone(), .None => [slug.clone()] }
+    let out = LinkFacts { linked: [], hidden: 0, can_change: false, others: [] }
+    for x in all.sites {
+        if x.slug == slug { continue }
+        let inside = mine.contains(x.slug)
+        if !who.sees(x) {
+            if inside { out.hidden += 1 }
+            continue
+        }
+        if inside {
+            out.linked.push(x.clone())
+            continue
+        }
+        if x.archived { continue }
+        let why = if groups.any({ g => g.1.contains(x.slug) }) { "it is linked to other sites" } else if x.controller != site.controller { "somebody else is responsible for its data" } else { "" }
+        out.others.push((x.clone(), why))
+    }
+    out.can_change = who.scopes.has(.LinksWrite) && out.hidden == 0
+    out
+}
+
+/// Puts one more site into the group of `slug`. `sites_write` with `unlink` takes one out again.
+pub fn Desk.link_more(d: view Desk, s: view store.Store, who: core.Access, slug: str, with: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.LinksWrite)?
+    let facts = d.link_facts(s, who, slug)?
+    let list = [x.slug.clone() for x in facts.linked]
+    if !list.contains(with) { list.push(with.clone()) }
+    d.sites_write(s, who, core.SitesWriteArgs { action: .Link, site: slug.clone(), link_with: list })?
+}

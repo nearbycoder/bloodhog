@@ -184,22 +184,5 @@ test "a setting is found by its words, alone or after the name of a site" {
     assert find_settings(names, all, "ip", "blog")[0].to == "/sites/blog/settings?open=mode#mode"
     assert found_for(names, all, "backup") == ["/settings/server?open=backups#backups"] && found_for(names, all, "z").is_empty() && found_for(names, all, "nonsense").is_empty()
     let reader = settings_for(core.Role.Viewer.scopes())
-    assert !reader.any({ x => x.to.contains("server") || x.to.contains("people") || x.to.contains("open=delete") || x.to.contains("open=name") })
-}
-
-priv fn a_site(slug: str, tags: Vec<str>) -> core.Site { core.Site { slug: slug.clone(), name: slug.clone(), tags: tags.clone() } }
-
-priv fn taken(all: Vec<SiteItem>, s: Sift, now: i64) -> Vec<str> { [x.site.slug.clone() for x in all if s.takes(x, now)] }
-
-test "filters of the list of sites" {
-    let day = 86_400_000
-    let now: i64 = 100 * day
-    let quiet = SiteItem { site: a_site("a", ["shop"]), mode: .Views, keep_days: 0, last: .Some(now - 9 * day) }
-    let fresh = SiteItem { site: a_site("b", []), mode: .Consent, keep_days: 0, last: .Some(now - day), stopped: true }
-    let none = SiteItem { site: a_site("c", ["blog"]), mode: .Consent, keep_days: 0, last: .None }
-    let gone = SiteItem { site: core.Site { archived: true, ..a_site("d", []) }, mode: .Consent, keep_days: 0, last: .None }
-    let all: Vec<SiteItem> = [quiet, fresh, none, gone]
-    assert taken(all, Sift {}, now) == ["a", "b", "c"] && taken(all, Sift { state: "archived" }, now) == ["d"]
-    assert taken(all, Sift { state: "quiet" }, now) == ["a"] && taken(all, Sift { state: "stopped" }, now) == ["b"] && taken(all, Sift { state: "waiting" }, now) == ["c"] && taken(all, Sift { state: "sending" }, now).is_empty()
-    assert taken(all, Sift { tag: "-" }, now) == ["b"] && taken(all, Sift { tag: "shop" }, now) == ["a"] && taken(all, Sift { mode: "consent" }, now) == ["b", "c"]
+    assert !reader.any({ x => x.to.contains("server") || x.to.contains("people") || x.to.contains("open=delete") || x.to.contains("*/settings?open=name") || x.to.contains("what=tags") })
 }

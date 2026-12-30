@@ -2,8 +2,10 @@
 (() => {
   const all = (q, in_ = document) => [...in_.querySelectorAll(q)]
   const dirty = (row) => all('input, select, textarea', row).some((f) =>
-    f.type === 'hidden' ? false : f.type === 'checkbox' || f.type === 'radio' ? f.checked !== f.defaultChecked : f.options ? [...f.options].some((o) => o.defaultSelected && !o.selected) : f.value !== f.defaultValue)
-  const undo = (row) => all('form', row).forEach((f) => f.reset())
+    f.type === 'hidden' ? false : f.matches('.try') ? false : f.type === 'checkbox' || f.type === 'radio' ? f.checked !== f.defaultChecked
+      // A form that came back holds what was typed. What is saved stands beside it.
+      : f.dataset.was !== undefined ? f.value !== f.dataset.was : f.options ? [...f.options].some((o) => o.defaultSelected && !o.selected) : f.value !== f.defaultValue)
+  const undo = (row) => { all('form', row).forEach((f) => f.reset()); all('[data-was]', row).forEach((f) => { f.value = f.dataset.was }) }
   const LOSE = 'What you typed here is not saved. Close it anyway?'
 
   // Opened by hand, the cursor goes into the first field. An opened row that was changed is not closed without a question:
@@ -70,6 +72,7 @@
         if (a && b) a.replaceWith(b)
       }
       history.replaceState(null, '', to)
+      tick()
     } catch { if (mine === turn) location.assign(to) }
   }
   if (sift) {
@@ -77,6 +80,45 @@
     sift.addEventListener('submit', (e) => { e.preventDefault(); clearTimeout(wait); look() })
     sift.addEventListener('input', (e) => { clearTimeout(wait); wait = setTimeout(look, e.target.type === 'search' ? 160 : 0) })
   }
+
+  // Ticks stay when the filters change and when somebody comes back from the next page. Those that the list does not
+  // show go along as hidden fields. Without this a tick counts on the page it is on.
+  const picks = new Set(history.state?.picks ?? all('.picking [name=pick]').filter((x) => x.type === 'hidden' || x.checked).map((x) => x.value))
+  let from
+  const tick = () => {
+    const form = document.querySelector('.picking')
+    if (!form) return
+    const boxes = all('input[name=pick][type=checkbox]', form), every = form.elements.every, list = every.dataset.all.split(',')
+    for (const x of boxes) x.checked = picks.has(x.value)
+    every.checked = list.every((x) => picks.has(x))
+    const shown = new Set(boxes.map((x) => x.value)), here = new Set(list), away = [...picks].filter((x) => !here.has(x)).length
+    form.querySelector('.far').replaceChildren(...[...picks].filter((x) => !shown.has(x)).map((x) => Object.assign(document.createElement('input'), { type: 'hidden', name: 'pick', value: x })))
+    form.querySelector('.cnt').textContent = picks.size ? `${picks.size} picked${away ? `, ${away} not in this list` : ''}` : ''
+    history.replaceState({ ...history.state, picks: [...picks] }, '')
+  }
+  document.addEventListener('click', (e) => {
+    const x = e.target
+    if (!x.matches?.('.picking [type=checkbox]')) return
+    const put = (slug) => x.checked ? picks.add(slug) : picks.delete(slug)
+    if (x.name === 'every') x.dataset.all.split(',').forEach(put)
+    else {
+      // With shift, everything since the last one gets the same.
+      const boxes = all('.picking tbody [type=checkbox]'), i = boxes.indexOf(x), j = e.shiftKey ? boxes.findIndex((b) => b.value === from) : -1
+      for (const b of j < 0 ? [x] : boxes.slice(Math.min(i, j), Math.max(i, j) + 1)) put(b.value)
+      from = x.value
+    }
+    tick()
+  })
+  tick()
+
+  // Enter in the field that tries a link tries it. Without this it saves, as in every other field.
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || !e.target.matches?.('.try')) return
+    e.preventDefault()
+    e.target.closest('.fl').querySelector('button').click()
+  })
+  // What the preview says is about the values it was made with.
+  document.querySelector('.asks')?.addEventListener('input', () => all('.go-on').forEach((b) => { b.disabled = true }))
 
   // After a change the keyboard goes on where it was.
   const ready = () => {

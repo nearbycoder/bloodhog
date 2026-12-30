@@ -1,0 +1,103 @@
+/// What people see and change about themselves, and what the server tells its owners.
+namespace ops
+
+test "a user sees their own sign-ins only, ends one, and ends the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        let _ = s.add_user("ann@example.com", "bob@example.com", "another long one", store.Member { name: "Bob", role: .Viewer })?
+        let bob = person(s, "bob@example.com")?
+        let bobs = s.login("bob@example.com", "another long one")?.token
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let old = s.login("ann@example.com", "a long password")?.token
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let here = s.login("ann@example.com", "a long password")?.token
+        let mine = sign_ins(s, ann, here)?
+        // The one of the setup, and the two of now.
+        assert [l.here for l in mine] == [true, false, false] && mine[0].created > mine[1].created
+        assert mine.all({ l => l.expires > now_ms() && !here.contains(l.id) })
+        // Somebody else's looks like one that does not exist.
+        let theirs = sign_ins(s, bob, "")?
+        assert theirs.len() == 1 && !theirs[0].here
+        for id in [theirs[0].id.clone(), "", "0123456789abcdef", "%"] { assert code_of(try end_sign_in(s, ann, id)) == "not_found" }
+        assert s.signed_in(bobs)?.is_some()
+
+        end_sign_in(s, ann, mine[1].id)?
+        assert s.signed_in(old)? is .None && s.signed_in(here)?.is_some()
+        assert code_of(try end_sign_ins(s, ann, here, SignInArgs {})) == "bad_argument"
+        assert code_of(try end_sign_ins(s, ann, here, SignInArgs { id: .Some("x"), others: true })) == "bad_argument"
+        assert end_sign_ins(s, ann, here, SignInArgs { others: true })?.head == "1 other sign-in ended"
+        assert sign_ins(s, ann, here)?.len() == 1 && s.signed_in(here)?.is_some() && s.signed_in(bobs)?.is_some()
+        assert s.audit(std.i64.MAX, 20)?.any({ a => a.action == "user.sign_out" && a.who == "ann@example.com" })
+        // One that ran out is not shown.
+        std.sys.Clock.Test.advance(std.time.millis(400 * core.DAY_MS))
+        assert sign_ins(s, ann, here)?.is_empty()
+    }
+}
+
+test "everybody changes their own name, whatever they may do otherwise" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let _ = owner_of(s)?
+        let _ = s.add_user("ann@example.com", "bob@example.com", "another long one", store.Member { name: "Bob", role: .Viewer })?
+        let bob = person(s, "bob@example.com")?
+        assert set_own_name(s, bob, "  Bob Example ")?.head == "bob@example.com is called Bob Example now"
+        let now = person(s, "bob@example.com")?
+        assert now.name == "Bob Example" && now.role is .Viewer
+        for bad in ["a".repeat(101), "two\nlines"] { assert code_of(try set_own_name(s, bob, bad)) == "bad_argument" }
+        assert set_own_name(s, bob, "")?.head == "bob@example.com has no name now"
+        assert person(s, "bob@example.com")?.name == "" && person(s, "ann@example.com")?.name == "Ann"
+    }
+}
+
+test "an invitation is shown with its mail and its end, and withdrawn while nobody used it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        for email in ["bob@example.com", "eve@example.com"] { let _ = d.set_member(s, ann, MemberArgs { email: email.clone(), invite: true })? }
+        let letters = sent(s)?
+        let link = after(letters[0].text, "?t=")
+        let all = people(s, ann)?
+        assert [p.me for p in all] == [true, false, false] && all[0].invite is .None
+        assert all[1].invite is .Some(i) && i.until is .Some(t) && t > now_ms() && i.mail is .Some(m) && m.to == "bob@example.com"
+
+        assert withdraw_invite(s, ann, " Bob@example.com ")?.head == "the invitation of bob@example.com is withdrawn"
+        assert people(s, ann)?.len() == 2
+        if link.is_empty() { fail core.Error.new(.Internal, "the mail has no link", letters[0].text) }
+        assert code_of(try s.link_user(link)) == "not_found"
+        assert code_of(try withdraw_invite(s, ann, "bob@example.com")) == "not_found"
+        // Whoever has a password is no invitation any more.
+        assert code_of(try withdraw_invite(s, ann, "ann@example.com")) == "conflict"
+        let _ = s.add_user("ann@example.com", "max@example.com", "another long one", store.Member { name: "Max", role: .Editor })?
+        let max = person(s, "max@example.com")?
+        assert code_of(try withdraw_invite(s, max, "eve@example.com")) == "forbidden" && code_of(try people(s, max)) == "forbidden"
+        // The link runs out, the person stays in the list.
+        std.sys.Clock.Test.advance(std.time.millis(40 * core.DAY_MS))
+        assert people(s, ann)?.find({ p => p.user.email == "eve@example.com" }) is .Some(p) && p.invite is .Some(i) && i.until is .None
+    }
+}
+
+test "the state of the server counts all sites, and is for owners" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        let _ = make(d, s, "empty", "new", [])?
+        let ann = owner_of(s)?
+        let run = Running { version: "1.2.3", since: NOON, ready: false, why: "the disk is full", database_bytes: 5_242_880, free: .Some(3_221_225_472), folder: "/data/backups", keep: 7, failed: .Some((NOON, core.Error.new(.DiskFull, "no copy was made", "enlarge the volume"))) }
+        let f = d.server_facts(s, ann, run)?
+        assert f.sites == s.catalog().sites.len() && f.waiting >= 1 && f.last_event is .Some(_) && f.mails.is_empty()
+        let text = f.answer()
+        assert row(text, "takes events").contains("no: the disk is full")
+        assert row(text, "database").contains("5.0 MiB") && row(text, "free on the disk").contains("3.0 GiB")
+        assert row(text, "last copy failed").contains("no copy was made. enlarge the volume")
+        assert row(text, "email").contains("BLOODHOG_NIGHTMAIL_KEY")
+        let _ = s.add_user("ann@example.com", "max@example.com", "another long one", store.Member { name: "Max", role: .Editor })?
+        assert code_of(try d.server_facts(s, person(s, "max@example.com")?, run)) == "forbidden"
+    }
+}

@@ -9,7 +9,7 @@ priv fn rail_of(app: view App, user: store.User, here: str, site: Option<ui.Rail
         here: here.clone(),
         sites: [x.slug.clone() for x in app.store.catalog().sites if !x.archived && who.sees(x)].len(),
         people: if owner { .Some(app.store.users()?.len()) } else { .None },
-        server: if owner { .Some(server_state(app, user, .None)?.needs_look()) } else { .None },
+        server: if owner { .Some(server_state(app, user)?.needs_look()) } else { .None },
         version: VERSION.clone(),
         site: site.clone(),
     }
@@ -31,24 +31,33 @@ priv fn scope_hints(app: view App, who: core.Access) -> Vec<str> {
 }
 
 priv fn sites_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    sites_list(app, req, user, ui.Sift.read(query_of(req)), [], "", said(req), 200)?
+}
+
+/// The list as the filters of `sift` leave it. `picked` are ticked already, to do `what` with them.
+priv fn sites_list(app: view App, req: http.Request, user: store.User, sift: ui.Sift, picked: Vec<str>, what: str, note: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let who = user.access()
-    let items: Vec<ui.SiteItem> = []
-    let newest: Option<i64> = .None
-    for x in app.desk.listed_sites(app.store, who)? {
-        if (x.last ?? 0) > (newest ?? 0) { newest = x.last }
-        items.push(ui.SiteItem { site: x.site.clone(), mode: x.mode, keep_days: x.keep_days, last: x.last, stopped: x.stopped })
-    }
+    let lines = app.desk.site_lines(app.store, who, true)?
     let p = ui.SitesPage {
-        items,
-        sift: ui.Sift.read(query_of(req)),
-        glance: if who.scopes.has(.MembersWrite) { .Some(server_state(app, user, newest)?) } else { .None },
-        knows_stopped: app.desk.mail_setup().is_on(),
+        items: [ui.SiteItem { site: x.site.clone(), mode: x.mode, keep_days: x.keep_days, last: x.last, stopped: x.state is .Stopped } for x in lines],
+        fits: slugs_that_fit(lines, sift),
+        sift: sift.clone(),
+        picked: picked.clone(),
+        what: what.clone(),
+        glance: if who.scopes.has(.MembersWrite) { .Some(server_state(app, user)?) } else { .None },
         may_add: who.scopes.has(.SitesWrite),
         may_edit: who.scopes.has(.ConfigWrite),
+        may_archive: who.scopes.has(.SitesWrite),
         now: now_ms(),
-        note: said(req),
+        note: note.clone(),
     }
-    html(req, 200, ui.sites_page(frame(req, user.email, "settings"), rail_of(app, user, "sites")?, p))
+    html(req, status, ui.sites_page(frame(req, user.email, "settings"), rail_of(app, user, "sites")?, p))
+}
+
+priv fn slugs_that_fit(lines: Vec<ops.SiteLine>, s: ui.Sift) -> Vec<str> needs { std.sys.Clock } {
+    let f = ops.SiteFilter { words: s.q.clone(), tag: s.tag.clone(), mode: if s.mode.is_empty() { .None } else { .Some(ui.mode_of(s.mode)) }, narrow: ops.Narrow.parse(s.state) }
+    let now = now_ms()
+    [x.site.slug.clone() for x in lines if x.fits(f, now)]
 }
 
 priv fn seek_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -58,55 +67,52 @@ priv fn seek_view(app: view App, req: http.Request, user: store.User) -> http.Re
 
 // ── The server ───────────────────────────────────────────────────────────────────────────────────────
 
-/// Only for owners. `newest` is the newest event of all sites, for who has looked.
-priv fn server_state(app: view App, user: store.User, newest: Option<i64>) -> ui.ServerState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    user.access().need(.MembersWrite)?
-    let health = app.pulse.now()
-    let setup = app.desk.mail_setup()
-    let size = app.store.status()?
-    let copies: Vec<(i64, str)> = []
-    let dir = app.cfg.backup_dir()
-    let names = backups_in(dir) ?? []
-    names.reverse()
-    for name in names { copies.push((time_of_backup(name), "$dir/$name")) }
+/// What is only for owners says so, and not that a token lacks something.
+priv fn owners_only(user: store.User) fails { core.Error } {
+    if !user.access().scopes.has(.MembersWrite) { fail core.Error.new(.Forbidden, "this page is for owners", "an owner of this server can change your role under People") }
+}
+
+priv fn server_state(app: view App, user: store.User) -> ui.ServerState needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let f = server_facts(app, user)?
+    let r = f.run
     ui.ServerState {
-        ready: health.ready,
-        why: health.why,
-        newest,
-        free: app.room.last(),
-        database: size.database_bytes + size.log_bytes,
-        copies,
-        keep: app.cfg.backups,
-        origin: app.cfg.origin.clone(),
-        version: VERSION.clone(),
-        mail_on: setup.is_on(),
-        mail_from: setup.from.clone(),
-        mail_missing: setup.missing.clone(),
+        ready: r.ready,
+        why: r.why.clone(),
+        newest: f.last_event,
+        free: r.free,
+        database: r.database_bytes,
+        copies: [ui.CopyLine { at: c.at ?? 0, file: "${r.folder}/${c.file}", bytes: c.bytes } for c in r.copies],
+        copying: r.copying,
+        failed: match r.failed { .Some(x) => .Some((x.0, ui.Note.of(x.1))), .None => .None },
+        keep: r.keep,
+        since: r.since,
+        origin: r.origin.clone(),
+        version: r.version.clone(),
+        mail_on: f.mail.is_on(),
+        mail_from: f.mail.from.clone(),
+        mail_missing: f.mail.missing.clone(),
         mails: app.desk.mail_status(app.store, user, 50)?,
         now: now_ms(),
     }
 }
 
-/// When the copy `bloodhog-20261230-030000.db` was made. The name says it in UTC.
-priv fn time_of_backup(name: str) -> i64 {
-    let day = core.Zone.utc().day_start(std.time.Date { year: digits(name, 9, 13).to_i32(), month: std.time.Month.check(digits(name, 13, 15).to_u8()) ?? std.time.Month(1), day: std.time.Day.check(digits(name, 15, 17).to_u8()) ?? std.time.Day(1) })
-    day + digits(name, 18, 20) * core.HOUR_MS + digits(name, 20, 22) * 60_000 + digits(name, 22, 24) * 1_000
-}
-
-priv fn digits(name: str, from: u64, to: u64) -> i64 { if name.len() >= to { std.num.parse_i64(name[from..to]) ?? 0 } else { 0 } }
-
 priv fn server_view(app: view App, req: http.Request, user: store.User, move at: ui.At, to: str, sent: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let newest: Option<i64> = .None
-    let state = server_state(app, user, newest)?
-    for x in app.desk.listed_sites(app.store, user.access())? { if (x.last ?? 0) > (newest ?? 0) { newest = x.last } }
-    state.newest = newest
-    let page = ui.ServerPage { state, at: move at, to: if to.is_empty() { user.email.clone() } else { to.clone() }, sent: sent.clone() }
+    owners_only(user)?
+    let page = ui.ServerPage { state: server_state(app, user)?, at: move at, to: if to.is_empty() { user.email.clone() } else { to.clone() }, sent: sent.clone(), may_copy: user.access().scopes.has(.Export) }
     html(req, status, ui.server_page(frame(req, user.email, "settings"), rail_of(app, user, "server")?, page))
 }
 
-/// The only form of the page sends a test and shows what the mail service said.
+/// Makes a copy, or sends a test and shows what the mail service said.
 priv fn server_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    owners_only(user)?
     let f = form_of(req)
+    if field(f, "do") == "copy" {
+        return match try { copy_now(app, user.access())? } {
+            .Ok(_) => back_to("/settings/server", "copied", "backups"),
+            // Also a full disk is an answer of this row, and not the end of the page.
+            .Err(e) => server_view(app, req, user, ui.At { open: "backups", note: .Some(ui.Note.of(e)), ..ui.At.new() }, "", .None, e.code.status())?,
+        }
+    }
     let to = field(f, "to")
     match try { send_test(app, user, to)? } {
         .Ok(a) => server_view(app, req, user, ui.At { open: "test", ..ui.At.new() }, to, .Some(ui.Note { good: true, text: ui.sentence(a.head), fix: ui.sentence(a.notes[0]) }), 200)?,

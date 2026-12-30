@@ -67,30 +67,6 @@ priv fn split_reports(s: view store.Store, t: Turn, a: Asked, by: Vec<Option<cor
     out
 }
 
-/// A site as a list shows it.
-@derive(Eq, Show)
-pub struct SiteLine {
-    pub site: core.Site
-    /// Of production.
-    pub mode: core.IdMode
-    /// The newest event of production.
-    pub last: Option<i64>
-}
-
-/// Every site the caller may see, without the archived ones unless asked for.
-pub fn Desk.site_lines(_d: view Desk, s: view store.Store, who: core.Access, archived: bool) -> Vec<SiteLine> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    who.need(.ConfigRead)?
-    let all = s.catalog()
-    let out: Vec<SiteLine> = []
-    for x in all.sites {
-        if !who.sees(x) || (x.archived && !archived) { continue }
-        let set = dataset_of(all, x.slug, .Prod)?
-        out.push(SiteLine { site: x.clone(), mode: set.id_mode, last: s.health(set.id, 1)?.last_event })
-    }
-    out.sort_by { a, b => a.site.name.cmp(b.site.name) }
-    out
-}
-
 /// What came in for one environment of a site in the last 7 days.
 @derive(Eq, Show)
 pub struct Arrived {
@@ -101,6 +77,8 @@ pub struct Arrived {
     pub refused: Vec<(str, u64)>
     /// Events of visitors whose address did not arrive, on a site that counts visitors.
     pub hidden: u64 = 0
+    /// Stored events that came with a key which has been replaced.
+    pub old_keys: u64 = 0
 }
 
 /// One site with everything its settings show.
@@ -127,6 +105,7 @@ pub fn Desk.site_facts(_d: view Desk, s: view store.Store, who: core.Access, slu
         for t in h.tallies {
             if t.what == "stored" { one.stored += t.n }
             if t.what == "warning: no_address" && !(set.id_mode is .Views) { one.hidden += t.n }
+            if t.what == OLD_KEY { one.old_keys += t.n }
             if !t.what.starts_with("dropped") { continue }
             match one.refused.find_index({ r => r.0 == t.what }) {
                 .Some(i) => one.refused[i] = (t.what.clone(), one.refused[i].1 + t.n),

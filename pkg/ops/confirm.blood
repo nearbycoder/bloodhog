@@ -25,9 +25,11 @@ priv fn check_confirm(d: view Desk, token: str, what: str) needs { std.sys.Clock
     if now_ms() > end { fail core.Error.new(.NeedsConfirm, "this confirm token is too old", "leave confirm out to get a new preview") }
 }
 
+priv fn confirm_note(token: str) -> str { "nothing has changed yet. To go on, send the same call with confirm=$token within ${CONFIRM_MS / 60_000} minutes" }
+
 /// The answer to a call that has to be confirmed. Nothing has changed yet.
 priv fn preview(d: view Desk, head: str, move notes: Vec<str>, what: str) -> core.Answer needs { std.sys.Clock } {
-    let all: Vec<str> = ["nothing has changed yet. To go on, send the same call with confirm=${confirm_token(d, what)} within ${CONFIRM_MS / 60_000} minutes"]
+    let all: Vec<str> = [confirm_note(confirm_token(d, what))]
     for n in notes { all.push(n.clone()) }
     core.Answer { head: "preview: $head", notes: all }
 }

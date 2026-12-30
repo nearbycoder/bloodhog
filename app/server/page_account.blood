@@ -22,9 +22,13 @@ priv fn account_view(app: view App, req: http.Request, user: store.User, move at
         zone: c.zone,
         mail_on: app.desk.mail_setup().is_on(),
         owner: who.scopes.has(.MembersWrite),
+        sign_ins: [ui.SignIn { id: x.id.clone(), since: x.created, until: x.expires, here: x.here } for x in ops.sign_ins(app.store, user, this_sign_in(app, req))?],
     }
     html(req, status, ui.account_page(frame(req, user.email, "settings"), rail_of(app, user, "account")?, page), !fresh.is_empty())
 }
+
+/// The token of who asks, to tell this browser from the others.
+priv fn this_sign_in(app: view App, req: http.Request) -> str { cookie_token(req, app.cfg.secure_cookies) ?? "" }
 
 priv fn account_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let f = form_of(req)
@@ -36,7 +40,7 @@ priv fn account_form(app: view App, req: http.Request, user: store.User) -> http
             let about = match what {
                 "password" => if e.code is .Unauthorized | .Forbidden { "current" } else { "password" },
                 "token" => if field(f, "name").is_empty() { "name" } else { "" },
-                "tz" => "tz",
+                "tz" | "name" => what.clone(),
                 _ => "",
             }
             account_view(app, req, user, ui.At { open: field(f, "row"), note: .Some(ui.Note.of(e)), field: about, typed: move f, ..ui.At.new() }, if form_of(req).get("row") is .None { .Some(ui.Note.of(e)) } else { .None }, "", "", e.code.status())?
@@ -48,6 +52,18 @@ priv fn account_change(app: view App, req: http.Request, user: store.User, f: we
     let to = "/settings/account"
     let on = f.get("on") is .Some(_)
     match field(f, "do") {
+        "name" => {
+            let _ = ops.set_own_name(app.store, user, field(f, "name"))?
+            return back_to(to, "saved", "name")
+        }
+        "sign-out" => {
+            ops.end_sign_in(app.store, user, field(f, "id"))?
+            return see("$to?ok=ended#sign-ins")
+        }
+        "sign-out-others" => {
+            let _ = ops.end_other_sign_ins(app.store, user, this_sign_in(app, req))?
+            return see("$to?ok=ended-others#sign-ins")
+        }
         "password" => return enter(app, app.desk.change_password(app.store, user, f.get("current") ?? "", f.get("password") ?? "")?, "$to?ok=changed&row=password#password"),
         "token" => {
             let text = new_token(app, user, f)?
@@ -81,22 +97,37 @@ priv fn new_token(app: view App, user: store.User, f: web.Form) -> str needs { s
 // ── People ───────────────────────────────────────────────────────────────────────────────────────────
 
 priv fn people_view(app: view App, req: http.Request, user: store.User, move at: ui.At, note: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let table = ops.list_members(app.store, user)?
+    owners_only(user)?
+    let list = [person_line(p) for p in ops.people(app.store, user)?]
     // A link that says how to see single events leads to one's own row.
     if at.open == "me" { at.open = ui.person_id(user.email) }
-    let page = ui.People { table, me: user.email.clone(), mail_on: app.desk.mail_setup().is_on(), mails: app.desk.mail_status(app.store, user, 200)?, scope_hints: scope_hints(app, user.access()), at: move at, note: note.clone() }
+    let page = ui.People { list, mail_on: app.desk.mail_setup().is_on(), scope_hints: scope_hints(app, user.access()), at: move at, note: note.clone() }
     html(req, status, ui.people_page(frame(req, user.email, "settings"), rail_of(app, user, "people")?, page))
+}
+
+priv fn person_line(p: ops.Person) -> ui.PersonLine {
+    let u = p.user
+    let invited: Option<ui.Invited> = match p.invite {
+        .Some(i) => match i.mail {
+            .Some(m) => .Some(ui.Invited { until: i.until, mail: match m.state { .Waiting => "waiting", .Sent => "sent", .GivenUp => "given up" }, why: m.error.clone(), asked: m.created }),
+            .None => .Some(ui.Invited { until: i.until }),
+        },
+        .None => .None,
+    }
+    ui.PersonLine { email: u.email.clone(), name: u.name.clone(), role: core.wire_name(u.role), sites: std.text.join([r.text() for r in u.sites], " "), sees_persons: u.extra.has(.PersonsRead), off: u.disabled, me: p.me, invited }
 }
 
 priv fn people_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let f = form_of(req)
     let row = ui.person_id(std.text.ascii_lower_str(field(f, "email")))
     match try { person_change(app, user, f)? } {
+        .Ok("withdrawn") => see("/settings/people?ok=withdrawn"),
         .Ok(done) => back_to("/settings/people", done, row),
         .Err(e) => {
             if e.code.status() >= 500 || e.code is .Forbidden { fail e.clone() }
             let about = match field(f, "do") {
                 "password" => "password",
+                "again" | "withdraw" => "",
                 "add" => if e.code is .Conflict { "email" } else if e.message.contains("password") { "password" } else if e.message.contains("site") || e.message.contains("tag") { "sites" } else { "email" },
                 _ => if e.code is .Conflict { "" } else { "sites" },
             }
@@ -111,6 +142,10 @@ priv fn person_change(app: view App, user: store.User, f: web.Form) -> str needs
         "again" => {
             let _ = app.desk.set_member(app.store, user, ops.MemberArgs { email: field(f, "email"), invite: true })?
             "invited"
+        }
+        "withdraw" => {
+            let _ = ops.withdraw_invite(app.store, user, field(f, "email"))?
+            "withdrawn"
         }
         "password" => {
             // Here the present one is not asked for, so nobody changes their own like this.

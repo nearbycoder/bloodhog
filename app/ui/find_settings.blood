@@ -2,7 +2,7 @@
 namespace ui
 
 /// Address, name, and other words that somebody may type for it. A `*` is the id of a site.
-priv const OF_SITE: [(str, str, str); 15] = [
+priv const OF_SITE: [(str, str, str); 18] = [
     ("/sites/*/settings", "Settings", "general"),
     ("/sites/*/settings?open=name#name", "Name", "title rename call"),
     ("/sites/*/settings?open=domains#domains", "Domains", "url address host subdomain source referrer"),
@@ -10,18 +10,23 @@ priv const OF_SITE: [(str, str, str); 15] = [
     ("/sites/*/settings?open=dates#dates", "Time zone, week and currency", "timezone day dates clock monday sunday start money euro dollar"),
     ("/sites/*/settings?open=mode#mode", "Telling visitors apart", "privacy cookie consent banner gdpr id ip persistent unique tracking storage"),
     ("/sites/*/settings?open=keep#keep", "Delete old events", "keep days retention privacy how long"),
+    ("/sites/*/settings#linked", "Linked sites", "link link_id people group same person unlink"),
+    ("/sites/*/settings?open=env-staging#env-staging", "Staging", "test environment events"),
+    ("/sites/*/settings?open=env-dev#env-dev", "Development", "test environment events localhost"),
     ("/sites/*/settings?open=controller#controller", "Responsible for the data", "controller company owner legal"),
     ("/sites/*/settings#goals", "Goals", "convert conversion event link"),
-    ("/sites/*/settings?open=goal-new#goal-new", "Add a goal", "new convert conversion event link"),
-    ("/sites/*/settings#keys", "Keys", "public secret rotate replace revoke api phc phs"),
+    ("/sites/*/settings?open=goal-new#goal-new", "Add a goal", "new convert conversion event link test try"),
+    ("/sites/*/settings#keys", "Keys", "public secret rotate replace revoke block old api"),
     ("/sites/*/settings?open=tag#tag", "Script for your pages", "install snippet code website posthog"),
     ("/sites/*/settings#install", "Install", "first event refused arrive curl backend posthog"),
     ("/sites/*/settings?open=archive#archive", "Archive the site", "hide stop pause restore"),
     ("/sites/*/settings?open=delete#delete", "Delete the site", "remove erase events data"),
 ]
 
-priv const OF_YOU: [(str, str, str); 7] = [
+priv const OF_YOU: [(str, str, str); 9] = [
     ("/settings/account", "Your account", "profile me email role"),
+    ("/settings/account?open=name#name", "Your name", "rename call"),
+    ("/settings/account#sign-ins", "Where you are signed in", "sessions browsers devices logout sign out login"),
     ("/settings/account?open=password#password", "Your password", "change login"),
     ("/settings/account#tokens", "API tokens", "agent claude code mcp cli key script revoke"),
     ("/settings/account?open=token#token", "Make a token", "new agent claude code mcp api cli"),
@@ -32,12 +37,12 @@ priv const OF_YOU: [(str, str, str); 7] = [
 
 priv const OF_OWNERS: [(str, str, str); 10] = [
     ("/settings/people", "People and roles", "users members team access"),
-    ("/settings/people?open=add#add", "Add or invite somebody", "new user member person invitation"),
+    ("/settings/people?open=add#add", "Add or invite somebody", "new user member person invitation withdraw"),
     ("/settings/server", "Server", "state health"),
     ("/settings/server#disk", "Disk and database", "space size full free"),
-    ("/settings/server?open=backups#backups", "Backups", "copy copies restore export"),
+    ("/settings/server?open=backups#backups", "Backups", "copy copies restore export make now"),
     ("/settings/server#address", "Address of this server", "url domain origin"),
-    ("/settings/server#version", "Version", "update release"),
+    ("/settings/server#version", "Version", "update release running since uptime"),
     ("/settings/server#email", "Email", "nightmail mail smtp sender off on"),
     ("/settings/server?open=test#test", "Send a test email", "mail nightmail try"),
     ("/settings/server?open=mails#mails", "Mails of 30 days", "email sent failed log"),
@@ -48,11 +53,12 @@ pub fn settings_for(may: core.Scopes) -> Vec<FindSetting> {
     let out: Vec<FindSetting> = []
     for i in 0..OF_SITE.len() {
         let id = setting_word(OF_SITE[i].0)
-        let needs: core.Scope = match id { "archive" | "delete" => core.Scope.SitesWrite, "name" | "domains" | "tags" | "dates" | "mode" | "keep" | "controller" | "goal-new" => .ConfigWrite, _ => .ConfigRead }
+        let needs: core.Scope = match id { "archive" | "delete" => core.Scope.SitesWrite, "name" | "domains" | "tags" | "dates" | "mode" | "keep" | "controller" | "goal-new" | "env-staging" | "env-dev" => .ConfigWrite, _ => .ConfigRead }
         if may.has(needs) { out.push(as_setting(OF_SITE[i])) }
     }
     for i in 0..OF_YOU.len() { out.push(as_setting(OF_YOU[i])) }
     if may.has(.SitesWrite) { out.push(FindSetting { to: "/new", name: "Add a site", words: "new create" }) }
+    if may.has(.ConfigWrite) { out.push(FindSetting { to: "/settings?what=tags#list", name: "Change many sites at once", words: "bulk several all" }) }
     if may.has(.MembersWrite) { for i in 0..OF_OWNERS.len() { out.push(as_setting(OF_OWNERS[i])) } }
     out
 }

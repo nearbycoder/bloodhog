@@ -1,0 +1,175 @@
+/// Goals before and after they are saved: what a rule would count, and how often each goal of a site was reached.
+namespace ops
+
+/// Days that the counts of goals cover.
+pub const GOAL_DAYS: u32 = 28
+
+/// One event of a goal, with its conditions.
+@derive(Eq, Show)
+pub struct GoalPart {
+    pub rule: core.Match
+    /// Events that fit it, conditions included.
+    pub events: u64
+    /// Events of that name.
+    pub all: u64
+    /// The newest event of that name, also from before the days that are counted.
+    pub last: Option<i64>
+    /// It is a place a link leads to. Clicks are counted from the moment such a goal is saved.
+    pub link: bool
+    /// Names like it that the site does send. Only when none of this name came.
+    pub similar: Vec<str> = []
+    /// The most frequent values of the first condition's property among all events of that name.
+    pub values: Vec<(str, u64)> = []
+}
+
+@derive(Eq, Show)
+pub struct GoalTest {
+    pub goal: core.Goal
+    /// Events that fit any part, each once.
+    pub events: u64
+    pub parts: Vec<GoalPart>
+    /// What the site sends, most frequent first, for whoever typed a name that never came.
+    pub known: Vec<str>
+    /// How many more names it has.
+    pub others: u64
+    /// What an address that was tried would do.
+    pub tried: Option<LinkTry> = .None
+}
+
+@derive(Eq, Show)
+pub struct LinkTry {
+    pub address: str
+    /// The part of the goal that a click on it counts for.
+    pub by: Option<str>
+    /// A place that would take it: `/play/*` for `/play/2` when the goal says `/play`.
+    pub near: Option<str>
+}
+
+priv const KNOWN_NAMES: u64 = 3
+priv const TOP_CONDITION_VALUES: u64 = 5
+
+/// Counts what `goal` would match, without saving it. `link` is an address somebody wants to know about.
+pub fn Desk.test_goal(d: view Desk, s: view store.Store, who: core.Access, slug: str, env: core.Env, goal: core.Goal, link: str = "") -> GoalTest needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    // A count can tell whether a person exists.
+    if goal.any.any({ m => m.where.any({ f => f.field.is_personal() }) }) { who.need(.PersonsRead)? }
+    let at = pick(s, who, [.Slug(slug.clone())], env)?
+    let rules: Vec<Vec<core.Match>> = [goal.any.clone()]
+    for m in goal.any {
+        rules.push([m.clone()])
+        rules.push([core.Match { event: m.event.clone() }])
+    }
+    let names = [n.clone() for n in s.names(at.datasets[0].id)? if n.events > 0]
+    let sent = [n.name.clone() for n in names]
+    admitted<GoalTest, core.Error>(d) { t =>
+        let counts = count_rules(s, t, at, rules)?
+        let parts: Vec<GoalPart> = []
+        for i in 0..goal.any.len() {
+            let m = goal.any[i]
+            let known = names.find({ n => n.name == m.event })
+            let p = GoalPart { rule: m.clone(), events: counts[1 + 2 * i], all: counts[2 + 2 * i], last: match known { .Some(n) => .Some(n.last), .None => .None }, link: core.is_link_target(m.event) }
+            if p.last is .None && !p.link { p.similar = core.closest(m.event, sent) }
+            if p.all > 0 && !m.where.is_empty() { p.values = condition_values(s, t, at, m)? }
+            parts.push(p)
+        }
+        GoalTest { goal: goal.clone(), events: counts[0], parts, known: [sent[i].clone() for i in 0..std.num.min(sent.len(), KNOWN_NAMES)], others: sent.len().saturating_sub(KNOWN_NAMES), tried: if link.trim().is_empty() { .None } else { .Some(try_link(at.sites[0], goal, link)) } }
+    }?
+}
+
+/// Whether a click on a link to `address` would count.
+priv fn try_link(x: core.Site, goal: core.Goal, address: str) -> LinkTry {
+    let page = match x.domains.find({ d => !d.host.starts_with("*") }) { .Some(d) => d.host.clone(), .None => "this-site.invalid" }
+    let out = LinkTry { address: address.trim(), by: .None, near: .None }
+    for m in goal.any {
+        if !core.is_link_target(m.event) { continue }
+        if core.takes_link(m.event, address, page) {
+            out.by = .Some(m.event.clone())
+            out.near = .None
+            return out
+        }
+        if out.near is .None && !m.event.ends_with("*") {
+            let wide = "${if m.event.ends_with("/") { m.event[..m.event.len() - 1].clone() } else { m.event.clone() }}/*"
+            if core.takes_link(wide, address, page) { out.near = .Some(wide) }
+        }
+    }
+    out
+}
+
+/// How often each rule was met in the last days.
+priv fn count_rules(s: view store.Store, t: Turn, at: Picked, rules: Vec<Vec<core.Match>>) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while from < rules.len() {
+        let to = std.num.min(rules.len(), from + core.MAX_STEPS)
+        for n in count_some(s, t, at, [rules[i].clone() for i in from..to])? { out.push(n) }
+        from = to
+    }
+    out
+}
+
+/// One pass for at most `core.MAX_STEPS` rules.
+priv fn count_some(s: view store.Store, t: Turn, at: Picked, rules: Vec<Vec<core.Match>>) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let goals = [core.Goal { name: "r$i", any: rules[i].clone() } for i in 0..rules.len()]
+    let r = trial_report(s, t, at, goals, .None, 20)?
+    let out: Vec<u64> = Vec.filled<u64>(rules.len(), 0)
+    if r.data is .Trend(x) {
+        for y in x.series { if goals.find_index({ g => "@${g.name}" == y.name }) is .Some(i) && y.total is .Int(n) { out[i] = n.to_u64() } }
+    }
+    out
+}
+
+priv fn condition_values(s: view store.Store, t: Turn, at: Picked, m: core.Match) -> Vec<(str, u64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let all = core.Goal { name: "r0", any: [core.Match { event: m.event.clone() }] }
+    // Some fields cannot split a report. Then the counts have to do.
+    let r = match try trial_report(s, t, at, [all], .Some(m.where[0].field.text()), TOP_CONDITION_VALUES) { .Ok(r) => r, .Err(e) => { if e.code is .BadArgument { return [] } else { fail e } } }
+    let .Trend(x) = r.data else { return [] }
+    let out: Vec<(str, u64)> = []
+    for y in x.series { if y.key is .Is(v) && y.total is .Int(n) && out.len() < TOP_CONDITION_VALUES { out.push((v.clone(), n.to_u64())) } }
+    out
+}
+
+/// Counts events of goals that the site need not have.
+priv fn trial_report(s: view store.Store, t: Turn, at: Picked, goals: Vec<core.Goal>, by: Option<str>, limit: u64) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let plan = core.Query { kind: .Trend, measure: "events", interval: .Total, from: "${GOAL_DAYS}d", sites: [at.sites[0].slug.clone()], env: at.datasets[0].env, events: ["@${g.name}" for g in goals], by: by.clone(), limit }.check(now_ms())?
+    let snap = s.snapshot(ids_of(at), t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, ids_of(at), plan, t.memory, .Some(goals.clone()))?
+    provide { store.StoredShelf(snap) } { engine.run(ask)? }
+}
+
+/// How long the counts of goals may take when a page waits for them.
+pub const GOAL_WAIT_MS: i64 = 250
+
+/// How often each goal was reached in the last days, in the order of the site's goals. No number where that could not
+/// be found out within `wait_ms`: a page leaves it out then. Fails only when the caller may not see the site.
+pub fn Desk.goal_counts(d: view Desk, s: view store.Store, who: core.Access, slug: str, env: core.Env, wait_ms: i64 = GOAL_WAIT_MS) -> Vec<(str, Option<u64>)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    let at = pick(s, who, [.Slug(slug.clone())], env)?
+    let goals = at.sites[0].goals.clone()
+    if goals.is_empty() { return [] }
+    let until = now_ms() + wait_ms
+    let found: Option<Vec<u64>> = if d.slots.acquire_timeout(1, std.time.millis(wait_ms)) {
+        defer d.slots.release(1)
+        try count_rules(s, Turn { until, memory: d.limits.memory }, at, [g.any.clone() for g in goals])
+    } else { .None }
+    [(goals[i].name.clone(), match found { .Some(n) => Option.Some(n[i]), .None => .None }) for i in 0..goals.len()]
+}
+
+/// The answer of `sites_write test_goals`.
+priv fn test_answer(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs, goals: Vec<core.Goal>) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows: Vec<Vec<core.Cell>> = []
+    let notes: Vec<str> = ["nothing was saved. Send the same goals with action update to save them"]
+    for g in goals {
+        let r = d.test_goal(s, who, a.site, a.env, g)?
+        for p in r.parts {
+            let rule = core.Goal { name: g.name.clone(), any: [p.rule.clone()] }.text()[g.name.len() + 1..].clone()
+            rows.push([.Text("@${g.name}"), .Text(rule.clone()), core.Cell.count(p.events), core.Cell.count(p.all)])
+            if p.link { notes.push("$rule is a link: clicks on it are counted once the goal is saved") }
+            if !p.similar.is_empty() { notes.push("no event was ever called $rule. Did you mean ${std.text.join(p.similar, ", ")}?") }
+            if p.similar.is_empty() && p.last is .None && !p.link { notes.push("no event was ever called $rule. The site sends ${if r.known.is_empty() { "nothing yet" } else { std.text.join(r.known, ", ") }}${if r.others > 0 { " and ${r.others} more" } else { "" }}") }
+            if p.events == 0 && !p.values.is_empty() { notes.push("$rule never fits. ${p.rule.where[0].field.text()} was ${std.text.join(["${core.clip(v.0, 60)} (${v.1})" for v in p.values], ", ")}") }
+        }
+        if r.parts.len() > 1 { rows.push([.Text("@${g.name}"), .Text("any of them"), core.Cell.count(r.events), .Empty]) }
+    }
+    core.Answer { head: "what these goals count on ${a.site}${env_text(a.env)}, last $GOAL_DAYS days", notes, cols: ["goal", "event", "events", "of_that_name"], rows, public: true }
+}

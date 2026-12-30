@@ -12,6 +12,8 @@ pub struct App {
     priv gate: Gate
     priv pulse: Pulse
     priv room: Room
+    /// When this program was started.
+    priv since: i64
 }
 
 /// Opens the store and all that hangs on it. Close it with `App.close`.
@@ -26,7 +28,7 @@ pub fn App.open(cfg: Config) -> App needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let mcp = Mcp.new()?
     let desk = ops.Desk.with_mail(ops.Desk.new(cfg.queries, cfg.origin)?, cfg.mail_setup())
     let s = store.Store.open(store.Options { path: cfg.db_path(), max_waiting: cfg.max_waiting }, cfg.lock_wait_ms)?
-    App { cfg: cfg.clone(), store: move s, desk: move desk, boards: ops.Boards.new(), mcp: move mcp, gate: Gate.new(cfg.parsers, cfg.ingest_workers), pulse: Pulse.new(), room: Room.new() }
+    App { cfg: cfg.clone(), store: move s, desk: move desk, boards: ops.Boards.new(), mcp: move mcp, gate: Gate.new(cfg.parsers, cfg.ingest_workers), pulse: Pulse.new(), room: Room.new(), since: now_ms() }
 }
 
 pub fn App.close(move a: App) needs { std.sys.Fs } {

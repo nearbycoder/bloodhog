@@ -36,28 +36,36 @@ priv struct SiteSay {
     note: Option<ui.Note> = .None
     secret: str = ""
     ask: Option<ui.Confirm> = .None
+    tried: Option<ui.GoalTried> = .None
 }
 
 priv fn site_settings_view(app: view App, req: http.Request, user: store.User, move say: SiteSay, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let who = user.access()
     let f = app.desk.site_facts(app.store, who, slug_in(req))?
-    let all = app.store.catalog()
-    let state = app.desk.listed_sites(app.store, who)?.find({ x => x.site.slug == f.site.slug })
+    let state = app.desk.site_lines(app.store, who, true)?.find({ x => x.site.slug == f.site.slug })
+    let group = app.desk.link_facts(app.store, who, f.site.slug)?
     let known = if who.scopes.has(.QueryRead) { app.desk.known_events(app.store, who, f.site.slug, .Prod, 100)? } else { [] }
     let page_of = frame(req, user.email, "settings")
     let q = query_of(req)
-    let SiteSay { at, note, secret, ask } = move say
+    let SiteSay { at, note, secret, ask, tried } = move say
     let hidden = !secret.is_empty() || ask is .Some(_)
     let page = ui.SiteRows {
         site: f.site.clone(),
         sets: f.sets.clone(),
-        keys: [ui.KeyLine { env: k.env, kind: k.key.kind, state: k.key.state, text: k.shown.clone(), made: k.created } for k in f.keys],
-        old_keys: app.desk.old_key_events(app.store, who, f.site.slug)?,
+        keys: [ui.KeyLine { id: k.key.id, env: k.env, kind: k.key.kind, state: k.key.state, text: k.shown.clone(), made: k.created } for k in f.keys],
+        old_keys: [(a.env, a.old_keys) for a in f.arrived if a.old_keys > 0],
         presets: ops.preset_names(),
-        linked: [(x.slug.clone(), x.name.clone()) for x in all.sites if f.linked.contains(x.slug)],
+        links: ui.Links {
+            linked: [(x.slug.clone(), x.name.clone()) for x in group.linked],
+            hidden: group.hidden,
+            may: group.can_change,
+            free: [(x.0.slug.clone(), x.0.name.clone()) for x in group.others if x.1.is_empty()],
+            barred: [x.1.clone() for x in group.others if !x.1.is_empty()].len(),
+        },
         tags: tags_of(app, who),
         events: [n.clone() for n in known if !n.starts_with("@")],
-        counts: app.desk.goal_numbers(app.store, who, f.site),
+        counts: goal_numbers(app, who, f.site.slug)?,
+        tried,
         may_edit: who.scopes.has(.ConfigWrite),
         may_keys: who.scopes.has(.KeysWrite),
         may_delete: who.scopes.has(.SitesWrite),
@@ -69,10 +77,18 @@ priv fn site_settings_view(app: view App, req: http.Request, user: store.User, m
         origin: origin_of(app, req),
         module: page_of.module(),
         arrival: arrival_of(f),
-        stopped: match state { .Some(x) => x.stopped, .None => false },
+        stopped: match state { .Some(x) => x.state is .Stopped, .None => false },
         first: q.get("first") is .Some(_),
     }
     html(req, status, ui.site_rows_page(page_of, rail_of(app, user, "sites", .Some(page.rail()))?, page), hidden)
+}
+
+/// Those that came in time. The page never waits long for them.
+priv fn goal_numbers(app: view App, who: core.Access, slug: str) -> Vec<(str, u64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !who.scopes.has(.QueryRead) { return [] }
+    let out: Vec<(str, u64)> = []
+    for (name, n) in app.desk.goal_counts(app.store, who, slug, .Prod)? { if n is .Some(k) { out.push((name.clone(), k)) } }
+    out
 }
 
 /// Arguments that change nothing yet.
@@ -99,7 +115,9 @@ priv fn wrong_field(f: web.Form) -> str {
     match field(f, "do") {
         "dates" => if (try core.Zone.named(field(f, "tz"))) is .Err(_) { "tz" } else { "currency" },
         "goal" => if core.is_goal_name(field(f, "goal").replace("@", "")) { "event" } else { "goal" },
-        "mode" | "archive" | "delete" | "rotate" | "key-new" => "",
+        "env" => "keep",
+        "link" => "with",
+        "mode" | "archive" | "delete" | "rotate" | "key-new" | "block" | "unlink" | "preset" => "",
         what => what.clone(),
     }
 }
@@ -129,18 +147,37 @@ priv fn site_change(app: view App, req: http.Request, user: store.User, f: web.F
         "dates" => {
             a.tz = .Some(field(f, "tz"))
             a.currency = .Some(std.text.ascii_upper_str(field(f, "currency")))
-            a.week_start = .Some(match field(f, "week_start") { "sunday" => .Sunday, "saturday" => .Saturday, _ => .Monday })
+            a.week_start = .Some(week_start_of(f))
         }
         "mode" => {
             a.id_mode = .Some(ui.mode_of(field(f, "id_mode")))
             done = "mode"
         }
         "keep" => {
-            a.keep_days = number_in(f, "keep", "the number of days")?
-            if a.keep_days is .None { a.clear.push("keep_days") }
+            set_keep(mut a, f)?
+            return save_or_ask(app, req, user, f, a, "keep")?
         }
+        "env" => {
+            a.env = ui.env_of(field(f, "env"))
+            if a.env is .Prod { fail core.Error.bad("this form is for staging and development", "production has rows of its own") }
+            a.id_mode = .Some(ui.mode_of(field(f, "id_mode")))
+            set_keep(mut a, f)?
+            row = "env-${core.wire_name(a.env)}"
+            return save_or_ask(app, req, user, f, a, row)?
+        }
+        "link" => {
+            let _ = app.desk.link_more(app.store, user.access(), slug, site_called(app, user, field(f, "with"))?)?
+            done = "linked"
+            row = "linked"
+        }
+        "unlink" => {
+            a = change(.Unlink, field(f, "which"))
+            done = "unlinked"
+            row = "linked"
+        }
+        "block" => return block_key(app, req, user, f)?,
         "controller" => { if field(f, "controller").is_empty() { a.clear.push("controller") } else { a.controller = .Some(field(f, "controller")) } }
-        "goal" => return save_goal(app, user, f, a)?,
+        "goal" => return save_goal(app, req, user, f, a)?,
         "goal-off" => return drop_goal(app, req, user, f, a)?,
         "preset" => {
             a.preset = .Some(field(f, "preset"))
@@ -160,15 +197,69 @@ priv fn site_change(app: view App, req: http.Request, user: store.User, f: web.F
         "delete" => return delete_site(app, req, user, f)?,
         _ => fail core.Error.bad("this form is not known", "reload the page and try again"),
     }
-    let _ = app.desk.sites_write(app.store, user.access(), a)?
+    if what != "link" { let _ = app.desk.sites_write(app.store, user.access(), a)? }
     back_to(back, done, row)
 }
 
+priv fn week_start_of(f: web.Form) -> core.WeekStart { match field(f, "week_start") { "sunday" => .Sunday, "saturday" => .Saturday, _ => .Monday } }
+
+priv fn set_keep(mut a: core.SitesWriteArgs, f: web.Form) fails { core.Error } {
+    a.keep_days = number_in(f, "keep", "the number of days")?
+    if a.keep_days is .None { a.clear.push("keep_days") }
+}
+
+/// A shorter keep time that takes events away asks first, with their number. An answer that came too late is asked again.
+priv fn save_or_ask(app: view App, req: http.Request, user: store.User, f: web.Form, move a: core.SitesWriteArgs, row: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let late: Option<ui.Note> = .None
+    if !field(f, "confirm").is_empty() {
+        match try { app.desk.change_sites(app.store, user.access(), core.SitesWriteArgs { confirm: .Some(field(f, "confirm")), ..a.clone() })? } {
+            .Ok(_) => return back_to("/sites/${a.site}/settings", "saved", row),
+            .Err(e) => { if e.code is .NeedsConfirm { late = .Some(too_late()) } else { fail e.clone() } }
+        }
+    }
+    let c = app.desk.change_sites(app.store, user.access(), a)?
+    if c.token.is_empty() { return back_to("/sites/${a.site}/settings", "saved", row) }
+    let points: Vec<str> = [ui.events_go(c.deletes(), c.sites[0].before), "From then on every month goes once its last day is that old.", "Backups that were made before still have them, until they are replaced."]
+    let status: u16 = if late is .Some(_) { 409 } else { 200 }
+    site_settings_view(app, req, user, SiteSay { at: ui.At { open: row.clone(), note: late, typed: form_of(req), kept: true, ..ui.At.new() }, ask: .Some(ui.Confirm { row: row.clone(), points, token: c.token }) }, status)?
+}
+
+priv fn too_late() -> ui.Note { ui.Note { text: "The question was too old, or something has changed since. Nothing was done.", fix: "Answer it once more." } }
+
+/// A site by its id, or by its name when only one is called that.
+priv fn site_called(app: view App, user: store.User, text: str) -> str fails { core.Error } {
+    if text.is_empty() { fail core.Error.bad("no site was named", "type the name or the id of one") }
+    let who = user.access()
+    let all = app.store.catalog().sites
+    if all.any({ x => x.slug == text }) { return text.clone() }
+    let low = std.text.ascii_lower_str(text)
+    let named = [x.slug.clone() for x in all if who.sees(x) && std.text.ascii_lower_str(x.name) == low]
+    if named.len() > 1 { fail core.Error.bad("several sites are called $text", "type the id of one: ${std.text.join(named, ", ")}") }
+    if named.is_empty() { text.clone() } else { named[0].clone() }
+}
+
+/// Asks first, because a blocked key cannot be allowed again.
+priv fn block_key(app: view App, req: http.Request, user: store.User, f: web.Form) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let a = core.SitesWriteArgs { old_key: .Some(field(f, "id")), ..change(.BlockKey, slug_in(req)) }
+    let row = ui.old_key_id(std.num.parse_u32(field(f, "id")) ?? 0)
+    let late: Option<ui.Note> = .None
+    if !field(f, "confirm").is_empty() {
+        match try { app.desk.sites_write(app.store, user.access(), core.SitesWriteArgs { confirm: .Some(field(f, "confirm")), ..a.clone() })? } {
+            .Ok(_) => return back_to("/sites/${a.site}/settings", "blocked", row),
+            .Err(e) => { if e.code is .NeedsConfirm { late = .Some(too_late()) } else { fail e.clone() } }
+        }
+    }
+    let (_, token) = preview_of(app, user, a)?
+    let status: u16 = if late is .Some(_) { 409 } else { 200 }
+    site_settings_view(app, req, user, SiteSay { at: ui.At { open: row.clone(), note: late, ..ui.At.new() }, ask: .Some(ui.Confirm { row, points: [], token }) }, status)?
+}
+
 /// A goal that gets another name is the same goal: the old name goes in the same step.
-priv fn save_goal(app: view App, user: store.User, f: web.Form, move a: core.SitesWriteArgs) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn save_goal(app: view App, req: http.Request, user: store.User, f: web.Form, move a: core.SitesWriteArgs) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let name = field(f, "goal").replace("@", "")
     let (rule, old) = (field(f, "event"), field(f, "old"))
     if rule.is_empty() { fail core.Error.bad("the goal has no event", "name the event that reaches it, or where a link leads") }
+    if f.get("test") is .Some(_) { return try_goal(app, req, user, f)? }
     let has = app.store.catalog().sites.any({ x => x.slug == a.site && x.goals.any({ g => g.name == name }) })
     if has && name != old { fail core.Error.new(.Conflict, "there is a goal $name already", "change that one, or choose another name") }
     a.goals = ["$name=$rule"]
@@ -176,6 +267,16 @@ priv fn save_goal(app: view App, user: store.User, f: web.Form, move a: core.Sit
     let _ = app.desk.sites_write(app.store, user.access(), a)?
     let link = match try core.Goal.parse("$name=$rule") { .Ok(g) => g.any.any({ m => core.is_link_target(m.event) }), .Err(_) => false }
     back_to("/sites/${a.site}/settings", if link { "goal-link" } else { "goal" }, "goal-$name")
+}
+
+/// Says what the goal would count, and saves nothing. It needs no name for that.
+priv fn try_goal(app: view App, req: http.Request, user: store.User, f: web.Form) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let goal = core.Goal.parse("test=${field(f, "event")}")?
+    let t = app.desk.test_goal(app.store, user.access(), slug_in(req), .Prod, goal, field(f, "link"))?
+    let parts = [ui.TriedPart { rule: p.rule.clone(), events: p.events, all: p.all, last: p.last, link: p.link, similar: p.similar.clone(), values: p.values.clone() } for p in t.parts]
+    let (by, near): (Option<str>, Option<str>) = match t.tried { .Some(x) => (x.by.clone(), x.near.clone()), .None => (.None, .None) }
+    let tried = ui.GoalTried { events: t.events, parts, known: t.known.clone(), others: t.others, days: ops.GOAL_DAYS, link: field(f, "link"), by, near }
+    site_settings_view(app, req, user, SiteSay { at: ui.At { open: field(f, "row"), kept: true, typed: form_of(req), ..ui.At.new() }, tried: .Some(tried) }, 200)?
 }
 
 /// The page after it offers to put the goal back, so its rule goes along.

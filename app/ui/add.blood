@@ -62,7 +62,7 @@ pub fn new_site_page(f: Frame, r: Rail, n: NewSite) -> Vec<u8> {
             aside(mut v, "Leave the domain out for an app or a backend. Several are separated by commas, and *.example.com takes every subdomain.")
             v.div { v =>
                 say(mut v, "p", "lab", "Telling visitors apart")
-                visitor_choice(mut v, n.mode, .None)
+                visitor_choice(mut v, .Some(n.mode), .None)
             }
             v.div(class: "fl") { v =>
                 entry(mut v, at, "new", "tags", "Tags", n.tags, Entry { more: "optional", list: "known-tags", size: "m" })

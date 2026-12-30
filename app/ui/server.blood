@@ -1,6 +1,10 @@
 /// The server: whether events arrive, the disk, the copies and email. For owners.
 namespace ui
 
+/// A copy of the database: when it was made, its file and its size.
+@derive(Eq, Show)
+pub struct CopyLine { pub at: i64, pub file: str, pub bytes: u64 }
+
 /// What an owner may know about the server.
 pub struct ServerState {
     pub ready: bool
@@ -11,8 +15,14 @@ pub struct ServerState {
     /// Nobody knows on a system without `df`.
     pub free: Option<u64> = .None
     pub database: u64 = 0
-    /// Whether the copies could be listed, and the time of each with its file, the newest first.
-    pub copies: Vec<(i64, str)> = []
+    /// The copies, the newest first.
+    pub copies: Vec<CopyLine> = []
+    /// One is being made now.
+    pub copying: bool = false
+    /// When the last try failed and why, until one works.
+    pub failed: Option<(i64, Note)> = .None
+    /// When the program was started.
+    pub since: i64 = 0
     /// How many are kept. None are made when it is 0.
     pub keep: u64 = 0
     pub origin: str = ""
@@ -57,9 +67,11 @@ pub fn ServerState.disk(s: ServerState) -> Fact {
 }
 
 pub fn ServerState.backups(s: ServerState) -> Fact {
+    if s.copying { return Fact { dot: "off", text: "Being made now", more: "Reload the page to see it" } }
+    if s.failed is .Some(x) { return Fact { dot: "look", text: "The last try failed", more: ago(x.0, s.now) } }
     if s.keep == 0 { return Fact { dot: "off", text: "Turned off", more: "No copies are made" } }
     if s.copies.is_empty() { return Fact { dot: "off", text: "None yet", more: if s.newest is .Some(_) { "The first one comes in a minute or two" } else { "One a day, once there is a site" } } }
-    let at = s.copies[0].0
+    let at = s.copies[0].at
     let more = if s.copies.len() == 1 { "1 copy is there" } else { "${s.copies.len()} copies are there" }
     if s.now - at > LATE_MS { Fact { dot: "look", text: "None since ${ago(at, s.now).replace(" ago", "")}", more } } else { Fact { dot: "good", text: capital(ago(at, s.now)), more } }
 }
@@ -89,6 +101,8 @@ pub struct ServerPage {
     /// Where the test mail goes, and what became of it.
     pub to: str = ""
     pub sent: Option<Note> = .None
+    /// Whether the reader may make a copy.
+    pub may_copy: bool = false
 }
 
 pub fn server_page(f: Frame, r: Rail, p: ServerPage) -> Vec<u8> {
@@ -103,7 +117,10 @@ pub fn server_page(f: Frame, r: Rail, p: ServerPage) -> Vec<u8> {
                 or_none(mut v, s.origin, "Not set")
                 v.span(class: "soft too") { v => v.text("The server takes it from "); say(mut v, "code", "", "BLOODHOG_URL") }
             }
-            fixed(mut v, "version", "Version") { v => v.text(s.version) }
+            fixed(mut v, "version", "Version") { v =>
+                v.text(s.version)
+                more_said(mut v, "${if s.since > 0 { "Running since ${moment_text(s.since, "UTC")} UTC. " } else { "" }}It never calls home, so it does not know whether there is a newer one.")
+            }
         }
         sec(mut v, "email", "Email", "For invitations, new passwords, weekly summaries and alerts.") { v => if s.mail_on { mail_on(mut v, p) } else { mail_off(mut v, s) } }
     }
@@ -117,22 +134,36 @@ priv fn fact(mut v: web.View<web.Empty>, x: Fact) {
     if !x.more.is_empty() { more_said(mut v, x.more) }
 }
 
-/// A button that makes a copy now belongs here.
 priv fn backup_row(mut v: web.View<web.Empty>, p: ServerPage) {
     let s = p.state
-    let kept = if s.keep == 0 { "Copies are turned off." } else { "Once a day. The newest ${s.keep} are kept, and each is checked before it counts." }
-    row(mut v, p.at, Opt { id: "backups", name: "Backups", help: kept, verb: "Show" }, { v => fact(mut v, s.backups()) }) { v =>
+    let kept = if s.keep == 0 { "No copies are made by themselves." } else { "Once a day. The newest ${s.keep} are kept, and each is checked before it counts." }
+    row(mut v, p.at, Opt { id: "backups", name: "Backups", help: kept, verb: "Open" }, { v => fact(mut v, s.backups()) }) { v =>
+        if s.failed is .Some(x) && !p.at.failed("backups") {
+            v.div(class: "quest") { v =>
+                v.p { v => v.el("strong") { v => v.text("No copy was made ${ago(x.0, s.now)}.") } }
+                v.p { v => v.text("${x.1.text} ${x.1.fix}") }
+            }
+        }
         if !s.copies.is_empty() {
             v.ul(class: "copies") { v =>
-                for (at, file) in s.copies {
+                for c in s.copies {
                     v.li { v =>
-                        say(mut v, "span", "", "${core.clock_text(core.Zone.utc(), at)} UTC")
-                        say(mut v, "code", "", file)
+                        say(mut v, "span", "", "${moment_text(c.at, "UTC")} UTC")
+                        say(mut v, "span", "size", size_text(c.bytes))
+                        say(mut v, "code", "", c.file)
                     }
                 }
             }
         }
-        if s.free is .Some(free) && free + s.database > 0 { disk_bar(mut v, s.database, free) }
+        if p.may_copy {
+            row_form(mut v, p.at, "backups", "/settings/server", "copy") { v =>
+                v.div(class: "btns") { v =>
+                    v.submit("Make a copy now", class: "button quiet")
+                    aside(mut v, "The page waits until it is made and checked.${if s.keep > 0 && s.copies.len() >= s.keep { " The oldest one goes then." } else { "" }}")
+                }
+            }
+        }
+        if s.free is .Some(free) && free + s.database > 0 { disk_bar(mut v, s.database, s.copied(), free) }
         v.p { v => v.text("They are on the same disk as the database. That helps after a mistake, not when the disk is lost, so take them away now and then. With Docker Compose:") }
         copyable(mut v, "docker compose cp bloodhog:/data/backups ./", "Command that takes the copies away")
         v.p(class: "hlp") { v =>
@@ -143,13 +174,31 @@ priv fn backup_row(mut v: web.View<web.Empty>, p: ServerPage) {
     }
 }
 
-/// The database beside what is free. What else is on the disk is not known.
-priv fn disk_bar(mut v: web.View<web.Empty>, used: u64, free: u64) {
-    let share = std.num.max(used * 1_000 / std.num.max(used + free, 1), 4)
-    let name = "The database has ${size_text(used)}, ${size_text(free)} are free"
+/// Bytes of all copies.
+pub fn ServerState.copied(s: ServerState) -> u64 {
+    let n: u64 = 0
+    for c in s.copies { n += c.bytes }
+    n
+}
+
+/// Something that is there is never too thin to see.
+priv fn thousandths(n: u64, all: u64) -> u64 { if n == 0 { 0 } else { std.num.max(n * 1_000 / all, 4) } }
+
+/// The database and its copies beside what is free. What else is on the disk is not known.
+priv fn disk_bar(mut v: web.View<web.Empty>, used: u64, copies: u64, free: u64) {
+    let all = std.num.max(used + copies + free, 1)
+    let (a, b) = (thousandths(used, all), thousandths(copies, all))
     v.div(class: "disk") { v =>
-        drawing(mut v, "<svg viewBox=\"0 0 1000 8\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"$name\"><rect class=\"room-left\" width=\"1000\" height=\"8\"/><rect class=\"taken\" width=\"$share\" height=\"8\"/></svg>", "disk-bar")
-        say(mut v, "span", "hlp", "$name.")
+        drawing(mut v, "<svg viewBox=\"0 0 1000 8\" preserveAspectRatio=\"none\" aria-hidden=\"true\"><rect class=\"room-left\" width=\"1000\" height=\"8\"/><rect class=\"taken\" width=\"$a\" height=\"8\"/><rect class=\"copied\" x=\"$a\" width=\"$b\" height=\"8\"/></svg>", "disk-bar")
+        v.ul(class: "disk-key") { v =>
+            for (kind, name, n) in [("taken", "Database", used), ("copied", "Copies", copies), ("room-left", "Free", free)] {
+                let class = "key $kind"
+                v.li { v =>
+                    v.span(class: class) { _ => }
+                    v.text("$name ${size_text(n)}")
+                }
+            }
+        }
     }
 }
 

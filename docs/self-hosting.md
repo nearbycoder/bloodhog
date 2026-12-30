@@ -8,6 +8,8 @@ You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is
 - [First login](#first-login)
 - [A proxy in front](#a-proxy-in-front)
 - [Coolify](#coolify)
+- [Your own account](#your-own-account)
+- [Change many sites at once](#change-many-sites-at-once)
 - [Email](#email)
 - [Backup](#backup)
 - [Restore](#restore)
@@ -62,6 +64,28 @@ Nobody may read data about single people until it is granted by name, not even t
 ```sh
 docker compose exec bloodhog bloodhog members set you@example.com --as you@example.com --grant persons:read
 ```
+
+## Your own account
+
+```sh
+bloodhog account name 'Ann Example' --as you@example.com
+bloodhog account sign-ins --as you@example.com
+bloodhog account end ID --as you@example.com        # or --all
+bloodhog members withdraw eve@example.com --as you@example.com
+```
+
+The list of sign-ins says when each began and when it ends. The server does not keep the browser or the address, so it cannot say which device it was. The last line takes back an invitation that nobody has used yet: its link stops working.
+
+## Change many sites at once
+
+`update`, `archive` and `restore` take several sites: `a,b`, `tag:NAME` or `'*'`. The first call says what would change, the second does it with the token from the first:
+
+```sh
+bloodhog sites-write update tag:docs --keep-days 400 --add-tags small
+bloodhog sites-write update tag:docs --keep-days 400 --add-tags small --confirm TOKEN
+```
+
+A shorter `--keep-days` says how many events it deletes, also for one site. They are deleted after the next midnight UTC, whole months only.
 
 ## A proxy in front
 
@@ -161,6 +185,12 @@ The server copies its database once a day to `/data/backups` and keeps the newes
 ```sh
 docker compose exec bloodhog bloodhog backup
 docker compose exec bloodhog bloodhog backup --check /data/backups/bloodhog-20260101-030000.db
+```
+
+How the server is, with the copies it has, the free disk, email and the sites that stopped sending:
+
+```sh
+docker compose exec bloodhog bloodhog status --as you@example.com
 ```
 
 **These copies are on the same disk.** They help against mistakes, not against losing the machine, so take them away regularly:

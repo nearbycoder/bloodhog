@@ -21,7 +21,7 @@ test "an owner invites somebody, who chooses a password with the link, once" {
         let k = furnish(app)?
         let add = play_with_mail(app, [page_get("/settings/people", k.cookie), page_post("/settings/people", "do=add&email=eve%40example.com&role=viewer&sites=*&password=", k.cookie), page_get("/settings/people?ok=invited", k.cookie)])?
         assert statuses(add) == [200, 303, 200] && where_to(add[1]) == "/settings/people?ok=invited&row=person-eve_40example_com#person-eve_40example_com"
-        assert body_of(add[2]).contains("Invited, no password yet") && body_of(add[2]).contains("Send a new invitation")
+        assert body_of(add[2]).contains("Invited until 12 ") && body_of(add[2]).contains("Send a new invitation")
         let secret = secret_in(deliver(app)[0].text)
         assert secret.starts_with("bh_link_") && !body_of(add[2]).contains(secret)
         let res = play_with_mail(app, [
@@ -38,7 +38,7 @@ test "an owner invites somebody, who chooses a password with the link, once" {
         assert body_of(res[0]).contains("eve@example.com") && body_of(res[0]).contains(secret) && body_of(res[1]).contains(secret)
         assert !body_of(res[1]).contains("value=\"short\"") && where_to(res[3]) == "/login?ok=password"
         assert body_of(res[6]).contains("Your password is saved")
-        assert !body_of(play_with_mail(app, [page_get("/settings/people", k.cookie)])?[0]).contains("Invited, no password yet")
+        assert !body_of(play_with_mail(app, [page_get("/settings/people", k.cookie)])?[0]).contains("Invited until")
     }
 }
 

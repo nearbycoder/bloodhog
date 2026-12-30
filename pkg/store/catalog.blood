@@ -169,16 +169,38 @@ pub fn Store.create_site(s: view Store, who: str, slug: str, edit: core.SiteEdit
 }
 
 /// Changes what `edit` names. `id_mode` and `keep_days` go to the dataset of `env`.
-pub fn Store.update_site(s: view Store, who: str, slug: str, env: core.Env, edit: core.SiteEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<()>(s, log_of(who, "site.update", slug, edit_text(env, edit)), true) { mut c, mut _ => try {
-        let site = site_row(mut c, slug)?
-        apply_edit(mut c, site, edit)?
-        if edit.id_mode is .Some(m) { let _ = conn_run(mut c, "UPDATE dataset SET id_mode=? WHERE site=? AND env=?", [int(id_mode_code(m)), int(site), int(env_code(env))])? }
-        if edit.keep_days is .Some(n) { let _ = conn_run(mut c, "UPDATE dataset SET keep_days=? WHERE site=? AND env=?", [int(n.to_i64()), int(site), int(env_code(env))])? }
-        let shared = conn_int(mut c, "SELECT count(DISTINCT controller) FROM site JOIN link_group ON link_group.site=site.id WHERE link_group.name=(SELECT name FROM link_group WHERE site=?)", [int(site)])?
-        if shared > 1 { fail core.Error.new(.Conflict, "the site shares people with sites of another controller", "take it out of its link group first") }
+pub fn Store.update_site(s: view Store, who: str, slug: str, env: core.Env, edit: core.SiteEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { s.update_sites(who, env, [(slug.clone(), edit.clone())])? }
+
+/// The same for several sites, each with its own change and its own row in the audit log. Either all of them are
+/// changed or none.
+pub fn Store.update_sites(s: view Store, who: str, env: core.Env, edits: Vec<(str, core.SiteEdit)>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if edits.is_empty() { return }
+    let logs = [log_of(who, "site.update", e.0, edit_text(env, e.1)) for e in edits]
+    change<()>(s, logs[0], true) { mut c, mut _ => try {
+        let sites: Vec<i64> = []
+        for i in 0..edits.len() {
+            if i > 0 { add_entry(mut c, logs[i], now_ms())? }
+            sites.push(site_row(mut c, edits[i].0)?)
+            apply_edit(mut c, sites[i], edits[i].1)?
+            apply_to_set(mut c, sites[i], env, edits[i].1)?
+        }
+        // At the end: a whole link group may get another controller in one step.
+        for site in sites { need_one_controller(mut c, site)? }
     } }?
 }
+
+priv fn apply_to_set(mut c: Conn, site: i64, env: core.Env, e: core.SiteEdit) needs { std.sys.Fs } fails { core.Error } {
+    if e.id_mode is .Some(m) { let _ = conn_run(mut c, "UPDATE dataset SET id_mode=? WHERE site=? AND env=?", [int(id_mode_code(m)), int(site), int(env_code(env))])? }
+    if e.keep_days is .Some(n) { let _ = conn_run(mut c, "UPDATE dataset SET keep_days=? WHERE site=? AND env=?", [int(n.to_i64()), int(site), int(env_code(env))])? }
+}
+
+priv fn need_one_controller(mut c: Conn, site: i64) needs { std.sys.Fs } fails { core.Error } {
+    let shared = conn_int(mut c, "SELECT count(DISTINCT controller) FROM site JOIN link_group ON link_group.site=site.id WHERE link_group.name=(SELECT name FROM link_group WHERE site=?)", [int(site)])?
+    if shared > 1 { fail other_controller() }
+}
+
+/// People may be shared only between sites of one controller.
+pub fn other_controller() -> core.Error { core.Error.new(.Conflict, "the site shares people with sites of another controller", "take it out of its link group first") }
 
 priv fn edit_text(env: core.Env, e: core.SiteEdit) -> str {
     let out: Vec<str> = []
@@ -212,11 +234,16 @@ priv fn apply_edit(mut c: Conn, site: i64, e: core.SiteEdit) needs { std.sys.Fs 
     }
 }
 
-/// An archived site takes no events and is left out of `*`. Its data stays.
-pub fn Store.archive_site(s: view Store, who: str, slug: str, archived: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<()>(s, log_of(who, if archived { "site.archive" } else { "site.restore" }, slug), true) { mut c, mut _ => try {
-        let site = site_row(mut c, slug)?
-        let _ = conn_run(mut c, "UPDATE site SET archived=? WHERE id=?", [flag(archived), int(site)])?
+/// Archived sites take no events and are left out of `*`. Their data stays. All of `slugs` or none.
+pub fn Store.archive_sites(s: view Store, who: str, slugs: Vec<str>, archived: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if slugs.is_empty() { return }
+    let logs = [log_of(who, if archived { "site.archive" } else { "site.restore" }, x) for x in slugs]
+    change<()>(s, logs[0], true) { mut c, mut _ => try {
+        for i in 0..slugs.len() {
+            if i > 0 { add_entry(mut c, logs[i], now_ms())? }
+            let site = site_row(mut c, slugs[i])?
+            let _ = conn_run(mut c, "UPDATE site SET archived=? WHERE id=?", [flag(archived), int(site)])?
+        }
     } }?
 }
 
@@ -238,8 +265,8 @@ pub fn Store.rotate_key(s: view Store, who: str, slug: str, env: core.Env, kind:
     } }?
 }
 
-pub fn Store.set_key_state(s: view Store, who: str, key: u32, state: core.KeyState) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<()>(s, log_of(who, "key.${core.wire_name(state)}", "key $key"), true) { mut c, mut _ => try {
+pub fn Store.set_key_state(s: view Store, who: str, key: u32, state: core.KeyState, slug: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<()>(s, log_of(who, "key.${core.wire_name(state)}", if slug.is_empty() { "key $key" } else { slug }, "key $key"), true) { mut c, mut _ => try {
         if conn_run(mut c, "UPDATE ingest_key SET state=? WHERE id=?", [int(state_code(state)), int(key.to_i64())])? == 0 { fail core.Error.new(.NotFound, "no key $key", "sites lists the keys of a site") }
     } }?
 }

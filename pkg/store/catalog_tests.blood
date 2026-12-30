@@ -69,10 +69,10 @@ test "an archived site takes no events, and a key goes from active to retired to
         assert (try s.set_key_state("ann", 999, .Blocked)).is_err()
         let secret = s.rotate_key("ann", "shop", .Prod, .Secret)?
         assert secret.info.shown.len() < 20 && s.door(new.text) is .Some(d) && d.key.state == .Active
-        s.archive_site("ann", "shop", true)?
+        s.archive_sites("ann", ["shop"], true)?
         let r = s.ingest(Batch { dataset: new.info.key.dataset, events: [event(1, "x", "u1", NOON)] })?
         assert r.stored == 0 && r.dropped[0].why == "the site is archived"
-        s.archive_site("ann", "shop", false)?
+        s.archive_sites("ann", ["shop"], false)?
         assert s.ingest(Batch { dataset: new.info.key.dataset, events: [event(1, "x", "u1", NOON)] })?.stored == 1
     }
 }

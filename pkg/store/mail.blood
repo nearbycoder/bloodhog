@@ -130,8 +130,14 @@ pub fn Store.retry_mail(s: view Store, id: i64, next: i64, error: str) needs { s
 
 /// The newest mails of the last 30 days first.
 pub fn Store.mails(s: view Store, limit: u64) -> Vec<MailLine> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT id, kind, address, state, tries, error, created, next, ended FROM mail ORDER BY id DESC LIMIT ?", [uint(limit)])? }?
-    [MailLine { id: as_int(r[0]), kind: mail_from(as_int(r[1])), to: as_text(r[2]), state: match as_int(r[3]) { 0 => .Waiting, 1 => .Sent, _ => .GivenUp }, tries: as_uint(r[4]), error: as_text(r[5]), created: as_int(r[6]), at: if as_int(r[3]) == 0 { as_int(r[7]) } else { as_int(r[8]) } } for r in rows]
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "$MAIL_COLUMNS ORDER BY id DESC LIMIT ?", [uint(limit)])? }?
+    [mail_line(r) for r in rows]
+}
+
+priv const MAIL_COLUMNS: str = "SELECT id, kind, address, state, tries, error, created, next, ended FROM mail"
+
+priv fn mail_line(r: Vec<bsqlite.OwnedVal>) -> MailLine {
+    MailLine { id: as_int(r[0]), kind: mail_from(as_int(r[1])), to: as_text(r[2]), state: match as_int(r[3]) { 0 => .Waiting, 1 => .Sent, _ => .GivenUp }, tries: as_uint(r[4]), error: as_text(r[5]), created: as_int(r[6]), at: if as_int(r[3]) == 0 { as_int(r[7]) } else { as_int(r[8]) } }
 }
 
 // ── What a user wants to get ─────────────────────────────────────────────────────────────────────────

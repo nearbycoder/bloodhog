@@ -3,6 +3,12 @@ namespace ui
 
 priv fn key_id(env: core.Env, kind: core.KeyKind) -> str { "key-${core.wire_name(env)}-${core.wire_name(kind)}" }
 
+/// Such as `3 Mar 2026, 14:05`.
+priv fn moment_text(ms: i64, zone: str) -> str {
+    let z = core.Zone.named(zone) ?? core.Zone.utc()
+    "${day_text(ms, zone)}, ${core.clock_text(z, ms).split(" ")[1]}"
+}
+
 /// Such as `3 Mar 2026`.
 priv fn day_text(ms: i64, zone: str) -> str {
     let z = core.Zone.named(zone) ?? core.Zone.utc()
@@ -21,7 +27,6 @@ priv fn key_rows(mut v: web.View<web.Empty>, s: SiteRows) {
         }
         for env in [core.Env.Prod, .Staging, .Dev] {
             for k in s.keys { if k.env == env && k.state is .Active { key_row(mut v, s, k) } }
-            // Blocking one gets its button here.
             for k in s.keys { if k.env == env && !(k.state is .Active) { old_key(mut v, s, k) } }
         }
         if s.may_keys { new_key(mut v, s) }
@@ -65,7 +70,7 @@ priv fn key_row(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
         if s.asks(id) is .Some(c) {
             v.div(class: "under") { v =>
                 act(mut v, s.to(), "rotate", "") { v =>
-                    let points: Vec<str> = ["The one you have is still accepted until it is blocked, so nothing breaks.", if public { "Put the new one into your site when it suits you." } else { "The new one is shown once, right after this." }]
+                    let points: Vec<str> = ["The one you have is still accepted until you block it, so nothing breaks.", if public { "Put the new one into your site, then block the old one." } else { "The new one is shown once, right after this." }]
                     quest(mut v, false, "Make a new ${core.wire_name(k.kind)} key for ${env_name(k.env)}?", points) { v =>
                         hidden(mut v, "env", core.wire_name(k.env))
                         hidden(mut v, "key", core.wire_name(k.kind))
@@ -81,15 +86,50 @@ priv fn key_row(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
     }
 }
 
+/// The id of the row of a key that was replaced. There can be several for one environment.
+pub fn old_key_id(id: u32) -> str { "old-key-$id" }
+
+/// A key that was replaced goes on working until somebody blocks it, which cannot be undone.
 priv fn old_key(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
     let blocked = k.state is .Blocked
-    v.div(class: "opt fix past") { v =>
+    let id = old_key_id(k.id)
+    let just = s.at.done == id
+    let n: u64 = match s.old_keys.find({ o => o.0 == k.env }) { .Some(o) => o.1, .None => 0 }
+    v.div(class: if just { "opt fix act past lit" } else { "opt fix act past" }, id: id) { v =>
         key_name(mut v, k)
         v.span(class: "v") { v =>
             say(mut v, "code", "whole", k.text)
-            say(mut v, "span", if blocked { "soft" } else { "warn" }, if blocked { "Blocked" } else { "Old, still accepted" })
-            let n: u64 = match s.old_keys.find({ o => o.0 == k.env }) { .Some(o) => o.1, .None => 0 }
-            if !blocked && n > 0 { more_said(mut v, "${charts.grouped(n)} ${core.noun(n, "event")} came with an old key in the last 7 days.") }
+            v.text(" ")
+            if just { saved_text(mut v, s.at.said) } else { say(mut v, "span", if blocked { "soft too" } else { "warn too" }, if blocked { "Blocked" } else { "Old, still accepted" }) }
+            if !blocked && n > 0 { v.span(class: "soft used") { v => v.text("${charts.grouped(n)} ${core.noun(n, "event")} came with an old key of ${env_name(k.env)} in the last 7 days.") } }
+        }
+        v.div(class: "do") { v =>
+            if s.may_keys && !blocked {
+                act(mut v, s.to(), "block", "") { v =>
+                    hidden(mut v, "row", id)
+                    hidden(mut v, "id", "${k.id}")
+                    let label = "Block the old ${core.wire_name(k.kind)} key of ${env_name(k.env)}"
+                    v.submit("Block", class: "textual bad", label: label)
+                }
+            }
+        }
+        if s.at.failed(id) { if s.at.note is .Some(x) { v.div(class: "under") { v => problem(mut v, x, "e-$id") } } }
+        if s.asks(id) is .Some(c) {
+            v.div(class: "under") { v =>
+                act(mut v, s.to(), "block", "") { v =>
+                    let came = if n == 0 { "No event came with an old key of ${env_name(k.env)} in the last 7 days." } else { "${charts.grouped(n)} ${core.noun(n, "event")} came with an old key of ${env_name(k.env)} in the last 7 days. ${if n == 1 { "It" } else { "They" }} would have been refused." }
+                    let points: Vec<str> = [came, "Look for it in your pages and apps first. What still uses it is not counted from now on.", "A blocked key cannot be allowed again."]
+                    quest(mut v, true, "Block this old ${core.wire_name(k.kind)} key?", points) { v =>
+                        hidden(mut v, "row", id)
+                        hidden(mut v, "id", "${k.id}")
+                        hidden(mut v, "confirm", c.token)
+                        v.div(class: "btns") { v =>
+                            v.submit("Block it", class: "button strong")
+                            v.link("${s.to()}#$id", class: "textual") { v => v.text("Cancel") }
+                        }
+                    }
+                }
+            }
         }
     }
 }

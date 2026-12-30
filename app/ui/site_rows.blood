@@ -4,6 +4,7 @@ namespace ui
 /// A key as the page shows it. A secret one is only known by its first letters.
 @derive(Eq, Show)
 pub struct KeyLine {
+    pub id: u32
     pub env: core.Env
     pub kind: core.KeyKind
     pub state: core.KeyState
@@ -20,6 +21,18 @@ pub struct Confirm {
     pub token: str
 }
 
+/// The sites whose people count as one with those of this site, by id and name.
+@derive(Eq, Show)
+pub struct Links {
+    pub linked: Vec<(str, str)> = []
+    /// Linked too, but not for the reader to see.
+    pub hidden: u64 = 0
+    pub may: bool = false
+    /// Those that could join, and how many cannot.
+    pub free: Vec<(str, str)> = []
+    pub barred: u64 = 0
+}
+
 pub struct SiteRows {
     pub site: core.Site
     pub sets: Vec<core.Dataset>
@@ -27,13 +40,14 @@ pub struct SiteRows {
     /// Events of the last 7 days that came with an old key.
     pub old_keys: Vec<(core.Env, u64)> = []
     pub presets: Vec<str> = []
-    /// Id and name of the other sites whose people count as one with those of this site.
-    pub linked: Vec<(str, str)> = []
+    pub links: Links
     /// Tags of all sites and events of this one, to choose from while typing.
     pub tags: Vec<str> = []
     pub events: Vec<str> = []
     /// How often each goal was reached in 28 days. Those that could not be counted in time are missing.
     pub counts: Vec<(str, u64)> = []
+    /// What the goal in the open row would count.
+    pub tried: Option<GoalTried> = .None
     pub may_edit: bool
     pub may_keys: bool
     pub may_delete: bool
@@ -59,7 +73,7 @@ pub fn SiteRows.set_of(s: SiteRows, env: core.Env) -> Option<core.Dataset> {
 
 pub fn SiteRows.mode(s: SiteRows, env: core.Env) -> core.IdMode { match s.set_of(env) { .Some(d) => d.id_mode, .None => .Consent } }
 
-pub fn SiteRows.keep(s: SiteRows) -> u32 { match s.set_of(.Prod) { .Some(d) => d.keep_days, .None => 0 } }
+pub fn SiteRows.keep(s: SiteRows, env: core.Env = .Prod) -> u32 { match s.set_of(env) { .Some(d) => d.keep_days, .None => 0 } }
 
 pub fn SiteRows.last(s: SiteRows) -> Option<i64> { match s.arrival.seen.find({ x => x.0 is .Prod }) { .Some(x) => .Some(x.1), .None => .None } }
 
@@ -163,39 +177,124 @@ priv fn general(mut v: web.View<web.Empty>, s: SiteRows) {
 
 priv fn visitors(mut v: web.View<web.Empty>, s: SiteRows) {
     let mode = s.mode(.Prod)
-    let keep = s.keep()
     sec(mut v, "visitors", "Visitors and privacy", "") { v =>
         row_if(mut v, s.may_edit, s.at, Opt { id: "mode", name: "Telling visitors apart", help: "What each way means for your numbers, for the browser and for a consent banner.", full: true }, { v =>
             v.text(way_name(mode))
             more_said(mut v, way_stores(mode))
         }) { v =>
             row_form(mut v, s.at, "mode", s.to(), "mode") { v =>
-                visitor_choice(mut v, mode_of(s.at.value("mode", "id_mode", core.wire_name(mode))), .Some(mode))
+                visitor_choice(mut v, .Some(mode_of(s.at.value("mode", "id_mode", core.wire_name(mode)))), .Some(mode))
                 v.div(class: "btns") { v =>
                     v.submit("Save", class: "button")
                     aside(mut v, "For new events: stored ones stay as they are. Open pages follow within 10 minutes. The law of your visitors’ country decides about a banner, not bloodhog.")
                 }
             }
         }
-        // The question before a shorter time, with the number of events that go, comes with the operation that counts them.
-        one(mut v, s, Opt { id: "keep", name: "Delete old events", help: "Whole months are deleted for good, once their last day is this old. What is that old already goes soon after you save." }, "After this many days. Empty is never", if keep == 0 { "" } else { "$keep" }, Entry { kind: "number", place: "never", size: "m" }) { v => v.text(if keep == 0 { "Never" } else { "After ${core.plural(keep.to_u64(), "day")}" }) }
-        // Linking and taking out gets its form here once there is an operation for the page.
-        fixed(mut v, "linked", "Linked sites") { v =>
-            if s.linked.is_empty() { or_none(mut v, "", "None") }
-            for i in 0..s.linked.len() {
-                if i > 0 { v.text(", ") }
-                v.link("/sites/${s.linked[i].0}/settings") { v => v.text(s.linked[i].1) }
-            }
-            if !s.linked.is_empty() { more_said(mut v, "Their people count as one where both sites send the same link_id for them.") }
-        }
+        keep_row(mut v, s)
+        link_row(mut v, s)
         one(mut v, s, Opt { id: "controller", name: "Responsible for the data", help: "The company or the person who decides about it. Only sites with the same one can be linked. Empty clears it." }, "Responsible for the data", s.site.controller, Entry { quiet: true }) { v => or_none(mut v, s.site.controller, "Not named") }
-        // Staging and development get forms of their own here.
-        fixed(mut v, "envs", "Test events") { v =>
-            v.text("Staging: ${lower_first(way_short(s.mode(.Staging)))}. Development: ${lower_first(way_short(s.mode(.Dev)))}.")
-            more_said(mut v, "They never mix with real numbers. The command line can change this.")
+        for env in [core.Env.Staging, .Dev] { env_row(mut v, s, env) }
+    }
+}
+
+priv fn kept_text(days: u32) -> str { if days == 0 { "Never" } else { "After ${core.plural(days.to_u64(), "day")}" } }
+
+/// A shorter time that takes events away asks first, with their number.
+priv fn keep_row(mut v: web.View<web.Empty>, s: SiteRows) {
+    let keep = s.keep()
+    row_if(mut v, s.may_edit, s.at, Opt { id: "keep", name: "Delete old events", help: "Whole months are deleted for good, once their last day is this old." }, { v => v.text(kept_text(keep)) }) { v =>
+        row_form(mut v, s.at, "keep", s.to(), "keep") { v =>
+            if s.asks("keep") is .Some(c) { keep_question(mut v, s, "keep", c); return }
+            line(mut v, "Save") { v => keep_entry(mut v, s, "keep", keep) }
         }
     }
 }
+
+priv fn keep_entry(mut v: web.View<web.Empty>, s: SiteRows, row: str, keep: u32) { entry(mut v, s.at, row, "keep", "After this many days", if keep == 0 { "" } else { "$keep" }, Entry { kind: "number", more: "empty is never", place: "never", size: "m" }) }
+
+priv fn keep_question(mut v: web.View<web.Empty>, s: SiteRows, row: str, c: Confirm) {
+    let days = s.at.typed.get("keep") ?? ""
+    quest(mut v, true, "Delete events older than $days days?", c.points) { v =>
+        for name in ["keep", "id_mode"] { if s.at.typed.get(name) is .Some(x) { hidden(mut v, name, x) } }
+        hidden(mut v, "confirm", c.token)
+        v.div(class: "btns") { v =>
+            v.submit("Delete them and save", class: "button strong")
+            v.link("${s.to()}#$row", class: "textual") { v => v.text("Cancel") }
+        }
+    }
+}
+
+/// Test events of one environment: both of its settings in one form.
+priv fn env_row(mut v: web.View<web.Empty>, s: SiteRows, env: core.Env) {
+    let id = "env-${core.wire_name(env)}"
+    let (mode, keep) = (s.mode(env), s.keep(env))
+    let kept = if keep == 0 { "Events are kept" } else { "Events are deleted after ${core.plural(keep.to_u64(), "day")}" }
+    row_if(mut v, s.may_edit, s.at, Opt { id: id.clone(), name: env_name(env), help: "Test events with keys of their own. They never mix with the numbers of your visitors." }, { v =>
+        v.text(way_name(mode))
+        more_said(mut v, kept)
+    }) { v =>
+        row_form(mut v, s.at, id, s.to(), "env") { v =>
+            hidden(mut v, "env", core.wire_name(env))
+            if s.asks(id) is .Some(c) { keep_question(mut v, s, id, c); return }
+            line(mut v, "Save") { v =>
+                entry(mut v, s.at, id, "id_mode", "Telling visitors apart", core.wire_name(mode), Entry { size: "m", pick: [(core.wire_name(w.mode), w.name.clone()) for w in ways()] })
+                keep_entry(mut v, s, id, keep)
+            }
+        }
+    }
+}
+
+priv const LINKED_HELP: str = "Somebody who uses two of your sites counts twice. Linked, they are one person in reports about both."
+
+priv fn link_row(mut v: web.View<web.Empty>, s: SiteRows) {
+    let k = s.links
+    row_if(mut v, k.may, s.at, Opt { id: "linked", name: "Linked sites", help: LINKED_HELP }, { v =>
+        if k.linked.is_empty() && k.hidden == 0 { or_none(mut v, "", "None") }
+        for i in 0..k.linked.len() {
+            if i > 0 { v.text(", ") }
+            // Inside a row that opens, a link would be a second thing to click on.
+            if k.may { v.text(k.linked[i].1) } else { v.link("/sites/${k.linked[i].0}/settings") { v => v.text(k.linked[i].1) } }
+        }
+        if k.hidden > 0 { more_said(mut v, "${if k.linked.is_empty() { "" } else { "and " }}${core.plural(k.hidden, "site")} you do not see") }
+    }) { v =>
+        v.div(class: "beside") { v =>
+            v.div(class: "stack") { v =>
+                if !k.linked.is_empty() { linked_list(mut v, s) }
+                row_form(mut v, s.at, "linked", s.to(), "link") { v =>
+                    line(mut v, "Link it") { v => entry(mut v, s.at, "linked", "with", "Link another site", "", Entry { list: "free-sites", needed: true, place: "Name or id", help: if k.barred == 0 { "" } else { "${core.plural(k.barred, "site")} cannot join: linked elsewhere already, or somebody else is responsible for the data." } }) }
+                }
+                v.el("datalist", id: "free-sites") { v => for (slug, name) in k.free { v.el("option") { v => v.attr("value", slug); v.text(name) } } }
+            }
+            v.div(class: "why") { v =>
+                drawing(mut v, LINKED_DRAWN, "linked-drawn")
+                v.p(class: "hlp") { v =>
+                    v.text("Two people are one only where both sites send the same ")
+                    say(mut v, "code", "", "link_id")
+                    v.text(" for them, such as the number of their account. Never by address or device.")
+                }
+            }
+        }
+    }
+}
+
+priv fn linked_list(mut v: web.View<web.Empty>, s: SiteRows) {
+    v.ul(class: "linked") { v =>
+        for (slug, name) in s.links.linked {
+            v.li { v =>
+                v.link("/sites/$slug/settings") { v => v.text(name) }
+                act(mut v, s.to(), "unlink", "") { v =>
+                    hidden(mut v, "row", "linked")
+                    hidden(mut v, "which", slug)
+                    let label = "Take $name out"
+                    v.submit("Take out", class: "textual", label: label)
+                }
+            }
+        }
+    }
+}
+
+/// The same account on two sites, and one person for both.
+priv const LINKED_DRAWN: str = "<svg viewBox=\"0 0 270 74\" role=\"img\" aria-label=\"link_id 4711 on one site and link_id 4711 on another are one person\"><path class=\"tie\" d=\"M98 17C140 17 140 37 172 37M98 57C140 57 140 37 172 37\"/><circle class=\"o0\" cx=\"88\" cy=\"17\" r=\"9\"/><circle class=\"o0\" cx=\"88\" cy=\"57\" r=\"9\"/><circle class=\"o1\" cx=\"182\" cy=\"37\" r=\"10\"/><text x=\"182\" y=\"41\">1</text><g class=\"tag-of\"><text x=\"72\" y=\"21\">Shop, 4711</text><text x=\"72\" y=\"61\">Docs, 4711</text></g><text class=\"one-of\" x=\"200\" y=\"41\">one person</text></svg>"
 
 priv fn lower_first(s: str) -> str {
     if s.is_empty() { return "" }
@@ -258,15 +357,19 @@ priv fn goal_row(mut v: web.View<web.Empty>, s: SiteRows, g: core.Goal) {
     }
 }
 
-/// A test of the rule against the events of the last days belongs under these fields.
+/// Save keeps the goal, Test only says what it would count.
 priv fn goal_form(mut v: web.View<web.Empty>, s: SiteRows, id: str, g: Option<core.Goal>) {
     let (name, rule) = match g { .Some(x) => (x.name.clone(), goal_rule(x)), .None => ("", "") }
     row_form(mut v, s.at, id, s.to(), "goal") { v =>
         if !name.is_empty() { hidden(mut v, "old", name) }
-        line(mut v, "Save") { v =>
+        v.div(class: "fl") { v =>
             entry(mut v, s.at, id, "goal", "Name", name, Entry { size: "s", place: "signup", needed: true })
             entry(mut v, s.at, id, "event", "Event or link", rule, Entry { place: "sign_up", list: "known-events", needed: true })
+            // Enter means the first button.
+            v.submit("Save", class: "button")
+            press(mut v, "Test", "button quiet", "test", "rule", true)
         }
+        if s.at.open == id { if s.tried is .Some(t) { goal_tried(mut v, id, t, s.arrival.now) } }
         folded(mut v, "What you can write", false) { v =>
             v.el("dl", class: "how") { v =>
                 for (code, text) in [("sign_up", "an event your app sends"), ("/play", "a click on a link to this page"), ("/docs/*", "a link to any page below it"), ("store.example/app/7", "a link to another site"), ("buy|donate", "one or the other"), ("paid{props.plan=pro}", "only when the plan is pro")] {

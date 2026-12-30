@@ -14,6 +14,8 @@ pub struct At {
     pub field: str = ""
     /// What was typed into the open row, so that nobody types it again.
     pub typed: web.Form
+    /// Nothing is wrong with it, and it is not saved either: it was tested, or there is a question.
+    pub kept: bool = false
 }
 
 pub fn At.new() -> At { At { typed: web.Form.new() } }
@@ -25,14 +27,17 @@ pub fn At.read(f: web.Form, said: str) -> At {
 
 pub fn At.failed(a: At, row: str) -> bool { a.note is .Some(_) && a.open == row }
 
+/// The form of this row came back without being saved: refused, tested or with a question.
+priv fn At.held(a: At, row: str) -> bool { a.open == row && (a.note is .Some(_) || a.kept) }
+
 /// What `name` shows: what was typed when the form came back, else what is set.
 pub fn At.value(a: At, row: str, name: str, set: str) -> str {
-    if !a.failed(row) { return set.clone() }
+    if !a.held(row) { return set.clone() }
     a.typed.get(name) ?? set.clone()
 }
 
 /// The same for a box: one that is not ticked is not sent.
-pub fn At.ticked(a: At, row: str, name: str, value: str, set: bool) -> bool { if a.failed(row) { a.typed.all(name).contains(value) } else { set } }
+pub fn At.ticked(a: At, row: str, name: str, value: str, set: bool) -> bool { if a.held(row) { a.typed.all(name).contains(value) } else { set } }
 
 priv const TICK: str = "<svg viewBox=\"0 0 16 16\"><path d=\"M3 8.5l3.2 3.2L13 5\"/></svg>"
 priv const ALERT: str = "<svg viewBox=\"0 0 16 16\"><path d=\"M8 2.2L14.4 13.4H1.6zM8 6.5v3M8 11.6v.1\"/></svg>"
@@ -196,6 +201,8 @@ priv fn entry(mut v: web.View<web.Empty>, at: At, id: str, name: str, label: str
         let about = "${if wrong { "e-$id" } else { "" }}${if o.help.is_empty() { "" } else { " $here-h" }}"
         v.el(if o.pick.is_empty() { "input" } else { "select" }, id: here, autofocus: wrong) { v =>
             v.attr("name", name)
+            // The script asks before it closes a row that is not as it was saved.
+            if value != set && o.kind != "password" { v.attr("data-was", set) }
             if wrong { v.attr("aria-invalid", "true") }
             if !about.is_empty() { v.attr("aria-describedby", about.trim()) }
             if o.pick.is_empty() {

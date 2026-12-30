@@ -6,7 +6,8 @@ pub const LINK_PROP: str = "link_id"
 
 /// Turns a checked plan into the engine's question about `datasets`, in that order. Takes the events in
 /// memory and the people out of `snap`, so call it once for each snapshot; `provide { StoredShelf(snap) }` has the rest.
-pub fn Store.ask(s: view Store, mut snap: Snapshot, datasets: Vec<u32>, plan: core.Plan, memory: u64 = 268_435_456) -> engine.Ask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+/// `goals` take the place of those the sites have, to ask about goals nobody has saved.
+pub fn Store.ask(s: view Store, mut snap: Snapshot, datasets: Vec<u32>, plan: core.Plan, memory: u64 = 268_435_456, goals: Option<Vec<core.Goal>> = .None) -> engine.Ask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let seed = std.bytes.load_u64_le(random_bytes(8)?, 0)
     let fresh = std.mem.replace<Vec<engine.Fresh>>(mut snap.fresh, [])
     let crowds = std.mem.replace<Vec<People>>(mut snap.people, [])
@@ -15,6 +16,7 @@ pub fn Store.ask(s: view Store, mut snap: Snapshot, datasets: Vec<u32>, plan: co
     let parts: Vec<engine.Part> = []
     for d in datasets {
         let (site, dataset, zone) = s.held.with { mut h => place_of(h, d) } ?? { fail core.Error.new(.NotFound, "no dataset $d", "sites lists the sites") }
+        if goals is .Some(own) { site.goals = own.clone() }
         let .Some(at) = crowds.find_index({ p => p.dataset == d }) else { fail core.Error.new(.Internal, "the snapshot lacks dataset $d", "report this") }
         let segments = [g.clone() for g in snap.segments if g.dataset == d]
         let r = snap.conn.with { mut c => try read_part(mut c, dataset, site, plan.zone ?? zone, crowds[at], segments, plan, memory) }

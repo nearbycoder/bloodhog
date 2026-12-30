@@ -153,8 +153,3 @@ test "a password set for somebody else signs them out, and nobody changes their 
         assert now.role is .Editor && now.sites == [core.SiteRef.All] && now.extra.has(.PersonsRead)
     }
 }
-
-test "the time of a copy is in its name" {
-    assert core.clock_text(core.Zone.utc(), time_of_backup("bloodhog-20261230-031502.db")) == "2026-12-30 03:15"
-    assert time_of_backup("x") <= 0
-}

@@ -218,13 +218,25 @@ pub fn Store.update_user(s: view Store, who: str, id: u32, member: Member) needs
 pub fn Store.delete_user(s: view Store, who: str, id: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     change<()>(s, log_of(who, "user.delete", "user $id"), false) { mut c, mut _ => try {
         let _ = user_row(mut c, id)?
-        let _ = conn_run(mut c, "DELETE FROM user WHERE id=?", [int(id.to_i64())])?
-        need_owner(mut c)?
-        sign_out_all(s, mut c, id)?
-        drop_links(mut c, id)?
-        drop_mails(mut c, id)?
-        let _ = conn_run(mut c, "DELETE FROM mail_choice WHERE user=?", [int(id.to_i64())])?
-        let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
+        remove_user(s, mut c, id)?
+    } }?
+}
+
+priv fn remove_user(s: view Store, mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "DELETE FROM user WHERE id=?", [int(id.to_i64())])?
+    need_owner(mut c)?
+    sign_out_all(s, mut c, id)?
+    drop_links(mut c, id)?
+    drop_mails(mut c, id)?
+    let _ = conn_run(mut c, "DELETE FROM mail_choice WHERE user=?", [int(id.to_i64())])?
+    let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
+}
+
+/// Changes nothing but the name.
+pub fn Store.rename_user(s: view Store, who: str, id: u32, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<()>(s, log_of(who, "user.rename", "user $id", name), false) { mut c, mut _ => try {
+        let _ = user_row(mut c, id)?
+        let _ = conn_run(mut c, "UPDATE user SET name=? WHERE id=?", [text(name), int(id.to_i64())])?
     } }?
 }
 

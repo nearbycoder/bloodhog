@@ -1,5 +1,9 @@
-/// Your own account: password, API tokens, and the mails you get.
+/// Your own account: name, password, sign-ins, API tokens, and the mails you get.
 namespace ui
+
+/// Somewhere the reader is signed in. The server knows no more about it than these times.
+@derive(Eq, Show)
+pub struct SignIn { pub id: str, pub since: i64, pub until: i64, pub here: bool }
 
 pub struct Account {
     pub email: str
@@ -25,6 +29,8 @@ pub struct Account {
     pub mail_on: bool = false
     /// Whether the reader could turn email on.
     pub owner: bool = false
+    /// The newest first.
+    pub sign_ins: Vec<SignIn> = []
 }
 
 priv const ACCOUNT: str = "/settings/account"
@@ -35,6 +41,7 @@ pub fn account_page(f: Frame, r: Rail, a: Account) -> Vec<u8> {
         told(mut v, a.note)
         if !a.fresh.is_empty() { fresh_token(mut v, a) }
         sec(mut v, "account", "Account", "") { v => about_you(mut v, a) }
+        sec(mut v, "sign-ins", "Where you are signed in", "Each ends by itself after 30 days. Times in ${a.zone}.") { v => sign_in_rows(mut v, a) }
         sec(mut v, "tokens", "API tokens", "For agents, scripts and the command line.") { v => token_rows(mut v, a) }
         sec(mut v, "mails", "Mail to you", if a.mail_on { "To ${a.email}. Each has a link that ends it." } else { "" }) { v => mail_rows(mut v, a) }
         suggestions(mut v, "scopes", a.scope_hints)
@@ -49,9 +56,10 @@ priv fn sites_said(sites: str) -> str {
     std.text.join([if x.starts_with("tag:") { "Tag ${x[4..]}" } else { x.clone() } for x in all], ", ")
 }
 
-/// A name of one's own and the list of sign-ins get their rows here, once there are operations for them.
 priv fn about_you(mut v: web.View<web.Empty>, a: Account) {
-    if !a.name.is_empty() { fixed(mut v, "name", "Name") { v => v.text(a.name) } }
+    row(mut v, a.at, Opt { id: "name", name: "Name", help: "Owners see it in the list of people. Empty takes it away." }, { v => or_none(mut v, a.name, "Not set") }) { v =>
+        row_form(mut v, a.at, "name", ACCOUNT, "name") { v => line(mut v, "Save") { v => entry(mut v, a.at, "name", "name", "Name", a.name, Entry { quiet: true, fill: "name" }) } }
+    }
     fixed(mut v, "address", "Email address") { v =>
         v.text(a.email)
         more_said(mut v, "You sign in with it.")
@@ -74,6 +82,34 @@ priv fn about_you(mut v: web.View<web.Empty>, a: Account) {
                 entry(mut v, a.at, "password", "current", "The one you have", "", Entry { kind: "password", size: "m", needed: true, fill: "current-password" })
                 entry(mut v, a.at, "password", "password", "The new one", "", Entry { kind: "password", size: "m", needed: true, fill: "new-password" })
             }
+        }
+    }
+}
+
+priv fn sign_in_rows(mut v: web.View<web.Empty>, a: Account) {
+    for x in a.sign_ins {
+        let id = "sign-in-${x.id}"
+        v.div(class: "opt fix act", id: id) { v =>
+            say(mut v, "span", "l", if x.here { "This browser" } else { "Another browser" })
+            v.span(class: "v") { v =>
+                v.text("Since ${moment_text(x.since, a.zone)}")
+                more_said(mut v, "until ${day_text(x.until, a.zone)}")
+            }
+            v.div(class: "do") { v =>
+                if x.here { act(mut v, "/logout", "", "") { v => v.submit("Sign out", class: "textual", label: "Sign out here") } } else {
+                    act(mut v, ACCOUNT, "sign-out", "") { v =>
+                        hidden(mut v, "id", x.id)
+                        let label = "Sign out the browser of ${moment_text(x.since, a.zone)}"
+                        v.submit("Sign out", class: "textual", label: label)
+                    }
+                }
+            }
+        }
+    }
+    if a.sign_ins.len() > 1 {
+        act(mut v, ACCOUNT, "sign-out-others", "pad btns") { v =>
+            v.submit("Sign out everywhere else", class: "button quiet low")
+            aside(mut v, "If one of these is not you, change your password too. Tokens go on working.")
         }
     }
 }

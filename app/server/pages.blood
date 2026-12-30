@@ -30,10 +30,12 @@ priv const R_STOP_PAGE: u32 = 423
 priv const R_STOP_FORM: u32 = 424
 priv const R_ACCOUNT: u32 = 425
 priv const R_ACCOUNT_FORM: u32 = 426
-priv const R_SERVER: u32 = 427
-priv const R_SERVER_FORM: u32 = 428
+priv const R_SERVER_PAGE: u32 = 427
+priv const R_SERVER_PAGE_FORM: u32 = 428
 priv const R_EMAIL: u32 = 429
 priv const R_SEEK: u32 = 430
+priv const R_MANY: u32 = 431
+priv const R_MANY_FORM: u32 = 432
 /// Parts of a page, asked for by its script. Every number from here on is one.
 priv const R_PIECE: u32 = 450
 priv const R_LIVE: u32 = 450
@@ -42,7 +44,7 @@ priv const R_ROWS: u32 = 452
 priv const R_FIND: u32 = 453
 priv const R_ASSET: u32 = 460
 
-priv const PAGE_PATHS: [(http.Method, str, u32); 35] = [
+priv const PAGE_PATHS: [(http.Method, str, u32); 37] = [
     (.Get, "/", R_HOME),
     (.Get, "/login", R_LOGIN_PAGE),
     (.Post, "/login", R_LOGIN_FORM),
@@ -60,12 +62,14 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 35] = [
     (.Get, "/reports", R_REPORTS),
     (.Get, "/settings", R_SITES),
     (.Get, "/settings/find", R_SEEK),
+    (.Get, "/settings/sites/change", R_MANY),
+    (.Post, "/settings/sites/change", R_MANY_FORM),
     (.Get, "/settings/people", R_PEOPLE),
     (.Post, "/settings/people", R_PEOPLE_FORM),
     (.Get, "/settings/account", R_ACCOUNT),
     (.Post, "/settings/account", R_ACCOUNT_FORM),
-    (.Get, "/settings/server", R_SERVER),
-    (.Post, "/settings/server", R_SERVER_FORM),
+    (.Get, "/settings/server", R_SERVER_PAGE),
+    (.Post, "/settings/server", R_SERVER_PAGE_FORM),
     (.Get, "/settings/email", R_EMAIL),
     (.Get, "/forgot", R_FORGOT_PAGE),
     (.Post, "/forgot", R_FORGOT_FORM),
@@ -230,12 +234,15 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
         R_REPORTS => report_view(app, req, user)?,
         R_SITES => sites_view(app, req, user)?,
         R_SEEK => seek_view(app, req, user)?,
+        // The sites that were ticked came with a form, so there is nothing here without one.
+        R_MANY => see("/settings"),
+        R_MANY_FORM => many_form(app, req, user)?,
         R_ACCOUNT => account_view(app, req, user, at_of(req), said_aside(req), "", "", 200)?,
         R_ACCOUNT_FORM => account_form(app, req, user)?,
         R_PEOPLE => people_view(app, req, user, at_of(req), said_aside(req), 200)?,
         R_PEOPLE_FORM => people_form(app, req, user)?,
-        R_SERVER => server_view(app, req, user, at_of(req), "", .None, 200)?,
-        R_SERVER_FORM => server_form(app, req, user)?,
+        R_SERVER_PAGE => server_view(app, req, user, at_of(req), "", .None, 200)?,
+        R_SERVER_PAGE_FORM => server_form(app, req, user)?,
         R_EMAIL => see("/settings/server#email"),
         _ => fail core.Error.new(.NotFound, "there is no page at this address", "go to all sites"),
     }
@@ -243,7 +250,7 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
 
 /// What a form did, told on the page after it: in the row that was changed when the address names one, else on top. The
 /// address holds only a word of this list.
-priv const DONE: [(str, str); 22] = [
+priv const DONE: [(str, str); 32] = [
     ("saved", "Saved"),
     ("mode", "Saved. Open pages follow within 10 minutes"),
     ("goal", "Saved. Earlier events count too"),
@@ -266,12 +273,30 @@ priv const DONE: [(str, str); 22] = [
     ("mails-on", "Saved. You get them from now on"),
     ("mails-off", "Saved. You get none of these any more"),
     ("zone", "Saved for both mails"),
+    ("linked", "Linked. Where the link_id is the same, two people are one now"),
+    ("unlinked", "Taken out. Its people are counted by themselves again"),
+    ("blocked", "Blocked. Events with it are refused"),
+    ("ended", "That browser is signed out."),
+    ("ended-others", "Every other browser is signed out."),
+    ("withdrawn", "The invitation is withdrawn, and its link does not work any more."),
+    ("copied", "Made and checked just now"),
+    ("many", "N changed."),
+    ("many-archived", "N archived. The filter “Archived” shows them."),
+    ("many-restored", "N take events again."),
 ]
 
 priv fn done_text(req: http.Request) -> str {
     let word = query_of(req).get("ok") ?? return ""
-    for i in 0..DONE.len() { if DONE[i].0 == word { return DONE[i].1.clone() } }
+    let count = std.num.parse_u32(query_of(req).get("n") ?? "") ?? 0
+    for i in 0..DONE.len() { if DONE[i].0 == word { return if word.starts_with("many") { counted_text(DONE[i].1, count) } else { DONE[i].1.clone() } } }
     ""
+}
+
+/// `N changed` as `12 sites are changed`.
+priv fn counted_text(text: str, n: u32) -> str {
+    let sites = core.plural(n.to_u64(), "site")
+    if text.starts_with("N take") { return text.replace("N take", "$sites ${if n == 1 { "takes" } else { "take" }}") }
+    text.replace("N ", "$sites ${if n == 1 { "is" } else { "are" }} ")
 }
 
 priv fn said(req: http.Request) -> Option<ui.Note> {
