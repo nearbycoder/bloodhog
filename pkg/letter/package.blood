@@ -1,0 +1,7 @@
+/// The text of every mail bloodhog sends, as pure functions of what it says: one mail in HTML and in
+/// plain text, made of the same blocks. Nothing here reads a store or a clock, and nothing sends.
+Package {
+    name: "letter"
+    caps: []
+    deps: [Dep { name: "core" }]
+}

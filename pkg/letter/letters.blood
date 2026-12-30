@@ -1,0 +1,171 @@
+/// What each mail says.
+namespace letter
+
+/// Stands for the secret of a single use link. The secret is put in when the mail leaves.
+pub const SECRET_MARK: str = "SECRET-OF-THIS-LINK"
+
+/// Where the reader of a single use link chooses a password.
+pub fn password_url(base: str) -> str { "$base/password?t=$SECRET_MARK" }
+
+/// `by` invited the reader.
+pub fn invitation(base: str, by: str, days: i64) -> Letter {
+    Draft {
+        subject: "${core.clip(by, 100)} invited you to bloodhog",
+        title: "You are invited to bloodhog",
+        blocks: [
+            .Say("${core.clip(by, 254)} gave you access to the statistics on ${host_of(base)}. Choose a password, and you can sign in with this address."),
+            .Button { text: "Choose a password", url: password_url(base) },
+            .Say("The link works once and for $days days. After that, ask for a new one."),
+        ],
+        base: base.clone(),
+        why: "You get this mail because somebody added your address. If you do not know them, you can ignore it.",
+    }.letter()
+}
+
+pub fn new_password(base: str) -> Letter {
+    Draft {
+        subject: "Choose a new password for bloodhog",
+        title: "Choose a new password",
+        blocks: [
+            .Say("Somebody asked for a new password for your account on ${host_of(base)}."),
+            .Button { text: "Choose a new password", url: password_url(base) },
+            .Say("The link works once and for one hour. When you use it, you are signed out everywhere."),
+        ],
+        base: base.clone(),
+        why: "If this was not you, ignore this mail. Your password stays as it is.",
+    }.letter()
+}
+
+pub fn password_changed(base: str) -> Letter {
+    Draft {
+        subject: "Your bloodhog password was changed",
+        title: "Your password was changed",
+        blocks: [
+            .Say("The password of your account on ${host_of(base)} was just changed. Everybody who was signed in with it before is signed out."),
+            .Say("If this was not you, choose a new password now and tell the owner of the server."),
+            .Button { text: "Choose a new password", url: "$base/forgot" },
+        ],
+        base: base.clone(),
+        why: "You get this mail after every change of your password.",
+    }.letter()
+}
+
+pub fn test_mail(base: str) -> Letter {
+    Draft {
+        subject: "bloodhog can send email",
+        title: "It works",
+        blocks: [.Say("This is the test mail from ${host_of(base)}. Invitations, new passwords, weekly summaries and alerts come the same way.")],
+        base: base.clone(),
+        why: "An owner of the server asked for this mail.",
+    }.letter()
+}
+
+/// The numbers of one site in a week.
+@derive(Eq, Show)
+pub struct SiteWeek {
+    pub name: str
+    pub now: u64
+    pub before: u64
+    /// Views are counted and not visitors, because nobody is told apart there.
+    pub views: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Week {
+    /// `2026-09-28 to 2026-10-04`
+    pub dates: str
+    pub zone: str
+    pub sites: Vec<SiteWeek>
+    /// Where visits came from, over all these sites, with the number of visitors.
+    pub sources: Vec<(str, u64)>
+    /// What a reader must know about the numbers.
+    pub notes: Vec<str> = []
+}
+
+/// Rows of the table. The others are counted in a line.
+priv const MAX_SITES: u64 = 40
+/// Risers and fallers. With fewer sites than `FEW` the table says it all.
+priv const MOVERS: u64 = 3
+priv const FEW: u64 = 4
+
+/// `+12.5%`, `-3%`, `same`, or `new` from nothing.
+pub fn change_text(now: u64, before: u64) -> str {
+    if now == before { return "same" }
+    if before == 0 { return "new" }
+    let share = core.Cell.count(now).change(core.Cell.count(before)).text()
+    if now > before { "+$share" } else { share }
+}
+
+priv fn counted(n: u64, what: str) -> str { "${core.grouped(n)} ${core.noun(n, what)}" }
+
+/// The sites that moved most in people, not in percent: from 1 to 4 is no news.
+priv fn movers(all: Vec<SiteWeek>, up: bool) -> Vec<str> {
+    let list = [s.clone() for s in all if if up { s.now > s.before } else { s.now < s.before }]
+    list.sort_by { a, b => gap_of(b).cmp(gap_of(a)) }
+    ["${core.clip(list[i].name, 60)}: ${counted(gap_of(list[i]), what_of(list[i]))} ${if up { "more" } else { "fewer" }} (${change_text(list[i].now, list[i].before)})" for i in 0..std.num.min(list.len(), MOVERS)]
+}
+
+priv fn gap_of(s: SiteWeek) -> u64 { if s.now > s.before { s.now - s.before } else { s.before - s.now } }
+priv fn what_of(s: SiteWeek) -> str { if s.views { "view" } else { "visitor" } }
+
+pub fn weekly(base: str, w: Week, stop: str) -> Letter {
+    let sites = w.sites.clone()
+    sites.sort_by { a, b => b.now.cmp(a.now) }
+    let blocks: Vec<Block> = []
+    let shown = std.num.min(sites.len(), MAX_SITES)
+    let mixed = sites.any({ s => s.views })
+    blocks.push(.Table {
+        cols: ["Site", if mixed { "" } else { "Visitors" }, "Change"],
+        rows: [[core.clip(sites[i].name, 60), if mixed { counted(sites[i].now, what_of(sites[i])) } else { core.grouped(sites[i].now) }, change_text(sites[i].now, sites[i].before)] for i in 0..shown],
+    })
+    if sites.len() > shown { blocks.push(.Say("${core.plural(sites.len() - shown, "more site")} with fewer visitors ${if sites.len() - shown == 1 { "is" } else { "are" }} not listed.")) }
+    if sites.len() >= FEW {
+        for (up, title) in [(true, "Up most"), (false, "Down most")] {
+            let list = movers(sites, up)
+            if list.is_empty() { continue }
+            blocks.push(.Part(title.clone()))
+            blocks.push(.Lines(list))
+        }
+    }
+    if !w.sources.is_empty() {
+        blocks.push(.Part("Where visitors came from"))
+        blocks.push(.Table { cols: ["Source", "Visitors"], rows: [[core.clip(name, 60), core.grouped(n)] for (name, n) in w.sources] })
+    }
+    for n in w.notes { blocks.push(.Say(n.clone())) }
+    blocks.push(.Button { text: "Open bloodhog", url: base.clone() })
+    let one = sites.len() == 1
+    Draft {
+        subject: if one { "${core.clip(sites[0].name, 80)}: ${counted(sites[0].now, what_of(sites[0]))} last week" } else { "Your week: ${core.plural(sites.len(), "site")}, ${w.dates}" },
+        title: "Your week, ${w.dates}",
+        blocks,
+        base: base.clone(),
+        why: "The week runs from Monday to Sunday in ${w.zone}, and change is against the week before. You get this summary because you asked for it.",
+        stop: stop.clone(),
+    }.letter()
+}
+
+/// A site that stopped, or came back.
+@derive(Eq, Show)
+pub struct Silence {
+    pub name: str
+    /// When its last event was, or the first one after the silence.
+    pub at: str
+}
+
+pub fn alert(base: str, stopped: Vec<Silence>, back: Vec<Silence>, zone: str, stop: str) -> Letter {
+    let blocks: Vec<Block> = []
+    if !stopped.is_empty() {
+        blocks.push(.Say("${if stopped.len() == 1 { "This site" } else { "These sites" }} sent events at this time of day on each of the last seven days, and now nothing arrives:"))
+        blocks.push(.Lines(["${core.clip(s.name, 60)}, last event ${s.at}" for s in stopped]))
+        blocks.push(.Say("Is the site up, and is the counter still on its pages? You hear once more when events arrive again."))
+    }
+    if !back.is_empty() {
+        blocks.push(.Say("Events arrive again from:"))
+        blocks.push(.Lines(["${core.clip(s.name, 60)}, since ${s.at}" for s in back]))
+    }
+    blocks.push(.Button { text: "Open bloodhog", url: base.clone() })
+    let head = if stopped.is_empty() { "${named(back)} sending events again" } else { "${named(stopped)} no longer sending events" }
+    Draft { subject: head.clone(), title: head, blocks, base: base.clone(), why: "Times are in $zone. You get this alert because you asked for alerts.", stop: stop.clone() }.letter()
+}
+
+priv fn named(list: Vec<Silence>) -> str { if list.len() == 1 { "${core.clip(list[0].name, 80)} is" } else { "${core.plural(list.len(), "site")} are" } }

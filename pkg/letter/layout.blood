@@ -1,0 +1,130 @@
+/// How a mail looks. Mail programs know little CSS and many block pictures from elsewhere, so there is one
+/// table with styles on its elements, no script, and nothing to load. The logo is a drop drawn with a border.
+namespace letter
+
+/// A mail without its addresses.
+@derive(Eq, Show)
+pub struct Letter {
+    pub subject: str
+    pub html: str
+    pub text: str
+}
+
+/// A part of a mail. Texts may come from outside: they are escaped here, and only here.
+@derive(Eq, Show)
+pub enum Block {
+    Say(str)
+    /// A small headline.
+    Part(str)
+    Button { text: str, url: str }
+    Lines(Vec<str>)
+    /// The first column is on the left, the others are numbers on the right.
+    Table { cols: Vec<str>, rows: Vec<Vec<str>> }
+}
+
+/// What a mail is made from.
+@derive(Eq, Show)
+pub struct Draft {
+    pub subject: str
+    pub title: str
+    pub blocks: Vec<Block>
+    /// The address of the server, which every mail names.
+    pub base: str
+    /// Why the reader gets this mail.
+    pub why: str
+    /// Where one click ends mails of this kind. Empty when it has no such link.
+    pub stop: str = ""
+}
+
+priv const MAX_SUBJECT: u64 = 200
+priv const FONT: str = "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"
+
+/// For text and for attributes in double quotes.
+pub fn escape(s: str) -> str {
+    core.one_line(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+pub fn Draft.letter(d: Draft) -> Letter { Letter { subject: core.clip(core.one_line(d.subject), MAX_SUBJECT), html: html_of(d), text: text_of(d) } }
+
+/// The address without its scheme, for sentences.
+pub fn host_of(base: str) -> str {
+    let at: Option<u64> = try base.find("://")
+    match at { .Some(i) => base[i + 3..].clone(), .None => base.clone() }
+}
+
+/// Dark mail programs that read the style element swap the colours. Those that do not either keep the light ones or
+/// turn them round themselves, which these colours survive.
+priv const DARK: str = ":root{color-scheme:light dark;supported-color-schemes:light dark}@media (prefers-color-scheme:dark){.bg{background:#121716!important}.card{background:#1b2221!important;border-color:#33403d!important}.ink{color:#eef3f1!important}.dim{color:#a7b4b0!important}.line{border-color:#33403d!important}}"
+
+priv fn html_of(d: Draft) -> str {
+    let out = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><meta name=\"color-scheme\" content=\"light dark\"><meta name=\"supported-color-schemes\" content=\"light dark\">"
+    out.push("<title>${escape(d.subject)}</title><style>$DARK</style></head>")
+    out.push("<body class=\"bg\" style=\"margin:0;padding:0;background:#f2f5f4\"><table role=\"presentation\" class=\"bg\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#f2f5f4\"><tr><td align=\"center\" style=\"padding:24px 12px\">")
+    out.push("<table role=\"presentation\" class=\"card\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:560px;background:#ffffff;border:1px solid #dbe3e0;border-radius:10px\"><tr><td align=\"left\" style=\"padding:24px 24px 12px;$FONT\">")
+    // A drop: three round corners and a sharp one.
+    out.push("<p class=\"ink\" style=\"margin:0 0 20px;font-size:16px;font-weight:700;color:#17201e\"><span style=\"display:inline-block;width:12px;height:12px;margin-right:8px;background:#d8263f;border-radius:50% 0 50% 50%\"></span>bloodhog</p>")
+    out.push("<h1 class=\"ink\" style=\"margin:0 0 16px;font-size:20px;line-height:28px;color:#17201e\">${escape(d.title)}</h1>")
+    for b in d.blocks { push_html(mut out, b) }
+    out.push("</td></tr></table><table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:560px\"><tr><td align=\"left\" class=\"dim\" style=\"padding:16px 24px;font-size:13px;line-height:20px;color:#5b6966;$FONT\">")
+    out.push(escape(d.why))
+    if !d.stop.is_empty() { out.push(" <a class=\"dim\" href=\"${escape(d.stop)}\" style=\"color:#5b6966\">Stop these mails</a>") }
+    out.push("<br><a class=\"dim\" href=\"${escape(d.base)}\" style=\"color:#5b6966\">${escape(host_of(d.base))}</a></td></tr></table></td></tr></table></body></html>")
+    out
+}
+
+priv fn push_html(mut out: str, b: Block) {
+    match b {
+        .Say(s) => out.push("<p class=\"ink\" style=\"margin:0 0 16px;font-size:15px;line-height:23px;color:#17201e\">${escape(s)}</p>"),
+        .Part(s) => out.push("<h2 class=\"ink\" style=\"margin:20px 0 8px;font-size:15px;line-height:22px;color:#17201e\">${escape(s)}</h2>"),
+        .Lines(list) => {
+            out.push("<ul class=\"ink\" style=\"margin:0 0 16px;padding:0 0 0 20px;font-size:15px;line-height:23px;color:#17201e\">")
+            for s in list { out.push("<li>${escape(s)}</li>") }
+            out.push("</ul>")
+        }
+        .Button { text, url } => {
+            out.push("<p style=\"margin:0 0 16px\"><a href=\"${escape(url)}\" style=\"display:inline-block;padding:11px 18px;background:#d8263f;border-radius:7px;color:#ffffff;font-size:15px;font-weight:600;text-decoration:none\">${escape(text)}</a></p>")
+        }
+        .Table { cols, rows } => {
+            out.push("<table width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"margin:0 0 16px;border-collapse:collapse;font-size:14px;line-height:20px\"><tr>")
+            for i in 0..cols.len() { out.push("<th class=\"dim line\" align=\"${side(i)}\" style=\"padding:6px 0 6px ${gap(i)};border-bottom:1px solid #dbe3e0;font-weight:600;color:#5b6966\">${escape(cols[i])}</th>") }
+            out.push("</tr>")
+            for r in rows {
+                out.push("<tr>")
+                for i in 0..r.len() { out.push("<td class=\"ink line\" align=\"${side(i)}\" style=\"padding:6px 0 6px ${gap(i)};border-bottom:1px solid #dbe3e0;color:#17201e\">${escape(r[i])}</td>") }
+                out.push("</tr>")
+            }
+            out.push("</table>")
+        }
+    }
+}
+
+priv fn side(col: u64) -> str { if col == 0 { "left" } else { "right" } }
+priv fn gap(col: u64) -> str { if col == 0 { "0" } else { "12px" } }
+
+priv fn text_of(d: Draft) -> str {
+    let out = "${core.one_line(d.title)}\n\n"
+    for b in d.blocks { push_text(mut out, b) }
+    out.push("--\n${core.one_line(d.why)}\n")
+    if !d.stop.is_empty() { out.push("Stop these mails: ${core.one_line(d.stop)}\n") }
+    out.push("${core.one_line(d.base)}\n")
+    out
+}
+
+priv fn push_text(mut out: str, b: Block) {
+    match b {
+        .Say(s) => out.push("${core.one_line(s)}\n\n"),
+        .Part(s) => out.push("${core.one_line(s)}\n"),
+        .Lines(list) => {
+            for s in list { out.push("- ${core.one_line(s)}\n") }
+            out.push("\n")
+        }
+        .Button { text, url } => out.push("${core.one_line(text)}:\n${core.one_line(url)}\n\n"),
+        .Table { cols, rows } => {
+            for r in rows {
+                let cells = [if cols[i].is_empty() { core.one_line(r[i]) } else { "${core.one_line(r[i])} ${std.text.ascii_lower_str(cols[i])}" } for i in 1..r.len() if !r[i].is_empty()]
+                out.push("- ${core.one_line(r[0])}: ${std.text.join(cells, ", ")}\n")
+            }
+            out.push("\n")
+        }
+    }
+}

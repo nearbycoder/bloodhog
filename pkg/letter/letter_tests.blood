@@ -1,0 +1,56 @@
+namespace letter
+
+priv const BASE: str = "https://stats.example.com"
+
+/// Tries to end an attribute, to add an element and to add a header.
+priv fn bad() -> str { "x\"><img src=//evil.example>\r\nBcc: all@example.com" }
+
+priv fn count(s: str, part: str) -> u64 { s.split(part).len() - 1 }
+
+test "what comes from outside cannot leave its place in a mail" {
+    let w = Week { dates: "2026-09-28 to 2026-10-04", zone: "UTC", sites: [SiteWeek { name: bad(), now: 3, before: 1 }], sources: [(bad(), 3)], notes: [bad()] }
+    for l in [weekly(BASE, w, "$BASE/unsubscribe?u=1"), invitation(BASE, bad(), 7), alert(BASE, [Silence { name: bad(), at: bad() }], [Silence { name: bad(), at: bad() }], bad(), BASE)] {
+        assert !l.html.contains("<img") && !l.html.contains("\"><img")
+        assert !l.subject.contains("\n") && !l.subject.contains("\r")
+        assert !l.text.contains("\r") && !l.text.contains("\nBcc:")
+        assert l.html.contains("&lt;img src=//evil.example&gt;")
+    }
+}
+
+test "a mail loads nothing and says the same as text" {
+    let l = invitation(BASE, "ann@example.com", 7)
+    for part in ["<img", "src=", "url(", "@import", "<script", "<link"] { assert !l.html.contains(part) }
+    let link = "$BASE/password?t=$SECRET_MARK"
+    assert count(l.html, link) == 1 && count(l.text, link) == 1
+    assert l.text.contains("ann@example.com") && l.text.contains("7 days") && l.html.contains("7 days")
+    assert l.html.contains("prefers-color-scheme:dark")
+    assert l.subject == "ann@example.com invited you to bloodhog"
+}
+
+test "a week lists its sites with the largest first, then what moved and where visitors came from" {
+    let sites: Vec<SiteWeek> = [SiteWeek { name: "Blog", now: 90, before: 100 }, SiteWeek { name: "Shop", now: 1_200, before: 1_000 }, SiteWeek { name: "Docs", now: 4, before: 0 }, SiteWeek { name: "App", now: 7, before: 7 }]
+    let l = weekly(BASE, Week { dates: "2026-09-28 to 2026-10-04", zone: "Europe/London", sites, sources: [("google", 800), ("direct", 90)] }, "$BASE/unsubscribe?u=1")
+    assert l.subject == "Your week: 4 sites, 2026-09-28 to 2026-10-04"
+    let shop: Option<u64> = try l.text.find("- Shop: 1,200 visitors, +20% change")
+    let blog: Option<u64> = try l.text.find("- Blog: 90 visitors, -10% change")
+    assert shop is .Some(a) && blog is .Some(b) && a < b
+    assert l.text.contains("Up most\n- Shop: 200 visitors more (+20%)\n- Docs: 4 visitors more (new)\n")
+    assert l.text.contains("Down most\n- Blog: 10 visitors fewer (-10%)\n")
+    assert l.text.contains("- google: 800 visitors")
+    assert l.text.contains("Stop these mails: $BASE/unsubscribe?u=1") && l.html.contains("href=\"$BASE/unsubscribe?u=1\"")
+}
+
+test "sites that count views say so, and few sites need no list of movers" {
+    let l = weekly(BASE, Week { dates: "d", zone: "UTC", sites: [SiteWeek { name: "Kiosk", now: 1, before: 2, views: true }], sources: [] }, "")
+    assert l.subject == "Kiosk: 1 view last week"
+    assert l.text.contains("- Kiosk: 1 view, -50% change") && !l.text.contains("Down most") && !l.text.contains("Stop these mails")
+    let many = [SiteWeek { name: "s$i", now: i, before: 1 } for i in 0..45u64]
+    assert weekly(BASE, Week { dates: "d", zone: "UTC", sites: many, sources: [] }, "").text.contains("5 more sites with fewer visitors are not listed.")
+}
+
+test "one alert can name several sites that stopped and came back" {
+    let l = alert(BASE, [Silence { name: "Shop", at: "2026-10-05 09:12" }, Silence { name: "Blog", at: "2026-10-05 09:14" }], [Silence { name: "Docs", at: "2026-10-05 11:00" }], "UTC", "$BASE/unsubscribe?u=1")
+    assert l.subject == "2 sites are no longer sending events"
+    for part in ["- Shop, last event 2026-10-05 09:12", "- Blog, last event 2026-10-05 09:14", "- Docs, since 2026-10-05 11:00"] { assert l.text.contains(part) }
+    assert alert(BASE, [], [Silence { name: "Docs", at: "x" }], "UTC", "").subject == "Docs is sending events again"
+}
