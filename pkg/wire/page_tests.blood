@@ -47,6 +47,8 @@ test "path parts that name a person or open a door are redacted" {
         ("/orders/01a2c44b-0000-7000-8000-000000000001", "/orders/01a2c44b-0000-7000-8000-000000000001"),
         ("/blog/2026-12-29-how-we-count", "/blog/2026-12-29-how-we-count"),
         ("/@ada/posts", "/@ada/posts"),
+        ("/a\n", "/a\\n"),
+        ("/a\u{202e}", "/a"),
         ("/npm/react@18.2.0", "/npm/react@18.2.0"),
         ("/internationalization-guidelines", "/internationalization-guidelines"),
     ] {

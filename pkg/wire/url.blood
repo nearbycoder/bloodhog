@@ -107,13 +107,15 @@ pub fn path_of(path: str) -> str {
         while stop < whole.len() && whole.byte(stop) != '/' { stop += 1 }
         // `;` starts parameters such as `;jsessionid=...`.
         let part: view str = whole[start..stop]
-        let name: view str = part[..find_byte(part, ';')]
-        out.push(if is_private_part(name) { REDACTED } else { core.one_line(name) })
+        let name = core.one_line(part[..find_byte(part, ';')])
+        out.push(if is_private_part(name) { REDACTED } else { name })
         if stop >= whole.len() { break }
         out.push("/")
         start = stop + 1
     }
-    if out.is_empty() { "/" } else { out }
+    // A control character at the end has become a space.
+    let trimmed = out.trim()
+    if trimmed.is_empty() { "/" } else { trimmed }
 }
 
 /// An email address, a JWT, or a long run of random letters and digits.
@@ -121,7 +123,7 @@ priv fn is_private_part(part: str) -> bool {
     if part.len() < 6 { return false }
     let text = ""
     std.enc.push_percent_decode_lossy(mut text, part)
-    has_email(text) || is_token(text)
+    has_email(part) || has_email(text) || is_token(text)
 }
 
 /// Whether an email address stands anywhere in `text`. `@name` and `package@1.2.3` are not addresses.
