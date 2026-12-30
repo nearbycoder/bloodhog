@@ -221,7 +221,7 @@ priv fn push_place(mut out: str, w: World, p: Place, l: Land, box: str, size: (u
     if l.dot { out.push("<path class=\"ring\" d=\"M${l.x} ${l.y}h0\"/><path class=\"spot\" d=\"M${l.x} ${l.y}h0\"/>") }
     let x = (l.x * 50 + size.0 / 2) / size.0
     let y = (l.y * 50 + size.1 / 2) / size.1
-    out.push("</g></svg><span class=\"tip x$x z$y")
+    out.push("</g></svg><span class=\"tip x$x y$y")
     if y < 16 { out.push(" low") }
     out.push("\" aria-hidden=\"true\"><b>")
     esc(mut out, p.name)

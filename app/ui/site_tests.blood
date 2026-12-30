@@ -95,7 +95,7 @@ priv fn page_with_countries(rows: Vec<(core.Slice, u64)>, total: u64, where: Vec
     first.add(.All, .Ok(count_of("all events", total.to_i64())))
     let rest = Answers.new()
     rest.add(.Countries, .Ok(by_country(rows, total)))
-    let p = SitePage { site: core.Site { slug: "a", name: "A" }, mode: .Persistent, look: Look { compare: false, where: where.clone() }, metric: "people", first, rest, live: "", others: [], elsewhere: [], fresh: false }
+    let p = SitePage { site: core.Site { slug: "a", name: "A" }, mode: .Persistent, look: Look { compare: false, where: where.clone() }, metric: "people", first, rest, live: "", elsewhere: [], fresh: false }
     text_of(site_page(frame(), p))
 }
 
@@ -122,4 +122,18 @@ test "without a known country the panel says why, and how many visitors it is ab
 
 test "every country with a name has a place on the map, but Antarctica" {
     for line in COUNTRIES { for x in line.split("|") { assert charts.on_map(x[..2]) == !x.starts_with("AQ") } }
+}
+
+/// The list of all sites with these notes below it.
+priv fn noted(notes: Vec<str>) -> str {
+    let table = core.Answer { head: "", notes: notes.clone(), cols: ["site", "visitors", "change", "views", "events"], rows: [[.Text("a"), .Int(1), .Empty, .Int(1), .Int(1)]] }
+    home_rows(HomePage { look: Look {}, shelf: Shelf {}, table, sites: [SiteBrief { site: core.Site { slug: "a", name: "A" }, mode: .Persistent }], tags: [], all: 1, sparks: Sparks {}, now: 0, may_add: false })
+}
+
+test "what limits the numbers stays in sight, and what explains them waits behind a line" {
+    let html = noted(["left out 142 bot events. traffic=all includes them", "2 more sites match, which this token cannot see"])
+    let fold = html.find("How these numbers are counted")?
+    assert html.find("2 more sites match")? < fold
+    assert html.find("Left out 142 bot events")? > fold
+    assert !noted(["2 more sites match, which this token cannot see"]).contains("How these numbers")
 }

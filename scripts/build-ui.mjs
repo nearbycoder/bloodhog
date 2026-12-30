@@ -90,10 +90,10 @@ if (WebAssembly.Module.imports(wasm).length) throw new Error('the module asks fo
 
 // Comments and line breaks of the style sheet are for its authors.
 const small = (css) => css.toString().replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s*\n\s*/g, '')
-// A page without inline styles needs a class for each place of the box beside a point of a chart (x and y) or a
-// country of a map (x and z).
+// A page without inline styles needs a class for each place of the box beside a point of a chart.
 const times = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('')
-const places = times(51, (i) => `.x${i}{--at:${i / 50}}`) + times(201, (i) => `.y${i}{top:${i / 2}%}`) + times(51, (i) => `.z${i}{--down:${i / 50}}`)
+// The map reads its places as numbers from 0 to 1, in steps of a fiftieth.
+const places = times(51, (i) => `.x${i}{--at:${i / 50}}`) + times(201, (i) => `.y${i}{${i > 50 ? '' : `--down:${i / 50};`}top:${i / 2}%}`)
 // Whatever stands for a site on a page about many has the class q and its mark, and its lines have g and the mark. No
 // selector says "the same number", so each mark has a rule. 200 is MARKS of pkg/charts/many.blood.
 const lit = ':is(:hover,:focus-within,.on)'
