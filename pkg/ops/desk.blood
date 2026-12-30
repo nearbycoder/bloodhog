@@ -47,7 +47,21 @@ priv fn report(s: view store.Store, t: Turn, datasets: Vec<u32>, plan: core.Plan
     let snap = s.snapshot(datasets, t.until - now_ms())?
     defer s.release(move snap)
     let ask = s.ask(mut snap, datasets, plan, t.memory)?
-    provide { store.StoredShelf(snap) } { engine.run(ask)? }
+    let out = provide { store.StoredShelf(snap) } { engine.run(ask)? }
+    if link_note([p.site.clone() for p in ask.parts], plan.events) is .Some(n) { out.about.notes.push(n) }
+    out
+}
+
+/// What a number of followed links leaves out, when one of `events` is such a number.
+priv fn link_note(sites: Vec<core.Site>, events: Vec<core.EventRef>) -> Option<str> {
+    let places: Vec<str> = []
+    for x in sites {
+        for step in x.steps(events) ?? [] {
+            for m in step.any { if core.is_link_target(m.event) && !places.contains(m.event) { places.push(m.event.clone()) } }
+        }
+    }
+    if places.is_empty() { return .None }
+    .Some("${std.text.join(places, " ")}: links followed from pages with the counter, once for each view. People who got there any other way are not counted")
 }
 
 /// The sites of a call, with one dataset each.

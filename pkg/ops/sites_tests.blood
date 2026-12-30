@@ -24,7 +24,8 @@ test "a site is created with its goals, changed, archived and restored" {
         assert row(made, "goal @signup") == "goal @signup|joined"
         assert row(made, "goal @purchase") == "goal @purchase|purchase"
         assert row(made, "tz") == "tz|Europe/Berlin"
-        assert cell(made, "install", "value").contains("api_host: 'https://stats.example'")
+        assert cell(made, "install", "value").starts_with("<script async src=\"https://stats.example/t.js?k=bhp_")
+        assert cell(made, "install posthog-js", "value").contains("api_host: 'https://stats.example'")
         assert cell(made, "prod public key", "value").starts_with("bhp_")
         assert code_of(try d.sites_write(s, admin(), act(.Create, "my-app"))) == "conflict"
         assert (try d.sites_write(s, admin(), core.SitesWriteArgs { preset: .Some("sas"), ..act(.Update, "my-app") })) is .Err(e) && e.fix.contains("saas")

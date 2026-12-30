@@ -85,11 +85,14 @@ priv fn one_site(d: view Desk, s: view store.Store, all: store.Catalog, x: core.
             if t.what != "stored" { add(mut rows, "$name ${std.time.format_date(core.Zone.utc().date(t.day * core.DAY_MS))}", "${t.n} ${t.what}") }
         }
     }
-    if !public_key.is_empty() { add(mut rows, "install", snippet(d.origin, public_key)) }
+    if !public_key.is_empty() { for (name, code) in snippets(d.origin, public_key) { add(mut rows, name, code) } }
     core.Answer { head: "site ${x.slug}, times in ${x.zone}", notes: [], cols: ["setting", "value"], rows }
 }
 
 priv fn add(mut rows: Vec<Vec<core.Cell>>, name: str, value: str) { if !value.is_empty() { rows.push([.Text(name.clone()), .Text(value.clone())]) } }
 
-/// posthog-js, or any other PostHog SDK, pointed at this server.
-priv fn snippet(origin: str, key: str) -> str { "posthog.init('$key', { api_host: '${if origin.is_empty() { "https://ADDRESS-OF-THIS-SERVER" } else { origin }}' })" }
+/// Our own counter, and posthog-js or any other PostHog SDK pointed at this server.
+priv fn snippets(origin: str, key: str) -> Vec<(str, str)> {
+    let at = if origin.is_empty() { "https://ADDRESS-OF-THIS-SERVER" } else { origin.clone() }
+    [("install", "<script async src=\"$at/t.js?k=$key\"></script>"), ("install posthog-js", "posthog.init('$key', { api_host: '$at' })")]
+}

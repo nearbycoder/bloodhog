@@ -41,7 +41,9 @@ pub fn Desk.overview(d: view Desk, s: view store.Store, who: core.Access, a: cor
     if about.mixed_zones { notes.push("each site uses its own days") }
     if about.excluded.note() is .Some(n) { notes.push(n) }
     if lines.any({ l => l.has_goal }) {
-        notes.push("conversions are visitors who did @$MAIN_GOAL, and rate is their share")
+        let whose = if !lines.any({ l => l.blind }) { "visitors who did @$MAIN_GOAL" } else if lines.all({ l => l.blind }) { "views that led to @$MAIN_GOAL" } else { "visitors who did @$MAIN_GOAL, or views that led to it where only views are counted" }
+        notes.push("conversions are $whose, and rate is their share")
+        if link_note(at.sites, [.Goal(MAIN_GOAL.clone())]) is .Some(n) { notes.push(n) }
         if lines.any({ l => !l.has_goal }) { notes.push("without conversions: sites that have no goal $MAIN_GOAL. Set it with sites_write update SITE --goals $MAIN_GOAL=EVENT") }
     }
     let sites = if lines.len() == 1 { "1 site" } else { "${lines.len()} sites" }
@@ -49,7 +51,7 @@ pub fn Desk.overview(d: view Desk, s: view store.Store, who: core.Access, a: cor
     let head = "overview of $sites$env, ${about.dates}${if about.mixed_zones { "" } else { " ${about.zone}" }}, by ${core.wire_name(p.sort)}. change is against ${about.before_dates ?? "the range before"}"
     let zones = zones_of(at.sites)?
     let rows = [line_cells(l, zones[at.sites.find_index({ x => x.slug == l.slug }) ?? 0]) for l in lines]
-    drop_empty(core.Answer { head, notes, cols: ["site", "visitors", "change", "sessions", "views", "conversions", "rate", "revenue", "events", "errors", "last_event"], rows }, 5).page(p.cursor, p.limit, p.tag)?
+    drop_empty(core.Answer { head, notes, cols: ["site", "visitors", "change", "sessions", "views", "conversions", "rate", "revenue", "events", "errors", "last_event"], rows }, if lines.all({ l => l.blind }) { 1 } else { 5 }).page(p.cursor, p.limit, p.tag)?
 }
 
 priv fn fill_lines(s: view store.Store, t: Turn, a: core.OverviewArgs, mut lines: Vec<Line>, mut notes: Vec<str>) -> core.About needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
