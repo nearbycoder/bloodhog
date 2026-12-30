@@ -56,15 +56,15 @@ priv fn keep_aids(mut r: Reader, ask: Ask, part: Part, wanted: Set<u32>) needs {
 }
 
 /// The newest `limit` of the picked rows, and all that share the time of the last one or of the cursor.
-priv fn last_rows(ts: Vec<i64>, pick: Vec<u32>, limit: u64, after: core.Cursor) -> Vec<u64> {
+priv fn last_rows(times: Vec<i64>, pick: Vec<u32>, limit: u64, after: core.Cursor) -> Vec<u64> {
     let out: Vec<u64> = []
     let shown: i64 = match after { .Event { ts, seq: _ } => ts, .Start | .Row(_) => std.i64.MAX }
     let count: u64 = 0
     for i in 0..pick.len() {
         let row = pick[pick.len() - 1 - i].to_u64()
-        if count >= limit && ts[row] != ts[out[out.len() - 1]] { break }
+        if count >= limit && times[row] != times[out[out.len() - 1]] { break }
         out.push(row)
-        if ts[row] != shown { count += 1 }
+        if times[row] != shown { count += 1 }
     }
     out
 }

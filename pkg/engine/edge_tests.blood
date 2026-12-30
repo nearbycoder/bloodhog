@@ -1,0 +1,227 @@
+/// Limits, failures and sites of an unusual kind.
+namespace engine
+
+priv layer Shelf.Late(): Shelf {
+    fn read(segment: u64, column: u32, mut out: std.bytes.Bytes) fails { core.Error } { fail core.Error.new(.Internal, "read after the deadline", "") }
+    fn check() fails { core.Error } { fail core.Error.new(.Timeout, "too late", "ask for less") }
+}
+
+/// Every kind of question, over everything.
+priv fn one_of_each() -> Vec<core.Query> {
+    let all = core.Query { kind: .Trend, from: "2026-10-01", interval: .Week }
+    [
+        all.clone(),
+        core.Query { measure: "p90:props.ms", ..all.clone() },
+        core.Query { kind: .Funnel, events: ["$$pageview", "@buy"], interval: .Auto, ..all.clone() },
+        core.Query { kind: .Retention, events: ["$$pageview"], ..all.clone() },
+        core.Query { kind: .Lifecycle, ..all.clone() },
+        core.Query { kind: .Sessions, ..all.clone() },
+        core.Query { kind: .Web, by: .Some("page"), interval: .Auto, ..all.clone() },
+        core.Query { kind: .Overlap, interval: .Auto, ..all.clone() },
+        core.Query { kind: .Revenue, ..all.clone() },
+        core.Query { kind: .Errors, interval: .Auto, ..all.clone() },
+    ]
+}
+
+priv fn code_of(r: Result<core.Report, core.Error>) -> str { match r { .Ok(_) => "ok", .Err(e) => core.wire_name(e.code) } }
+
+test "every kernel stops at the deadline, at the memory limit and at a missing or broken blob" {
+    let c = new_case(61, 600, 2, 45)?
+    let empty = Blobs.new()
+    let broken = Blobs.new()
+    for s in c.stored.segments { for column in s.columns { broken.held.insert(blob_key(s.id, column), [1, 2, 3]) } }
+    for q in one_of_each() {
+        let ask = test_ask(c, q)?
+        assert code_of(try ask_engine(c, ask)) == "ok"
+        assert code_of(provide { Shelf.Late() } { try run(ask) }) == "timeout"
+        assert code_of(provide { Shelf.Memory(empty) } { try run(ask) }) == "corrupt"
+        assert code_of(provide { Shelf.Memory(broken) } { try run(ask) }) == "corrupt"
+        ask.memory = 100
+        assert code_of(try ask_engine(c, ask)) == "too_expensive"
+    }
+}
+
+test "every kernel answers with nothing when there is nothing" {
+    let c = Case { world: World { rows: [], parts: 2, days: 45 }, stored: Stored { blobs: Blobs.new(), segments: [], fresh: [] }, now: START + 45 * core.DAY_MS }
+    for q in one_of_each() { assert code_of(try ask_engine(c, test_ask(c, q)?)) == "ok" }
+    let none = test_ask(c, one_of_each()[0])?
+    none.parts.clear()
+    assert code_of(try ask_engine(c, none)) == "not_found"
+}
+
+test "an id nobody knows is an error and not a smaller number" {
+    let c = new_case(62, 600, 1, 45)?
+    let people = test_ask(c, one_of_each()[0])?
+    people.parts[0].people.truncate(20)
+    assert code_of(try ask_engine(c, people)) == "corrupt"
+    let names = test_ask(c, one_of_each()[2])?
+    names.parts[0].names.truncate(8)
+    assert code_of(try ask_engine(c, names)) == "corrupt"
+    let outside = test_ask(c, core.Query { by: .Some("person.tier"), interval: .Total, ..one_of_each()[0].clone() })?
+    outside.parts[0].outside.clear()
+    assert code_of(try ask_engine(c, outside)) == "internal"
+}
+
+/// `count` people, each with one purchase and one view of a page of their own, and one who did it all again.
+priv fn many_values(count: u64) -> Case fails { core.Error } {
+    let w = World { rows: [], parts: 1, days: 3 }
+    for i in 0..count * 2 {
+        let who = if i < count { i + 1 } else { count + 1 }
+        for name in [1u32, 5] {
+            let row = core.Row {
+                dataset: 1,
+                ids: core.Ids { name, aid: who.to_u32(), session: who, groups: [0, 0, 0, 0, 0] },
+                event: core.Event { ts: START + i.to_i64() * 1000, received_at: START, uuid: std.Uuid.nil(), name: NAMES[name.to_u64()].clone(), id_kind: .Device, source: .Web, path: "/p${i % count}", country: "DE" },
+            }
+            if name == 5 {
+                row.event.amount = .Some((i % count).to_i64())
+                row.event.currency = "EUR"
+            }
+            w.rows.push(row)
+        }
+    }
+    let stored = store_world(w, 7)?
+    Case { world: w, stored, now: START + 2 * core.DAY_MS }
+}
+
+priv fn many_ask(c: Case, q: core.Query, count: u64) -> Ask fails { core.Error } {
+    let ask = test_ask(c, core.Query { from: "2026-09-30", tz: .Some("UTC"), by: .Some("page"), ..q.clone() })?
+    ask.parts[0].people = [i.to_u32() for i in 0..count + 2]
+    ask
+}
+
+test "values past the first 1,000 are together, and people in them count once" {
+    let c = many_values(1500)?
+    let users = ask_engine(c, many_ask(c, core.Query { kind: .Trend }, 1500)?)?
+    let .Trend(t) = users.data else { assert false; return }
+    assert t.values == 1500 && t.series.len() == 1001 && t.series[1000].key is .Other
+    // Two people for each of the first 1,000. The others: 500 of their own and the one who saw all.
+    assert t.series[0].total == core.Cell.Int(2) && t.series[1000].total == core.Cell.Int(501)
+    let days = ask_engine(c, many_ask(c, core.Query { kind: .Trend, interval: .Day, compare: .Previous }, 1500)?)?
+    let .Trend(d) = days.data else { assert false; return }
+    assert d.series[1000].points == [.Int(0), .Int(501), .Int(0)] && d.series[1000].before == .Some(core.Cell.Int(0))
+    let median = ask_engine(c, many_ask(c, core.Query { kind: .Trend, events: ["purchase"], measure: "p50:amount" }, 1500)?)?
+    let .Trend(m) = median.data else { assert false; return }
+    assert m.series[0].total == core.Cell.Cash(core.Money { minor: 1499, currency: "EUR" })
+    // Amounts 0 to 499, each twice.
+    assert m.series[1000].key is .Other && m.series[1000].total == core.Cell.Cash(core.Money { minor: 250, currency: "EUR" })
+    let web = ask_engine(c, many_ask(c, core.Query { kind: .Web }, 1500)?)?
+    let .Visits(v) = web.data else { assert false; return }
+    assert v.rows.len() == 1001 && v.values == 1500
+    assert v.rows[1000].now.visitors == 501 && v.rows[1000].now.sessions == 501 && v.rows[1000].now.views == 1000
+    let money = ask_engine(c, many_ask(c, core.Query { kind: .Revenue }, 1500)?)?
+    let .Revenue(r) = money.data else { assert false; return }
+    assert r.rows.len() == 1001 && r.rows[1000].now == core.Takings { gross: 249_500, refunds: 0, orders: 1000, buyers: 501 }
+    let funnel = ask_engine(c, many_ask(c, core.Query { kind: .Funnel, events: ["$$pageview", "purchase"] }, 1500)?)?
+    let .Funnel(f) = funnel.data else { assert false; return }
+    // An actor is in one group only, that of the first step.
+    assert f.groups.len() == 1001 && f.groups[1000].steps[1].actors == 500
+}
+
+test "a site that counts views only has views, sources and goals but no people" {
+    let c = new_case(63, 1200, 3, 45)?
+    let all = core.Query { kind: .Trend, from: "2026-10-01", interval: .Total }
+    let alone = test_ask(c, core.Query { sites: ["site-1"], ..all.clone() }, [0])?
+    alone.parts.truncate(1)
+    for q in one_of_each() {
+        let ask = test_ask(c, q, [0])?
+        ask.parts.truncate(1)
+        let needs_people = q.kind is .Funnel | .Retention | .Lifecycle | .Overlap || (q.kind is .Trend && q.measure == "users")
+        assert code_of(try ask_engine(c, ask)) == (if needs_people { "bad_argument" } else { "ok" })
+    }
+    // Over several sites it is left out of what needs people, and the answer says so.
+    let q = core.Query { by: .Some("site"), ..all.clone() }
+    let mixed = ask_engine(c, test_ask(c, q, [0])?)?
+    let .Trend(t) = mixed.data else { assert false; return }
+    assert t.series.len() == 2 && mixed.about.notes.any({ n => n.contains("site-1 counts views only") })
+    std.test.assert_eq_str("", trend_problem(c, q, [0]), "")
+    std.test.assert_eq_str("", trend_problem(c, core.Query { measure: "events", by: .Some("channel"), ..all.clone() }, [0, 1, 2]), "")
+    let web = ask_engine(c, test_ask(c, core.Query { kind: .Web, by: .Some("site"), events: ["play"], ..all.clone() }, [0])?)?
+    let .Visits(v) = web.data else { assert false; return }
+    let row = v.rows.find_index({ x => x.key == core.Slice.Is("site-1") }) ?? 0
+    assert v.rows[row].now.views > 0 && v.rows[row].now.visitors == 0 && v.rows[row].now.sessions == 0
+}
+
+test "a page load carries its source to the goal it reached" {
+    let w = World { rows: [], parts: 1, days: 2 }
+    for i in 0..30u64 {
+        let source = if i % 3 == 0 { "news.example" } else { "" }
+        for k in 0..3u64 {
+            // Two of three page loads from news.example go on to play, and one of ten others.
+            if k == 1 && !(if i % 3 == 0 { i % 9 != 0 } else { i % 10 == 1 }) { continue }
+            let name: u64 = match k { 0 => 1, 1 => 10, _ => 9 }
+            let row = core.Row {
+                dataset: 1,
+                ids: core.Ids { name: name.to_u32() },
+                event: core.Event { ts: START + (i * 60_000 + k * 500).to_i64(), received_at: START, uuid: std.Uuid.nil(), name: NAMES[name].clone(), source: .Web, view: "v$i", path: "/", entry: .Some(core.Entry { referrer: source.clone() }) },
+            }
+            if k == 2 { prop(mut row, 6, .Int(4000)) }
+            w.rows.push(row)
+        }
+    }
+    let stored = store_world(w, 9)?
+    let c = Case { world: w, stored, now: START + core.DAY_MS }
+    let got = ask_engine(c, test_ask(c, core.Query { kind: .Web, events: ["play"], by: .Some("referrer"), from: "2026-10-01", tz: .Some("UTC") }, [0])?)?
+    let .Visits(v) = got.data else { assert false; return }
+    let news = v.rows.find_index({ x => x.key == core.Slice.Is("news.example") }) ?? 9
+    assert v.rows[news].now == core.Visit { views: 10, converted: 6, engaged_ms: 40_000 }
+    assert v.total.now == core.Visit { views: 30, converted: 8, engaged_ms: 120_000 }
+}
+
+test "a thousand datasets are one line each" {
+    let mem = MemTable.new()
+    let blobs = Blobs.new()
+    let segments: Vec<Segment> = []
+    let w = Writer.new(3)
+    let next: u64 = 1
+    for round in 0..2u64 {
+        for d in 0..1000u64 {
+            for k in 0..d % 7 + 1 {
+                mem.add(core.Row { dataset: d.to_u32() + 1, ids: core.Ids { name: 1, aid: (k + round).to_u32() + 1 }, event: core.Event { ts: START + (round * 1000 + k).to_i64(), received_at: START, uuid: std.Uuid.nil(), name: "$$pageview", id_kind: .User, source: .Web } })
+            }
+        }
+        if round == 0 { for e in std.mem.replace(mut mem, MemTable.new()).freeze().encode(mut next, mut w) { blobs.put(e); segments.push(e.segment.clone()) } }
+    }
+    let c = Case { world: World { rows: [], parts: 0, days: 1 }, stored: Stored { blobs, segments, fresh: [mem.freeze()] }, now: START + core.DAY_MS }
+    let ask = test_ask(c, core.Query { kind: .Trend, by: .Some("site"), from: "2026-09-30", tz: .Some("UTC") })?
+    for d in 0..1000u64 {
+        ask.parts.push(Part {
+            dataset: core.Dataset { id: d.to_u32() + 1, site: "s$d", env: .Prod },
+            zone: core.Zone.utc(),
+            site: core.Site { slug: "s$d", name: "" },
+            segments: [s.clone() for s in c.stored.segments if s.dataset == d.to_u32() + 1],
+            names: ["", "$$pageview"],
+            keys: [""],
+            people: [i.to_u32() for i in 0..10],
+        })
+    }
+    let got = ask_engine(c, ask)?
+    let .Trend(t) = got.data else { assert false; return }
+    assert t.series.len() == 1000 && t.values == 1000
+    for s in t.series {
+        let d = std.num.parse_u64(match s.key { .Is(x) => x[1..].clone(), _ => "" })?
+        assert s.total == core.Cell.Int((d % 7 + 2).to_i64())
+    }
+}
+
+test "a set of pairs counts the same as bitsets and as a table" {
+    let r = std.rand.seeded(8)
+    let u = Uniq.new()
+    let truth = Set.new<(u64, u64)>()
+    let was_dense = false
+    for i in 0..60_000 {
+        let cell = r.below(if i < 5000 { 5 } else { 4000 })
+        let who = if chance(mut r, 50) { r.below(500) } else { r.below(4_000_000) }
+        assert u.add(cell, who) == truth.insert((cell, who))
+        if u.dense { was_dense = true }
+    }
+    assert was_dense && !u.dense && u.len() == truth.len() && u.size() < 8_000_000
+    let counts = u.counts(4000)
+    let sums: Vec<u64> = Vec.filled<u64>(4000, 0)
+    u.each { cell, who => if truth.contains((cell, who)) { sums[cell] += 1 } }
+    assert counts == sums
+    for _ in 0..1000 {
+        let pair = (r.below(4000), r.below(500))
+        assert u.has(pair.0, pair.1) == truth.contains(pair)
+    }
+}
