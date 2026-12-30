@@ -36,7 +36,7 @@ This document is binding. If code needs to differ, change this file in the same 
 | `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script; files with `site` in their name are for the website |
 | `tests/deploy/` | | | the release script against a repository on disk, whether the files that say how bloodhog runs agree, and the script that makes the table of countries |
 | `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the counter in a real browser, the MCP SDKs, REST and the CLI, checked against a count made in the test |
-| `tests/ui/` | | | the pages in a real headless Chrome with made-up traffic, `crowd.mjs` with worlds of 130 sites, 3 sites, 1 site and 12 visitors, `start.mjs`, which leaves one running to look at, and `shots.mjs`, which takes pictures of all pages |
+| `tests/ui/` | | | the pages in a real headless Chrome with made-up traffic, `crowd.mjs` with worlds of 130 sites, 3 sites, 1 site and 12 visitors, `start.mjs`, which leaves one running to look at, `shots.mjs`, which takes pictures of all pages, and `readme-shots.mjs`, which makes the pictures and the answer in the README again from the fixed traffic of `sample.mjs` |
 | `tests/site/` | | | the program of the website driven from outside over HTTP: every file, and paths and headers that no browser sends |
 | `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
