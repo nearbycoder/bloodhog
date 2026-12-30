@@ -102,6 +102,11 @@ test "a password is changed with the current one, which ends the other sessions 
         let new = s.change_password(here.user.id, "a long password", "another password", .Some(mail_of(.Changed)))?
         assert s.signed_in(here.token)? is .None && s.signed_in(new.token)? is .Some(_)
         assert ask(s, "SELECT count(*) FROM link WHERE kind=1")? == 0
+        // The mail with that link had not left yet, and does not any more.
+        assert s.mails(9)?.find({ m => m.kind is .NewPassword }) is .Some(m) && m.state is .GivenUp && m.error.contains("link ended")
+        assert ask(s, "SELECT count(*) FROM mail_secret JOIN mail ON mail.id=mail WHERE kind=1")? == 0 && ask(s, "SELECT length(text) FROM mail WHERE kind=1")? == 0
+        // Both are in the audit log, as before.
+        assert ask(s, "SELECT count(*) FROM audit WHERE action='user.password'")? == 1 && ask(s, "SELECT count(*) FROM audit WHERE action='user.login'")? == 3
     }
 }
 

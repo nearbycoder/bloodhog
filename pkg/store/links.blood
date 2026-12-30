@@ -25,8 +25,10 @@ priv fn put_link(mut c: Conn, user: u32, kind: LinkKind, secret: str) needs { st
     let _ = conn_run(mut c, "INSERT INTO link(hash,user,kind,expires) VALUES(?,?,?,?)", [text(token_hash(secret)), int(user.to_i64()), int(link_code(kind)), int(now_ms() + ms)])?
 }
 
-priv fn drop_links(mut c: Conn, user: u32) needs { std.sys.Fs } fails { core.Error } {
+/// Ends every link of the user, and with it the mails that would still bring one.
+priv fn drop_links(mut c: Conn, user: u32) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let _ = conn_run(mut c, "DELETE FROM link WHERE user=?", [int(user.to_i64())])?
+    end_link_mails(mut c, user)?
 }
 
 /// Adds a user without a password, the link that lets them choose one, and the mail with it.
@@ -40,12 +42,17 @@ pub fn Store.invite(s: view Store, who: str, email: str, member: Member, secret:
     } }?
 }
 
+/// A link would not work for them.
+pub fn shut_out(email: str) -> core.Error { core.Error.new(.Conflict, "$email may not sign in, so no invitation was sent", "let them sign in first: on the page People, or with members set $email --enabled") }
+
 /// Another invitation for somebody who has not chosen a password yet. The earlier link stops working.
 pub fn Store.invite_again(s: view Store, who: str, id: u32, secret: str, mail: NewMail) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     change<()>(s, log_of(who, "user.invite", "user $id", "again"), false) { mut c, mut _ => try {
-        if !user_row(mut c, id)?.invited { fail core.Error.new(.Conflict, "they have a password already", "they can choose a new one on the sign-in page") }
-        drop_links(mut c, id)?
+        let u = user_row(mut c, id)?
+        if !u.invited { fail core.Error.new(.Conflict, "they have a password already", "they can choose a new one on the sign-in page") }
+        if u.disabled { fail shut_out(u.email) }
         drop_mails(mut c, id)?
+        drop_links(mut c, id)?
         put_link(mut c, id, .Invitation, secret)?
         put_mail(mut c, id, mail)?
     } }?
@@ -116,18 +123,22 @@ pub fn Store.use_link(s: view Store, secret: str, password: str, notice: Option<
 }
 
 /// Changes the password of somebody who is signed in and knows the current one. They are signed out everywhere and
-/// signed in again here.
+/// signed in again here, in the same step: a password somebody else sets right after this one ends that session too.
 pub fn Store.change_password(s: view Store, id: u32, current: str, password: str, notice: Option<NewMail>) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE id=? AND disabled=0", [int(id.to_i64())])? }?
     let .Some(r) = row else { fail core.Error.new(.NotFound, "no user $id", "sign in again") }
     if !is_password(current, as_text(r[8])) { fail core.Error.new(.Forbidden, "the current password is wrong", "type the password you signed in with") }
     if current == password { fail core.Error.bad("the new password is the current one", "choose another one") }
     let phc = hash_password(password)?
-    change<()>(s, log_of(as_text(r[1]), "user.password", "user $id"), false) { mut c, mut _ => try {
+    let (token, one) = new_login(id)?
+    let user = change<User>(s, log_of(as_text(r[1]), "user.password", "user $id"), false) { mut c, mut _ => try {
         // Somebody else may have changed it while this was hashed.
-        if conn_int(mut c, "SELECT count(*) FROM user WHERE id=? AND password=?", [int(id.to_i64()), text(as_text(r[8]))])? == 0 { fail core.Error.new(.Conflict, "the password was just changed", "sign in again") }
+        let u = user_with(mut c, id, as_text(r[8])) catch { e => fail if e.code is .Unauthorized { core.Error.new(.Conflict, "the password was just changed", "sign in again") } else { e } }
         put_password(s, mut c, id, phc)?
         if notice is .Some(m) { put_mail(mut c, id, m)? }
+        insert_login(mut c, one)?
+        add_entry(mut c, login_entry(id), one.created)?
+        u
     } }?
-    open_login(s, id)?
+    Login { user, token, expires: one.expires }
 }

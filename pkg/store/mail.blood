@@ -45,6 +45,8 @@ pub struct DueMail {
     pub html: str
     pub text: str
     pub stop: str
+    /// The secret in the texts, or empty. Whoever writes down what a service said has to take it out.
+    pub secret: str = ""
     /// Tries before this one.
     pub tries: u64
     pub until: i64
@@ -98,23 +100,35 @@ priv fn drop_mails(mut c: Conn, user: u32) needs { std.sys.Fs } fails { core.Err
     let _ = conn_run(mut c, "DELETE FROM mail WHERE user=? AND state=0", [int(user.to_i64())])?
 }
 
+/// Gives up the mails to somebody that would bring a link which has ended.
+priv fn end_link_mails(mut c: Conn, user: u32) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    for r in conn_rows(mut c, "SELECT id FROM mail WHERE user=? AND state=0 AND EXISTS (SELECT 1 FROM mail_secret WHERE mail_secret.mail=mail.id)", [int(user.to_i64())])? {
+        wipe_mail(mut c, as_int(r[0]))?
+        let _ = conn_run(mut c, "UPDATE mail SET state=2, error='its link ended before it was sent', ended=? WHERE id=?", [int(now_ms()), int(as_int(r[0]))])?
+    }
+}
+
 /// The mail that waited longest of those that are due.
 pub fn Store.due_mail(s: view Store) -> Option<DueMail> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "SELECT id, mark, kind, address, subject, html, text, coalesce((SELECT secret FROM mail_secret WHERE mail_secret.mail=mail.id), ''), stop, tries, until FROM mail WHERE state=0 AND next<=? ORDER BY next, id LIMIT 1", [int(now_ms())])? }?
     let .Some(r) = row else { return .None }
     let secret = as_text(r[7])
-    .Some(DueMail { id: as_int(r[0]), mark: as_text(r[1]), kind: mail_from(as_int(r[2])), to: as_text(r[3]), subject: as_text(r[4]), html: as_text(r[5]).replace(SECRET_MARK, secret), text: as_text(r[6]).replace(SECRET_MARK, secret), stop: as_text(r[8]), tries: as_uint(r[9]), until: as_int(r[10]) })
+    .Some(DueMail { id: as_int(r[0]), mark: as_text(r[1]), kind: mail_from(as_int(r[2])), to: as_text(r[3]), subject: as_text(r[4]), html: as_text(r[5]).replace(SECRET_MARK, secret), text: as_text(r[6]).replace(SECRET_MARK, secret), stop: as_text(r[8]), secret, tries: as_uint(r[9]), until: as_int(r[10]) })
 }
 
 priv const MAX_MAIL_ERROR: u64 = 500
 
 /// Writes down that a mail was sent, or, with a reason, that it was given up. Its texts go, also from the log of the
-/// database, unless a backup or a query needs that at this moment. Then the next upkeep empties it.
-pub fn Store.end_mail(s: view Store, id: i64, error: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+/// database, unless a backup or a query needs that at this moment. Then the next upkeep empties it. The link in a mail
+/// that was given up ends too, because nobody has it who should, unless the mail `may_have_gone`.
+pub fn Store.end_mail(s: view Store, id: i64, error: str = "", may_have_gone: bool = false) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let state: i64 = if error.is_empty() { 1 } else { 2 }
     with_writer<(), core.Error>(s) { mut w =>
         conn_tx<(), core.Error>(mut w.conn) { mut c =>
-            let _ = conn_run(mut c, "UPDATE mail SET state=?, tries=tries+1, error=?, ended=? WHERE id=? AND state=0", [int(state), text(core.clip(core.one_line(error), MAX_MAIL_ERROR)), int(now_ms()), int(id)])?
+            let _ = conn_run(mut c, "UPDATE mail SET state=?, tries=tries+1, error=?, ended=? WHERE id=? AND state<>1", [int(state), text(core.clip(core.one_line(error), MAX_MAIL_ERROR)), int(now_ms()), int(id)])?
+            if state == 2 && !may_have_gone {
+                for r in conn_rows(mut c, "SELECT secret FROM mail_secret WHERE mail=?", [int(id)])? { let _ = conn_run(mut c, "DELETE FROM link WHERE hash=?", [text(token_hash(as_text(r[0])))])? }
+            }
             wipe_mail(mut c, id)?
         }?
         tidy_log(mut w)?
