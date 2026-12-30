@@ -123,3 +123,28 @@ test "sites of three time zones each keep their own days, and a day that is not 
         assert b.notes.any({ n => n.contains("each site uses its own days") })
     }
 }
+
+test "the hours of sites in two time zones have the names of one clock, and all of them are in the sum" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        for (slug, tz) in [("docs", "Europe/Berlin"), ("app", "America/Los_Angeles")] {
+            let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Create, site: slug.clone(), tz: .Some(tz.clone()) })?
+            put(s, dataset_of(s.catalog(), slug, .Prod)?.id, [event(i, "$$pageview", "v$i", NOON - i.to_i64() * 3_600_000 - 60_000) for i in 0..60])?
+        }
+        let ranges: Vec<(str, u64)> = [("today", 14), ("24h", 24)]
+        for (from, hours) in ranges {
+            let b = d.sites_board(s, admin(), BoardArgs { sites: ["app", "docs"], from: from.clone() })?
+            // Noon in Greenwich is 05:00 in Los Angeles, where 5 hours of the day are over. In Berlin it is 14:00.
+            assert b.interval is .Hour && b.clock == b.sites[0].site.zone && b.buckets.len() == hours
+            for i in 1..b.buckets.len() { assert b.buckets[i - 1].from < b.buckets[i].from && b.buckets[i - 1].label < b.buckets[i].label }
+            let sum: f64 = 0.0
+            for v in b.points(.Views) { sum += v ?? 0.0 }
+            assert b.of_range(.Views) == .Some(sum) && b.has_gaps() == (from == "today")
+            assert !b.notes.any({ n => n.contains("own days") })
+        }
+        assert d.sites_board(s, admin(), BoardArgs { sites: ["app"], from: "today" })?.clock.is_empty()
+        assert d.sites_board(s, admin(), BoardArgs { sites: ["app", "docs"], from: "7d" })?.clock.is_empty()
+    }
+}

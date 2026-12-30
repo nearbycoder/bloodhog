@@ -86,10 +86,10 @@ pub fn closest(want: str, names: [str]) -> Vec<str> {
     [scored[i].1.clone() for i in 0..std.num.min(scored.len(), 3)]
 }
 
-/// `did you mean a, b?` or `fallback` when nothing is close.
+/// `did you mean a, b? If not, ...`, or only `fallback` when nothing is close. It begins with a small letter.
 pub fn hint(want: str, names: [str], fallback: str) -> str {
     let near = closest(want, names)
-    if near.is_empty() { fallback.clone() } else { "did you mean ${std.text.join(near, ", ")}? $fallback" }
+    if near.is_empty() { fallback.clone() } else { "did you mean ${std.text.join(near, ", ")}? If not, $fallback" }
 }
 
 /// Levenshtein distance in bytes. Names longer than 64 bytes are compared by their first 64.

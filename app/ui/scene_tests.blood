@@ -43,6 +43,19 @@ test "a rate of a few visitors is told as a count, and nothing is compared with 
     assert delta_of(.Some(50_000.0), .Some(1.0), .Views).text == "over 999%" && delta_of(.Some(5.0), .Some(5.0), .Views) == Delta { text: "0%" }
 }
 
+test "a page says whose clock its hours have, and which hours lack a site" {
+    let s = scene("", [shop("shop", 40, 40, 4), shop("blog", 40, 40, 4)])
+    assert s.hours().is_empty()
+    s.board.interval = .Hour
+    assert s.hours().is_empty()
+    s.board.clock = "Europe/Berlin"
+    assert s.hours() == "Hours are in Europe/Berlin time."
+    s.board.sites[0].covers[0] = .Outside
+    assert s.hours().ends_with("so not every hour has all sites.")
+    // Hours of a report with another clock are found by their moment, and not by their name.
+    assert !s.has_period(0, core.Bucket { from: 0, to: 1, label: "2026-12-04", partial: false }) && s.has_period(1, core.Bucket { from: 0, to: 1, label: "2026-12-04", partial: false })
+}
+
 test "the field for a site leads to it with the same range, or puts it on the chart it came from" {
     assert go_to("/compare?from=7d&s=shop.4&sort=name", "shop.4", "blog", true) == "/compare?from=7d&s=shop.4~blog.1&sort=name"
     assert go_to("/?from=7d&tag=x", "", "blog", false) == "/sites/blog?from=7d"

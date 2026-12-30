@@ -118,6 +118,34 @@ test "all sites together have the days of every site, and such a day is over whe
     assert two.start(.Views) == .Some(1)
 }
 
+test "an average is not shown on a day outside of the site's range, also when the days before are known" {
+    // A range up to yesterday: all days are over, and so are those before it.
+    let whole = steady(24)
+    whole.covers = [.Whole for _ in 0..14]
+    let b = board_of([on_days(whole, 0, 15), on_days(whole, 1, 15)])
+    assert b.site_weeks(b.sites[1], .Visitors)[0] is .None && b.weeks(.Visitors)[0] is .None && b.weeks(.Visitors)[1] == .Some(48.0)
+}
+
+test "an hour of all sites is the sum of those that have it, for midnight is not the same for all" {
+    // The first has begun its day nine hours earlier. The last has no visitors to count.
+    let early = curve(level(2, 12), level(1, 12))
+    let late = on_days(curve(level(5, 3), level(4, 3)), 9, 12)
+    let b = board_of([early.clone(), late, BoardSite { counts_views: true, ..early.clone() }], .Hour)
+    assert line(b.points(.Visitors)) == "2 2 2 2 2 2 2 2 2 7 7 7" && line(b.points(.Visitors, true)) == "1 1 1 1 1 1 1 1 1 5 5 5"
+    assert b.has_gaps() && b.start(.Visitors) == .Some(0) && b.end(.Visitors) == .Some(End { at: 11, open: true })
+    assert !board_of([early], .Hour).has_gaps() && !three_zones().has_gaps()
+}
+
+test "a week that is not over is no loss" {
+    let b = board_of([curve([40, 40, 40, 40, 10], level(40, 5))], .Week)
+    assert line(b.growth(b.sites[0], .Visitors, false) ?? []) == "0 0 0 0 -"
+    // Nor is the week in which a site began.
+    let new = board_of([curve([0, 9, 40, 80, 5], level(0, 5), Option<u64>.Some(1))], .Week)
+    assert line(new.growth(new.sites[0], .Visitors, false) ?? []) == "- - 0 1 -"
+    let days = board_of([steady(3)])
+    assert (days.growth(days.sites[0], .Visitors, false) ?? [])[13] is .None
+}
+
 test "a period cut by the start of the range is no first week" {
     let x = curve([3, 40, 40, 40, 5], [40, 40, 40, 40, 40])
     x.covers[0] = .Part

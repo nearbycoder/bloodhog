@@ -254,12 +254,9 @@ priv fn true_actor(t: Truth, c: Case, i: u64, a: core.Actor) -> str {
 /// The index of the bucket that holds `ts`.
 priv fn bucket_at(list: Vec<core.Bucket>, ts: i64) -> u64 { list.find_index({ b => ts >= b.from && ts < b.to }) ?? list.len() }
 
-/// Sites share the days of the calendar and the moments of an hour.
-priv fn period_key(p: core.Plan, b: core.Bucket) -> str { if p.interval is .Hour { "${b.from}" } else { b.label.clone() } }
-
 priv fn frame_for(t: Truth, part: u64) -> core.Frame fails { core.Error } {
     let p = t.ask.parts[part]
-    t.ask.plan.frame(p.zone, p.site.week_start, t.ask.now)?
+    t.ask.plan.frame(p.zone, p.site.week_start, t.ask.now, .Some(t.ask.parts[common_zone(t.ask)].zone.clone()))?
 }
 
 priv fn ask_engine(c: Case, ask: Ask) -> core.Report fails { core.Error } { provide { Shelf.Memory(c.stored.blobs) } { run(ask)? } }

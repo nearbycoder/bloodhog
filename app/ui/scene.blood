@@ -93,6 +93,12 @@ pub fn Scene.about(s: Scene) -> str {
     "${s.label(s.metric)}${if s.metric is .Rate { "" } else { each }}${if s.weeks { ", average of 7 days" } else { "" }}"
 }
 
+/// Whose clock names the hours, and why some sites are not in all of them. Empty when all sites have one time.
+pub fn Scene.hours(s: Scene) -> str {
+    if s.board.clock.is_empty() { return "" }
+    "Hours are in ${s.board.clock} time.${if s.board.has_gaps() { " Each site counts from its own midnight, so not every hour has all sites." } else { "" }}"
+}
+
 pub fn metric_unit(m: core.Metric) -> charts.Unit { if m is .Rate { .Share } else { .Count } }
 
 /// The number of site `i` over the range. A rate of fewer than `FEW` visitors is told as `2 of 3`, and nothing as `none`.

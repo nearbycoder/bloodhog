@@ -81,10 +81,10 @@ priv fn join_halves(at: Picked, interval: core.Interval, now: Half, before: Half
     }
     let notes = at.notes.clone()
     for n in now.all.about.notes { notes.push(n.clone()) }
-    if now.all.about.mixed_zones { notes.push("each site uses its own days. All sites together have the days that every one of them has") }
+    if now.all.about.mixed_zones && !(interval is .Hour) { notes.push("each site uses its own days. All sites together have the days that every one of them has") }
     if now.all.about.excluded.note() is .Some(n) { notes.push(n) }
     if link_note(at.sites, [.Goal(core.MAIN_GOAL.clone())]) is .Some(n) { notes.push(n) }
-    core.Board { buckets: now.all.buckets.clone(), interval, dates: now.all.about.dates.clone(), before_dates: before.all.about.dates.clone(), sites, notes }
+    core.Board { buckets: now.all.buckets.clone(), interval, clock: now.all.clock.clone(), dates: now.all.about.dates.clone(), before_dates: before.all.about.dates.clone(), sites, notes }
 }
 
 priv fn tile_of(v: core.Visit, people: u64) -> core.Tile { core.Tile { visitors: people, views: v.views, loads: v.loads, conversions: v.converted } }
