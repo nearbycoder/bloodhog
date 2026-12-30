@@ -139,7 +139,7 @@ priv fn batches(ask: Ask, part: Part, range: core.Range) -> Vec<Batch> fails { c
     let blind = part.dataset.id_mode is .Views
     let whole = Batch { from: range.from, to: range.to, until: range.to + day, since: range.from }
     // Whether an event is such a goal depends on its visit, which can be in any batch.
-    if !blind { for step in part.site.steps(ask.plan.events)? { for m in step.any { if m.where.any({ f => f.field is .Column(c) && c.is_session() }) { return [Batch { since: range.from - CREDIT_MS, ..whole }] } } } }
+    if !blind { for step in plan_steps(ask.plan, part.site)? { for m in step.any { if m.where.any({ f => f.field is .Column(c) && c.is_session() }) { return [Batch { since: range.from - CREDIT_MS, ..whole }] } } } }
     let most = std.num.max(std.num.min(ask.batch, ask.memory / BATCH_BYTES), 1)
     let all = pieces(ask, part, range.from - day, range.to + day)
     let rows: u64 = 0

@@ -74,7 +74,11 @@ pub fn outside_fields(plan: core.Plan, site: core.Site) -> Vec<core.Field> fails
 }
 
 /// The events a plan is about, in the words of one site.
-priv fn plan_steps(p: core.Plan, site: core.Site) -> Vec<core.Step> fails { core.Error } { if p.kind is .Revenue { money_steps(p, site)? } else { site.steps(p.events)? } }
+priv fn plan_steps(p: core.Plan, site: core.Site) -> Vec<core.Step> fails { core.Error } {
+    if p.kind is .Revenue { return money_steps(p, site)? }
+    if p.own_goals && p.events.any({ e => e is .Goal(name) && !site.goals.any({ g => g.name == name }) }) { return [] }
+    site.steps(p.events)?
+}
 
 priv fn is_outside(f: core.Field) -> bool { f is .Person(_) | .Group(_) | .GroupProp { .. } | .Column(.User) }
 

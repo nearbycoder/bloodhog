@@ -237,33 +237,39 @@ priv fn counted_twice(people: Uniq, slots: Slots) -> Vec<u64> {
 
 priv fn is_event_field(f: core.Field) -> bool { !is_visit_field(f) && !is_site(f) }
 
+priv fn new_sums() -> Sums { Sums { all: core.Visit {}, people: Uniq.new(), goals: Uniq.new(), crowd: 0, loose: [] } }
+
 /// Goes through the visits of the range, or of the one before it, and fills the cuts that are on.
 priv fn add_up(mut r: Reader, ask: Ask, axis: Axis, earlier: bool, tell: bool, mut cuts: Vec<Cut>) -> Sums needs { Shelf } fails { core.Error } {
-    let p = ask.plan
-    let out = Sums { all: core.Visit {}, people: Uniq.new(), goals: Uniq.new(), crowd: 0, loose: [] }
+    let out = new_sums()
     for i in 0..ask.parts.len() {
-        let part = ask.parts[i]
-        let slug: core.Value = .Str(part.site.slug.clone())
-        if p.where.any({ f => is_site(f.field) && !f.accepts(slug) }) { continue }
-        check_actors(out.crowd + part.people.len())?
-        let range = if earlier && axis.frames[i].before is .Some(b) { b } else { axis.frames[i].range }
-        let periods = if earlier { single_ruler(range) } else { ruler(axis, i) }
-        let facts = round_facts(p, cuts, part)?
-        let goals = new_goals(mut r, ask, part, range, periods, facts)?
-        let loose: u64 = 0
-        let before = out.all.loads
-        for b in batches(ask, part, range)? {
-            loose += add_batch(mut r, ask, i, b, facts, tell, mut goals, mut cuts, mut out)?
-        }
-        for b in credit_batches(ask, part, range, goals)? {
-            if !goals.stray.is_empty() { let _ = add_batch(mut r, ask, i, b, facts, false, mut goals, mut cuts, mut out)? }
-        }
-        add_strays(mut r, ask, part, mut goals, facts, mut cuts, mut out)?
-        // Events that name no page load are one each, so those with a view say more.
-        if loose > 0 { out.loose.push((part.site.slug.clone(), if out.all.loads > before { out.all.loads - before } else { loose })) }
-        out.crowd += part.people.len()
+        let slug: core.Value = .Str(ask.parts[i].site.slug.clone())
+        if ask.plan.where.any({ f => is_site(f.field) && !f.accepts(slug) }) { continue }
+        add_part(mut r, ask, axis, i, earlier, tell, mut cuts, mut out)?
     }
     out
+}
+
+/// The same for the visits of one site.
+priv fn add_part(mut r: Reader, ask: Ask, axis: Axis, i: u64, earlier: bool, tell: bool, mut cuts: Vec<Cut>, mut out: Sums) needs { Shelf } fails { core.Error } {
+    let part = ask.parts[i]
+    check_actors(out.crowd + part.people.len())?
+    let range = if earlier && axis.frames[i].before is .Some(b) { b } else { axis.frames[i].range }
+    let periods = if earlier { single_ruler(range) } else { ruler(axis, i) }
+    let facts = round_facts(ask.plan, cuts, part)?
+    let goals = new_goals(mut r, ask, part, range, periods, facts)?
+    let loose: u64 = 0
+    let before = out.all.loads
+    for b in batches(ask, part, range)? {
+        loose += add_batch(mut r, ask, i, b, facts, tell, mut goals, mut cuts, mut out)?
+    }
+    for b in credit_batches(ask, part, range, goals)? {
+        if !goals.stray.is_empty() { let _ = add_batch(mut r, ask, i, b, facts, false, mut goals, mut cuts, mut out)? }
+    }
+    add_strays(mut r, ask, part, mut goals, facts, mut cuts, mut out)?
+    // Events that name no page load are one each, so those with a view say more.
+    if loose > 0 { out.loose.push((part.site.slug.clone(), if out.all.loads > before { out.all.loads - before } else { loose })) }
+    out.crowd += part.people.len()
 }
 
 /// Reads one batch of visits and adds it to the rows. Answers what `add_visits` does.
