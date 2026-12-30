@@ -1,0 +1,13 @@
+{
+  "name": "bloodhog-e2e",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": { "test": "node --test --test-timeout=300000" },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "posthog-node": "6.14.0",
+    "posthog-node-4": "npm:posthog-node@4.18.0"
+  }
+}

@@ -15,6 +15,10 @@ pub enum SiteAction {
     /// Make a new key. The old one stays accepted, with a warning
     @cli.Value(name: "rotate_key", alias: "rotate-key")
     RotateKey
+    /// Count people of this site and of link_with as one where their person property link_id is the same
+    Link
+    /// Take the site out of its link group
+    Unlink
 }
 
 @derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
@@ -53,6 +57,9 @@ pub struct SitesWriteArgs {
     pub keep_days: Option<u32> = .None
     /// rotate_key: which key
     pub key: KeyKind = .Public
+    /// link: the other sites of the group, which need the same controller. Replaces the group
+    @cli.Command(delimiter: ",")
+    pub link_with: Vec<str> = []
     /// Token from the preview. delete and rotate_key run only with it
     pub confirm: Option<str> = .None
 }
@@ -78,6 +85,7 @@ pub fn SitesWriteArgs.scope(a: SitesWriteArgs) -> Scope {
     match a.action {
         .Update => .ConfigWrite,
         .Create | .Archive | .Restore | .Delete => .SitesWrite,
+        .Link | .Unlink => .LinksWrite,
         .RotateKey => .KeysWrite,
     }
 }
@@ -148,6 +156,8 @@ pub fn SitesWriteArgs.check(a: SitesWriteArgs) -> SiteEdit fails { Error } {
     let changes = edit != no_edit()
     if a.action is .Update && !changes { fail Error.bad("update changes nothing", "send at least one of name, domains, tags, tz, currency, week_start, controller, preset, goals, id_mode, keep_days or clear") }
     if changes && !(a.action is .Create | .Update) { fail Error.bad("${wire_name(a.action)} takes no settings", "send only site, env, key and confirm, or use action update") }
+    if a.action is .Link && a.link_with.is_empty() { fail Error.bad("link needs other sites", "name them in link_with, or use action unlink") }
+    if !(a.action is .Link) && !a.link_with.is_empty() { fail Error.bad("link_with is only for action link", "send action link with link_with") }
     edit
 }
 

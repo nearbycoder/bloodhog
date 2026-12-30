@@ -109,3 +109,29 @@ test "a token for a tag stays inside it" {
         assert s.catalog().sites.len() == 4
     }
 }
+
+test "sites are linked by who sees them all, and taken apart again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        for name in ["app-a", "app-b", "app-c"] { let _ = d.sites_write(s, admin(), core.SitesWriteArgs { controller: .Some("Acme"), tags: if name == "app-c" { [] } else { ["mine"] }, ..act(.Create, name) })? }
+        let link = core.SitesWriteArgs { link_with: ["app-b", "app-c"], ..act(.Link, "app-a") }
+        assert code_of(try d.sites_write(s, admin(), act(.Link, "app-a"))) == "bad_argument"
+        assert code_of(try d.sites_write(s, admin(), core.SitesWriteArgs { link_with: ["app-b"], ..act(.Archive, "app-a") })) == "bad_argument"
+        let few = core.Access { sites: [.Tag("mine")], ..admin() }
+        assert code_of(try d.sites_write(s, few, link)) == "not_found"
+        let _ = d.sites_write(s, admin(), link)?
+        assert row(d.sites(s, admin(), core.SitesArgs { site: .Some("app-b") })?, "link group") == "link group|app-a: app-a app-b app-c"
+        assert code_of(try d.sites_write(s, few, act(.Unlink, "app-a"))) == "forbidden"
+        let _ = d.sites_write(s, admin(), act(.Unlink, "app-a"))?
+        assert s.link_groups() == [("app-a", ["app-b", "app-c"])]
+        // The old group keeps its name, so the new one needs another.
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { controller: .Some("Acme"), ..act(.Create, "app-d") })?
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { link_with: ["app-d"], ..act(.Link, "app-a") })?
+        assert s.link_groups().len() == 2
+        let _ = d.sites_write(s, admin(), act(.Unlink, "app-b"))?
+        assert s.link_groups() == [("app-a-2", ["app-a", "app-d"])]
+        assert code_of(try d.sites_write(s, admin(), act(.Unlink, "app-b"))) == "not_found"
+    }
+}

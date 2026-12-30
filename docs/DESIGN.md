@@ -24,16 +24,17 @@ This document is binding. If code needs to differ, change this file in the same 
 | `pkg/store` | `store` | Clock, Fs, Stdio, Random | the one SQLite file: hot log, segments, dictionaries, dedupe, identity, metadata, auth, audit, migrations |
 | `pkg/ops` | `ops` | from store | operation structs and handlers, permission checks, query admission |
 | `pkg/charts` | `charts` | none | SVG/HTML string charts used by UI and exports |
-| `app/server` | `server` | host | HTTP, ingest workers, writer, jobs, MCP over HTTP, static assets, UI pages |
+| `app/server` | `server` | host | HTTP, the two worker pools, jobs, signing in, MCP over HTTP, static assets, UI pages |
 | `app/ui`, `app/wasm` | `ui`, `island` | none | pages and the WASM island on blood-web |
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
 | `js/` | | | the browser tracker, the only hand-written JavaScript |
 | `deploy/` | | | Dockerfile, compose files, smoke test |
+| `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the MCP SDKs, REST and the CLI, checked against a count made in the test |
 | `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
-`scripts/check.sh` runs check, lint and tests, and must pass before a commit.
+`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node and, the first time, npm.
 
 Files stay under 800 lines. Packages without caps stay pure so they test fast and can compile to WASM.
 
@@ -48,7 +49,7 @@ Files stay under 800 lines. Packages without caps stay pure so they test fast an
 - **session** rows hold entry facts (referrer domain, UTM, click id kind, landing path, channel), start, end, views, events, actions (events that are neither a view nor passive), engaged time. A session bounced when it has one view, no action and is shorter than 10 seconds. 30 minutes idle, 24 hours at most. Server, CLI and import events never open a session.
 - **money**: one count per `(dataset, event name, txn)`; a trusted event beats an untrusted one. Currencies are never added together.
 - **groups**: up to 5 types per site; a slot is never reused.
-- **link group**: sites whose people may be counted as one. They need one controller, and people are joined by the person property `link_id`, never by an address or a device.
+- **link group**: sites whose people may be counted as one. They need one controller, and people are joined by the person property `link_id`, never by an address or a device. `sites_write` with `link` and `unlink` makes and ends one; it needs the scope `links:write`, which only owners have, and sight of every site in the group.
 
 ## Storage
 
@@ -68,6 +69,8 @@ One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted,
 - Disk nearly full: refuse ingest with 503 while deletes and reads still work. A reserve file is released to make room, and made again before ingest goes on.
 - Deleting a person rewrites the segments holding them, removes their id strings, and records a tombstone that is replayed after a restore. Tombstones are keyed hashes in `bloodhog.db.erased`, outside the database, because a restored database is older than the deletion. Keep that file when restoring. A database up to 512 MiB is rewritten afterwards so that no freed page holds old text.
 - Backups: a checkpoint, then a copy of the database file while further checkpoints are held back, so ingest goes on and the copy is one moment. The copy gets its name only after `integrity_check` and after every segment and hot row in it was decoded. This replaces `VACUUM INTO` by a bundled `sqlite3`: a second program is not needed, and `integrity_check` alone does not see a damaged blob.
+- The server makes a copy once a day in `data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`); `bloodhog backup` makes one now. They are on the same disk, so they help against mistakes, not against losing the disk.
+- A data folder that the server creates is readable only by its user, and so is the file of salts.
 - The salts of cookieless ids live in `bloodhog.db.salts`, are deleted with their day, and are never part of a backup. A backup would otherwise make old days linkable for good.
 - `dev` keeps 30 days unless told otherwise. Retention removes whole months, with their visits and the people nobody saw since.
 - Deleting a site removes its events, people and settings. The id of a dataset is never given out again.
@@ -113,19 +116,34 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 - Bots and internal traffic are excluded by default and counted in a note.
 - Funnels are ordered, with a conversion window. Equal timestamps go in step order; the first of two step-1 matches is kept. One event serves one step. A person who can finish only from a later step 1 counts as finished. A group is the value at step 1.
 - Retention defaults to first-ever, at day 1, 7 and 30; unfinished periods are empty, not zero. `where` applies to the first event too. Retention and lifecycle leave out ids that change every day, with a note.
-- Admission: bounded concurrency, a deadline and a memory budget per query, in a pool separate from ingest. Cardinality is capped at top N plus `(other)`.
+- `overview` counts everybody who was active, also in an app without pages or visits. `converted` is how many of them did the goal `convert`, which each site maps to its own event; presets do that.
+- Admission: two queries at once, 20 seconds and 256 MiB each (`BLOODHOG_QUERIES`, `BLOODHOG_QUERY_MB`). The next ones wait up to 5 seconds and are then told to come back. Queries run in a pool separate from ingest. Cardinality is capped at top N plus `(other)`.
 - No SQL over events in the first release; raw export is available instead.
 
 ## Access
 
 - First run prints a one-time setup token (or takes `BLOODHOG_SETUP_TOKEN`). Without a user, each start prints a new one and the old one stops working. No default password.
 - Passwords use argon2id. Session and API tokens are random and stored only as BLAKE3 hashes. Cookies are `__Host-`, HttpOnly, SameSite=Lax. Cookie-carrying writes need a same-origin check.
+- Only a signed-in user makes, lists and revokes tokens and changes users: a token can never make another one. A token never gives more than its user has, now or later. Nobody has `persons:read` until it is granted by name, not even the first user.
+- Sign-in is limited to 10 tries a minute for each address, then answers 429.
 - Tokens carry scopes and a site list. Person data needs `persons:read`, separate from every role. The default agent token can read reports and add annotations only.
 - Destructive operations return a preview and a confirm token first. Every write lands in the audit log with the token's name.
 
 ## Agent surface
 
-Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`, `flags`, `flags_write`. Same structs as `/api/v1/*` and the CLI. In `sites_write` and `flags_write` an empty list changes nothing and `clear` empties a setting by name, because a command line cannot tell an empty list from an absent one; goals are `NAME=EVENT` with optional conditions. MCP is stateless over `/mcp` (2025-06-18, 2025-11-25, 2026-07-28) with a bearer token; `bloodhog mcp` bridges stdio. Errors say what to send instead.
+Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`, `flags`, `flags_write`. `ops.SERVED` lists those that have a handler; until the flags engine exists the last two are left out of the tool list, `/api/v1/ops` and the CLI, and `/flags/` answers like a project without flags. A caller sees only the tools its scopes allow. Same structs as `/api/v1/*` and the CLI. In `sites_write` and `flags_write` an empty list changes nothing and `clear` empties a setting by name, because a command line cannot tell an empty list from an absent one; goals are `NAME=EVENT` with optional conditions. MCP is stateless over `/mcp` (2025-06-18, 2025-11-25, 2026-07-28) with a bearer token; `bloodhog mcp` bridges stdio. Errors say what to send instead.
+
+## Server
+
+- One reactor thread, and two worker pools: ingest (32) and everything that reads (6), so a slow report never delays an event. A worker parses a body under a semaphore of two and then waits for the commit outside it. Each request gets its own answer from the commit that holds it.
+- `/healthz` says the process answers. `/readyz` says it can store: it is 503 before the first round of upkeep and while the disk is full.
+- Limits: 100 requests a second for each client address with bursts of 400, 2,000 a second for each public key with bursts of 10,000, 128 MiB of bodies in flight. Refused ones get 429 or 503 with `Retry-After`. Requests with a secret key have only the limit of bytes, because the servers of an app share one address.
+- `X-Forwarded-For` is the only source of a client address. Without a proxy that sets it there is no limit by address, no country and no cookieless id, because `pkg/http` does not tell the address of a connection.
+- On SIGTERM it takes no more connections, finishes open requests for up to 5 seconds, ends the pools, then the jobs, and closes the store last.
+- A second server on the same data waits for the lock (`BLOODHOG_LOCK_WAIT_S`, 60) and listens only then.
+- Settings come from the environment, and the options of `serve` win: `PORT` or `BLOODHOG_PORT`, `BLOODHOG_DATA`, `BLOODHOG_URL`, `BLOODHOG_SETUP_TOKEN`, `BLOODHOG_PROXY_HOPS`, `BLOODHOG_COUNTRY_HEADER`, `BLOODHOG_SECURE_COOKIES`, `BLOODHOG_LOCK_WAIT_S`, `BLOODHOG_INGEST_WORKERS`, `BLOODHOG_QUERY_WORKERS`, `BLOODHOG_QUERIES`, `BLOODHOG_QUERY_MB`, `BLOODHOG_IP_PER_SEC`, `BLOODHOG_IP_BURST`, `BLOODHOG_KEY_PER_SEC`, `BLOODHOG_KEY_BURST`, `BLOODHOG_BACKUP_KEEP`. A value that cannot be read stops the start and is named.
+
+The CLI reads its address and token from `BLOODHOG_URL` and `BLOODHOG_TOKEN`, or from the file `login` writes with mode 0600. Secrets come from a hidden prompt or stdin, never from the command line. It exits with 0 when the server did it, 1 when the server refused, and 3 when there was no usable answer.
 
 ## Client side
 

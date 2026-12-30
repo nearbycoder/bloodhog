@@ -87,6 +87,8 @@ priv fn fill_lines(s: view store.Store, t: Turn, a: core.OverviewArgs, mut lines
     let money = report(s, t, all, core.Query { kind: .Revenue, ..base.clone() }.check(now)?)?
     if money.data is .Revenue(x) {
         for row in x.rows {
+            // Every site has a row for every currency that any of them was paid in.
+            if row.now.orders == 0 && row.now.gross == 0 && row.now.refunds == 0 { continue }
             if line_at(lines, row.key) is .Some(i) { lines[i].cash.push(core.Money { minor: row.now.gross - row.now.refunds, currency: row.currency.clone() }) }
         }
     }

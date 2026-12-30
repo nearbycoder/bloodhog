@@ -29,6 +29,22 @@ pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: 
             s.delete_site(who.who, a.site)?
             core.Answer { head: "deleted ${a.site}", notes: ["its events, people, settings and keys are gone. A backup made before still has them"] }
         }
+        .Link => {
+            for slug in a.link_with { let _ = who.one(slug, all.sites)? }
+            let groups = s.link_groups()
+            let name = match group_of(who, groups, all, a.site)? { .Some(i) => groups[i].0.clone(), .None => free_name(groups, a.site) }
+            let members: Vec<str> = [a.site.clone()]
+            for slug in a.link_with { if !members.contains(slug) { members.push(slug.clone()) } }
+            s.set_link_group(who.who, name, members)?
+            core.Answer { head: "linked ${std.text.join(members, " ")}", notes: ["people of these sites are one person where the person property link_id is the same. query overlap counts them"] }
+        }
+        .Unlink => {
+            let groups = s.link_groups()
+            let .Some(i) = group_of(who, groups, all, a.site)? else { fail core.Error.new(.NotFound, "${a.site} is in no link group", "sites ${a.site} shows its group") }
+            let rest = [x.clone() for x in groups[i].1 if x != a.site]
+            s.set_link_group(who.who, groups[i].0, if rest.len() == 1 { [] } else { rest })?
+            core.Answer { head: "${a.site} shares no people with other sites", notes: if rest.len() == 1 { ["${rest[0]} was alone in the group, so the group is gone"] } else { [] } }
+        }
         .RotateKey => {
             let env = core.wire_name(a.env)
             let kind = core.wire_name(a.key)
@@ -44,6 +60,24 @@ pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: 
             core.Answer { head: "new $env $kind key for ${a.site}", notes, cols: ["key"], rows: [[.Text(fresh.text)]] }
         }
     }
+}
+
+/// The link group of a site. Its other sites change too, so the caller must see them all.
+priv fn group_of(who: core.Access, groups: Vec<(str, Vec<str>)>, all: store.Catalog, slug: str) -> Option<u64> fails { core.Error } {
+    let .Some(i) = groups.find_index({ g => g.1.contains(slug) }) else { return .None }
+    for x in all.sites {
+        if groups[i].1.contains(x.slug) && !who.sees(x) { fail core.Error.new(.Forbidden, "the link group of $slug has sites this token may not see", "ask an owner to change it") }
+    }
+    .Some(i)
+}
+
+priv fn free_name(groups: Vec<(str, Vec<str>)>, slug: str) -> str {
+    let name: str = slug.clone()
+    for n in 2..groups.len() + 3 {
+        if !groups.any({ g => g.0 == name }) { return name }
+        name = "${core.clip(slug, 60)}-$n"
+    }
+    name
 }
 
 /// The caller, the arguments without the token, and the things meant, so a token fits nothing else.

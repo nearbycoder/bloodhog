@@ -34,7 +34,7 @@ pub fn Op.about(o: Op) -> str {
         .Events => "Newest raw events of one site, or one user's timeline. Use to check that tracking works.",
         .Schema => "Event names with counts, or one event's properties, types and top values. Call before guessing a name.",
         .Sites => "List sites with ingest health, or one site's settings, goals, keys and install snippet.",
-        .SitesWrite => "Create, update, archive, restore or delete a site, or replace its key.",
+        .SitesWrite => "Create, update, archive, restore, delete or link sites, or replace a key.",
         .Flags => "List feature flags, or one flag's rules and exposures.",
         .FlagsWrite => "Create, change or delete a feature flag on one or many sites.",
     }
@@ -49,7 +49,7 @@ pub fn Op.scopes(o: Op) -> Scopes {
         .Overview | .Query | .Schema => Scopes.of([.QueryRead]),
         .Events => Scopes.of([.PersonsRead]),
         .Sites | .Flags => Scopes.of([.ConfigRead]),
-        .SitesWrite => Scopes.of([.ConfigWrite, .SitesWrite, .KeysWrite]),
+        .SitesWrite => Scopes.of([.ConfigWrite, .SitesWrite, .KeysWrite, .LinksWrite]),
         .FlagsWrite => Scopes.of([.FlagsWrite]),
     }
 }
