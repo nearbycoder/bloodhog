@@ -160,6 +160,11 @@ test('sites are linked by typing a name, and taken out again', async () => {
   await page.fill('#f-linked-with', 'fieldnotes')
   await page.after(() => page.click('#linked .fl .button'))
   assert.match(await page.text('#linked'), /Fieldnotes[\s\S]*linked/i)
+  // What is said about it has room on a phone, too.
+  await page.look({ width: 320 })
+  assert.deepEqual(await page.run(STICKS_OUT), [])
+  assert.ok(await page.run(`document.querySelector('#linked > summary .l').clientWidth > 80`))
+  await page.look()
   await openRow(page, 'linked')
   await page.after(() => page.run(`document.querySelector('#linked .linked button').click()`))
   assert.match(await page.text('#linked > summary'), /None/)

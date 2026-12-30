@@ -180,7 +180,7 @@ So it does not ask how long a site is quiet, but whether it is quiet when it nev
 
 ## Backup
 
-The server copies its database once a day to `/data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`). Each copy gets its name only after everything in it was read back. A copy is as large as the database, and it is skipped unless another 256 MiB, or half the size of the database if that is more, stay free for new events. The log then says `no copy was made` and how much is missing, so with two copies plan for a disk of about four times the database. To make one now, and to check any copy:
+The server copies its database once a day to `/data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`). Each copy gets its name only after everything in it was read back. A copy is as large as the database, and it is skipped unless another 256 MiB, or half the size of the database if that is more, stay free for new events. The log then says `no copy was made` and how much is missing, so with two copies plan for a disk of about four times the database. To make one now press **Make a copy now** under **Settings, Server, Backups**, or use the command line, which also checks any copy:
 
 ```sh
 docker compose exec bloodhog bloodhog backup

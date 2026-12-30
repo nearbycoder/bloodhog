@@ -101,7 +101,7 @@ priv fn sites_table(mut v: web.View<web.Empty>, p: SitesPage) {
         v.attr("method", "get")
         v.attr("action", "/settings")
         v.div(class: "count") { v =>
-            v.h2 { v => v.text(if s.is_on() { "${found.len()} of ${core.plural(if s.state == "archived" { gone } else { here }, if s.state == "archived" { "archived site" } else { "site" })}" } else { core.plural(here, "site") }) }
+            v.h2 { v => v.text(if s.state == "archived" && gone == 0 { "Archived sites" } else if s.is_on() { "${found.len()} of ${core.plural(if s.state == "archived" { gone } else { here }, if s.state == "archived" { "archived site" } else { "site" })}" } else { core.plural(here, "site") }) }
             if s.is_on() { v.link("/settings", class: "textual") { v => v.text("Clear") } }
         }
         if !s.to.is_empty() { hidden(mut v, "to", s.to) }

@@ -101,7 +101,7 @@ pub fn seek_page(f: Frame, r: Rail, q: str, sites: Vec<core.Site>, settings: Vec
             return
         }
         v.ul(class: "slab hits") { v =>
-            for x in found { hit_line(mut v, x.to, x.site.name, "") }
+            for x in found { hit_line(mut v, x.to, x.site.name, if x.to.contains("?to=") { "Choose a site" } else { "" }) }
             for x in own { hit_line(mut v, "/sites/${x.site.slug}/settings", x.site.name, "All settings of this site") }
         }
     }
