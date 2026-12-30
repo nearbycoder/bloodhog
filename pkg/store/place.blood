@@ -97,6 +97,7 @@ priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u6
         let fate = place_one(mut c, mut s.books[at], mut s.folk, s.dedupe, mut items[i].row)?
         match fate {
             .Stored => {
+                count_one(mut s.folk, items[i].row.dataset, "stored")
                 one.clear()
                 put_row(mut one, items[i].row.dataset, items[i].row.ids, items[i].row.event)
                 put_uint(mut chunk, one.len())
@@ -133,6 +134,7 @@ priv fn save_counts(mut c: Conn, counts: Map<(u32, str), u64>, today: i64) needs
 
 priv fn place_one(mut c: Conn, mut b: Book, mut f: Folk, d: Dedupe, mut row: core.Row) -> Fate needs { std.sys.Fs } fails { core.Error } {
     let e: view core.Event = row.event
+    if b.archived { return .Dropped("the site is archived") }
     if refusal(e, b.keep_days) is .Some(why) { return .Dropped(why) }
     if !is_first(mut c, d, b.dataset, e.uuid)? { return .Duplicate }
     let ids = core.Ids { name: 0 }

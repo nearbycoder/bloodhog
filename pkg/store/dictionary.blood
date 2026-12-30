@@ -1,0 +1,74 @@
+/// What a dataset holds, from its dictionaries: event names, property keys, group types, and counts of
+/// what was refused.
+namespace store
+
+@derive(Eq, Show)
+pub struct NameInfo {
+    pub name: str
+    pub events: u64
+    pub first: i64
+    pub last: i64
+}
+
+/// Kinds of values a property had.
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Bool
+    Int
+    Number
+    Text
+    Json
+}
+
+@derive(Eq, Show)
+pub struct PropInfo {
+    pub name: str
+    pub kinds: Vec<ValueKind>
+    pub first: i64
+    /// To the hour.
+    pub last: i64
+}
+
+/// How often something happened to events of a dataset on one UTC day, such as `duplicate` or
+/// `dropped: no event name`.
+@derive(Eq, Show)
+pub struct Tally {
+    /// Days since 1970.
+    pub day: i64
+    pub what: str
+    pub n: u64
+}
+
+@derive(Eq, Show)
+pub struct Health {
+    /// When the newest event happened.
+    pub last_event: Option<i64>
+    /// Newest day first. `stored` counts what was kept.
+    pub tallies: Vec<Tally>
+}
+
+priv fn range_of(dataset: u32) -> Vec<bsqlite.OwnedVal> { [int(first_row(dataset, 0)), int(first_row(dataset + 1, 0))] }
+
+/// The most frequent first.
+pub fn Store.names(s: view Store, dataset: u32) -> Vec<NameInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT text, events, first_ts, last_ts FROM name WHERE id>=? AND id<? ORDER BY events DESC, text", range_of(dataset))? }?
+    [NameInfo { name: as_text(r[0]), events: as_uint(r[1]), first: as_int(r[2]), last: as_int(r[3]) } for r in rows]
+}
+
+/// By name.
+pub fn Store.props(s: view Store, dataset: u32) -> Vec<PropInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT text, kinds, first_ts, last_ts FROM prop WHERE id>=? AND id<? ORDER BY text", range_of(dataset))? }?
+    [PropInfo { name: as_text(r[0]), kinds: kinds_of(as_u32(r[1])), first: as_int(r[2]), last: as_int(r[3]) } for r in rows]
+}
+
+priv fn kinds_of(bits: u32) -> Vec<ValueKind> {
+    let all: [(u32, ValueKind); 5] = [(1, .Bool), (2, .Int), (4, .Number), (8, .Text), (16, .Json)]
+    [all[i].1 for i in 0..all.len() if bits & all[i].0 != 0]
+}
+
+pub fn Store.health(s: view Store, dataset: u32, days: u32) -> Health needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let since = core.floor_div(now_ms(), core.DAY_MS) - days.to_i64()
+    let last = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "SELECT max(last_ts) FROM name WHERE id>=? AND id<?", range_of(dataset))? }?
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT day, what, n FROM health WHERE dataset=? AND day>? ORDER BY day DESC, what", [int(dataset.to_i64()), int(since)])? }?
+    Health { last_event: match last { .Some(r) => as_opt_int(r[0]), .None => .None }, tallies: [Tally { day: as_int(r[0]), what: as_text(r[1]), n: as_uint(r[2]) } for r in rows] }
+}

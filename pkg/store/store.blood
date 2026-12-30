@@ -18,6 +18,8 @@ pub struct Options {
 pub struct Store {
     options: Options
     lock: std.os.Fd
+    /// Keys the hashes of raw ids.
+    secret: [u8; 32]
     /// Holds one value, and who takes it out may work: flush, merge, retention, erasure and backup
     /// go one at a time.
     jobs: std.sync.Channel<Jobs>
@@ -31,6 +33,8 @@ pub struct Store {
     /// Idle connections for queries.
     readers: std.sync.Channel<Conn>
     counts: std.sync.Mutex<Map<(u32, str), u64>>
+    held: std.sync.Mutex<Shelves>
+    salts: std.sync.Mutex<Vec<DaySalt>>
 }
 
 priv linear struct Writer {
@@ -68,6 +72,9 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
     let conn = conn_open(options.path, true, sip)?
     errdefer conn_close(move conn)
     let (state, live) = prepare(mut conn, options, sip)?
+    let secret = state.folk.secret
+    let shelves = read_held(mut conn)?
+    let salts = read_salts(options.path)?
     let next_segment = conn_int(mut conn, "SELECT max(id) FROM segment", [])?.to_u64() + 1
     let jobs = std.sync.Channel.new<Jobs>(1)
     let _ = jobs.try_send(Jobs { engine: engine.Writer.new(std.bytes.load_u64_le(raw, 16)), next_segment, litter: false, trimmed: 0 })
@@ -76,6 +83,7 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
     Store {
         options: options.clone(),
         lock: move lock,
+        secret,
         jobs: move jobs,
         writer: hold_writer(Writer { conn: move conn, state: move state, full, stale: false, pinned: false }),
         live: std.sync.Mutex.new(move live),
@@ -84,6 +92,8 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
         done: std.sync.Mutex.new(Map.new<u64, Result<Receipt, core.Error>>()),
         readers: std.sync.Channel.new<Conn>(IDLE_READERS),
         counts: std.sync.Mutex.new(Map.new<(u32, str), u64>()),
+        held: std.sync.Mutex.new(shelves),
+        salts: std.sync.Mutex.new(salts),
     }
 }
 
@@ -121,13 +131,15 @@ priv fn take_lock(path: str, wait_ms: i64) -> std.os.Fd needs { std.sys.Fs, std.
 
 /// Everything accepted is on disk already; this only leaves the file tidy.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { lock, jobs, writer, live, waiting, load, done, readers, counts, .. } = move s
+    let Store { lock, jobs, writer, live, waiting, load, done, readers, counts, held, salts, .. } = move s
     std.sync.Channel.release(move jobs)
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move load)
     let _ = std.sync.Mutex.into_inner(move done)
     std.sync.Channel.release(move waiting)
     let _ = std.sync.Mutex.into_inner(move counts)
+    let _ = std.sync.Mutex.into_inner(move held)
+    let _ = std.sync.Mutex.into_inner(move salts)
     std.sync.Channel.close_drain(move readers) { move c => conn_close(move c) }
     std.sync.Channel.close_drain(move writer) { move w =>
         let Writer { conn, .. } = move w

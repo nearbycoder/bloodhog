@@ -1,0 +1,160 @@
+/// Looking people up, and correcting who is who.
+namespace store
+
+@derive(Eq, Show)
+pub struct RawId {
+    pub text: str
+    pub kind: core.IdKind
+    pub first: i64
+    /// To the hour.
+    pub last: i64
+}
+
+/// Two people who became one.
+@derive(Eq, Show)
+pub struct Joined {
+    pub id: i64
+    pub at: i64
+    /// Raw ids that came over. Those deleted since are not among them.
+    pub ids: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct Profile {
+    /// The number queries use. It changes with a merge.
+    pub number: u32
+    pub ids: Vec<RawId>
+    pub props: Vec<core.Prop>
+    /// Merges that can be undone, newest first.
+    pub joined: Vec<Joined>
+}
+
+@derive(Eq, Show)
+pub struct PropChange {
+    pub key: str
+    /// JSON. `.None` where the property was not set.
+    pub old: Option<str>
+    pub new: Option<str>
+    pub at: i64
+}
+
+priv fn number_of(mut c: Conn, secret: [u8; 32], dataset: u32, raw: str) -> (u32, u32) needs { std.sys.Fs } fails { core.Error } {
+    let row = conn_int(mut c, "SELECT id FROM actor_key WHERE k=?", [blob(key_of(secret, dataset, KEY_ACTOR, raw))])?
+    if row == 0 { fail core.Error.new(.NotFound, "no person has this id", "send the exact distinct id, as events shows it") }
+    (low_id(row), read_actor(mut c, row)?.person)
+}
+
+/// The person with the raw id `raw`.
+pub fn Store.person(s: view Store, dataset: u32, raw: str) -> Profile needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let secret = s.secret
+    let number = read<u32, core.Error>(s) { mut c => number_of(mut c, secret, dataset, raw)?.1 }?
+    s.person_at(dataset, number)?
+}
+
+/// The person with this number in a `Snapshot` or an event's `aid`.
+pub fn Store.person_at(s: view Store, dataset: u32, number: u32) -> Profile needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { read<Profile, core.Error>(s) { mut c => read_person(mut c, dataset, number)? }? }
+
+priv fn read_person(mut c: Conn, dataset: u32, number: u32) -> Profile needs { std.sys.Fs } fails { core.Error } {
+    let ids: Vec<RawId> = []
+    for id in ids_of(mut c, dataset, number)? {
+        let k = read_actor(mut c, first_row(dataset, id))?
+        ids.push(RawId { text: id_text(mut c, dataset, id)?, kind: k.kind, first: k.first, last: k.last })
+    }
+    if ids.is_empty() { fail core.Error.new(.NotFound, "no person $number", "it may have been merged or deleted. Look it up by a distinct id") }
+    let traits = load_owner(mut c, "SELECT props FROM person WHERE id=?", first_row(dataset, number))?.traits
+    let joined: Vec<Joined> = []
+    for r in conn_rows(mut c, "SELECT id, at, ids FROM merge WHERE dataset=? AND kept=? AND undone=0 ORDER BY id DESC LIMIT 100", [int(dataset.to_i64()), int(number.to_i64())])? {
+        let texts = [id_text(mut c, dataset, id)? for id in read_ids(as_bytes(r[2]))]
+        joined.push(Joined { id: as_int(r[0]), at: as_int(r[1]), ids: [t.clone() for t in texts if !t.is_empty()] })
+    }
+    Profile { number, ids, props: [core.Prop { key: t.key.clone(), value: t.value.clone() } for t in traits], joined }
+}
+
+priv fn id_text(mut c: Conn, dataset: u32, id: u32) -> str needs { std.sys.Fs } fails { core.Error } {
+    match conn_first(mut c, "SELECT text FROM actor WHERE id=?", [int(first_row(dataset, id))])? { .Some(r) => as_text(r[0]), .None => "" }
+}
+
+/// The raw id behind each `aid` of an event, in the order asked for. Empty for a deleted one.
+pub fn Store.id_texts(s: view Store, dataset: u32, aids: Vec<u32>) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    read<Vec<str>, core.Error>(s) { mut c => [id_text(mut c, dataset, id)? for id in aids] }?
+}
+
+/// How the properties of a person changed, newest first.
+pub fn Store.person_changes(s: view Store, dataset: u32, number: u32, limit: u64) -> Vec<PropChange> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT key, old, new, ts FROM prop_change WHERE dataset=? AND kind=? AND owner=? ORDER BY ts DESC, id DESC LIMIT ?", [int(dataset.to_i64()), int(OWNER_PERSON), int(number.to_i64()), uint(limit)])? }?
+    [PropChange { key: as_text(r[0]), old: slug_of(r[1]), new: slug_of(r[2]), at: as_int(r[3]) } for r in rows]
+}
+
+/// Visits that began in `[from, to)`, newest first. With `aids` only theirs.
+pub fn Store.visits(s: view Store, dataset: u32, from: i64, to: i64, aids: Option<Vec<u32>>, limit: u64) -> Vec<core.Session> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let blocks = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT id FROM session_block WHERE id>=? AND id<? AND hi>=? AND lo<?", [int(first_session(dataset, 0)), int(first_session(dataset + 1, 0)), int(from), int(to)])? }?
+    let out: Vec<core.Session> = []
+    for b in blocks {
+        let first = session_low(as_int(b[0])) * BLOCK
+        let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT id, data FROM session WHERE id>=? AND id<?", [int(first_session(dataset, first)), int(first_session(dataset, first + BLOCK))])? }?
+        for r in rows {
+            let v = read_visit(session_low(as_int(r[0])), as_bytes(r[1]))?.of
+            let asked = match aids { .Some(list) => list.contains(v.aid), .None => true }
+            if asked && v.start >= from && v.start < to { out.push(v) }
+        }
+        // Blocks are not in order of time, so only the end can cut the list for good.
+        if out.len() > limit * 2 + BLOCK { newest(mut out, limit) }
+    }
+    newest(mut out, limit)
+    out
+}
+
+priv fn newest(mut all: Vec<core.Session>, limit: u64) {
+    all.sort_by { a, b => if a.start != b.start { b.start.cmp(a.start) } else { b.id.cmp(a.id) } }
+    all.truncate(limit)
+}
+
+/// Takes a merge back: the raw ids that came over are a person of their own again, with the properties
+/// they had. The same two people are never joined again by an event.
+pub fn Store.unmerge(s: view Store, who: str, dataset: u32, merge: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    change<(), core.Error>(s, log_of(who, "person.unmerge", "dataset $dataset", "merge $merge"), false) { mut c, mut state =>
+        let found = conn_first(mut c, "SELECT gone, kept, ids, props FROM merge WHERE id=? AND dataset=? AND undone=0", [int(merge), int(dataset.to_i64())])?
+        let .Some(r) = found else { fail core.Error.new(.NotFound, "no merge $merge that could be undone", "look the person up to see its merges") }
+        let at = book_of(mut c, mut state, dataset)?
+        let ids: Vec<u32> = []
+        for id in read_ids(as_bytes(r[2])) { if conn_int(mut c, "SELECT count(*) FROM actor WHERE id=?", [int(first_row(dataset, id))])? > 0 { ids.push(id) } }
+        if ids.is_empty() { fail core.Error.new(.NotFound, "all ids of this merge are deleted", "there is nothing to take apart") }
+        let (gone, kept) = (as_u32(r[0]), as_u32(r[1]))
+        move_ids(mut c, mut state.books[at], mut state.folk, ids, gone)?
+        let old = read_traits(as_bytes(r[3]))?
+        if !old.is_empty() {
+            // What came over goes back. A value set since the merge stays.
+            let left = [t.clone() for t in person_traits(mut c, mut state.books[at], kept)? if !old.contains(t)]
+            save_person(mut c, mut state.books[at], kept, left, now)?
+            save_person(mut c, mut state.books[at], gone, old, now)?
+        }
+        let _ = conn_run(mut c, "UPDATE merge SET undone=1 WHERE id=?", [int(merge)])?
+        forget_users(mut state, at, [gone, kept])
+    }?
+}
+
+/// Makes the raw id `raw` a person of its own, without properties. The others keep theirs.
+pub fn Store.split_id(s: view Store, who: str, dataset: u32, raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    change<(), core.Error>(s, log_of(who, "person.split", "dataset $dataset"), false) { mut c, mut state =>
+        let (id, person) = number_of(mut c, state.folk.secret, dataset, raw)?
+        let others = [x for x in ids_of(mut c, dataset, person)? if x != id]
+        if others.is_empty() { fail core.Error.new(.Conflict, "this is the only id of its person", "there is nothing to take apart") }
+        let at = book_of(mut c, mut state, dataset)?
+        // A person has the number of one of its ids, so when that one leaves, the others need another.
+        let stay = if person == id { others.fold(others[0]) { a, b => std.num.min(a, b) } } else { person }
+        if stay == person { move_ids(mut c, mut state.books[at], mut state.folk, [id], id)? } else {
+            let traits = person_traits(mut c, mut state.books[at], person)?
+            move_ids(mut c, mut state.books[at], mut state.folk, others, stay)?
+            drop_person(mut c, mut state.books[at], person)?
+            if !traits.is_empty() { save_person(mut c, mut state.books[at], stay, traits, now)? }
+            let _ = conn_run(mut c, "UPDATE prop_change SET owner=? WHERE dataset=? AND kind=? AND owner=?", [int(stay.to_i64()), int(dataset.to_i64()), int(OWNER_PERSON), int(person.to_i64())])?
+            let _ = conn_run(mut c, "UPDATE merge SET kept=? WHERE dataset=? AND kept=?", [int(stay.to_i64()), int(dataset.to_i64()), int(person.to_i64())])?
+        }
+        let _ = conn_run(mut c, "INSERT INTO merge(dataset,gone,kept,ids,props,at,undone) VALUES(?,?,?,?,?,?,1)", [int(dataset.to_i64()), int(id.to_i64()), int(stay.to_i64()), blob(id_bytes([id])), blob(trait_bytes([])), int(now)])?
+        forget_users(mut state, at, [id, person, stay])
+    }?
+}
+
+priv fn forget_users(mut state: State, at: u64, people: Vec<u32>) { for p in people { let _ = state.books[at].users.remove(p) } }
