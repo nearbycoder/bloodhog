@@ -45,6 +45,11 @@ function writers(server, key, event, count) {
   return w
 }
 
+/** Until the server is well under load, however slow the machine is. */
+async function promised(w, count) {
+  for (const end = Date.now() + 30_000; w.promised.size <= count && Date.now() < end;) await wait(10)
+}
+
 const assertAll = (got, w, what) => {
   assert.equal(new Set(got).size, got.length, `${what}: something is there twice`)
   const have = new Set(got)
@@ -58,7 +63,8 @@ describe('what was accepted stays', () => {
     const key = await server.site('app', { id_mode: 'persistent' })
     for (const round of [1, 2, 3]) {
       const w = writers(server, key, `kill${round}`, 12)
-      await wait(400)
+      await promised(w, 100)
+      await wait(200)
       await server.stop('SIGKILL')
       w.stop = true
       await w.done
@@ -77,7 +83,8 @@ describe('what was accepted stays', () => {
     await server.login()
     const key = await server.site('app', { id_mode: 'persistent' })
     const w = writers(server, key, 'stopped', 12)
-    await wait(300)
+    await promised(w, 50)
+    await wait(200)
     const began = Date.now()
     const { code } = await server.stop()
     w.stop = true
