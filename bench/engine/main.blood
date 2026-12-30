@@ -1,0 +1,151 @@
+/// `engine_bench 5000000` writes that many events and then asks each kind of question a few times.
+namespace engine_bench
+
+priv const BATCH: u64 = 1_000
+priv const ROUNDS: u64 = 7
+
+priv struct Written { blobs: engine.Blobs, segments: Vec<engine.Segment>, mem: engine.MemTable }
+
+priv fn ms(ns: u64) -> str { "${(ns.to_f64() / 10_000.0).floor() / 100.0}" }
+
+priv fn mib(bytes: u64) -> str { "${bytes / 1_048_576} MiB" }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let count = if args.is_empty() { 1_000_000 } else { std.num.parse_u64(args[0]) ?? 0 }
+    if count == 0 {
+        std.sys.Stdio.eprintln("usage: engine_bench EVENTS")
+        return 2
+    }
+    try { bench(count)? } catch {
+        core.Error { message, .. } => {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+    }
+    0
+}
+
+priv fn bench(count: u64) needs { std.sys.Stdio } fails { core.Error } {
+    let crowd = new_crowd(count)
+    let w = write(mut crowd, count)?
+    let last = BEGIN + DAYS * core.DAY_MS - 1
+    let fresh = w.mem.freeze()
+    say("${w.segments.len()} segments, ${fresh.rows()} events not in one, ${w.blobs.size() / count} bytes for each event, ${mib(w.blobs.size())} of blobs, which stay in memory here")?
+    provide { engine.Shelf.Memory(w.blobs) } {
+        for one in [0u64, SITES] {
+            // The largest site alone, then all of them.
+            let parts = [part_of(crowd, w.segments, s) for s in 0..std.num.max(one, 1)]
+            say(if one == 0 { "\nlargest site" } else { "\nall $one sites" })?
+            let first = questions()[0].query.check(last)?
+            let ask = engine.Ask { now: last, plan: first, parts, fresh: [fresh.clone()], seed: 5 }
+            for q in questions() { time_one(mut ask, q)? }
+        }
+    }
+    say("\npeak memory of the whole run ${mib(std.perf.peak_rss_bytes() ?? 0)}")?
+}
+
+/// What a writer does, without the database: batches into the table, a flush when it is full, and merges.
+priv fn write(mut crowd: Crowd, count: u64) -> Written needs { std.sys.Stdio } fails { core.Error } {
+    let w = Written { blobs: engine.Blobs.new(), segments: [], mem: engine.MemTable.new() }
+    let writer = engine.Writer.new(17)
+    let next: u64 = 1
+    let spent: u64 = 0
+    let flush: u64 = 0
+    let worst: u64 = 0
+    while crowd.made < count {
+        let rows = [next_row(mut crowd) for _ in 0..std.num.min(BATCH, count - crowd.made)]
+        let begin = std.perf.now_ns()
+        for row in rows { w.mem.add(row) }
+        spent += std.perf.now_ns() - begin
+        if !w.mem.is_full() { continue }
+        let start = std.perf.now_ns()
+        for e in std.mem.replace(mut w.mem, engine.MemTable.new()).freeze().encode(mut next, mut writer) {
+            w.blobs.put(e)
+            w.segments.push(e.segment.clone())
+        }
+        merge_small(mut w, mut next, mut writer)?
+        let took = std.perf.now_ns() - start
+        flush += took
+        worst = std.num.max(worst, took)
+    }
+    say("$count events: ${count * 1_000_000_000 / (spent + flush)} a second in one thread. Adding ${ms(spent)} ms, flushing and merging ${ms(flush)} ms, the longest ${ms(worst)} ms")?
+    w
+}
+
+priv fn merge_small(mut w: Written, mut next: u64, mut writer: engine.Writer) fails { core.Error } {
+    let gone = Set.new<u64>()
+    let made: Vec<engine.Encoded> = []
+    for set in engine.merge_plan(w.segments) {
+        let some = [w.segments[i].clone() for i in set]
+        let one: Option<engine.Encoded> = provide { engine.Shelf.Memory(w.blobs) } { engine.merge(some, engine.Erase {}, next, mut writer)? }
+        next += 1
+        if one is .Some(e) { made.push(move e) }
+        for s in some { let _ = gone.insert(s.id) }
+    }
+    for s in w.segments { if gone.contains(s.id) { w.blobs.drop_segment(s) } }
+    w.segments.retain { s => !gone.contains(s.id) }
+    for e in made {
+        w.blobs.put(e)
+        w.segments.push(e.segment.clone())
+    }
+}
+
+priv fn part_of(crowd: Crowd, segments: Vec<engine.Segment>, site: u64) -> engine.Part {
+    let people = crowd.people[site].len()
+    engine.Part {
+        dataset: core.Dataset { id: site.to_u32() + 1, site: "site$site", env: .Prod },
+        site: core.Site { slug: "site$site", name: "" },
+        zone: core.Zone.utc(),
+        segments: [s.clone() for s in segments if s.dataset == site.to_u32() + 1],
+        names: [NAMES[i].clone() for i in 0..NAMES.len()],
+        keys: [KEYS[i].clone() for i in 0..KEYS.len()],
+        people: [i.to_u32() for i in 0..people],
+        members: [crowd.people[site][i] + 1 for i in 0..people],
+    }
+}
+
+priv struct Question { name: str, query: core.Query }
+
+priv fn questions() -> Vec<Question> {
+    let all = core.Query { kind: .Trend, from: "90d", interval: .Day }
+    let split = core.Query { interval: .Total, by: .Some("os"), ..all.clone() }
+    let steps: Vec<str> = ["$$pageview", "open", "step_start"]
+    [
+        Question { name: "users by day, 90 days", query: all.clone() },
+        Question { name: "views by day, 90 days", query: core.Query { measure: "events", events: ["$$pageview"], ..all.clone() } },
+        Question { name: "users by os, one event", query: core.Query { events: ["step_start"], ..split.clone() } },
+        Question { name: "users by os, any event", query: split.clone() },
+        Question { name: "users by page, 7 days", query: core.Query { by: .Some("page"), from: "7d", ..split.clone() } },
+        Question { name: "users by channel, 30 days", query: core.Query { by: .Some("channel"), from: "30d", ..split.clone() } },
+        Question { name: "views where props.level>=10, by day", query: core.Query { measure: "events", where: ["props.level>=10", "country=US|DE"], ..all.clone() } },
+        Question { name: "p95 of a property by day", query: core.Query { measure: "p95:props.duration_ms", events: ["step_done"], ..all.clone() } },
+        Question { name: "funnel of 3 steps, window 7 days", query: core.Query { kind: .Funnel, events: steps, window: "7d", interval: .Auto, ..all.clone() } },
+        Question { name: "retention by week, first ever", query: core.Query { kind: .Retention, events: ["$$pageview"], interval: .Week, ..all.clone() } },
+        Question { name: "lifecycle by week", query: core.Query { kind: .Lifecycle, interval: .Week, ..all.clone() } },
+        Question { name: "visits by day, 30 days", query: core.Query { kind: .Sessions, from: "30d", ..all.clone() } },
+        Question { name: "web by page, 7 days", query: core.Query { kind: .Web, by: .Some("page"), from: "7d", interval: .Auto, ..all.clone() } },
+        Question { name: "revenue by day", query: core.Query { kind: .Revenue, ..all.clone() } },
+        Question { name: "overlap", query: core.Query { kind: .Overlap, interval: .Auto, ..all.clone() } },
+    ]
+}
+
+priv fn time_one(mut ask: engine.Ask, q: Question) needs { std.sys.Stdio, engine.Shelf } fails { core.Error } {
+    ask.plan = q.query.check(ask.now)?
+    let times: Vec<u64> = []
+    let size: u64 = 0
+    for _ in 0..ROUNDS {
+        let begin = std.perf.now_ns()
+        let report = engine.run(ask)?
+        times.push(std.perf.now_ns() - begin)
+        size += report.about.sites.len()
+    }
+    times.sort()
+    let name = q.name.clone()
+    while name.len() < 40 { name.push(" ") }
+    say("$name ${ms(times[ROUNDS / 2])} ms")?
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { core.Error } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { _ => fail core.Error.new(.Internal, "cannot write to standard output", "check where the output goes") }
+}

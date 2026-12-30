@@ -29,6 +29,7 @@ This document is binding. If code needs to differ, change this file in the same 
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
 | `js/` | | | the browser tracker, the only hand-written JavaScript |
 | `deploy/` | | | Dockerfile, compose files, smoke test |
+| `bench/` | | host | speed measurements on made-up events, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
@@ -53,6 +54,8 @@ One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted,
 
 - `hot` is the durable append-only log of events not yet in a segment.
 - `segment` + `seg_col` hold columnar zstd blobs. A segment covers one dataset and one UTC month, sorted by `ts`, at most 65,536 rows and 32 MiB of raw input. Every blob starts with a format version byte. Integer columns support negatives and the full 64-bit range.
+- The header of a blob also holds its column, its number of rows and a checksum, so a damaged or misplaced blob is an error.
+- `engine` asks for blobs through its service `Shelf`, which `store` provides. The engine never touches SQLite or a file.
 - Dictionaries (event names, property keys, values where needed, distinct ids) are per dataset. Property keys are capped at 1,000 per dataset; the rest go to one overflow column and raise a warning.
 - `dedupe` is keyed by `(dataset, uuid)`, partitioned by receive day, kept 30 days. Check and insert happen in the event's own transaction.
 - An old segment is deleted only when no running query holds a directory version that lists it.
@@ -95,11 +98,15 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 - A cursor carries a mark of the arguments it belongs to and is refused with others. It is not a secret and grants nothing.
 - Engine results are typed (`core.Report`); only `Report.answer` turns them into a table. A breakdown keeps 1,000 values and one `(other)`.
 - Overlaps of fewer than 10 people show as `<10`.
+- Users and sessions counted without naming an event come only from events a person caused: not passive ones, and none sent by a server. A site that has only such events gets a note.
+- A payment is one `(event name, txn)` over all history, chosen before filters: the trusted one, else the earliest.
+- A visit belongs to the period it began in. An event without a session, such as a payment sent by a backend, gets the source of the person's last visit up to 30 days before.
+- Splitting visits by page puts a visit under every page it saw, so the rows add up to more than the total.
 
 - Days, weeks and months use the site's time zone with explicit boundaries, so 23 and 25 hour days are right. Cross-site answers use each site's own days and say so.
 - Bots and internal traffic are excluded by default and counted in a note.
-- Funnels are ordered, with a conversion window. Equal timestamps go in step order; the first of two step-1 matches is kept.
-- Retention defaults to first-ever, at day 1, 7 and 30; unfinished periods are empty, not zero.
+- Funnels are ordered, with a conversion window. Equal timestamps go in step order; the first of two step-1 matches is kept. One event serves one step. A person who can finish only from a later step 1 counts as finished. A group is the value at step 1.
+- Retention defaults to first-ever, at day 1, 7 and 30; unfinished periods are empty, not zero. `where` applies to the first event too. Retention and lifecycle leave out ids that change every day, with a note.
 - Admission: bounded concurrency, a deadline and a memory budget per query, in a pool separate from ingest. Cardinality is capped at top N plus `(other)`.
 - No SQL over events in the first release; raw export is available instead.
 
@@ -145,6 +152,6 @@ For sites that want to know where visits come from and what gets used, without f
 
 ## Operating limits
 
-Exactly one replica. Comfortable to about 25 million events on a small VPS; that figure is an estimate until measured there.
+Exactly one replica. `blood run bench/engine --release -- 5000000` measures the engine alone: 5 million events take 105 MiB, and a report over all 60 sites takes 37 to 153 ms on one core of an Apple M5 Max. Comfortable to about 25 million events on a small VPS; that figure is an estimate until measured there.
 
 bloodhog is an independent project. It is not affiliated with or endorsed by PostHog.

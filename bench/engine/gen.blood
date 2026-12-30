@@ -1,0 +1,150 @@
+/// A crowd of made-up visitors: 60 sites of very different size, 200,000 people over 90 days, visits of 3 to
+/// 28 events and about 20 properties for each event. The same numbers give the same events.
+namespace engine_bench
+
+const SITES: u64 = 60
+const PEOPLE: u64 = 200_000
+const DAYS: i64 = 90
+/// 2026-09-29T00:00:00Z
+const BEGIN: i64 = 1_790_640_000_000
+
+const NAMES: [str; 25] = [
+    "", "$$pageview", "open", "step_start", "step_done", "step_fail", "purchase", "$$pageleave", "click", "saved", "search",
+    "item_added", "banner_shown", "banner_clicked", "settings_opened", "tour_step", "invite_sent", "share", "sync", "error_shown",
+    "export_start", "export_done", "comment", "pricing_opened", "signup",
+]
+const KEYS: [str; 16] = ["", "lang", "screen_w", "screen_h", "viewport_w", "lib", "lib_version", "ref_code", "level", "score", "duration_ms", "rate", "item", "mode", "credits", "tab"]
+
+const BROWSERS: [str; 6] = ["Chrome", "Safari", "Firefox", "Edge", "Opera", "Samsung Internet"]
+const SYSTEMS: [str; 6] = ["Windows", "Mac OS X", "iOS", "Android", "Linux", "Chrome OS"]
+const DEVICES: [str; 3] = ["Desktop", "Mobile", "Tablet"]
+const COUNTRIES: [str; 16] = ["US", "DE", "BR", "IN", "GB", "FR", "PL", "CA", "NL", "JP", "KR", "ES", "IT", "TR", "ID", "MX"]
+const LANGS: [str; 8] = ["en-US", "de-DE", "pt-BR", "fr-FR", "pl-PL", "nl-NL", "ja-JP", "es-ES"]
+const REFERRERS: [str; 10] = ["", "google.com", "reddit.com", "x.com", "youtube.com", "news.example", "forum.example", "blog.example", "bing.com", "duckduckgo.com"]
+const ITEMS: [str; 12] = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu"]
+const MODES: [str; 4] = ["solo", "team", "trial", "daily"]
+const CAMPAIGNS: [str; 5] = ["spring", "letter", "launch", "partner", "video"]
+
+@derive(Copy)
+priv struct Visitor { site: u64, person: u64, session: u64, step: u64, length: u64, level: u64 }
+
+struct Crowd {
+    count: u64
+    made: u64
+    rng: std.rand.Rng
+    /// Running sums of the sizes of the sites.
+    sizes: Vec<u64>
+    here: Vec<Visitor>
+    next_session: u64
+    /// For each site the `aid` of a person, or 0, and the person of an `aid`.
+    aids: Vec<Map<u32, u32>>
+    people: Vec<Vec<u32>>
+}
+
+fn new_crowd(count: u64) -> Crowd {
+    let sizes: Vec<u64> = []
+    let sum: u64 = 0
+    for i in 0..SITES {
+        sum += 1_000_000_000 / (i + 1)
+        sizes.push(sum)
+    }
+    let c = Crowd { count, made: 0, rng: std.rand.seeded(42), sizes, here: [], next_session: 1, aids: [Map.new<u32, u32>() for _ in 0..SITES], people: [[0] for _ in 0..SITES] }
+    for _ in 0..std.num.max(4, count * 20_000 / (DAYS * core.DAY_MS).to_u64()) {
+        let v = arrive(mut c)
+        c.here.push(v)
+    }
+    c
+}
+
+priv fn site_at(c: Crowd, r: u64) -> u64 {
+    let x = r % c.sizes[SITES - 1]
+    c.sizes.find_index({ s => x < s }) ?? 0
+}
+
+priv fn arrive(mut c: Crowd) -> Visitor {
+    let u = c.rng.unit()
+    let person = std.num.min((u * u * PEOPLE.to_f64()).to_u64(), PEOPLE - 1)
+    let r = c.rng.below(100)
+    // Most people keep to three sites of their own.
+    let site = if r < 85 { site_at(c, std.rand.splitmix_mix(person * 4 + r % 3 + 1)) } else { site_at(c, c.rng.next()) }
+    c.next_session += 1
+    Visitor { site, person, session: c.next_session, step: 0, length: 3 + c.rng.below(12) + c.rng.below(14), level: 1 + c.rng.below(20) }
+}
+
+priv fn pick(xs: [str], r: u64) -> str { xs[r % xs.len].clone() }
+
+priv fn put(mut row: core.Row, id: u32, move value: core.Value) {
+    row.ids.props.push(id)
+    row.event.props.push(core.Prop { key: KEYS[id.to_u64()].clone(), value })
+}
+
+priv fn name_for(step: u64, r: u64) -> u64 {
+    match step {
+        0 => 1,
+        1 => if r % 100 < 80 { 2 } else { 8 },
+        2 => if r % 100 < 75 { 3 } else { 8 },
+        _ => {
+            let k = r % 100
+            if k < 14 { 3 } else if k < 24 { 4 } else if k < 32 { 5 } else if k < 33 { 6 } else if k < 40 { 1 } else { 7 + (r >> 20) % 18 }
+        }
+    }
+}
+
+fn next_row(mut c: Crowd) -> core.Row {
+    let at = c.rng.below(c.here.len())
+    let v = c.here[at]
+    let ts = BEGIN + (c.made.to_i64() * (DAYS * core.DAY_MS - 4000)) / c.count.to_i64() + c.rng.below(3000).to_i64()
+    let r = c.rng.next()
+    let name = name_for(v.step, r)
+    let known = c.people[v.site].len().to_u32()
+    let slot = c.aids[v.site].ensure(v.person.to_u32(), known)
+    let aid = c.aids[v.site].values_view()[slot]
+    if aid == known { c.people[v.site].push(v.person.to_u32()) }
+    let row = core.Row {
+        dataset: v.site.to_u32() + 1,
+        ids: core.Ids { name: name.to_u32(), aid, device: aid, session: v.session },
+        event: core.Event { ts, received_at: ts + 40 + (r % 400).to_i64(), uuid: std.Uuid.nil(), name: NAMES[name].clone(), id_kind: .Device, source: .Web },
+    }
+    fill(mut row, v, r, c.made * 4 / c.count)
+    c.here[at] = if v.step + 1 >= v.length { arrive(mut c) } else { Visitor { step: v.step + 1, ..v } }
+    c.made += 1
+    row
+}
+
+priv fn fill(mut row: core.Row, v: Visitor, r: u64, quarter: u64) {
+    let h = std.rand.splitmix_mix(v.person + 77)
+    let s = std.rand.splitmix_mix(v.session)
+    let r2 = std.rand.splitmix_mix(r)
+    row.event.host = "site${v.site}.example"
+    row.event.path = if r2 % 10 == 0 { "/app/${(r2 >> 5) % 40}/${r2 >> 30}" } else { "/app/${(r2 >> 5) % 40}" }
+    row.event.view = "${s % 1_000_000}-${v.step / 3}"
+    row.event.browser = pick(BROWSERS, h % 23)
+    row.event.os = pick(SYSTEMS, (h >> 8) % 17)
+    row.event.device_type = pick(DEVICES, (h >> 16) % 7)
+    row.event.country = pick(COUNTRIES, (h >> 20) % 41)
+    row.event.release = pick(["2.0.1", "2.0.2", "2.1.0", "2.2.0"], quarter + v.site)
+    if v.step == 0 {
+        let from = pick(REFERRERS, s % 29)
+        let campaign = if s % 10 < 3 { pick(CAMPAIGNS, s >> 8) } else { "" }
+        row.event.entry = .Some(core.Entry { channel: if !campaign.is_empty() { "Campaign" } else if from.is_empty() { "Direct" } else { "Referral" }, referrer: from, utm_source: campaign, landing: row.event.path.clone() })
+    }
+    if row.ids.name == 6 {
+        row.event.amount = .Some((r2 % 9000).to_i64() + 100)
+        row.event.currency = "EUR"
+        row.event.txn = "t$r2"
+    }
+    put(mut row, 1, .Str(pick(LANGS, (h >> 28) % 19)))
+    put(mut row, 2, .Int((1280 + (h >> 32) % 8 * 160).to_i64()))
+    put(mut row, 3, .Int((720 + (h >> 36) % 6 * 120).to_i64()))
+    put(mut row, 4, .Int((1000 + (h >> 40) % 8 * 100 + v.session % 40).to_i64()))
+    put(mut row, 5, .Str(if v.site % 4 == 0 { "native" } else { "web" }))
+    put(mut row, 6, .Str("1.4.2"))
+    if v.site % 3 == 0 && row.ids.name < 3 { return }
+    put(mut row, 8, .Int((v.level + v.step / 6).to_i64()))
+    put(mut row, 9, .Int(((r2 >> 8) % 100_000).to_i64()))
+    put(mut row, 10, .Int(((r2 >> 24) % 600_000).to_i64()))
+    put(mut row, 11, .Int((30 + (r2 >> 40) % 115).to_i64()))
+    put(mut row, 12, .Str(pick(ITEMS, r2 >> 48)))
+    put(mut row, 13, .Str(pick(MODES, s >> 16)))
+    put(mut row, 14, .Int(((r2 >> 50) % 500).to_i64()))
+}

@@ -1,0 +1,7 @@
+/// Speed and size of `engine` on made-up events, without a database.
+Package {
+    name: "engine_bench"
+    caps: [.Clock, .Env, .Stdio]
+    entry: "engine_bench.main"
+    deps: [Dep { name: "core" }, Dep { name: "engine" }]
+}
