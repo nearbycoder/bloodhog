@@ -37,7 +37,7 @@ test('an owner invites somebody, who comes in with the link and chooses their ma
   await owner.after(() => owner.click('#add .btns .button'))
   assert.match(await owner.text('#person-eve_40example_com'), /The invitation is on its way/)
   await owner.go(`${s.url}/settings/people`)
-  assert.match(await owner.text('#person-eve_40example_com'), /Invited, no password yet/)
+  assert.match(await owner.text('#person-eve_40example_com'), /Invited until \d/)
   await fits(owner, 'people')
 
   const m = await service.mail(m => m.to === 'eve@example.com')
