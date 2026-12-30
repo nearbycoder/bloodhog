@@ -101,7 +101,7 @@ pub fn Desk.site_facts(_d: view Desk, s: view store.Store, who: core.Access, slu
     for env in [core.Env.Prod, .Staging, .Dev] {
         let set = dataset_of(all, slug, env)?
         let h = s.health(set.id, HEALTH_DAYS)?
-        let one = Arrived { env, last: h.last_event, stored: 0, refused: [] }
+        let one = Arrived { env, last: h.sign(now_ms()), stored: 0, refused: [] }
         for t in h.tallies {
             if t.what == "stored" { one.stored += t.n }
             if t.what == "warning: no_address" && !(set.id_mode is .Views) { one.hidden += t.n }

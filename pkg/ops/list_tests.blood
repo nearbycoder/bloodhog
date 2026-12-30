@@ -25,8 +25,12 @@ test "the list says which sites send, stopped or never began, and narrows to the
         for (f, want) in [(SiteFilter { words: "FRESH ex" }, "new"), (SiteFilter { words: "docs qui" }, "quiet"), (SiteFilter { tag: "docs" }, "blog quiet"), (SiteFilter { tag: "doc" }, ""), (SiteFilter { tag: "-" }, "new"), (SiteFilter { mode: .Some(.Views) }, "blog")] {
             assert std.text.join([x.site.slug.clone() for x in all if x.fits(f, NOON)], " ") == want
         }
+        // A clock that runs 20 hours ahead is not believed: what it sent counts from when it came.
+        put(s, quiet, [core.Event { received_at: NOON - HOUR, ..event(3, "$$pageview", "ahead", NOON + 20 * HOUR) }])?
+        assert d.site_lines(s, admin(), false)?.find({ x => x.site.slug == "quiet" }) is .Some(x) && x.last == .Some(NOON - HOUR)
+        assert d.site_facts(s, admin(), "quiet")?.arrived[0].last == .Some(NOON - HOUR)
         // An event ends the silence at once, not at the next look.
-        put(s, shop, [event(2, "$$pageview", "ann", NOON + 1_000)])?
+        put(s, shop, [core.Event { received_at: NOON + 1_000, ..event(2, "$$pageview", "ann", NOON + 1_000) }])?
         assert d.site_lines(s, admin(), false)?.find({ x => x.site.slug == "shop" }) is .Some(x) && x.state is .Sending
     }
 }

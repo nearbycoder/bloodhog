@@ -69,11 +69,21 @@ priv fn kinds_of(bits: u32) -> Vec<ValueKind> {
     [all[i].1 for i in 0..all.len() if bits & all[i].0 != 0]
 }
 
-/// When the newest event of each dataset happened, for all of them in one read. Those without an event are left out.
-pub fn Store.last_events(s: view Store) -> Map<u32, i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT id>>32, max(last_ts) FROM name WHERE events>0 GROUP BY id>>32", [])? }?
+/// The last sign of life, which is never in the future. What came before signs of life were written down counts by its own
+/// time, and at most as now.
+pub fn Health.sign(h: Health, now: i64) -> Option<i64> {
+    if h.heard is .Some(_) { return h.heard }
+    match h.last_event { .Some(at) => .Some(std.num.min(at, now)), .None => .None }
+}
+
+/// `Health.sign` of every dataset, in one read. Those without an event are left out.
+pub fn Store.last_signs(s: view Store) -> Map<u32, i64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
     let out: Map<u32, i64> = Map.new()
-    for r in rows { out.insert(as_u32(r[0]), as_int(r[1])) }
+    read<(), core.Error>(s) { mut c =>
+        for r in conn_rows(mut c, "SELECT id>>32, max(last_ts) FROM name WHERE events>0 GROUP BY id>>32", [])? { out.insert(as_u32(r[0]), std.num.min(as_int(r[1]), now)) }
+        for r in conn_rows(mut c, "SELECT id, heard FROM dataset WHERE heard>0", [])? { out.insert(as_u32(r[0]), as_int(r[1])) }
+    }?
     out
 }
 

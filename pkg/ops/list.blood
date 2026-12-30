@@ -17,7 +17,7 @@ pub struct SiteLine {
     pub site: core.Site
     /// This and what follows is of production.
     pub mode: core.IdMode
-    /// The newest event.
+    /// The last sign of life, see `store.Health.sign`.
     pub last: Option<i64>
     pub keep_days: u32 = 0
     pub state: SiteState = .Sending
@@ -27,7 +27,7 @@ pub struct SiteLine {
 pub fn Desk.site_lines(_d: view Desk, s: view store.Store, who: core.Access, archived: bool) -> Vec<SiteLine> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     who.need(.ConfigRead)?
     let all = s.catalog()
-    let last = s.last_events()?
+    let last = s.last_signs()?
     let quiet: Map<u32, i64> = Map.new()
     for q in s.quiet()? { quiet.insert(q.dataset, q.told) }
     let sets: Map<str, core.Dataset> = Map.new()
