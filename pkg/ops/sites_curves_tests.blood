@@ -1,0 +1,63 @@
+/// Averages and growth on boards made by hand, so each number can be checked by eye.
+namespace ops
+
+/// A site with this many visitors each day, now and in the range before. The last day of both is cut at the same hour.
+priv fn curve(now: Vec<u64>, before: Vec<u64>, since: Option<u64> = .None) -> BoardSite {
+    BoardSite {
+        site: site("order"), mode: .Consent, last: .None, first: .None, counts_views: false, has_goal: true,
+        now: [tile(n) for n in now], before: [tile(n) for n in before], total: Tile {}, total_before: Tile {},
+        since, since_before: if since is .Some(_) { .Some(before.len()) } else { .None }, origins: [],
+    }
+}
+
+priv fn tile(n: u64) -> Tile { Tile { visitors: n, views: n * 2, conversions: n / 2 } }
+
+priv fn days(sites: Vec<BoardSite>, interval: core.Interval = .Day) -> Board {
+    let n = sites[0].now.len()
+    let buckets = [core.Bucket { from: i.to_i64(), to: i.to_i64() + 1, label: "$i", partial: i + 1 == n } for i in 0..n]
+    Board { buckets, interval, dates: "", before_dates: "", sites: sites.clone(), countries: [], notes: [] }
+}
+
+priv fn flat(n: u64, count: u64) -> Vec<u64> { [n for _ in 0..count] }
+
+test "an average takes in the days before the range, but no day that was cut" {
+    let now = flat(20, 14)
+    now[13] = 2
+    let before = flat(6, 14)
+    before[13] = 600
+    let b = days([curve(now, before)])
+    // On the first day: 20 and five days of 6. The last day before is cut, so it is in no average, and neither is today.
+    assert show([b.weeks(.Visitors)[i] for i in 0..7]) == "8 10 13 15 17 20 20"
+    assert show(b.weeks(.Visitors)) == show(b.site_weeks(b.sites[0], .Visitors)) && b.weeks(.Visitors)[13] is .None
+    // Before the range before there is nothing, so its first days have no average.
+    assert show([b.weeks(.Visitors, true)[i] for i in 0..5]) == "- - - 6 6"
+    assert b.weeks(.Rate)[8] == .Some(0.5)
+}
+
+test "a rate over a week is that of all its visitors, and all sites are added before they are averaged" {
+    let lone = flat(0, 14)
+    lone[5] = 100
+    let b = days([curve(lone, flat(0, 14)), curve(flat(10, 14), flat(10, 14))])
+    assert b.site_weeks(b.sites[0], .Rate)[6] is .None && b.site_weeks(b.sites[0], .Visitors)[6] == .Some(100.0 / 7.0)
+    assert b.weeks(.Visitors)[8] == .Some(170.0 / 7.0)
+}
+
+test "a new site has no average before its fourth day, and hours have none at all" {
+    let b = days([curve([0, 0, 0, 0, 0, 0, 5, 7, 7, 7, 7, 7, 7, 1], flat(0, 14), Option<u64>.Some(6))])
+    assert show(b.site_weeks(b.sites[0], .Visitors)) == "- - - - - - - - - 6 6 6 6 -"
+    let hours = days([curve(flat(3, 24), flat(3, 24))], .Hour)
+    assert !hours.has_weeks() && show(hours.weeks(.Visitors)) == show(hours.points(.Visitors))
+    assert hours.growth(hours.sites[0], .Visitors, false) is .None
+}
+
+test "growth is measured from the first week, and only when enough people came in it" {
+    let now = flat(3, 14)
+    for i in 7..14 { now[i] = 6 }
+    let b = days([curve(now, flat(3, 14)), curve(flat(2, 14), flat(2, 14)), curve(flat(9, 14), flat(9, 14), Option<u64>.Some(8))])
+    let up = b.growth(b.sites[0], .Visitors, false) ?? []
+    assert up[0] == .Some(0.0) && up[12] == .Some(1.0)
+    let calm = b.growth(b.sites[0], .Visitors, true) ?? []
+    assert calm[12] == .Some((6.0 * 6.0 + 3.0) / 7.0 / 3.0 - 1.0)
+    // 14 visitors in the first week, and a site with four full days.
+    assert b.growth(b.sites[1], .Visitors, false) is .None && b.growth(b.sites[2], .Visitors, false) is .None
+}
