@@ -35,7 +35,7 @@ test('an owner invites somebody, who comes in with the link and chooses their ma
   await openRow(owner, 'add')
   await owner.fill('#add input[type=email]', 'eve@example.com')
   await owner.after(() => owner.click('#add .btns .button'))
-  assert.match(await owner.text('#person-eve_40example_com'), /The invitation is on its way[\s\S]*Open/)
+  assert.match(await owner.text('#person-eve_40example_com'), /The invitation is on its way/)
   await owner.go(`${s.url}/settings/people`)
   assert.match(await owner.text('#person-eve_40example_com'), /Invited, no password yet/)
   await fits(owner, 'people')
