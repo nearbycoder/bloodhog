@@ -8,7 +8,7 @@ priv fn secret_in(text: str) -> str {
 }
 
 /// Sends what waits, and answers what the service was given so far.
-priv fn deliver(app: view App) -> Vec<Given> needs { Courier, Tape, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
+priv fn deliver(app: view App) -> Vec<Given> needs { Courier, Tape, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let t = Mailer { up_since: now_ms() }
     for _ in 0..5 { mail_round(app, mut t) }
     Tape.given()
@@ -22,7 +22,7 @@ test "an owner invites somebody, who chooses a password with the link, once" {
         let add = play_with_mail(app, [page_get("/settings/people", k.cookie), page_post("/settings/people", "do=add&email=eve%40example.com&role=viewer&sites=*&password=", k.cookie), page_get("/settings/people?ok=invited", k.cookie)])?
         assert statuses(add) == [200, 303, 200] && where_to(add[1]) == "/settings/people?ok=invited"
         assert body_of(add[2]).contains("invited, no password yet") && body_of(add[2]).contains("Send the invitation again")
-        let secret = secret_in(deliver(app)?[0].text)
+        let secret = secret_in(deliver(app)[0].text)
         assert secret.starts_with("bh_link_") && !body_of(add[2]).contains(secret)
         let res = play_with_mail(app, [
             page_get("/password?t=$secret"),
@@ -70,11 +70,11 @@ test "forgot password answers alike for every address, builds the link from the 
         let res = play_with_mail(app, [page_post("/forgot", "email=nobody%40example.com"), page_post("/forgot", "email=ann%40example.com"), page_get("/forgot?ok=asked"), page_post("/forgot", "email=nonsense"), evil])?
         assert res[0].status == 303 && res[1].status == 303 && where_to(res[0]) == "/forgot?ok=asked" && where_to(res[1]) == where_to(res[0]) && res[0].body == res[1].body
         assert body_of(res[2]).contains("If somebody with this address has an account") && res[3].status == 400
-        let sent = deliver(app)?
+        let sent = deliver(app)
         assert sent.len() >= 1 && sent.all({ g => g.to == "ann@example.com" && g.text.contains("https://stats.example/password?t=") && !g.text.contains("evil.example") })
         let secret = secret_in(sent[0].text)
         assert statuses(play_with_mail(app, [page_get("/", k.cookie), page_post("/password", "t=$secret&password=a+new+long+password"), page_get("/", k.cookie), page_post("/login", "email=ann%40example.com&password=a+long+password"), page_post("/login", "email=ann%40example.com&password=a+new+long+password")])?) == [200, 303, 303, 401, 303]
-        let after = deliver(app)?
+        let after = deliver(app)
         assert after[after.len() - 1].subject.contains("password was changed") && !after[after.len() - 1].text.contains("bh_link_")
     }
 }

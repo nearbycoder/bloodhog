@@ -52,7 +52,7 @@ priv fn greet(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, 
 }
 
 priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
-    needs { Limits, Courier, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
+    needs { Limits, Courier, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks, std.Log }
     fails { Stop }
 {
     let cfg = app.cfg.clone()

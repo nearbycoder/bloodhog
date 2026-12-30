@@ -108,13 +108,17 @@ pub fn Store.due_mail(s: view Store) -> Option<DueMail> needs { std.sys.Fs, std.
 
 priv const MAX_MAIL_ERROR: u64 = 500
 
-/// Writes down that a mail was sent, or, with a reason, that it was given up.
+/// Writes down that a mail was sent, or, with a reason, that it was given up. Its texts go, also from the log of the
+/// database, unless a backup or a query needs that at this moment. Then the next upkeep empties it.
 pub fn Store.end_mail(s: view Store, id: i64, error: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let state: i64 = if error.is_empty() { 1 } else { 2 }
-    with_writer<(), core.Error>(s) { mut w => conn_tx<(), core.Error>(mut w.conn) { mut c =>
-        let _ = conn_run(mut c, "UPDATE mail SET state=?, tries=tries+1, error=?, ended=? WHERE id=? AND state=0", [int(state), text(core.clip(core.one_line(error), MAX_MAIL_ERROR)), int(now_ms()), int(id)])?
-        wipe_mail(mut c, id)?
-    }? }?
+    with_writer<(), core.Error>(s) { mut w =>
+        conn_tx<(), core.Error>(mut w.conn) { mut c =>
+            let _ = conn_run(mut c, "UPDATE mail SET state=?, tries=tries+1, error=?, ended=? WHERE id=? AND state=0", [int(state), text(core.clip(core.one_line(error), MAX_MAIL_ERROR)), int(now_ms()), int(id)])?
+            wipe_mail(mut c, id)?
+        }?
+        tidy_log(mut w)?
+    }?
 }
 
 /// The mail stays and is tried again at `next`.

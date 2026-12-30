@@ -56,7 +56,7 @@ test "each answer of the mail service leads to a retry or to an end with advice"
 }
 
 test "a certificate that does not fit sends nothing and says why, and is tried again" {
-    let all: [(http.TlsErrorKind, str); 4] = [(.UnknownCa, "signed by nobody"), (.HostnameMismatch, "another name"), (.Expired, "not valid today"), (.Protocol, "no safe connection")]
+    let all: [(http.TlsErrorKind, str); 5] = [(.BadCert, "not a valid one"), (.UnknownCa, "signed by nobody"), (.HostnameMismatch, "another name"), (.Expired, "not valid today"), (.Protocol, "no safe connection")]
     for (kind, part) in all {
         let e = http.ClientError.Request { method: .Post, url: "https://nightmail.dev/v1/emails/send", kind: .Tls { kind, detail: "x" } }
         assert read_failure(e, NIGHTMAIL) is .Later { why, wait_ms } && why.message.contains(part) && wait_ms == .None

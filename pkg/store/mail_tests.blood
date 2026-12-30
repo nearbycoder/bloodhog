@@ -146,6 +146,8 @@ test "the secret of a link is in no file after its mail was sent" {
             assert holds(std.sys.Fs.read("/bloodhog.db-wal")?, "bh_link_first")
             while s.due_mail()? is .Some(m) { s.end_mail(m.id)? }
             assert [m.state for m in s.mails(9)?] == [MailState.Sent, .Sent]
+            // Also while the server goes on.
+            for file in ["/bloodhog.db", "/bloodhog.db-wal"] { assert !holds(std.sys.Fs.read(file)?, "bh_link_") }
         }
         let raw = std.sys.Fs.read("/bloodhog.db")?
         assert holds(raw, "eve@example.com")

@@ -121,6 +121,7 @@ priv fn read_failure(e: http.ClientError, api: str) -> Verdict {
         .Tls { kind: .UnknownCa, .. } => ("the certificate of $api was signed by nobody this system trusts, so nothing was sent", "check BLOODHOG_NIGHTMAIL_URL and the clock, and install the package ca-certificates. A program that opens TLS connections on the way needs its own root there"),
         .Tls { kind: .HostnameMismatch, .. } => ("the certificate of $api is for another name, so nothing was sent", "check BLOODHOG_NIGHTMAIL_URL"),
         .Tls { kind: .Expired, .. } => ("the certificate of $api is not valid today, so nothing was sent", "check the clock of this server"),
+        .Tls { kind: .BadCert, .. } => ("the certificate of $api is not a valid one for a server, so nothing was sent", "check BLOODHOG_NIGHTMAIL_URL"),
         .Tls { .. } => ("no safe connection to $api was possible", "the mail service has to speak TLS 1.3"),
         .Dns { .. } => ("the name in $api was not found", "check BLOODHOG_NIGHTMAIL_URL and the DNS of this server"),
         .Timeout { .. } => ("$api did not answer in time", reach.clone()),

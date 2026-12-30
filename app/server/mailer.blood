@@ -50,6 +50,7 @@ priv fn send_next(app: view App) -> Option<i64> needs { Courier, std.sys.Fs, std
 }
 
 /// Work done so far, and when each part is due again.
+@derive(Copy)
 priv struct Mailer { up_since: i64, hold: i64 = 0, weeks_at: i64 = 0, sites_at: i64 = 0 }
 
 /// One look at everything. A failure of one part does not keep the others.
@@ -90,7 +91,7 @@ priv fn run_mailer(app: view App) needs { Courier, std.sys.Fs, std.sys.Clock, st
 }
 
 /// Sends a mail at once, past the outbox, so that whoever set email up sees what the service says. One at a time.
-priv fn send_test(app: view App, user: store.User, to: str) -> core.Answer needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn send_test(app: view App, user: store.User, to: str) -> core.Answer needs { Courier, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let o = app.desk.test_mail(user, to)?
     if !app.pulse.start_test() { fail core.Error.new(.Conflict, "a test is on its way already", "wait for its answer") }
     defer app.pulse.end_test()
