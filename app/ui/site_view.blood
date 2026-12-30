@@ -36,7 +36,8 @@ pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
             v.div { v =>
                 v.div(class: "title") { v =>
                     v.h1 { v => v.text(p.site.name) }
-                    go(mut v, Lens { from: p.look.from.clone(), to: p.look.to.clone(), picks: .Some(Picks.of([p.site.slug.clone()])) }.href("/compare"), "Compare with other sites", "small")
+                    // An archived site is in no comparison.
+                    if !p.site.archived { go(mut v, Lens { from: p.look.from.clone(), to: p.look.to.clone(), picks: .Some(Picks.of([p.site.slug.clone()])) }.href("/compare"), "Compare with other sites", "small") }
                 }
                 v.p(class: "sub") { v =>
                     v.text(std.text.join([d.text() for d in p.site.domains], ", "))

@@ -1,0 +1,235 @@
+/// Sites that are worth comparing, a click away, and the page before anything is picked.
+namespace ui
+
+/// Some sites with a reason to look at them together.
+@derive(Eq, Show)
+priv struct Bunch {
+    name: str
+    /// How they were chosen.
+    how: str
+    /// Places on the board, the first one first.
+    sites: Vec<u64>
+    /// The number they were chosen by.
+    metric: core.Metric = .Visitors
+    is_tag: bool = false
+}
+
+/// Sites in a set at most: more lines are a tangle.
+priv const BUNCH: u64 = 5
+/// A rate of fewer visitors than this says little when it is compared with that of other sites.
+priv const RATE_FLOOR: u64 = 500
+/// Fewer visitors more or less than this are chance.
+priv const MOVED: f64 = 10.0
+
+/// Visitors, or views where no site counts visitors.
+pub fn crowd_metric(b: core.Board) -> core.Metric { if b.of_range(.Visitors) is .Some(_) { .Visitors } else { .Views } }
+
+/// The sites that had visitors, the most first.
+priv fn busy_sites(b: core.Board) -> Vec<u64> {
+    let m = crowd_metric(b)
+    [i for i in b.ranked(m) if (b.sites[i].of_range(m) ?? 0.0) > 0.0]
+}
+
+/// The slugs a page starts with: the largest sites.
+pub fn largest_sites(b: core.Board) -> Vec<str> {
+    let all = busy_sites(b)
+    all.truncate(BUNCH)
+    [b.sites[i].site.slug.clone() for i in all]
+}
+
+/// Every set with two sites or more that had visitors. Two sets with the same sites are one.
+priv fn Scene.bunches(s: Scene) -> Vec<Bunch> {
+    let busy = busy_sites(s.board)
+    let m = crowd_metric(s.board)
+    let by = if m is .Views { "by views" } else { "by visitors" }
+    let all: Vec<Bunch> = [Bunch { name: if busy.len() > BUNCH { "Top $BUNCH" } else { "All ${busy.len()} sites" }, how: by.clone(), sites: busy.clone(), metric: m }]
+    // With nothing before, all sites are new and none is rising.
+    let known = (s.board.of_range(m, true) ?? 0.0) > 0.0
+    let moved = [(i, (s.board.sites[i].of_range(m) ?? 0.0) - (s.board.sites[i].of_range(m, true) ?? 0.0)) for i in 0..s.board.sites.len() if s.board.sites[i].of_range(m) is .Some(_) && known]
+    moved.sort_by { a, b => if a.1 != b.1 { if a.1 > b.1 { .Less } else { .Greater } } else { s.ranks[a.0].cmp(s.ranks[b.0]) } }
+    let more = if m is .Views { "most views gained" } else { "most visitors gained" }
+    all.push(Bunch { name: "Rising", how: more, sites: [i for (i, by) in moved if by >= MOVED], metric: m })
+    let less = [i for (i, by) in moved if by <= 0.0 - MOVED]
+    less.reverse()
+    all.push(Bunch { name: "Falling", how: if m is .Views { "most views lost" } else { "most visitors lost" }, sites: less, metric: m })
+    let rated = [i for i in s.board.ranked(.Rate) if s.board.sites[i].of_range(.Rate) is .Some(_) && s.board.sites[i].rate_base(s.board.sites[i].total) >= RATE_FLOOR]
+    all.push(Bunch { name: "Highest ${small_start(s.label(.Rate))}", how: "$RATE_FLOOR visitors or more", sites: rated, metric: .Rate })
+    for b in s.tagged(busy, by) { all.push(b.clone()) }
+    let out: Vec<Bunch> = []
+    for b in all {
+        let some = b.clone()
+        some.sites.truncate(BUNCH)
+        let alive = some.sites.count({ i => (s.board.sites[i].of_range(m) ?? 0.0) > 0.0 })
+        if alive < 2 || out.any({ o => o.sites.len() == some.sites.len() && some.sites.all({ i => o.sites.contains(i) }) }) { continue }
+        out.push(some)
+    }
+    out
+}
+
+/// One set for each tag, the tag with the most visitors first.
+priv fn Scene.tagged(s: Scene, busy: Vec<u64>, by: str) -> Vec<Bunch> {
+    let out: Vec<Bunch> = []
+    // Its sites come in order of size, so the first tags are those of the largest sites.
+    for i in busy {
+        for t in s.board.sites[i].site.tags {
+            match out.find_index({ b => b.name == t }) {
+                .Some(at) => out[at].sites.push(i),
+                .None => out.push(Bunch { name: t.clone(), how: by.clone(), sites: [i], metric: crowd_metric(s.board), is_tag: true }),
+            }
+        }
+    }
+    out
+}
+
+/// `Play clicks` within a sentence.
+priv fn small_start(t: str) -> str { if t.is_empty() { "" } else { "${std.text.ascii_lower_str(t[..1].clone())}${t[1..]}" } }
+
+priv fn Scene.slugs_of(s: Scene, sites: Vec<u64>) -> Vec<str> { [s.board.sites[i].site.slug.clone() for i in sites] }
+
+priv fn Bunch.title(b: Bunch) -> str { if b.is_tag { "Tag: ${b.name}" } else { b.name.clone() } }
+
+/// Tags beside the other sets, before the rest goes behind a button.
+priv const TAGS_SHOWN: u64 = 3
+
+/// The sets as buttons that put their sites on the chart in place of those that are there.
+priv fn bunch_row(mut v: web.View<web.Empty>, s: Scene) {
+    let all = s.bunches()
+    if all.is_empty() { return }
+    let tags = [b.clone() for b in all if b.is_tag]
+    v.div(class: "sets") { v =>
+        say(mut v, "span", "soft", "Swap for")
+        v.ul(class: "scroll") { v =>
+            for b in all { if !b.is_tag { bunch_link(mut v, s, b, "small") } }
+            for i in 0..std.num.min(tags.len(), TAGS_SHOWN) { bunch_link(mut v, s, tags[i], "small") }
+        }
+        if tags.len() > TAGS_SHOWN {
+            v.el("details", class: "pop") { v =>
+                v.el("summary") { v => v.text("More tags") }
+                v.ul(class: "pop-in") { v => for i in TAGS_SHOWN..tags.len() { bunch_link(mut v, s, tags[i], "") } }
+            }
+        }
+    }
+}
+
+priv fn bunch_link(mut v: web.View<web.Empty>, s: Scene, b: Bunch, class: str) {
+    let slugs = s.slugs_of(b.sites)
+    let on = s.picks.is_same(slugs)
+    let all = if on { "$class on" } else { class.clone() }
+    let names = std.text.join([s.board.sites[i].site.name.clone() for i in b.sites], ", ")
+    v.li { v =>
+        v.link(s.with(s.picks.use(slugs)), class: all, title: names) { v =>
+            if on { v.attr("aria-current", "true") }
+            v.text(b.title())
+        }
+    }
+}
+
+// ── Before anything is picked ────────────────────────────────────────────────────────────────────────
+
+/// Names to tick on the empty page, and beside a site that is alone.
+priv const TO_TICK: u64 = 12
+/// Two full rows of sets.
+priv const CARDS: u64 = 8
+priv const COMPANY: u64 = 6
+
+priv fn empty_page(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+    let busy = busy_sites(s.board)
+    let few = if busy.len() > 1 { busy } else { s.board.ranked(crowd_metric(s.board)) }
+    v.section(class: "panel wide start", label: "Pick the sites") { v =>
+        if s.board.sites.len() == 1 {
+            v.h2 { v => v.text("There is only one site so far") }
+            say(mut v, "p", "soft", "It takes two to compare.")
+            v.div(class: "controls") { v =>
+                go(mut v, "/", "All sites", "small")
+                go(mut v, s.toggle(0), "Show ${s.board.sites[0].site.name}", "small")
+            }
+            return
+        }
+        v.h2 { v => v.text("Pick up to $MAX_PICKS sites") }
+        add_box(mut v, f, "Type a site to compare")
+        let shown = few.clone()
+        shown.truncate(TO_TICK)
+        offers(mut v, s, shown)
+    }
+    let all = s.bunches()
+    if !all.is_empty() {
+        v.h2(class: "or") { v => v.text("Or start with one of these") }
+        v.ul(class: "bunches") { v => for i in 0..std.num.min(all.len(), CARDS) { bunch_card(mut v, s, all[i]) } }
+        if all.len() > CARDS {
+            v.div(class: "sets rest-of-tags") { v =>
+                say(mut v, "span", "soft", "More tags")
+                v.ul(class: "scroll") { v => for i in CARDS..all.len() { bunch_link(mut v, s, all[i], "small") } }
+            }
+        }
+    }
+    let lines = s.site_lines(.Mid, true)
+    if busy.len() < 2 || lines.is_empty() { return }
+    v.section(class: "panel wide every", label: "Every site") { v =>
+        v.div(class: "chart-head") { v =>
+            v.h2 { v => v.text("Or click a line") }
+            say(mut v, "p", "soft", "${s.about()}, one line for each site")
+        }
+        // Without a table: it would have a column for every site. The numbers are a click away.
+        let src = f.module()
+        v.island(many_part().with(ManyProps.of(lines)), src: src)
+    }
+}
+
+/// Sites with a box each. Pointing at one brings out its line on the page.
+priv fn offers(mut v: web.View<web.Empty>, s: Scene, sites: Vec<u64>) {
+    v.ul(class: "offers") { v =>
+        for i in sites {
+            if s.toggle(i).is_empty() { continue }
+            let name = s.board.sites[i].site.name
+            let label = "Put $name on the chart"
+            v.li(class: s.mark(i)) { v =>
+                v.link(s.toggle(i), class: "offer", label: label) { v =>
+                    v.span(class: "box") { _ => }
+                    v.text(name)
+                }
+            }
+        }
+    }
+}
+
+/// A set with its lines, and every name in the colour of its line.
+priv fn bunch_card(mut v: web.View<web.Empty>, s: Scene, b: Bunch) {
+    let picks = s.picks.use(s.slugs_of(b.sites))
+    let weeks = s.board.has_weeks()
+    let lines: Vec<charts.Mini> = []
+    for i in b.sites {
+        let x = s.board.sites[i]
+        lines.push(charts.Mini { slot: picks.slot_of(x.site.slug) ?? 1, values: if weeks { s.board.site_weeks(x, b.metric) } else { x.points(b.metric) } })
+    }
+    v.li { v =>
+        v.link(s.with(picks), class: "bunch") { v =>
+            v.div(class: "bunch-head") { v =>
+                v.h3 { v => v.text(b.title()) }
+                say(mut v, "p", "soft", b.how)
+            }
+            markup(mut v, "lines", charts.mini(lines, s.board.is_open() && !weeks, if b.metric is .Rate { 0.0 } else { charts.FLOOR }))
+            v.ul { v =>
+                for i in b.sites {
+                    let key = "key c${picks.slot_of(s.board.sites[i].site.slug) ?? 1}"
+                    v.li(class: key) { v => v.text(s.board.sites[i].site.name) }
+                }
+            }
+        }
+    }
+}
+
+/// One site alone has nothing to stand against: others with a tag of its own first, then the largest.
+priv fn company(mut v: web.View<web.Empty>, s: Scene) {
+    let picked = s.picked()
+    if picked.len() != 1 { return }
+    let tags = s.board.sites[picked[0]].site.tags
+    let rest = [i for i in busy_sites(s.board) if i != picked[0]]
+    let near = [i for i in rest if s.board.sites[i].site.tags.any({ t => tags.contains(t) })]
+    for i in rest { if !near.contains(i) { near.push(i) } }
+    near.truncate(COMPANY)
+    if near.is_empty() { return }
+    v.div(class: "company") { v =>
+        say(mut v, "span", "soft", "Compare it with")
+        offers(mut v, s, near)
+    }
+}
