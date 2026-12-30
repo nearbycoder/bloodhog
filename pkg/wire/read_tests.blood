@@ -267,6 +267,31 @@ test "a header wins over the table, and an event can refuse only the table" {
     assert read_as(post("/i"), web(",\"properties\":{\"$$geoip_country_code\":\"FR\"}"), to)?.accepted[0].event.country == "SE"
 }
 
+/// The country of an event without a `source` that came with this library and this user agent.
+priv fn land_by(lib: str, agent: str, more: str = "", origin: str = "") -> str fails { Refusal } {
+    let to = target(.Persistent)
+    to.country = ""
+    to.located = "SE"
+    let e = read_as(Request { user_agent: agent.clone(), origin: origin.clone(), ..post("/i") }, "{\"event\":\"a\",\"distinct_id\":\"u\",\"properties\":{$more\"$$lib\":\"$lib\"}}", to)?.accepted[0].event.clone()
+    e.country
+}
+
+test "an app says where somebody is, and a backend that passes on a page view does not" {
+    // Libraries that run on the device, with and without the name of its system.
+    for lib in ["posthog-ios", "posthog-android", "posthog-react-native", "posthog-flutter", "posthog-kmp", "posthog-unity", "posthog-godot", "posthog-unreal", "web", "js", "posthog-js-lite", "bloodhog"] {
+        assert land_by(lib, "okhttp/4.12")? == "SE" && land_by(lib, "", "\"$$os\":\"iOS\",")? == "SE"
+    }
+    // They cannot say it themselves, for that would be a claim.
+    assert land_by("posthog-flutter", "", "\"$$geoip_country_code\":\"FR\",")? == "SE"
+    for lib in ["posthog-node", "posthog-python", "posthog-roblox", "", "my-backend"] { assert land_by(lib, "node")? == "" }
+    let page = "\"$$current_url\":\"https://shop.example.com/\","
+    // Nothing says who sends it but the request.
+    assert land_by("", "node", page)? == "" && land_by("", "curl/8.7", page)? == "" && land_by("", "", page)? == ""
+    assert land_by("", PHONE, page)? == "SE" && land_by("", "node", page, "https://shop.example.com")? == "SE"
+    // Then a backend can name the country of its user, as with the source `server`.
+    assert land_by("", "node", "$page\"$$geoip_country_code\":\"PT\",")? == "PT"
+}
+
 test "events moved here from elsewhere keep their country and do not get that of whoever moves them" {
     let to = target(.Persistent)
     let body = "{\"historical_migration\":true,\"batch\":[{\"event\":\"a\",\"distinct_id\":\"u\",\"properties\":{\"$$lib\":\"web\",\"$$geoip_country_code\":\"FR\"}},{\"event\":\"b\",\"distinct_id\":\"u\",\"properties\":{\"$$lib\":\"web\"}}]}"
