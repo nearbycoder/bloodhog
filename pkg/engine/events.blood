@@ -1,0 +1,165 @@
+/// Single events, newest first.
+namespace engine
+
+/// An event as it was stored. `event` has no `uuid`, `distinct_id` or `groups`, because only the store knows
+/// those: `ids` says which.
+@derive(Eq, Show)
+pub struct Shown {
+    pub row: core.Row
+    /// Orders events of the same millisecond, wherever they are stored. For `core.Cursor.Event`.
+    pub seq: u64
+}
+
+/// The events a plan of kind `trend` selects in its one part, newest first, at most `limit` of them after
+/// `after`. `aids` narrows them to the ids of some people; empty takes everybody.
+pub fn list_events(ask: Ask, aids: Vec<u32>, after: core.Cursor, limit: u64) -> Vec<Shown> needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    if ask.parts.len() != 1 { fail core.Error.new(.Internal, "a list of events is for one site", "report this") }
+    let part = ask.parts[0]
+    let range = p.frame(part.zone, part.site.week_start, ask.now)?.range
+    let end = match after { .Event { ts, seq: _ } => std.num.min(range.to, ts.saturating_add(1)), .Start | .Row(_) => range.to }
+    let r = new_reader(ask)
+    let facts = plan_facts(p, part)?
+    let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
+    let s = plain_scan(part, range.from, end, p.traffic)
+    add_steps(mut s, part, plan_steps(p, part.site)?, facts)?
+    add_filters(mut s, part, p.where, facts)?
+    let wanted = Set.new<u32>()
+    for a in aids { let _ = wanted.insert(a) }
+    let out: Vec<Shown> = []
+    let all = pieces(ask, part, range.from, end)
+    all.sort_by { a, b => b.last.cmp(a.last) }
+    for piece in all {
+        if out.len() >= limit && piece.last < out[limit - 1].row.event.ts { break }
+        select(mut r, ask, part, visits, s, piece)?
+        if wanted.len() > 0 && !r.pick.is_empty() { keep_aids(mut r, ask, part, wanted)? }
+        if r.pick.is_empty() { continue }
+        load(mut r, ask, part, [C_TS])?
+        let rows = last_rows(r.lanes[lane_of(r, C_TS)].wide, r.pick, limit, after)
+        load(mut r, ask, part, if piece.stored { part.segments[piece.at].columns.clone() } else { fresh_columns(ask.fresh[piece.at], piece.from, piece.from + piece.rows) })?
+        for row in rows {
+            let x = read_row(r, part, row)?
+            let one = Shown { seq: seq_of(x), row: x }
+            if after is .Event { ts, seq } && one.row.event.ts == ts && one.seq >= seq { continue }
+            out.push(one)
+        }
+        out.sort_by { a, b => if a.row.event.ts != b.row.event.ts { b.row.event.ts.cmp(a.row.event.ts) } else { b.seq.cmp(a.seq) } }
+        out.truncate(limit)
+    }
+    out
+}
+
+priv fn keep_aids(mut r: Reader, ask: Ask, part: Part, wanted: Set<u32>) needs { Shelf } fails { core.Error } {
+    load(mut r, ask, part, [C_AID])?
+    let l = lane_of(r, C_AID)
+    r.pick = [row for row in r.pick if wanted.contains(id_at(r.lanes[l], row.to_u64()).to_u32())]
+}
+
+/// The newest `limit` of the picked rows, and all that share the time of the last one or of the cursor.
+priv fn last_rows(ts: Vec<i64>, pick: Vec<u32>, limit: u64, after: core.Cursor) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let shown: i64 = match after { .Event { ts, seq: _ } => ts, .Start | .Row(_) => std.i64.MAX }
+    let count: u64 = 0
+    for i in 0..pick.len() {
+        let row = pick[pick.len() - 1 - i].to_u64()
+        if count >= limit && ts[row] != ts[out[out.len() - 1]] { break }
+        out.push(row)
+        if ts[row] != shown { count += 1 }
+    }
+    out
+}
+
+/// The same for the same content, so that a page that begins after a flush or merge goes on where the last ended.
+priv fn seq_of(x: core.Row) -> u64 {
+    let e = x.event
+    let text = "${x.ids.name} ${x.ids.aid} ${x.ids.session} ${e.received_at} ${e.path} ${e.view} ${e.txn}"
+    for g in x.ids.groups { text.push(" $g") }
+    for p in e.props { text.push(" ${p.key}=${p.value.to_json()}") }
+    std.hash.xxh64(std.bytes.of_str(text), 0)
+}
+
+priv fn lane_text(r: Reader, column: u32, row: u64) -> str {
+    if r.slot[column.to_u64()] == 0 { return "" }
+    r.lanes[lane_of(r, column)].value(row, false).text()
+}
+
+priv fn lane_int(r: Reader, column: u32, row: u64) -> Option<i64> { if r.slot[column.to_u64()] == 0 { .None } else { r.lanes[lane_of(r, column)].int(row) } }
+
+priv fn lane_id(r: Reader, column: u32, row: u64) -> u64 { if r.slot[column.to_u64()] == 0 { 0 } else { id_at(r.lanes[lane_of(r, column)], row) } }
+
+priv fn read_row(r: Reader, part: Part, row: u64) -> core.Row fails { core.Error } {
+    let ts = lane_int(r, C_TS, row) ?? 0
+    let name = lane_id(r, C_NAME, row)
+    if name >= part.names.len() { fail unknown_id("event name", name) }
+    let ids = core.Ids { name: name.to_u32(), aid: lane_id(r, C_AID, row).to_u32(), device: lane_id(r, C_DEVICE, row).to_u32(), session: lane_id(r, C_SESSION, row) }
+    for i in 0..5 { ids.groups[i] = lane_id(r, C_GROUP + i.to_u32(), row).to_u32() }
+    let e = core.Event {
+        ts,
+        client_ts: match lane_int(r, C_CLIENT, row) { .Some(x) => .Some(ts + x), .None => .None },
+        received_at: ts + (lane_int(r, C_RECEIVED, row) ?? 0),
+        uuid: std.Uuid.nil(),
+        name: part.names[name].clone(),
+        id_kind: core.IdKind.from_code(lane_id(r, C_ID_KIND, row).to_u8()) ?? .None,
+        window: lane_text(r, C_WINDOW, row),
+        view: lane_text(r, C_VIEW, row),
+        source: core.Source.from_code(lane_id(r, C_SOURCE, row).to_u8()) ?? .Other,
+        trusted: lane_id(r, C_TRUSTED, row) == 1,
+        traffic: core.Traffic.from_code(lane_id(r, C_TRAFFIC, row).to_u8()) ?? .Normal,
+        privacy: core.Privacy.from_bits(lane_id(r, C_PRIVACY, row).to_u8()) ?? core.Privacy {},
+        host: lane_text(r, C_HOST, row),
+        path: lane_text(r, C_PATH, row),
+        screen: lane_text(r, C_SCREEN, row),
+        country: lane_text(r, C_COUNTRY, row),
+        r#region: lane_text(r, C_REGION, row),
+        browser: lane_text(r, C_BROWSER, row),
+        os: lane_text(r, C_OS, row),
+        device_type: lane_text(r, C_DEVICE_TYPE, row),
+        release: lane_text(r, C_RELEASE, row),
+        amount: lane_int(r, C_AMOUNT, row),
+        currency: lane_text(r, C_CURRENCY, row),
+        txn: lane_text(r, C_TXN, row),
+        entry: read_entry(r, row),
+    }
+    for column in r.open {
+        if column <= C_PROPS { continue }
+        let v = r.lanes[lane_of(r, column)].value(row, true)
+        if v is .Null { continue }
+        let id = (column - C_PROPS).to_u64()
+        if id >= part.keys.len() { fail unknown_id("property", id) }
+        ids.props.push(id.to_u32())
+        e.props.push(core.Prop { key: part.keys[id].clone(), value: v })
+    }
+    let code = if r.slot[C_PROPS.to_u64()] == 0 { 0u32 } else { r.lanes[lane_of(r, C_PROPS)].codes[row] }
+    if code != 0 {
+        // Written by `MemTable.add`, so it is always an object.
+        if (try members(r.lanes[lane_of(r, C_PROPS)].text(code.to_u64()))) is .Ok(extra) {
+            for x in extra {
+                ids.props.push(core.PROP_OVERFLOW)
+                e.props.push(x.clone())
+            }
+        }
+    }
+    core.Row { dataset: part.dataset.id, ids, event: e }
+}
+
+priv fn members(object: [u8]) -> Vec<core.Prop> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(object)
+    let out: Vec<core.Prop> = []
+    while c.next_field()? is .Some(f) { out.push(core.Prop { key: f.key_str()?, value: core.Value.from_cursor(f.value)? }) }
+    out
+}
+
+priv fn read_entry(r: Reader, row: u64) -> Option<core.Entry> {
+    if lane_id(r, C_ENTRY, row) == 0 { return .None }
+    .Some(core.Entry {
+        referrer: lane_text(r, C_REFERRER, row),
+        utm_source: lane_text(r, C_UTM_SOURCE, row),
+        utm_medium: lane_text(r, C_UTM_MEDIUM, row),
+        utm_campaign: lane_text(r, C_UTM_CAMPAIGN, row),
+        utm_term: lane_text(r, C_UTM_TERM, row),
+        utm_content: lane_text(r, C_UTM_CONTENT, row),
+        click: lane_text(r, C_CLICK, row),
+        landing: lane_text(r, C_LANDING, row),
+        channel: lane_text(r, C_CHANNEL, row),
+    })
+}

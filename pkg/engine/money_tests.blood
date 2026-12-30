@@ -1,0 +1,142 @@
+namespace engine
+
+/// One payment or refund that counts.
+priv struct Pay { key: str, period: str, currency: str, x: i64, who: str, trusted: bool }
+
+priv fn true_pays(t: Truth, c: Case, earlier: bool) -> Vec<Pay> fails { core.Error } {
+    let p = t.ask.plan
+    let out: Vec<Pay> = []
+    for i in 0..t.ask.parts.len() {
+        let frame = frame_for(t, i)?
+        let range = if earlier { frame.before ?? frame.range } else { frame.range }
+        for h in hits(t, c, i, range, false, true)? {
+            let e = c.world.rows[h.row].event
+            let .Some(x) = e.amount else { continue }
+            let key = match p.by { .Some(f) => true_value(t, c, h.row, f, range.from).text(), .None => "" }
+            let period = if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, h.ts)]) }
+            out.push(Pay { key, period, currency: e.currency.clone(), x, who: true_actor(t, c, h.row, p.actor), trusted: e.trusted })
+        }
+    }
+    out
+}
+
+/// An empty `period` takes all.
+priv fn true_takings(pays: Vec<Pay>, key: str, period: str, currency: str) -> core.Takings {
+    let out = core.Takings {}
+    let buyers = Set.new<str>()
+    for x in pays {
+        if x.key != key || x.currency != currency || !(period.is_empty() || x.period == period) { continue }
+        if x.x < 0 { out.refunds -= x.x; continue }
+        out.gross += x.x
+        out.orders += 1
+        if !x.who.is_empty() && buyers.insert(x.who.clone()) { out.buyers += 1 }
+    }
+    out
+}
+
+priv fn money_problem(c: Case, q: core.Query) -> str {
+    try { if q.kind is .Revenue { check_revenue(c, q)? } else { check_errors(c, q)? } } catch {
+        Wrong { what } => return what.clone(),
+        core.Error { message, fix, .. } => return "$q failed: $message. $fix",
+    }
+    ""
+}
+
+/// The truth looks for the events by name, as the engine does when the query has none.
+priv fn with_events(q: core.Query, events: Vec<str>) -> core.Query { core.Query { events: if q.events.is_empty() { events.clone() } else { q.events.clone() }, ..q.clone() } }
+
+priv fn check_revenue(c: Case, q: core.Query) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, with_events(q, ["purchase", "refund"]))?)
+    let got = ask_engine(c, test_ask(c, q)?)?
+    let .Revenue(r) = got.data else { fail Wrong { what: "not revenue" } }
+    let pays = true_pays(t, c, false)?
+    let old: Vec<Pay> = if q.compare is .None { [] } else { true_pays(t, c, true)? }
+    let gross: i64 = 0
+    for row in r.rows {
+        let key = match row.key { .Is(x) => x.clone(), _ => "" }
+        let period = match row.key { .Period(i) => period_key(t.ask.plan, r.buckets[i]), _ => "" }
+        let want = true_takings(pays, key, period, row.currency)
+        if row.now != want { fail Wrong { what: "$q ${row.key} ${row.currency}: got ${row.now}, want $want" } }
+        gross += row.now.gross
+        if row.before is .Some(b) && b != true_takings(old, key, "", row.currency) { fail Wrong { what: "$q ${row.key} ${row.currency}: wrong before $b" } }
+    }
+    let all: i64 = 0
+    let untrusted: u64 = 0
+    for x in pays {
+        if x.x < 0 { continue }
+        all += x.x
+        if !x.trusted { untrusted += 1 }
+    }
+    if gross != all || r.untrusted != untrusted { fail Wrong { what: "$q: rows add up to $gross of $all, untrusted ${r.untrusted} of $untrusted" } }
+    if q.by is .Some(_) { return }
+    for row in r.totals {
+        let want = true_takings(pays, "", "", row.currency)
+        if row.now != want { fail Wrong { what: "$q total ${row.currency}: got ${row.now}, want $want" } }
+    }
+}
+
+priv fn check_errors(c: Case, q: core.Query) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, with_events(q, [ERROR_EVENT]), [], true)?)
+    let got = ask_engine(c, test_ask(c, q)?)?
+    let .Errors(e) = got.data else { fail Wrong { what: "not errors" } }
+    let events: u64 = 0
+    let users = Set.new<str>()
+    let hit = Set.new<str>()
+    let groups: Map<str, Vec<Hit>> = Map.new()
+    for i in 0..t.ask.parts.len() {
+        for h in hits(t, c, i, frame_for(t, i)?.range, false, false)? {
+            let x = c.world.rows[h.row]
+            events += 1
+            if aid_of(x) != 0 { let _ = users.insert("$i:${person_for(x.ids.aid)}") }
+            if x.ids.session != 0 { let _ = hit.insert("$i:${x.ids.session}") }
+            groups.push_entry(x.event.prop(core.P_ERROR_KEY).text(), h.clone())
+        }
+    }
+    if e.events != events || e.users != users.len() || e.sessions_hit != hit.len() || e.values != groups.len() {
+        fail Wrong { what: "$q: got ${e.events} ${e.users} ${e.sessions_hit} ${e.values}, want $events ${users.len()} ${hit.len()} ${groups.len()}" }
+    }
+    for g in e.groups {
+        let mine = groups.get(g.id) ?? []
+        let who = Set.new<str>()
+        let sites = Set.new<str>()
+        let last: i64 = 0
+        for h in mine {
+            let x = c.world.rows[h.row]
+            if aid_of(x) != 0 { let _ = who.insert("${h.part}:${person_for(x.ids.aid)}") }
+            let _ = sites.insert(t.ask.parts[h.part].site.slug.clone())
+            last = std.num.max(last, h.ts)
+        }
+        let first = NEVER
+        for i in 0..c.world.rows.len() {
+            let x = c.world.rows[i].event
+            if x.name == ERROR_EVENT && takes_row(t.ask, c, i) && x.prop(core.P_ERROR_KEY).text() == g.id { first = std.num.min(first, x.ts) }
+        }
+        if g.events != mine.len() || g.users != who.len() || g.sites.len() != sites.len() || g.last_ms != last || g.first_ms != first {
+            fail Wrong { what: "$q ${g.id}: got $g, want ${mine.len()} events, ${who.len()} users, ${sites.len()} sites, $first to $last" }
+        }
+    }
+}
+
+test "money and errors equal the plain sums" {
+    for seed in 41..45 {
+        let c = new_case(seed, 1500, 3, 45)?
+        let r = std.rand.seeded(seed + 500)
+        for _ in 0..40 {
+            let (from, to) = random_dates(mut r, 45)
+            let split = chance(mut r, 60)
+            let is_money = chance(mut r, 70)
+            let problem = money_problem(c, core.Query {
+                kind: if is_money { .Revenue } else { .Errors },
+                events: if is_money && chance(mut r, 40) { ["@buy"] } else { [] },
+                actor: if is_money && chance(mut r, 30) { "group:company" } else { "person" },
+                where: random_filters(mut r),
+                by: if is_money && split { .Some(pick(mut r, SPLITS)) } else { .None },
+                from,
+                to,
+                compare: if is_money && chance(mut r, 30) { .Previous } else { .None },
+                traffic: if chance(mut r, 80) { .Normal } else { .All },
+            })
+            std.test.assert_eq_str("seed $seed", problem, "")
+        }
+    }
+}

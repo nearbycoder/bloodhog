@@ -1,0 +1,43 @@
+namespace engine
+
+/// What is left of an event after it was stored, with its properties in order of their names.
+priv fn as_stored(x: core.Row) -> core.Row {
+    let out = x.clone()
+    out.ids.aid = aid_of(x)
+    out.ids.props = []
+    out.event.props.sort_by { a, b => a.key.cmp(b.key) }
+    out
+}
+
+test "pages of events hold every event once, newest first" {
+    let c = new_case(51, 900, 2, 45)?
+    let r = std.rand.seeded(551)
+    for round in 0..12 {
+        let who: Vec<u32> = if round % 3 == 0 { [1, 2, 23] } else { [] }
+        let ask = test_ask(c, core.Query { kind: .Trend, events: if round % 2 == 0 { [] } else { ["@mix"] }, where: random_filters(mut r), from: "2026-10-04", traffic: .All })?
+        let _ = ask.parts.pop()?
+        let t = new_truth(c, move ask)
+        let left: Vec<core.Row> = []
+        for h in hits(t, c, 0, frame_for(t, 0)?.range, false, false)? {
+            if who.is_empty() || who.contains(aid_of(c.world.rows[h.row])) { left.push(as_stored(c.world.rows[h.row])) }
+        }
+        let after: core.Cursor = .Start
+        let limit = 1 + r.below(60)
+        let last: i64 = std.i64.MAX
+        while true {
+            let page = provide { Shelf.Memory(c.stored.blobs) } { list_events(t.ask, who, after, limit)? }
+            if page.is_empty() { break }
+            assert page.len() <= limit
+            for x in page {
+                let one = as_stored(x.row)
+                assert one.event.ts <= last
+                last = one.event.ts
+                let at = left.find_index({ y => y == one })
+                assert at is .Some(_)
+                if at is .Some(i) { let _ = left.swap_remove(i)? }
+                after = .Event { ts: one.event.ts, seq: x.seq }
+            }
+        }
+        assert left.is_empty()
+    }
+}

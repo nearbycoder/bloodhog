@@ -37,8 +37,10 @@ priv fn test_site(i: u64) -> core.Site fails { core.Error } {
     }
 }
 
-priv fn test_ask(c: Case, q: core.Query, views: Vec<u64> = []) -> Ask fails { core.Error } {
-    let plan = q.check(c.now)?
+priv fn test_ask(c: Case, q: core.Query, views: Vec<u64> = [], named: bool = false) -> Ask fails { core.Error } {
+    // The kind errors names no event, but the truth has to be told which one it reads.
+    let plan = core.Query { events: if named { [] } else { q.events.clone() }, ..q.clone() }.check(c.now)?
+    if named { plan.events = [core.EventRef.parse(e)? for e in q.events] }
     let parts: Vec<Part> = []
     for i in 0..c.world.parts.to_u64() {
         let site = test_site(i)?
@@ -56,7 +58,7 @@ priv fn test_ask(c: Case, q: core.Query, views: Vec<u64> = []) -> Ask fails { co
             people: [if a == 0 { 0 } else { person_for(a.to_u32()) } for a in 0..41],
             outside,
             old: [7, 21],
-            members: [member_of(q.to_u32()) for q in 0..41],
+            members: [member_of(k.to_u32()) for k in 0..41],
         })
     }
     Ask { now: c.now, plan, parts, fresh: c.stored.fresh.clone(), seed: 99 }

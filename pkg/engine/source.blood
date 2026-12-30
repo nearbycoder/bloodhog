@@ -57,13 +57,16 @@ pub struct Ask {
 pub fn outside_fields(plan: core.Plan, site: core.Site) -> Vec<core.Field> fails { core.Error } {
     let all = [f.field.clone() for f in plan.where]
     if plan.by is .Some(f) { all.push(f.clone()) }
-    for step in site.steps(plan.events)? {
+    for step in plan_steps(plan, site)? {
         for m in step.any { for f in m.where { all.push(f.field.clone()) } }
     }
     let out: Vec<core.Field> = []
     for f in all { if is_outside(f) && !out.contains(f) { out.push(f.clone()) } }
     out
 }
+
+/// The events a plan is about, in the words of one site.
+priv fn plan_steps(p: core.Plan, site: core.Site) -> Vec<core.Step> fails { core.Error } { if p.kind is .Revenue { money_steps(p, site)? } else { site.steps(p.events)? } }
 
 priv fn is_outside(f: core.Field) -> bool { f is .Person(_) | .Group(_) | .GroupProp { .. } | .Column(.User) }
 

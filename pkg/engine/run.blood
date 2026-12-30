@@ -15,7 +15,8 @@ pub fn run(ask: Ask) -> core.Report needs { Shelf } fails { core.Error } {
         .Retention => .Retention(retention(mut r, ask, axis, mut notes)?),
         .Lifecycle => .Lifecycle(lifecycle(mut r, ask, axis, mut notes)?),
         .Overlap => .Overlap(overlap(mut r, ask, axis, mut notes)?),
-        _ => fail core.Error.new(.Internal, "not yet", ""),
+        .Revenue => .Revenue(revenue(mut r, ask, axis)?),
+        .Errors => .Errors(errors(mut r, ask, axis)?),
     }
     if r.daily && daily_note(ask.plan, axis) is .Some(n) { notes.push(n) }
     let zone = ask.parts[0].zone

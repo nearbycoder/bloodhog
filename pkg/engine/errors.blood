@@ -1,0 +1,147 @@
+/// Errors by fingerprint: how many people they hit, since when, and in which releases.
+namespace engine
+
+priv const ERROR_EVENT: str = "$$exception"
+
+priv struct Fault {
+    /// Codes of `Words`, from the last event in the range.
+    kind: u32
+    message: u32
+    sites: Vec<u32>
+    events: u64
+    first: i64
+    last: i64
+    /// Each release and when it last had this error.
+    releases: Vec<(u32, i64)>
+}
+
+priv fn new_fault() -> Fault { Fault { kind: 0, message: 0, sites: [], events: 0, first: NEVER, last: PAST, releases: [] } }
+
+/// Releases listed for one error.
+priv const MAX_RELEASES: u64 = 20
+
+priv fn errors(mut r: Reader, ask: Ask, axis: Axis) -> core.Errors needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let ids = Words.new(ask.seed)
+    let texts = Words.new(ask.seed)
+    // By the code of the fingerprint. 0 is an error without one.
+    let faults: Vec<Fault> = []
+    let users = Uniq.new()
+    let everyone = Uniq.new()
+    let sessions = Uniq.new()
+    let hit = Uniq.new()
+    let people = new_crowd(.Person)
+    let visitors = new_crowd(.Session)
+    for i in 0..ask.parts.len() {
+        let part = ask.parts[i]
+        let range = axis.frames[i].range
+        let facts = plan_facts(p, part)?
+        let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
+        let looks = [look_for(part, .Prop(k.clone()), facts)? for k in [core.P_ERROR_KEY, core.P_ERROR_TYPE, core.P_ERROR_MESSAGE]]
+        let wide = plain_scan(part, range.from, range.to, p.traffic)
+        add_filters(mut wide, part, p.where, facts)?
+        let s = plain_scan(part, range.from, range.to, p.traffic)
+        s.tell = .Some(range)
+        add_steps(mut s, part, [core.Step { name: ERROR_EVENT, any: [core.Match { event: ERROR_EVENT }] }], facts)?
+        // When an error was first seen does not depend on the filters.
+        let past = plain_scan(part, PAST, range.to, p.traffic)
+        add_steps(mut past, part, [core.Step { name: ERROR_EVENT, any: [core.Match { event: ERROR_EVENT }] }], facts)?
+        add_filters(mut s, part, p.where, facts)?
+        enter(mut people, part)
+        enter(mut visitors, part)
+        for piece in pieces(ask, part, range.from, range.to) {
+            select(mut r, ask, part, visits, wide, piece)?
+            if !r.pick.is_empty() {
+                read_who(mut r, ask, part, mut visitors)?
+                for who in r.who { if who != NOBODY { let _ = sessions.add(0, who.to_u64()) } }
+            }
+            select(mut r, ask, part, visits, s, piece)?
+            if r.pick.is_empty() { continue }
+            read_who(mut r, ask, part, mut visitors)?
+            for who in r.who { if who != NOBODY { let _ = hit.add(0, who.to_u64()) } }
+            read_who(mut r, ask, part, mut people)?
+            split(mut r, ask, part, visits, looks[0], mut ids)?
+            let keys = r.codes.clone()
+            for k in 0..keys.len() {
+                if r.who[k] == NOBODY { continue }
+                let _ = users.add(keys[k].to_u64(), r.who[k].to_u64())
+                let _ = everyone.add(0, r.who[k].to_u64())
+            }
+            read_faults(mut r, ask, part, visits, i.to_u32(), looks, keys, mut texts, mut faults)?
+            spend(r, visits.size() + ids.size() + texts.size() + users.size() + sessions.size() + visitors.sessions.size() + faults.len() * 160)?
+        }
+        for piece in pieces(ask, part, PAST, range.to) {
+            select(mut r, ask, part, visits, past, piece)?
+            if r.pick.is_empty() { continue }
+            split(mut r, ask, part, visits, looks[0], mut ids)?
+            load(mut r, ask, part, [C_TS])?
+            let ts = lane_of(r, C_TS)
+            grow_to(mut faults, ids.len() + 1, new_fault())
+            for k in 0..r.pick.len() {
+                let id = r.codes[k].to_u64()
+                faults[id].first = std.num.min(faults[id].first, r.lanes[ts].wide[r.pick[k].to_u64()])
+            }
+            spend(r, ids.size() + faults.len() * 160)?
+        }
+    }
+    let out = core.Errors { groups: [], values: 0, events: 0, users: everyone.len(), sessions: sessions.len(), sessions_hit: hit.len() }
+    let counts = users.counts(faults.len())
+    let list = [f for f in 0..faults.len() if faults[f].events > 0]
+    for f in list { out.events += faults[f].events }
+    out.values = list.len()
+    list.sort_by { a, b =>
+        if counts[a] != counts[b] { return counts[b].cmp(counts[a]) }
+        if faults[a].events != faults[b].events { faults[b].events.cmp(faults[a].events) } else { a.cmp(b) }
+    }
+    for f in list {
+        if out.groups.len() == core.MAX_GROUPS { break }
+        out.groups.push(core.ErrorGroup {
+            id: word_text(ids, f.to_u32()),
+            kind: word_text(texts, faults[f].kind),
+            message: word_text(texts, faults[f].message),
+            sites: [ask.parts[i.to_u64()].site.slug.clone() for i in faults[f].sites],
+            events: faults[f].events,
+            users: counts[f],
+            first_ms: faults[f].first,
+            last_ms: faults[f].last,
+            releases: newest_releases(texts, faults[f].releases),
+        })
+    }
+    out
+}
+
+priv fn word_text(w: Words, code: u32) -> str { if code == 0 { "" } else { w.text(code.to_u64()) } }
+
+priv fn newest_releases(texts: Words, list: Vec<(u32, i64)>) -> Vec<str> {
+    let all = list.clone()
+    all.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { b.0.cmp(a.0) } }
+    [texts.text(all[i].0.to_u64()) for i in 0..std.num.min(all.len(), MAX_RELEASES)]
+}
+
+priv fn read_faults(mut r: Reader, ask: Ask, part: Part, visits: Visits, site: u32, looks: Vec<Look>, keys: Vec<u32>, mut texts: Words, mut faults: Vec<Fault>) needs { Shelf } fails { core.Error } {
+    split(mut r, ask, part, visits, looks[1], mut texts)?
+    let kinds = r.codes.clone()
+    split(mut r, ask, part, visits, looks[2], mut texts)?
+    let messages = r.codes.clone()
+    split(mut r, ask, part, visits, .Stored(C_RELEASE), mut texts)?
+    load(mut r, ask, part, [C_TS])?
+    let ts = r.lanes[lane_of(r, C_TS)].wide.view_of()
+    for k in 0..keys.len() {
+        let id = keys[k].to_u64()
+        let at = ts[r.pick[k].to_u64()]
+        grow_to(mut faults, id + 1, new_fault())
+        faults[id].events += 1
+        if at >= faults[id].last {
+            faults[id].last = at
+            faults[id].kind = kinds[k]
+            faults[id].message = messages[k]
+        }
+        if !faults[id].sites.contains(site) { faults[id].sites.push(site) }
+        let release = r.codes[k]
+        if release == 0 { continue }
+        match faults[id].releases.find_index({ x => x.0 == release }) {
+            .Some(n) => faults[id].releases[n].1 = std.num.max(faults[id].releases[n].1, at),
+            .None => faults[id].releases.push((release, at)),
+        }
+    }
+}

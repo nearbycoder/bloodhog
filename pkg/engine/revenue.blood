@@ -1,0 +1,174 @@
+/// Money in and out by currency. An amount below zero is a refund.
+namespace engine
+
+priv const NOTHING: core.Takings = core.Takings { gross: 0, refunds: 0, orders: 0, buyers: 0 }
+
+priv struct Till {
+    /// By series: a value or period and a currency.
+    takings: Vec<core.Takings>
+    /// By currency, over the whole range.
+    totals: Vec<core.Takings>
+    buyers: Uniq
+    all_buyers: Uniq
+    untrusted: u64
+}
+
+/// Without events in the query: the site's goals `@purchase` and `@refund`, or else events of those names.
+priv fn money_steps(p: core.Plan, site: core.Site) -> Vec<core.Step> fails { core.Error } {
+    if !p.events.is_empty() { return site.steps(p.events)? }
+    let refs: Vec<core.EventRef> = [if site.goals.any({ g => g.name == n }) { core.EventRef.Goal(n.clone()) } else { core.EventRef.Name(n.clone()) } for n in ["purchase", "refund"]]
+    site.steps(refs)?
+}
+
+priv fn revenue(mut r: Reader, ask: Ask, axis: Axis) -> core.Revenue needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let names = Names { words: Words.new(ask.seed), steps: 1, currencies: [], cash: Map.new(), keys: [] }
+    if splits_sites(p) { for x in ask.parts { let _ = names.words.add(x.site.slug) } }
+    let now = till(mut r, ask, axis, false, mut names)?
+    let before: Option<Till> = if p.compare is .None { .None } else { .Some(till(mut r, ask, axis, true, mut names)?) }
+    if names.currencies.is_empty() { names.currencies.push(ask.parts[0].site.currency.clone()) }
+    let order = [c for c in 0..names.currencies.len()]
+    order.sort_by { a, b =>
+        let x = taking_at(now.totals, a).orders
+        let y = taking_at(now.totals, b).orders
+        if x != y { y.cmp(x) } else { names.currencies[a].cmp(names.currencies[b]) }
+    }
+    let out = core.Revenue { buckets: axis.buckets.clone(), rows: [], totals: [], untrusted: now.untrusted }
+    for c in order {
+        let old: Option<core.Takings> = match before { .Some(b) => .Some(taking_at(b.totals, c)), .None => .None }
+        out.totals.push(core.RevenueRow { key: .All, currency: names.currencies[c].clone(), now: taking_at(now.totals, c), before: old })
+    }
+    if p.by is .Some(_) {
+        add_money_values(mut out, names, order, now, before, splits_sites(p))
+    } else if p.interval is .Total {
+        for t in out.totals.clone() { out.rows.push(t.clone()) }
+    } else {
+        for i in 0..axis.buckets.len() {
+            for c in order { out.rows.push(core.RevenueRow { key: .Period(i), currency: names.currencies[c].clone(), now: taking_of(names, now.takings, i, c) }) }
+        }
+    }
+    out
+}
+
+priv fn taking_at(list: Vec<core.Takings>, i: u64) -> core.Takings { if i < list.len() { list[i] } else { core.Takings {} } }
+
+priv fn taking_of(names: Names, list: Vec<core.Takings>, code: u64, currency: u64) -> core.Takings {
+    match try names.cash.get(code << 16 | currency) { .Ok(s) => taking_at(list, s.to_u64()), .Err(_) => core.Takings {} }
+}
+
+/// One currency after the other, and in each the values that took the most first.
+priv fn add_money_values(mut out: core.Revenue, names: Names, order: Vec<u64>, now: Till, before: Option<Till>, by_site: bool) {
+    let count = names.words.len() + 1
+    let texts = [if c == 0 { "" } else { names.words.text(c) } for c in 0..count]
+    let place: Vec<u64> = Vec.filled<u64>(order.len(), 0)
+    for i in 0..order.len() { place[order[i]] = i }
+    let list: Vec<(u64, u64)> = []
+    for s in 0..now.takings.len() { if now.takings[s] != NOTHING { list.push((names.keys[s] >> 16, names.keys[s] & 255)) } }
+    if by_site { for code in 1..count { if !list.any({ x => x.0 == code }) { list.push((code, order[0])) } } }
+    list.sort_by { a, b =>
+        if a.1 != b.1 { return place[a.1].cmp(place[b.1]) }
+        let x = taking_of(names, now.takings, a.0, a.1)
+        let y = taking_of(names, now.takings, b.0, b.1)
+        if x.gross != y.gross { y.gross.cmp(x.gross) } else { texts[a.0].cmp(texts[b.0]) }
+    }
+    // 1 is listed on its own, 2 is one of the others.
+    let kept: Vec<u8> = Vec.filled<u8>(count, 0)
+    for x in list {
+        if kept[x.0] != 0 { continue }
+        out.values += 1
+        kept[x.0] = if out.values <= core.MAX_GROUPS { 1 } else { 2 }
+    }
+    for x in list {
+        if kept[x.0] == 2 { continue }
+        let old: Option<core.Takings> = match before { .Some(b) => .Some(taking_of(names, b.takings, x.0, x.1)), .None => .None }
+        out.rows.push(core.RevenueRow { key: if x.0 == 0 { .Missing } else { .Is(texts[x.0].clone()) }, currency: names.currencies[x.1].clone(), now: taking_of(names, now.takings, x.0, x.1), before: old })
+    }
+    if out.values <= core.MAX_GROUPS { return }
+    let rest = other_takings(names, kept, now)
+    let old: Vec<core.Takings> = match before { .Some(b) => other_takings(names, kept, b), .None => [] }
+    for c in order {
+        if rest[c] == NOTHING { continue }
+        out.rows.push(core.RevenueRow { key: .Other, currency: names.currencies[c].clone(), now: rest[c], before: if old.is_empty() { .None } else { .Some(old[c]) } })
+    }
+}
+
+/// The values that are not listed, together by currency. Somebody who bought under several counts once.
+priv fn other_takings(names: Names, kept: Vec<u8>, t: Till) -> Vec<core.Takings> {
+    let out: Vec<core.Takings> = Vec.filled<core.Takings>(names.currencies.len(), core.Takings {})
+    let is_other = [kept[(k >> 16)] != 1 for k in names.keys]
+    for s in 0..t.takings.len() {
+        if !is_other[s] { continue }
+        let c = names.keys[s] & 255
+        out[c].gross = out[c].gross.saturating_add(t.takings[s].gross)
+        out[c].refunds = out[c].refunds.saturating_add(t.takings[s].refunds)
+        out[c].orders += t.takings[s].orders
+    }
+    let seen = Uniq.new()
+    t.buyers.each { s, who => if is_other[s] && seen.add(names.keys[s] & 255, who) { out[names.keys[s] & 255].buyers += 1 } }
+    out
+}
+
+priv fn till(mut r: Reader, ask: Ask, axis: Axis, earlier: bool, mut names: Names) -> Till needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let t = Till { takings: [], totals: [], buyers: Uniq.new(), all_buyers: Uniq.new(), untrusted: 0 }
+    let crowd = new_crowd(p.actor)
+    for i in 0..ask.parts.len() {
+        let part = ask.parts[i]
+        let range = if earlier && axis.frames[i].before is .Some(b) { b } else { axis.frames[i].range }
+        let facts = plan_facts(p, part)?
+        let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
+        let s = plain_scan(part, range.from, range.to, p.traffic)
+        if !earlier { s.tell = .Some(range) }
+        add_steps(mut s, part, money_steps(p, part.site)?, facts)?
+        find_twice(mut r, ask, part, mut s)?
+        add_filters(mut s, part, p.where, facts)?
+        let by: Option<Look> = match p.by { .Some(f) => .Some(look_for(part, f, facts)?), .None => .None }
+        let periods = if earlier || p.interval is .Total { single_ruler(range) } else { ruler(axis, i) }
+        enter(mut crowd, part)
+        for piece in pieces(ask, part, range.from, range.to) {
+            if piece.stored && !part.segments[piece.at].has(C_AMOUNT) && p.traffic is .All { continue }
+            select(mut r, ask, part, visits, s, piece)?
+            if r.pick.is_empty() { continue }
+            read_who(mut r, ask, part, mut crowd)?
+            if p.by is .None { read_when(mut r, ask, part, periods)? }
+            split_by(mut r, ask, part, visits, by, mut names.words)?
+            count_money(mut r, ask, part, p.by is .None, mut names, mut t)?
+            spend(r, visits.size() + t.buyers.size() + t.all_buyers.size() + t.takings.len() * 32 + names.words.size() + s.twice.size())?
+        }
+    }
+    t
+}
+
+priv fn count_money(mut r: Reader, ask: Ask, part: Part, by_period: bool, mut names: Names, mut t: Till) needs { Shelf } fails { core.Error } {
+    load(mut r, ask, part, [C_AMOUNT, C_CURRENCY, C_TRUSTED])?
+    let amount = lane_of(r, C_AMOUNT)
+    let currency = lane_of(r, C_CURRENCY)
+    let trusted = lane_of(r, C_TRUSTED)
+    let texts = [if c == 0 { part.site.currency.clone() } else { std.text.from_utf8_lossy(r.lanes[currency].text(c)) } for c in 0..r.lanes[currency].entries() + 1]
+    for i in 0..r.pick.len() {
+        let row = r.pick[i].to_u64()
+        let .Some(x) = r.lanes[amount].int(row) else { continue }
+        let code = if by_period { r.when[i] } else { r.codes[i] }
+        let s = cash_series(mut names, code.to_u64(), 0, texts[r.lanes[currency].codes[row].to_u64()])
+        let c = names.keys[s] & 255
+        if names.currencies.len() > 255 { fail core.Error.new(.Corrupt, "more than 255 currencies", "restore the database from a backup") }
+        grow_to(mut t.takings, s + 1, core.Takings {})
+        grow_to(mut t.totals, c + 1, core.Takings {})
+        add_taking(mut t.takings[s], x)
+        add_taking(mut t.totals[c], x)
+        if x < 0 { continue }
+        if id_at(r.lanes[trusted], row) != 1 { t.untrusted += 1 }
+        if r.who[i] == NOBODY { continue }
+        if t.buyers.add(s, r.who[i].to_u64()) { t.takings[s].buyers += 1 }
+        if t.all_buyers.add(c, r.who[i].to_u64()) { t.totals[c].buyers += 1 }
+    }
+}
+
+priv fn add_taking(mut t: core.Takings, x: i64) {
+    if x < 0 {
+        t.refunds = t.refunds.saturating_sub(x)
+    } else {
+        t.gross = t.gross.saturating_add(x)
+        t.orders += 1
+    }
+}

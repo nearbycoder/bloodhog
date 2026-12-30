@@ -121,7 +121,7 @@ priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool
 priv fn plan_facts(p: core.Plan, part: Part) -> Vec<core.Column> fails { core.Error } {
     let fields = [f.field.clone() for f in p.where]
     if p.by is .Some(f) { fields.push(f.clone()) }
-    for step in part.site.steps(p.events)? { for m in step.any { for f in m.where { fields.push(f.field.clone()) } } }
+    for step in plan_steps(p, part.site)? { for m in step.any { for f in m.where { fields.push(f.field.clone()) } } }
     wanted_facts(fields)
 }
 
