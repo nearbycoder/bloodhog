@@ -46,6 +46,7 @@ priv fn mode_choice(mut v: web.View<web.Empty>, chosen: core.IdMode) {
                 }
             }
         }
+        say(mut v, "p", "soft", "Every choice also stores the visitor's country, unless BLOODHOG_COUNTRY is off. The address is never kept.")
     }
 }
 

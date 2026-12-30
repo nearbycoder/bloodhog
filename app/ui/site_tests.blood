@@ -117,9 +117,9 @@ test "every country with a name has a place on the map, but Antarctica" {
 priv fn noted(notes: Vec<str>) -> str { web.render_html { v => footnotes(mut v, notes) } }
 
 test "what limits the numbers stays in sight, and what explains them waits behind a line" {
-    let html = noted(["left out 142 bot events. traffic=all includes them", "2 more sites match, which this token cannot see"])
+    let html = noted(["left out 142 bot events. traffic=all includes them", "the range has 3 days only"])
     let fold = html.find("How these numbers are counted")?
-    assert html.find("2 more sites match")? < fold
+    assert html.find("The range has 3 days only")? < fold
     assert html.find("Left out 142 bot events")? > fold
-    assert !noted(["2 more sites match, which this token cannot see"]).contains("How these numbers")
+    assert !noted(["the range has 3 days only"]).contains("How these numbers")
 }

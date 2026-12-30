@@ -32,7 +32,7 @@ This document is binding. If code needs to differ, change this file in the same 
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `mail`, `healthcheck` |
 | `app/site` | `site_app` | host | the `bloodhog-site` binary, which serves `site/` and is no part of the product |
 | `site/` | | | the website bloodhog.com as static files. `site/make` holds what `index.html` is made from |
-| `js/` | | | the browser counter (`tracker.js`), the only hand-written JavaScript of the product, and its build, which writes `pkg/wire/tracker_js.blood` |
+| `js/` | | | the browser counter (`tracker.js`), with `app/assets/stay.js` the only hand-written JavaScript of the product, and its build, which writes `pkg/wire/tracker_js.blood` |
 | `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script; files with `site` in their name are for the website |
 | `tests/deploy/` | | | the release script against a repository on disk, whether the files that say how bloodhog runs agree, and the script that makes the table of countries |
 | `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the counter in a real browser, the MCP SDKs, REST and the CLI, checked against a count made in the test |
@@ -161,6 +161,7 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 - `Forgot your password?` does the same work for every address: it writes down that somebody asked, and the mailer looks later whether there is such a user. So neither the answer nor its time tells who has an account.
 - Mails, tests of them, and everybody's own choices need a signed-in user like tokens do, and MCP has no tool for them: a stolen token must not be able to send mails.
 - Tokens carry scopes and a site list. Person data needs `persons:read`, separate from every role. The default agent token can read reports and add annotations only.
+- An answer about all sites, or about a tag, tells a token that it does not see every site that matches, but not how many those are. A person who is signed in is told nothing: the pages are about the sites they see.
 - A site that is linked to sites the caller may not see says only that there are some. A link group is named after one of its sites, so its name is hidden then, too.
 - Destructive operations return a preview and a confirm token first. Every write lands in the audit log with the token's name.
 

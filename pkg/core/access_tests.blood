@@ -29,11 +29,13 @@ test "person data is in no role and not in the default agent token" {
 
 test "all sites means all the caller may see" {
     let all = some_sites()
-    assert caller([.All]).choose([.All], all)? == Chosen { at: [0, 1, 2], hidden: 0 }
-    assert caller([.Slug("shop")]).choose([.All], all)? == Chosen { at: [0], hidden: 2 }
-    assert caller([.Tag("web")]).choose(parse_site_refs(["tag:web", "shop"])?, all)? == Chosen { at: [0, 1], hidden: 0 }
-    assert caller([]).choose([.All], all)? == Chosen { at: [], hidden: 3 }
+    assert caller([.All]).choose([.All], all)? == Chosen { at: [0, 1, 2], partial: false }
+    assert caller([.Slug("shop")]).choose([.All], all)? == Chosen { at: [0], partial: true }
+    assert caller([.Tag("web")]).choose(parse_site_refs(["tag:web", "shop"])?, all)? == Chosen { at: [0, 1], partial: false }
+    assert caller([]).choose([.All], all)? == Chosen { at: [], partial: true }
     assert caller([.All]).choose([.Slug("old")], all)?.at == [3]
+    // A person who may not see all is not told that there are more.
+    assert Access { person: true, ..caller([.Slug("shop")]) }.choose([.All], all)? == Chosen { at: [0], partial: false }
 }
 
 test "a hidden site looks like a missing one and is not suggested" {

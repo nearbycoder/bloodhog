@@ -27,6 +27,8 @@ test "the overview keeps to what its reader may see, in the page and in the list
         assert statuses(res) == [200, 200, 200, 200, 401, 200]
         assert body_of(res[0]).contains("/sites/shop") && body_of(res[1]).contains("No site matches")
         for r in res.slice(1, 4) { assert !body_of(r).contains("/sites/shop") }
+        // Nor that there are other sites at all.
+        for r in play(app, [page_get("/", bob), page_get("/compare", bob), page_get("/?view=table", bob), page_get("/sites/blog", bob)])? { assert r.status == 200 && !body_of(r).contains("token") && !body_of(r).contains("more site") }
         assert body_of(res[5]).contains("3<small> views</small>")
     }
 }

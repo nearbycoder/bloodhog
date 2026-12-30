@@ -165,14 +165,17 @@ pub struct Access {
     pub who: str
     pub scopes: Scopes
     pub sites: Vec<SiteRef>
+    /// A person who is signed in, and not a token.
+    pub person: bool = false
 }
 
 /// The sites a query gets, as positions in the list given to `Access.choose`.
 @derive(Eq, Show)
 pub struct Chosen {
     pub at: Vec<u64>
-    /// `*` or a tag also matched this many sites the caller may not see. Say so in a note.
-    pub hidden: u64
+    /// `*` or a tag also matched sites that this token may not see, so an answer about all of them is one about some. How
+    /// many there are is nobody's business. A person is told nothing: for them the sites they see are all there are.
+    pub partial: bool
 }
 
 pub fn Access.need(a: Access, scope: Scope) fails { Error } {
@@ -196,14 +199,14 @@ pub fn Access.choose(a: Access, want: Vec<SiteRef>, all: Vec<Site>) -> Chosen fa
         if !known { fail unknown_site(a, r, all) }
     }
     let at: Vec<u64> = []
-    let hidden: u64 = 0
+    let partial = false
     for i in 0..all.len() {
         let named = want.any({ r => r is .Slug(_) && r.takes(all[i]) })
         let taken = named || (!all[i].archived && want.any({ r => r.takes(all[i]) }))
         if !taken { continue }
-        if a.sees(all[i]) { at.push(i) } else { hidden += 1 }
+        if a.sees(all[i]) { at.push(i) } else if !a.person { partial = true }
     }
-    Chosen { at, hidden }
+    Chosen { at, partial }
 }
 
 priv fn unknown_site(a: Access, r: SiteRef, all: Vec<Site>) -> Error {

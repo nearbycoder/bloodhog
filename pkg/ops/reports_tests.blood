@@ -67,7 +67,10 @@ test "a token sees its own sites and nothing about the others" {
         let only = agent([.Tag("docs")])
         let a = d.overview(s, only, core.OverviewArgs {})?
         assert [r[0].text() for r in a.rows] == ["blog"]
-        assert note(a, "2 more sites match, which this token cannot see")
+        // It has to know that this is not everything, but not how much is missing. A person is not told at all.
+        assert note(a, "these are the sites this token can see, and not all that match") && !a.notes.any({ n => n.contains("2") })
+        let ben = d.overview(s, core.Access { person: true, ..only.clone() }, core.OverviewArgs {})?
+        assert ben.rows == a.rows && !note(ben, "token") && !note(ben, "match")
         assert [r[0].text() for r in d.sites(s, only, core.SitesArgs {})?.rows] == ["blog"]
         let q = core.Query { kind: .Trend, sites: ["shop"] }
         // The same answer as for a site that does not exist.
