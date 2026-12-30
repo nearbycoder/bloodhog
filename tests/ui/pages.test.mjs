@@ -4,12 +4,12 @@ import { after, before, test } from 'node:test'
 import { OWNER, PASSWORD, SETUP, Server, wait } from '../e2e/lib/server.mjs'
 import { Browser } from './browser.mjs'
 import { PAGES, signIn, STICKS_OUT, UNCLEAR } from './pages.mjs'
-import { seed } from './seed.mjs'
+import { COUNTRY, seed } from './seed.mjs'
 
 let b, s, keys, page
 
 before(async () => {
-  ;[b, s] = await Promise.all([Browser.start(), Server.start()])
+  ;[b, s] = await Promise.all([Browser.start(), Server.start({ env: COUNTRY })])
   await s.login()
   keys = (await seed(s.url, s.token, { days: 60 })).keys
   page = await b.page()
@@ -168,11 +168,11 @@ test('a site that counts views never speaks of visitors and has no report it can
 
 test('the chart tells its values to a pointer, to the keyboard and in a table', async () => {
   await page.go(`${s.url}/sites/fieldnotes`)
-  assert.equal(await page.text('.tip'), null)
+  assert.equal(await page.text('.chart .tip'), null)
   const box = await page.box('.over')
   await page.move(box.x + box.w * 0.5, box.y + 90)
-  await page.until(`document.querySelector('.tip')`)
-  const middle = await page.text('.tip')
+  await page.until(`document.querySelector('.chart .tip')`)
+  const middle = await page.text('.chart .tip')
   assert.match(middle, /\w{3}, \w{3} \d+/)
   assert.match(middle, /\d+\s+Visitors/)
   // The box stands beside the line it speaks about, and within the plot, at both ends too.
@@ -183,26 +183,26 @@ test('the chart tells its values to a pointer, to the keyboard and in a table', 
       const x = plot.x + plot.w * part
       await page.move(x, plot.y + 60)
       await page.until(`Math.abs((document.querySelector('.cu line')?.getBoundingClientRect().x ?? 0) - ${x}) < ${plot.w / 20}`)
-      const tip = await page.box('.tip')
+      const tip = await page.box('.chart .tip')
       const gap = part < 0.5 ? tip.x - x : x - (tip.x + tip.w)
       assert.ok(gap > -plot.w / 25 && gap < 60, `the box is ${gap} px from the line at ${part} of ${width}`)
-      assert.equal(await page.run(`[...document.querySelectorAll('.tip .k')].filter(e => e.scrollWidth > e.clientWidth + 1).length`), 0)
+      assert.equal(await page.run(`[...document.querySelectorAll('.chart .tip .k')].filter(e => e.scrollWidth > e.clientWidth + 1).length`), 0)
       assert.ok(tip.x >= 0 && tip.x + tip.w <= width, `the box is cut off at ${part} of ${width}`)
     }
   }
   await page.look()
   await page.move(5, 5)
-  await page.until(`getComputedStyle(document.querySelector('.tip')).visibility === 'hidden'`)
+  await page.until(`getComputedStyle(document.querySelector('.chart .tip')).visibility === 'hidden'`)
 
   await page.run(`document.querySelector('.over').focus()`)
   await page.key('Escape')
-  await page.until(`!document.querySelector('.tip')`)
+  await page.until(`!document.querySelector('.chart .tip')`)
   await page.key('ArrowLeft')
-  await page.until(`document.querySelector('.tip')`)
-  assert.match(await page.text('.tip'), /so far/, 'the first press shows the newest day')
+  await page.until(`document.querySelector('.chart .tip')`)
+  assert.match(await page.text('.chart .tip'), /so far/, 'the first press shows the newest day')
   await page.key('ArrowLeft')
-  await page.until(`!document.querySelector('.tip').innerText.includes('so far')`)
-  const picked = await page.text('.tip')
+  await page.until(`!document.querySelector('.chart .tip').innerText.includes('so far')`)
+  const picked = await page.text('.chart .tip')
   const spoken = await page.run(`document.querySelector('.over').getAttribute('aria-valuetext')`)
   const value = /(\d+)\s+Visitors/.exec(picked)[1]
   assert.ok(spoken.includes(`${value} Visitors`), spoken)
@@ -210,12 +210,12 @@ test('the chart tells its values to a pointer, to the keyboard and in a table', 
   const row = await page.run(`[...document.querySelectorAll('.nums tbody tr')].find(r => r.cells[0].textContent.startsWith(${JSON.stringify(day)})).cells[1].textContent`)
   assert.equal(row, value)
   await page.key('Escape')
-  await page.until(`!document.querySelector('.tip')`)
+  await page.until(`!document.querySelector('.chart .tip')`)
   clean(page)
 })
 
 test('a site is found while typing, also by its domain, and nothing found says so', async () => {
-  await page.go(`${s.url}/`)
+  await page.go(`${s.url}/?view=table`)
   const names = `[...document.querySelectorAll('.site')].filter(e => e.offsetParent).map(e => e.innerText)`
   assert.equal((await page.run(names)).length, 8)
   await page.fill('main input[name=q]', 'ferrytimes.ex')
@@ -251,8 +251,10 @@ test('without the script the numbers, the filters and the forms still work', asy
   assert.match(site, /<table class="nums">/)
   assert.match(site, /<path class="l s1"/)
   assert.match(site, /href="\/sites\/fieldnotes\?from=7d"/)
-  assert.match(await get('/?q=kite'), />Kite</)
-  assert.doesNotMatch(await get('/?q=kite'), />Fieldnotes</)
+  // The rest of the page is about all sites, whatever the list is searched for.
+  const found = (await get('/?q=kite')).split('id="sites"')[1].split('class="dock')[0]
+  assert.match(found, />Kite</)
+  assert.doesNotMatch(found, />Fieldnotes</)
   assert.match(await get('/sites/new-idea/install'), /<noscript>.*Check again/)
   await signInWithoutScript(p)
   p.close()
@@ -345,7 +347,7 @@ test('somebody who may only read sees no way to change things, and is refused wh
   assert.equal(add.status, 303)
   const p = await b.page()
   await signIn(p, s.url, 'reader@example.com', 'another long password')
-  assert.deepEqual(await p.run(`[...document.querySelectorAll('.site')].map(e => e.innerText)`), ['Kite'])
+  assert.deepEqual(await p.run(`[...document.querySelectorAll('.tile .n')].map(e => e.innerText)`), ['Kite'])
   assert.doesNotMatch(await p.text('main'), /Add a site/)
   await p.go(`${s.url}/sites/kite`)
   assert.doesNotMatch(await p.text('main'), /Newest events/, 'single events need persons:read')

@@ -9,6 +9,7 @@
   --past: #97a5a0;
   --s1: #c4213d; --s2: #00908c; --s3: #b97f00; --s4: #4b5fc9; --s5: #5f8a00; --s6: #b4559f; --s7: #cc5a1a; --s8: #2f86cf;
   --h1: #f8dfe2; --h2: #e9a0ab; --h3: #dc6f80; --h4: #c4213d; --h5: #8e1229; --h6: #5c0a19;
+  --land: #d3dbd7; --m1: #f1949d; --m2: #e76271; --m3: #d02943; --m4: #a0152c; --m5: #6f0c1c;
   --button: #17201e; --button-ink: #fcfdfc; --lift: 0 2px 6px rgb(0 0 0 / .06), 0 12px 32px rgb(0 0 0 / .16);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
@@ -21,6 +22,7 @@
     --past: #6b7a75;
     --s1: #e4506a; --s2: #1fa3a6; --s3: #c98f1c; --s4: #7c8df0; --s5: #7ea52c; --s6: #c767b4; --s7: #d9702f; --s8: #3f97dc;
     --h1: #2e191d; --h2: #5c1f2b; --h3: #8e2a3d; --h4: #c23b54; --h5: #e4707f; --h6: #f3b0b8;
+    --land: #2d3835; --m1: #82363e; --m2: #b54150; --m3: #e75367; --m4: #f58e99; --m5: #fcc8cd;
     --button: #e8eeeb; --button-ink: #151b1a; --lift: 0 2px 6px rgb(0 0 0 / .3), 0 14px 36px rgb(0 0 0 / .5);
   }
 }
@@ -138,7 +140,9 @@ div.stat strong { font-size: 20px; line-height: 1.5; }
 .dates { color: var(--soft); font-size: 12.5px; }
 .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 14px; }
 .goals-panel { grid-column: span 2; }
-.live-panel { grid-column: 1 / -1; } .places + .live-panel { grid-column: span 2; }
+.live-panel, .places { grid-column: 1 / -1; }
+/* Without goals the events have two empty places beside them. */
+@media (min-width: 1101px) { .grid:not(:has(> .goals-panel)) > .panel:nth-child(4) + .places { grid-column: span 2; } }
 
 /* charts */
 .chart { --axis: 44px; position: relative; margin: 10px 0 4px; padding-left: var(--axis); }
@@ -191,6 +195,39 @@ div.stat strong { font-size: 20px; line-height: 1.5; }
 
 .scroll:has(.heat) { max-height: none; }
 
+/* the map of the world. The five steps go from light to dark on a light page and from dark to light on a dark one. */
+.places { container-type: inline-size; }
+.where { display: grid; gap: 14px 30px; margin-top: 8px; align-items: start; }
+@container (min-width: 700px) { .where { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); } }
+@container (min-width: 1000px) { .where { grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr); } }
+.globe { position: relative; isolation: isolate; }
+.globe svg { display: block; width: 100%; height: auto; overflow: visible; } .world-land { position: absolute; width: 0; height: 0; }
+.land-no { fill: var(--land); stroke: var(--panel); stroke-width: .7; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.spot-no { fill: none; stroke: var(--land); stroke-width: 2.5; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.m0 { --tone: var(--land); } .m1 { --tone: var(--m1); } .m2 { --tone: var(--m2); } .m3 { --tone: var(--m3); } .m4 { --tone: var(--m4); } .m5 { --tone: var(--m5); }
+.land:focus { outline: 0; }
+.land svg { position: absolute; inset: 0; pointer-events: none; }
+.land path { fill: var(--tone); stroke: var(--panel); stroke-width: .7; stroke-linejoin: round; vector-effect: non-scaling-stroke; pointer-events: all; transition: stroke .12s, stroke-width .12s; animation: land .5s ease-out backwards; }
+.land .ring { fill: none; stroke-width: 9; stroke-linecap: round; animation: none; }
+.land .spot { fill: none; stroke: var(--tone); stroke-width: 6; stroke-linecap: round; animation-name: spot; }
+.m4 path { animation-delay: .05s; } .m3 path { animation-delay: .1s; } .m2 path { animation-delay: .15s; } .m1 path { animation-delay: .2s; }
+@keyframes land { from { fill: var(--land); } }
+@keyframes spot { from { stroke: var(--land); } }
+/* What is small lies above what is large, and what is pointed at above all. */
+.dot svg { z-index: 1; } .land.on svg { z-index: 2; } .land:is(:hover, :focus-visible) svg { z-index: 3; }
+.land:is(:hover, .on) path:not(.ring, .spot) { stroke: var(--ink); stroke-width: 1.5; }
+.land:is(:hover, .on) .ring { stroke: var(--ink); } .land:is(:hover, :focus-visible, .on) .ring { stroke-width: 12; } .land:is(:hover, :focus-visible, .on) .spot { stroke-width: 9; }
+.land:focus-visible path:not(.spot) { stroke: var(--focus); } .land:focus-visible path:not(.ring, .spot) { stroke-width: 2.5; }
+.land .tip { left: calc(var(--at) * 100%); top: calc(var(--down) * 100%); margin: 0; transform: translate(calc(var(--at) * -100%), calc(-100% - 12px)); z-index: 4; visibility: hidden; }
+.land .tip.low { transform: translate(calc(var(--at) * -100%), 14px); }
+.land:is(:hover, :focus-visible, .on) .tip { visibility: visible; }
+.globe:has(.land:not(.on):is(:hover, :focus-visible)) .on .tip { visibility: hidden; }
+.land .k::before { background: var(--tone); width: 9px; height: 9px; }
+.scale { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 8px; color: var(--soft); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.scale > span { display: inline-flex; align-items: center; gap: 6px; } .scale > span::before { content: ""; flex: none; width: 11px; height: 11px; border-radius: 3px; background: var(--tone); }
+.scale.unknown { display: block; margin-top: 4px; }
+.mini .land-no, .mini .land path:not(.ring, .spot) { stroke-width: .5; } .mini .land:is(:hover, :focus-visible) path:not(.ring, .spot) { stroke-width: 1.2; } .mini .spot-no { stroke-width: 1.5; } .mini .ring { stroke-width: 6.5; } .mini .spot { stroke-width: 4.5; } .mini .tip i { display: none; } .mini .scale { gap: 0 10px; font-size: 12px; margin-top: 4px; }
+
 /* tables */
 table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
 th { font-weight: inherit; text-align: left; }
@@ -219,7 +256,7 @@ thead th { color: var(--soft); font-size: 12px; font-weight: 500; }
 .cut { position: relative; display: block; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.cut { text-decoration: none; } a.cut:hover { text-decoration: underline; text-decoration-color: var(--thread); }
 a.cut:focus-visible { outline-offset: -2px; }
-.goals .zero { color: var(--soft); } .goals .on th { box-shadow: inset 2px 0 0 var(--thread); } .goals .on .cut { font-weight: 600; }
+.goals .zero { color: var(--soft); } .list .on th { box-shadow: inset 2px 0 0 var(--thread); } .list .on .cut { font-weight: 600; }
 .more { display: block; width: fit-content; margin-top: 8px; color: var(--soft); font-size: 12.5px; }
 .tabs { display: flex; flex-wrap: wrap; gap: 0 16px; margin-top: 4px; position: relative; }
 .tabs > input { position: absolute; opacity: 0; width: 1px; height: 1px; }
@@ -327,7 +364,7 @@ input[type=radio], input[type=checkbox] { accent-color: var(--thread); width: 15
 .h0 { background: var(--sunk); } .h1 { background: var(--h1); } .h2 { background: var(--h2); color: #17201e; } .h3 { background: var(--h3); color: #17201e; } .h4 { background: var(--h4); color: #fff; } .h5 { background: var(--h5); color: #fff; } .h6 { background: var(--h6); color: #fff; }
 @media (prefers-color-scheme: dark) { .h2, .h3, .h4 { color: #fff; } .h5, .h6 { color: #17201e; } }
 
-@media (max-width: 1100px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .places + .live-panel { grid-column: 1 / -1; } }
+@media (max-width: 1100px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 860px) { .builder { grid-template-columns: minmax(0, 1fr); } }
 /* The list of sites gives up columns before its names and charts get too narrow. Each step has room for numbers of eight
    digits, sums in two currencies and a font as wide as Verdana, because those of Linux are wider than those of a Mac. */
@@ -348,7 +385,8 @@ input[type=radio], input[type=checkbox] { accent-color: var(--thread); width: 15
   @media (max-width: 400px) { .seg a { font-size: 12.5px; letter-spacing: -.01em; } .list { font-size: 12.5px; } .list td { padding-left: 4px; } }
   @media (max-width: 345px) { .list { font-size: 12px; } .list td { padding-left: 3px; } .controls .seg a { padding-inline: 0; font-size: 12px; letter-spacing: -.03em; } }
   .stat { flex-basis: 40%; padding: 10px 12px; } .stat strong { font-size: 21px; }
-  .grid { grid-template-columns: minmax(0, 1fr); } .goals-panel, .live-panel { grid-column: auto !important; }
+  .grid { grid-template-columns: minmax(0, 1fr); } .goals-panel, .live-panel, .places { grid-column: auto !important; }
+  .globe { margin-inline: -6px; } .spot-no { stroke-width: 1.5; } .land .ring { stroke-width: 7; } .land .spot { stroke-width: 5; } .land .tip i { display: none; }
   .panel { padding: 12px; } .chart { --axis: 36px; } .ya { width: 31px; }
   .pl, .ya, .cursor { height: 190px; } .over { height: 214px; } .xa .odd { display: none; }
   .finder, .finder input { width: 100% !important; } .finder-box:not(:has(.found)) { width: 100%; } .find { width: 100%; }
@@ -359,4 +397,4 @@ input[type=radio], input[type=checkbox] { accent-color: var(--thread); width: 15
   input:not([type=checkbox], [type=radio]), select { font-size: 16px; min-height: 40px; }
   .copy { grid-template-columns: 1fr; } .copy .small { justify-self: start; }
 }
-@media (forced-colors: active) { .br rect, .fn .br rect { fill: Highlight; } .stat.on::after, .seg .on { background: Highlight; } }
+@media (forced-colors: active) { .globe, .scale { forced-color-adjust: none; } .br rect, .fn .br rect { fill: Highlight; } .stat.on::after, .seg .on { background: Highlight; } }

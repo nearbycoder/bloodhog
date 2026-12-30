@@ -1,0 +1,94 @@
+/// The map of the world: its steps of colour, its outlines and its markup.
+namespace charts
+
+priv fn at(code: str, count: u64, href: str = "") -> Place { Place { code: code.clone(), name: "<$code>", count, href: href.clone() } }
+
+priv fn tones(counts: Vec<u64>) -> Vec<u64> {
+    let steps = world_steps(counts)
+    [tone(n, steps) for n in counts]
+}
+
+test "one visitor and nine tenths of all visitors have different colours, and close numbers have the same" {
+    assert world_steps([90_000, 5_000, 400, 30, 1]) == [1u64, 10, 100, 1_000, 10_000]
+    assert tones([90_000, 5_000, 400, 30, 1]) == [5u64, 4, 3, 2, 1]
+    assert tones([1_000, 1_190, 1_100]) == [5u64, 5, 5]
+    assert tones([1]) == [5u64] && tones([1, 2]) == [5u64, 5] && tones([1, 3]) == [4u64, 5]
+    assert world_steps([]).is_empty() && world_steps([0, 0]).is_empty()
+}
+
+test "steps begin at the smallest number, grow, and none begins above the largest" {
+    for max in 1..3_000 {
+        for min in [1u64, 2, 7, 40, 900] {
+            if min > max { continue }
+            let steps = world_steps([max, min])
+            assert steps[0] == min && steps.len() <= STEPS && steps[steps.len() - 1] <= max
+            for i in 1..steps.len() { assert steps[i] > steps[i - 1] }
+        }
+    }
+}
+
+test "both sizes of the map know the same places, each inside the map, and stay small" {
+    let large = lands(.Large)
+    let small = lands(.Small)
+    assert [land_of(x).code.clone() for x in large] == [land_of(x).code.clone() for x in small]
+    for (all, wide, high, most) in [(large.clone(), LARGE_W, LARGE_H, 50_000u64), (small.clone(), SMALL_W, SMALL_H, 25_000u64)] {
+        let bytes: u64 = 0
+        for line in all {
+            let l = land_of(line)
+            assert l.x > 0 && l.x < wide && l.y > 0 && l.y < high
+            assert l.dot || l.path.starts_with("M")
+            bytes += line.len()
+        }
+        assert bytes < most
+    }
+    // Too small to see, or without an outline of its own.
+    for code in ["SG", "MT", "HK", "BH", "TV", "GF", "GI"] { assert find_land(large, code) is .Some(i) && land_of(large[i]).dot == (code != "GF") }
+    assert on_map("XK") && !on_map("AQ") && !on_map("-|") && !on_map("") && !on_map("USA") && !on_map("us")
+}
+
+test "a country with visitors is a link with its name, number and share, and the others are one shape" {
+    let html = world(World { title: "Visitors by country", places: [at("DE", 1_204, "/?a=1&b=2"), at("MT", 1, "/m"), at("FR", 0, "/f")], total: 10_000 })
+    assert html.count("<a class=\"land ") == 2 && html.count("class=\"land-no\"") == 1
+    assert html.contains("<a class=\"land m5\" href=\"/?a=1&amp;b=2\"><svg viewBox=\"0 0 2000 $LARGE_H\"><title>&lt;DE&gt;, 1,204 visitors, 12.0%</title>")
+    assert html.contains("<title>&lt;MT&gt;, 1 visitor, 0.0%</title>") && html.count("class=\"spot\"") == 1
+    assert html.contains("<strong>1,204</strong> visitors, 12.0%")
+    // An outline is there once: among the others or on its own.
+    for code in ["DE", "FR", "BR"] {
+        let i = find_land(lands(.Large), code)
+        assert i is .Some(at) && html.count(land_of(lands(.Large)[at]).path) == 1
+    }
+    assert !html.contains("style=")
+}
+
+test "the country the page shows is marked, and says what a click does" {
+    let html = world(World { title: "x", places: [Place { on: true, hint: "Click to show all", ..at("DE", 3, "/") }] })
+    assert html.contains("class=\"land m5 on\" href=\"/\" aria-current=\"true\"") && html.contains(", 3 visitors. Click to show all</title>")
+    assert !world(World { title: "x", places: [at("DE", 3, "/")] }).contains("aria-current")
+}
+
+test "a map without links is one picture that says its largest numbers" {
+    let w = World { title: "Visitors", places: [at("US", 9), at("DE", 8), at("FR", 7), at("IT", 6), at("ES", 5), at("PL", 4)], size: .Small }
+    let html = world(w)
+    assert !html.contains("<a ") && html.contains("role=\"img\" aria-label=\"Visitors: &lt;US&gt;, 9 visitors; ") && html.contains("; and 1 more\"")
+}
+
+test "small maps share their outlines, their steps and one legend" {
+    let shared = World { title: "x", places: [at("US", 9)], size: .Small, shared: true, steps: world_steps([1, 9_000]), legend: false }
+    let html = world(shared)
+    assert html.len() < 4_000 && html.contains("<use href=\"#world-land\"/>") && !html.contains("scale")
+    assert world_land().contains("id=\"world-land\"") && world_land().len() < 25_000
+    // Nine is little beside nine thousand on another map.
+    assert html.contains("land m2") && world(World { legend: true, ..shared }).contains("and more visitors")
+}
+
+test "a number without a place on the map is said below it" {
+    let html = world(World { title: "x", places: [at("DE", 3), at("AQ", 2), at("ZZ", 0)] })
+    assert html.contains("Not on the map: &lt;AQ&gt;, 2 visitors</p>") && !html.contains("ZZ")
+    assert !world(World { title: "x", places: [at("DE", 3)] }).contains("Not on the map")
+}
+
+test "nothing from outside becomes markup on the map" {
+    let evil = "\"><script>alert('1')</script>"
+    let html = world(World { title: evil.clone(), places: [Place { code: "DE", name: evil.clone(), count: 1, href: evil.clone(), hint: evil.clone() }, Place { code: evil.clone(), name: evil.clone(), count: 1 }], one: evil.clone(), many: evil.clone() })
+    assert !html.contains("<script") && !html.contains("alert('") && html.contains("&lt;script&gt;")
+}

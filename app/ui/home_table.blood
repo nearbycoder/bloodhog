@@ -1,0 +1,146 @@
+/// Every site as a table, with the numbers that the charts leave out: visits, revenue, events and errors.
+namespace ui
+
+/// The order of the table: name in the address, and what `overview` calls it.
+pub fn table_sort(name: str) -> core.SiteSort {
+    match name { "change" => .Change, "name" => .Name, "revenue" => .Revenue, "errors" => .Errors, "events" => .Events, "conversions" => .Conversions, _ => .Visitors }
+}
+
+/// Events of sites that have neither visitors nor views, which are measured by them.
+pub fn event_question(slugs: Vec<str>, l: Lens) -> core.Query {
+    // Split by site, a query has one number for the whole range unless it is told otherwise.
+    let interval: core.Interval = match l.from { "today" | "24h" => .Hour, "365d" => .Week, _ => .Day }
+    core.Query { kind: .Trend, sites: slugs.clone(), from: l.from.clone(), to: l.to.clone(), measure: "events", by: .Some("site"), interval, limit: 200 }
+}
+
+/// Column of `overview`, its heading, and the order it leads to.
+priv const SITE_COLUMNS: [(str, str, str); 7] = [
+    ("sessions", "Visits", ""),
+    ("views", "Views", ""),
+    ("conversions", "Conversions", "conversions"),
+    ("rate", "Rate", ""),
+    ("revenue", "Revenue", "revenue"),
+    ("events", "Events", "events"),
+    ("errors", "Errors", "errors"),
+]
+
+priv fn cell_of(a: core.Answer, row: u64, col: str) -> core.Cell {
+    let at = a.cols.find_index({ c => c == col }) ?? return .Empty
+    a.rows[row][at].clone()
+}
+
+priv fn site_table(mut v: web.View<web.Empty>, p: HomePage, hits: Vec<u64>) {
+    let .Some(got) = p.table else { return }
+    let a = match got {
+        .Ok(a) => a.clone(),
+        .Err(e) => {
+            failed(mut v, e)
+            return
+        }
+    }
+    let s = p.scene
+    let cols = [i for i in 0..SITE_COLUMNS.len() if a.cols.contains(SITE_COLUMNS[i].0)]
+    let rows: Vec<(u64, u64)> = []
+    for r in 0..a.rows.len() { if s.find(a.rows[r][0].text()) is .Some(i) && hits.contains(i) { rows.push((r, i)) } }
+    let shown = if is_whole(s.lens) { rows.len() } else { std.num.min(FIRST_SITES, rows.len()) }
+    let people = Scene { metric: .Visitors, ..s.clone() }
+    let views = Scene { metric: .Views, ..s.clone() }
+    v.el("table", class: "sites") { v =>
+        v.el("thead") { v =>
+            v.el("tr") { v =>
+                sort_column(mut v, s.lens, "Site", "name", "")
+                v.el("th", class: "line") { v => say(mut v, "span", "sr", "Over time") }
+                sort_column(mut v, s.lens, "Visitors or views", "visitors", "")
+                sort_column(mut v, s.lens, "Change", "change", "")
+                for i in cols { sort_column(mut v, s.lens, SITE_COLUMNS[i].1, SITE_COLUMNS[i].2, "c-${SITE_COLUMNS[i].0}") }
+                sort_column(mut v, s.lens, "Last event", "", "c-last")
+            }
+        }
+        v.el("tbody") { v => for k in 0..shown { site_row(mut v, p, a, rows[k].0, rows[k].1, cols, people, views) } }
+    }
+    if shown < rows.len() { v.link(here(Lens { view: "table-all", ..s.lens.clone() }), class: "button quiet all") { v => v.text("Show all ${rows.len()}") } }
+    if is_whole(s.lens) && s.lens.q.is_empty() && rows.len() > FIRST_SITES { v.link(here(Lens { view: "table", ..s.lens.clone() }), class: "button quiet all") { v => v.text("Show the first $FIRST_SITES") } }
+    if hits.len() > rows.len() { v.p(class: "hint") { v => v.text("${core.plural(hits.len() - rows.len(), "site")} more: a table has ${core.MAX_LIMIT} at most. A tag or a search shows the others.") } }
+}
+
+priv fn sort_column(mut v: web.View<web.Empty>, l: Lens, text: str, sort: str, class: str) {
+    v.el("th", class: class) { v =>
+        v.attr("scope", "col")
+        if sort.is_empty() {
+            v.text(text)
+            return
+        }
+        let on = l.sort == sort || (sort == "visitors" && table_sort(l.sort) is .Visitors)
+        if on { v.attr("aria-sort", if sort == "name" { "ascending" } else { "descending" }) }
+        v.link(here(Lens { sort: if sort == "visitors" { "" } else { sort.clone() }, ..l.clone() }), class: if on { "on" } else { "" }) { v => v.text(text) }
+    }
+}
+
+priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, a: core.Answer, row: u64, i: u64, cols: Vec<u64>, people_scene: Scene, view_scene: Scene) {
+    let s = p.scene
+    let x = s.board.sites[i]
+    let people = cell_of(a, row, "visitors").number() ?? 0.0
+    let views = cell_of(a, row, "views").number() ?? 0.0
+    let events = cell_of(a, row, "events").number() ?? 0.0
+    // Views without anybody: the site counts views only, or the visitors' addresses do not arrive.
+    let blind = x.counts_views || (people == 0.0 && views > 0.0)
+    // A backend has neither, so it is measured by its events.
+    let quiet = people == 0.0 && views == 0.0 && events > 0.0
+    let (count, unit) = if quiet { (events, "event") } else if blind { (views, "view") } else { (people, "visitor") }
+    let class = "${s.mark(i)}${if events == 0.0 { " silent" } else { "" }}"
+    v.el("tr", class: class) { v =>
+        v.el("th") { v =>
+            v.attr("scope", "row")
+            pick_box(mut v, s, i)
+            v.link(s.lens.site_href(x.site.slug), class: "site") { v => v.text(x.site.name) }
+            v.span(class: "soft") { v => v.text(std.text.join([d.text() for d in x.site.domains], ", ")) }
+        }
+        v.el("td", class: "line") { v =>
+            let line = if quiet { event_line(p, i) } else if blind { view_scene.mini(i) } else { people_scene.mini(i) }
+            markup(mut v, "spark", line)
+        }
+        v.el("td", class: "big") { v =>
+            v.text(charts.Unit.Count.full(count))
+            say(mut v, "small", "", " ${core.noun(count.round().to_u64(), unit)}")
+        }
+        v.el("td", class: "c-change") { v => if !quiet { delta(mut v, delta_of(.Some(count), x.of_range(if blind { .Views } else { .Visitors }, true), .Visitors)) } }
+        for c in cols { number_cell(mut v, SITE_COLUMNS[c].0, cell_of(a, row, SITE_COLUMNS[c].0)) }
+        v.el("td", class: "soft c-last") { v => match x.last {
+            .Some(at) => v.text(ago(at, p.now)),
+            .None => v.link("/sites/${x.site.slug}/install") { v => v.text("never, install it") },
+        } }
+    }
+}
+
+priv fn number_cell(mut v: web.View<web.Empty>, name: str, c: core.Cell) {
+    let class = "c-$name"
+    if name == "revenue" {
+        v.el("td", class: class) { v => for m in amounts(c) { say(mut v, "div", "", m) } }
+        return
+    }
+    say(mut v, "td", class, match c { .Int(n) => charts.grouped(n.to_u64()), .Share(x) => charts.Unit.Share.full(x), _ => c.text() })
+}
+
+/// The events of a site by period.
+priv fn event_line(p: HomePage, i: u64) -> str {
+    let s = p.scene
+    let .Some(t) = trend_of(p.events) else { return charts.mini([], false) }
+    let .Some(one) = t.series.find({ r => r.key == core.Slice.Is(s.board.sites[i].site.slug.clone()) }) else { return charts.mini([], false) }
+    charts.mini([charts.Mini { slot: s.slot(i) ?? charts.INK, values: [c.number() for c in one.points] }], s.board.is_open(), charts.FLOOR, true)
+}
+
+/// Money as it is read, one line for each currency.
+priv fn amounts(c: core.Cell) -> Vec<str> {
+    match c {
+        .Cash(m) => [money(m)],
+        .Empty => [],
+        _ => [money_text(x) for x in c.text().split(" + ")],
+    }
+}
+
+/// `9740.67 USD` with its thousands apart.
+priv fn money_text(s: str) -> str {
+    let parts = s.split(" ")
+    if parts.len() != 2 { return s.clone() }
+    match try core.Money.parse(parts[0], parts[1]) { .Ok(m) => money(m), .Err(_) => s.clone() }
+}

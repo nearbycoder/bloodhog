@@ -19,11 +19,11 @@ pub struct SitePage {
     pub note: Option<Note> = .None
 }
 
-priv fn SitePage.blind(p: SitePage) -> bool { p.mode is .Views || is_nameless(p.mode, p.first) }
-priv fn SitePage.path(p: SitePage) -> str { "/sites/${p.site.slug}" }
+pub fn SitePage.blind(p: SitePage) -> bool { p.mode is .Views || is_nameless(p.mode, p.first) }
+pub fn SitePage.path(p: SitePage) -> str { "/sites/${p.site.slug}" }
 
 /// What the rows of a list count.
-priv fn SitePage.crowd(p: SitePage) -> str { if p.blind() { "Views" } else if is_mixed(p.mode, p.first) { "Visitors or views" } else { "Visitors" } }
+pub fn SitePage.crowd(p: SitePage) -> str { if p.blind() { "Views" } else if is_mixed(p.mode, p.first) { "Visitors or views" } else { "Visitors" } }
 
 /// How visitors are told apart, in two or three words.
 pub fn mode_name(m: core.IdMode) -> str {
@@ -295,7 +295,7 @@ priv fn notes(mut v: web.View<web.Empty>, a: core.About) {
 }
 
 /// How the start of a note tells that it only explains the way of counting, which is the same every day.
-priv const EXPLAINS: [str; 6] = ["visitors without a lasting id", "left out ", "conversions are ", "a goal that is a link", "each site uses its own days", "somebody who used two sites"]
+priv const EXPLAINS: [str; 8] = ["the rate of a day", "a dotted line is", "visitors without a lasting id", "left out ", "conversions are ", "a goal that is a link", "each site uses its own days", "somebody who used two sites"]
 
 priv fn explains(note: str) -> bool { EXPLAINS.any({ e => note.starts_with(e) }) || note.contains("links followed from pages") }
 
@@ -385,7 +385,8 @@ priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<
         }
         v.el("tbody") { v =>
             for r in rows {
-                v.el("tr") { v =>
+                let on = p.look.where.contains(condition(s.field, r.key))
+                v.el("tr", class: if on { "on" } else { "" }) { v =>
                     v.el("th") { v =>
                         v.attr("scope", "row")
                         markup(mut v, "bar", charts.bar(share(r.count, most)))
@@ -462,13 +463,6 @@ priv fn devices(mut v: web.View<web.Empty>, p: SitePage) {
             Split { ask: .Systems, tab: "System", field: "os", missing: UNKNOWN.clone() },
         ])
     }
-}
-
-/// Only where some country is known. Without the table and without a header that names it there is no panel.
-priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
-    let (rows, _) = rows_of(p.rest.get(.Countries), p.blind())
-    if !any_known(rows) { return }
-    panel(mut v, "Where they are", "places") { v => split_list(mut v, p, Split { ask: .Countries, tab: "Country", field: "country", missing: UNKNOWN.clone() }) }
 }
 
 /// Every goal with its number, and where those who did the chosen one came from.

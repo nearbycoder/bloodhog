@@ -20,6 +20,7 @@ const files = [
   ['style.css', 'text/css; charset=utf-8', 'app/assets/style.css'],
   ['icon.svg', 'image/svg+xml', 'app/assets/icon.svg'],
   ['ahead.json', 'application/speculationrules+json', 'app/assets/ahead.json'],
+  ['stay.js', 'text/javascript; charset=utf-8', 'app/assets/stay.js'],
   ['blood-boot.min.js', 'text/javascript; charset=utf-8', 'app/assets/web/blood-boot.min.js'],
   ['blood-net.min.js', 'text/javascript; charset=utf-8', 'app/assets/web/blood-net.min.js'],
   ['blood-tap.min.js', 'text/javascript; charset=utf-8', 'app/assets/web/blood-tap.min.js'],
@@ -90,9 +91,10 @@ if (WebAssembly.Module.imports(wasm).length) throw new Error('the module asks fo
 
 // Comments and line breaks of the style sheet are for its authors.
 const small = (css) => css.toString().replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s*\n\s*/g, '')
-// A page without inline styles needs a class for each place of the box beside a point of a chart.
+// A page without inline styles needs a class for each place of the box beside a point of a chart or a country.
 const times = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('')
-const places = times(51, (i) => `.x${i}{--at:${i / 50}}`) + times(201, (i) => `.y${i}{top:${i / 2}%}`)
+// The map reads its places as numbers from 0 to 1, in steps of a fiftieth.
+const places = times(51, (i) => `.x${i}{--at:${i / 50}}`) + times(201, (i) => `.y${i}{${i > 50 ? '' : `--down:${i / 50};`}top:${i / 2}%}`)
 // Whatever stands for a site on a page about many has the class q and its mark, and its lines have g and the mark. No
 // selector says "the same number", so each mark has a rule. 200 is MARKS of pkg/charts/many.blood.
 const lit = ':is(:hover,:focus-within,.on)'

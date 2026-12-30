@@ -64,28 +64,50 @@ test "goals count page loads without a visitor beside the known visitors, and th
     }
 }
 
-/// The row of a site in the list of all sites.
-priv fn row_of(mode: core.IdMode, visitors: i64, views: i64, events: i64) -> str {
-    let table = core.Answer { head: "", notes: [], cols: ["site", "visitors", "change", "views", "events"], rows: [[.Text("a"), .Int(visitors), .Empty, .Int(views), .Int(events)]] }
-    home_rows(HomePage { look: Look {}, shelf: Shelf {}, table, sites: [SiteBrief { site: core.Site { slug: "a", name: "A" }, mode }], tags: [], all: 1, sparks: Sparks {}, now: 0, may_add: false })
+/// Visitors by country, `.Missing` for those without one.
+priv fn by_country(rows: Vec<(core.Slice, u64)>, total: u64) -> core.Report {
+    let all = core.VisitRow { key: .All, now: core.Visit { visitors: total, views: total, sessions: total } }
+    let list = [core.VisitRow { key: key.clone(), now: core.Visit { visitors: n, views: n, sessions: n } } for (key, n) in rows]
+    report_of(.Visits(core.Visits { buckets: [], rows: list, total: all, values: rows.len(), sized: rows.len() }))
 }
 
-test "one of something is said in the singular on the pages" {
-    for (n, end) in [(1i64, ""), (2, "s"), (0, "s")] {
-        assert row_of(.Persistent, n, n, n).contains("<small> visitor$end</small>")
-        if n > 0 {
-            assert row_of(.Views, 0, n, n).contains("<small> view$end</small>")
-            assert row_of(.Persistent, 0, 0, n).contains("<small> event$end</small>")
-            assert hidden_note(Hidden { events: n.to_u64(), of: 3 }) is .Some(h) && h.text.contains(": $n event$end in the last")
-        }
-    }
+priv fn page_with_countries(rows: Vec<(core.Slice, u64)>, total: u64, where: Vec<str>) -> str {
+    let first = Answers.new()
+    first.add(.Visits, .Ok(visits_with(core.Visit { visitors: total, views: total, sessions: total }, .All)))
+    first.add(.People, .Ok(count_of("all events", total.to_i64())))
+    first.add(.All, .Ok(count_of("all events", total.to_i64())))
+    let rest = Answers.new()
+    rest.add(.Countries, .Ok(by_country(rows, total)))
+    let p = SitePage { site: core.Site { slug: "a", name: "A" }, mode: .Persistent, look: Look { compare: false, where: where.clone() }, metric: "people", first, rest, live: "", elsewhere: [], fresh: false }
+    text_of(site_page(frame(), p))
 }
 
-/// The list of all sites with these notes below it.
-priv fn noted(notes: Vec<str>) -> str {
-    let table = core.Answer { head: "", notes: notes.clone(), cols: ["site", "visitors", "change", "views", "events"], rows: [[.Text("a"), .Int(1), .Empty, .Int(1), .Int(1)]] }
-    home_rows(HomePage { look: Look {}, shelf: Shelf {}, table, sites: [SiteBrief { site: core.Site { slug: "a", name: "A" }, mode: .Persistent }], tags: [], all: 1, sparks: Sparks {}, now: 0, may_add: false })
+test "the map and the list say the same, and who has no country is counted below the map" {
+    let html = page_with_countries([(.Is("DE"), 60), (.Missing, 30), (.Is("SG"), 10)], 100, ["page=/a"])
+    for want in ["<title>Germany, 60 visitors, 60.0%</title>", "<title>Singapore, 10 visitors, 10.0%</title>", ">Country not known</a>: 30 visitors, 30.0%"] { assert html.contains(want) }
+    // A click on the map and one in the list lead to the same page, with the filters that were there.
+    let to = "/sites/a?compare=no&amp;where=page%3D%2Fa&amp;where=country%3DDE\""
+    assert html.count(to) == 2
+    assert !html.contains("class=\"on\"><th")
 }
+
+test "the country a page is narrowed to is marked on the map and in the list, and a click takes it away" {
+    let html = page_with_countries([(.Is("DE"), 60)], 60, ["page=/a", "country=DE"])
+    assert html.contains("land m5 on\" href=\"/sites/a?compare=no&amp;where=page%3D%2Fa\" aria-current=\"true\"") && html.contains("Click to show all countries again")
+    assert html.contains("<tr class=\"on\">")
+}
+
+test "without a known country the panel says why, and how many visitors it is about" {
+    let html = page_with_countries([(.Missing, 1_234)], 1_234, [])
+    assert html.contains("No country is known for these 1,234 visitors.") && html.contains("Events from before this server could do that have none")
+    assert !html.contains("class=\"world") && page_with_countries([], 0, []).contains("Where they are")
+}
+
+test "every country with a name has a place on the map, but Antarctica" {
+    for line in COUNTRIES { for x in line.split("|") { assert charts.on_map(x[..2]) == !x.starts_with("AQ") } }
+}
+
+priv fn noted(notes: Vec<str>) -> str { web.render_html { v => footnotes(mut v, notes) } }
 
 test "what limits the numbers stays in sight, and what explains them waits behind a line" {
     let html = noted(["left out 142 bot events. traffic=all includes them", "2 more sites match, which this token cannot see"])
