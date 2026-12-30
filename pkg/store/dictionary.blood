@@ -43,6 +43,9 @@ pub struct Tally {
 pub struct Health {
     /// When the newest event happened.
     pub last_event: Option<i64>
+    /// The last sign of life: the time of the newest event, or when it arrived if that was earlier, so it is never in the
+    /// future. `.None` until something came since this is written down.
+    pub heard: Option<i64> = .None
     /// Newest day first. `stored` counts what was kept.
     pub tallies: Vec<Tally>
 }
@@ -70,5 +73,6 @@ pub fn Store.health(s: view Store, dataset: u32, days: u32) -> Health needs { st
     let since = core.floor_div(now_ms(), core.DAY_MS) - days.to_i64()
     let last = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "SELECT max(last_ts) FROM name WHERE id>=? AND id<?", range_of(dataset))? }?
     let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT day, what, n FROM health WHERE dataset=? AND day>? ORDER BY day DESC, what", [int(dataset.to_i64()), int(since)])? }?
-    Health { last_event: match last { .Some(r) => as_opt_int(r[0]), .None => .None }, tallies: [Tally { day: as_int(r[0]), what: as_text(r[1]), n: as_uint(r[2]) } for r in rows] }
+    let heard = read<i64, core.Error>(s) { mut c => conn_int(mut c, "SELECT heard FROM dataset WHERE id=?", [int(dataset.to_i64())])? }?
+    Health { heard: if heard > 0 { .Some(heard) } else { .None }, last_event: match last { .Some(r) => as_opt_int(r[0]), .None => .None }, tallies: [Tally { day: as_int(r[0]), what: as_text(r[1]), n: as_uint(r[2]) } for r in rows] }
 }
