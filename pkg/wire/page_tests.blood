@@ -1,0 +1,163 @@
+/// URLs, times, user agents, channels and secrets.
+namespace wire
+
+priv fn page(text: str, keep: [str]) -> str {
+    match Url.parse(text) { .Some(u) => "${u.host} ${u.page(keep, false)}", .None => "-" }
+}
+
+test "a page is its host and path" {
+    for (text, want) in [
+        ("https://Shop.Example.com/a/b?email=x@y.com#top", "shop.example.com /a/b"),
+        ("https://user:pw@shop.example.com:8443", "shop.example.com /"),
+        ("http://[::1]:3000/x", "[::1] /x"),
+        ("https://shop.example.com?a=1", "shop.example.com /"),
+        ("https://shop.example.com/a;jsessionid=AB12/b", "shop.example.com /a/b"),
+        ("https://shop.example.com/caf%C3%A9/ü", "shop.example.com /caf%C3%A9/ü"),
+        ("file:///Users/ada/shop/index.html", " /index.html"),
+        ("/just/a/path", "-"),
+        ("", "-"),
+        ("://", "-"),
+        ("https://", " /"),
+        ("java script://x", "-"),
+    ] {
+        assert page(text, []) == want
+    }
+}
+
+test "listed query keys stay, in one order, unless they hold a secret" {
+    let keep: [str; 2] = ["q", "page"]
+    assert page("https://a.com/s?page=2&utm_source=x&q=red%20shoes", keep) == "a.com /s?q=red%20shoes&page=2"
+    assert page("https://a.com/s?q=ada%40example.com&page=2", keep) == "a.com /s?page=2"
+    assert page("https://a.com/s?q=", keep) == "a.com /s"
+}
+
+test "routes after # are part of the page only where the site says so" {
+    let u = Url.parse("https://a.com/app#/orders/7?token=abc").get()?
+    assert u.page([], true) == "/app#/orders/7" && u.page([], false) == "/app"
+    assert Url.parse("https://a.com/app#pricing").get()?.page([], true) == "/app"
+}
+
+test "path parts that name a person or open a door are redacted" {
+    for (path, want) in [
+        ("/u/ada@example.com/edit", "/u/:redacted/edit"),
+        ("/u/ada%40example.com", "/u/:redacted"),
+        ("/reset/9f8e7d6c5b4a39281706f5e4d3c2b1a0", "/reset/:redacted"),
+        ("/v/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.x", "/v/:redacted"),
+        ("/invite/aB3dE5fG7hJ9kL1m", "/invite/:redacted"),
+        ("/orders/01a2c44b-0000-7000-8000-000000000001", "/orders/01a2c44b-0000-7000-8000-000000000001"),
+        ("/blog/2026-12-29-how-we-count", "/blog/2026-12-29-how-we-count"),
+        ("/@ada/posts", "/@ada/posts"),
+        ("/npm/react@18.2.0", "/npm/react@18.2.0"),
+        ("/internationalization-guidelines", "/internationalization-guidelines"),
+    ] {
+        assert path_of(path) == want
+    }
+}
+
+test "cleaning a clean page changes nothing, and nothing is longer than the limit" (_seed: u64, mut t: std.Tape) {
+    let parts = ["a", "/", "//", "?", "#", "%", "%40", "@", "example.com", ";", ":", "é", "\u{202e}", "0123456789abcdef0123", " ", "\n", "&q=1", "https://", "\\", "."]
+    let text = "https://h.com/"
+    for _ in 0..t.pick(24) { text.push(parts[t.pick(parts.len())]) }
+    let keep: [str; 1] = ["q"]
+    let u = Url.parse(text).get()?
+    let once = u.clean(keep)
+    let again = Url.parse(once).get()?
+    assert again.clean(keep) == once
+    assert path_of(u.path).len() <= MAX_PATH_BYTES + 3 * REDACTED.len()
+    assert !has_email(once)
+}
+
+test "URLs inside longer texts lose their query" {
+    let keep: [str; 0] = []
+    assert scrub("see https://a.com/x?token=1#y and http://u:p@b.com/z", keep) == "see https://a.com/x and http://b.com/z"
+    assert scrub("a:href=\"/reset?code=9\"text=\"why?\"", keep) == "a:href=\"/reset\"text=\"why?\""
+    assert scrub("is it 5? yes", keep) == "is it 5? yes"
+    assert scrub("/search?q=1", keep) == "/search"
+}
+
+test "clocks" {
+    let sent: Option<i64> = .Some(NOW - 3 * DAY_MS)
+    // Three days slow, and the event waited five hours.
+    let late = correct(.Some(NOW - 3 * DAY_MS - 18_000_000), .None, sent, NOW)
+    assert late.ts == NOW - 18_000_000 && late.client_ts == .Some(NOW - 3 * DAY_MS - 18_000_000) && late.warn is .None
+    assert correct(.None, .None, sent, NOW).ts == NOW
+    assert correct(.None, .Some(1_500), .None, NOW).ts == NOW - 1_500
+    assert correct(.Some(NOW - 9), .None, .None, NOW).ts == NOW - 9
+    let ahead = correct(.Some(NOW + FUTURE_MS + 1), .None, .None, NOW)
+    assert ahead.ts == NOW && ahead.warn == .Some(.FutureTime)
+    assert correct(.Some(NOW + FUTURE_MS), .None, .None, NOW).ts == NOW + FUTURE_MS
+    let broken = correct(.Some(1_000), .None, .Some(2_000), NOW)
+    assert broken.ts == NOW && broken.warn == .Some(.BadTime)
+}
+
+test "a corrected time is always possible" (_seed: u64, said: i64, ago: i64, now: i64) {
+    let m = correct(.Some(said % LAST_MS), .Some(ago), .Some(now % LAST_MS), NOW)
+    assert m.ts > 0 && m.ts <= NOW + FUTURE_MS
+}
+
+test "times as clients write them" {
+    let want: Option<i64> = .Some(1_767_323_045_000)
+    for text in ["2026-01-02T03:04:05Z", "2026-01-02T03:04:05.000Z", "2026-01-02T04:04:05+01:00", "2026-01-02T04:04:05+0100", "2026-01-02 03:04:05", "2026-01-02T03:04:05", "1767323045", "1767323045000", "1767323045.0"] {
+        assert read_time(.Str(text.clone())) == want
+    }
+    assert read_time(.Int(1_767_323_045)) == want && read_time(.Num(1_767_323_045_000.0)) == want
+    assert read_time(.Str("2026-01-02")) == .Some(1_767_312_000_000)
+    for text in ["", "yesterday", "2026-13-45", "0", "-5", "99999999999999999999", "2026-01-02T03:04:05+", "1969-01-01"] {
+        assert read_time(.Str(text.clone())) is .None
+    }
+}
+
+test "user agents" {
+    let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    for (ua, want) in [
+        (mac.clone(), "Chrome 140 macOS desktop false"),
+        ("$mac Edg/140.0.0.0", "Edge 140 macOS desktop false"),
+        (PHONE, "Safari 17 iOS mobile false"),
+        ("Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0", "Firefox 128 Linux desktop false"),
+        ("Mozilla/5.0 (Linux; Android 14; SM-X910) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36", "Chrome 140 Android tablet false"),
+        ("Mozilla/5.0 (Linux; Android 9; CUBOT X19) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.0.0 Mobile Safari/537.36", "Chrome 90 Android mobile false"),
+        ("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)", " 0  $$ true"),
+        ("curl/8.7.1", " 0  $$ true"),
+        ("", " 0  $$ false"),
+    ] {
+        let a = Agent.parse(ua)
+        assert "${a.browser} ${a.version} ${a.os} ${a.device} ${a.bot}" == want.replace("$$ ", " ")
+    }
+    assert os_name("Mac OS X") == "macOS" && browser_name("Mobile Safari") == "Safari" && device_name("Desktop") == "desktop" && device_name("fridge") == ""
+}
+
+test "channels" {
+    for (referrer, source, medium, click, want) in [
+        ("", "", "", "", "Direct"),
+        ("google.com", "", "", "", "Organic Search"),
+        ("google.co.uk", "", "", "", "Organic Search"),
+        ("google.com", "", "", "google_ads", "Paid Search"),
+        ("mail.google.com", "", "", "", "Email"),
+        ("gemini.google.com", "", "", "", "AI Assistant"),
+        ("t.co", "", "", "", "Organic Social"),
+        ("facebook.com", "", "", "meta", "Organic Social"),
+        ("", "facebook", "cpc", "", "Paid Social"),
+        ("", "spring", "email", "", "Email"),
+        ("itch.io", "", "", "", "Games Portal"),
+        ("ada.itch.io", "", "", "", "Games Portal"),
+        ("youtube.com", "", "", "", "Organic Video"),
+        ("blog.example.org", "", "", "", "Referral"),
+        ("notgoogle.com", "", "", "", "Referral"),
+        ("", "partner-x", "", "", "Other Campaign"),
+    ] {
+        let e = core.Entry { referrer: referrer.clone(), utm_source: source.clone(), utm_medium: medium.clone(), click: click.clone() }
+        assert channel_of(e) == want
+    }
+}
+
+test "secrets by name and by look" {
+    assert is_secret_name("accessToken") && is_secret_name("API_KEY") && is_secret_name("card-number")
+    assert !is_secret_name("output_tokens") && !is_secret_name("token_count") && !is_secret_name("id")
+    assert has_card_number("4111 1111 1111 1111") && !has_card_number("4111 1111 1111 1112") && !has_card_number("4111111111111111")
+    let rules = Rules { keep: [], max_text: 20 }
+    let seen = Tally {}
+    let json = "{\"user\":{\"password\":\"hunter2\",\"n\":[1,null,\"https://a.com/x?k=1\"]},\"long\":\"0123456789012345678901234\"}"
+    let v = read_value("form", std.json.Cursor.new(json), rules, mut seen)?
+    assert v.to_json() == "{\"user\":{\"password\":\":redacted\",\"n\":[1,null,\"https://a.com/x\"]},\"long\":\"01234567890123456789\"}"
+    assert seen.count(.SecretRemoved) == 1 && seen.count(.TextCut) == 1
+}

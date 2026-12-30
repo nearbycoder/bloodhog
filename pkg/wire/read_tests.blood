@@ -1,0 +1,255 @@
+/// The rules for one event: names, ids, privacy, money, places.
+namespace wire
+
+priv fn reason(json: str, to: Target) -> Option<Drop> fails { Refusal } {
+    let b = read_as(post("/i"), json, to)?
+    if b.dropped.len() == 1 && b.accepted.is_empty() { .Some(b.dropped[0].reason) } else { .None }
+}
+
+priv fn entry(e: core.Event) -> core.Entry fails { std.NotFound } { e.entry.clone().get()? }
+
+priv fn change(e: core.Event) -> core.Change fails { std.NotFound } { e.change.clone().get()? }
+
+test "the shortest native event" {
+    let e = only("{\"event\":\" signed up \"}", .Persistent)?
+    assert e.name == "signed up" && e.ts == NOW && e.client_ts is .None && e.id_kind is .None && e.source is .Other
+    // The address and the user agent of an unknown program are nobody's.
+    assert e.country.is_empty() && e.browser.is_empty() && e.entry is .None
+}
+
+test "native and PostHog spellings of one event are the same event" {
+    let id = "01a2c44b-a757-7f63-bab3-4a4f26e2a87f"
+    let native = "{\"event\":\"a\",\"uuid\":\"$id\",\"distinct_id\":\"u1\",\"device_id\":\"d1\",\"session_id\":\"s1\",\"window_id\":\"w1\",\"view_id\":\"v1\",\"source\":\"web\",\"release\":\"1.2\",\"consent\":\"granted\",\"groups\":{\"team\":\"t\"},\"timestamp\":\"2026-12-29T11:00:00Z\",\"properties\":{\"n\":1}}"
+    let v0 = "{\"event\":\"a\",\"uuid\":\"$id\",\"timestamp\":\"2026-12-29T11:00:00Z\",\"properties\":{\"distinct_id\":\"u1\",\"$$device_id\":\"d1\",\"$$session_id\":\"s1\",\"$$window_id\":\"w1\",\"$$pageview_id\":\"v1\",\"$$source\":\"web\",\"$$release\":\"1.2\",\"$$consent\":\"granted\",\"$$groups\":{\"team\":\"t\"},\"n\":1}}"
+    let e = only(native, .Persistent)?
+    assert e == only(v0, .Persistent)?
+    assert e.device == "d1" && e.session == "s1" && e.window == "w1" && e.view == "v1" && e.release == "1.2" && e.country == "DE" && e.r#region == "BE"
+    assert e.privacy.consent is .Granted && e.groups == [core.GroupKey { kind: "team", key: "t" }] && e.props == [core.Prop { key: "n", value: .Int(1) }, core.Prop { key: "$$browser_version", value: .Int(17) }, core.Prop { key: "$$os_version", value: .Str("17.5") }]
+}
+
+test "a bad event costs only itself" {
+    let long = std.text.join(["x" for _ in 0..201], "")
+    let b = read("[7,{\"event\":\"\",\"uuid\":\"u-1\"},{\"uuid\":\"u-2\"},{\"event\":\"$long\"},{\"event\":\"b\",\"api_key\":\"pk_2\"},{\"event\":\"$$snapshot\"},{\"event\":[1]},{\"event\":\"good\",\"properties\":\"none\",\"timestamp\":\"soon\",\"uuid\":\"?\"}]", .Persistent)?
+    assert [d.reason for d in b.dropped] == [Drop.NotAnObject, Drop.BlankEvent, Drop.BlankEvent, Drop.EventNameTooLong, Drop.WrongKey, Drop.NotSupported, Drop.BlankEvent]
+    assert b.accepted.len() == 1 && b.accepted[0].event.name == "good" && b.accepted[0].event.ts == NOW
+    assert b.warnings.count(.BadTime) == 1 && b.warnings.count(.BadUuid) == 1
+    assert b.reply(post("/i")).body == "{\"status\":1,\"results\":{\"u-1\":{\"result\":\"drop\",\"details\":\"blank_event\"},\"u-2\":{\"result\":\"drop\",\"details\":\"blank_event\"}}}"
+}
+
+test "size limits depend on the event" {
+    let text = std.text.join(["0123456789abcde " for _ in 0..5_000], "")
+    let to = target(.Persistent)
+    assert reason("{\"event\":\"a\",\"properties\":{\"t\":\"$text\"}}", to)? == .Some(.TooLarge)
+    let b = read("{\"event\":\"$$ai_generation\",\"properties\":{\"$$ai_input\":\"$text\"}}", .Persistent)?
+    assert b.accepted[0].event.prop("$$ai_input").text().len() == text.len() && b.warnings.count(.TextCut) == 0
+    let short = text[..10_000].clone()
+    let c = read("{\"event\":\"a\",\"properties\":{\"t\":\"$short\"}}", .Persistent)?
+    assert c.accepted[0].event.prop("t").text().len() == core.MAX_TEXT_BYTES && c.warnings.count(.TextCut) == 1
+}
+
+test "at most 200 properties are kept" {
+    let many = std.text.join(["\"p$i\":$i" for i in 0..400], ",")
+    let b = read("{\"event\":\"$$exception\",\"properties\":{$many,\"$$lib\":\"web\",\"$$lib_version\":\"1\",\"$$engaged_ms\":5}}", .Persistent)?
+    assert b.accepted[0].event.props.len() <= core.MAX_PROPS && b.warnings.count(.TooManyProps) == 400 - MAX_OWN_PROPS
+    assert b.accepted[0].event.prop(core.P_ENGAGED_MS) == .Int(5)
+}
+
+test "event ids" {
+    let id = "01a2c44b-a757-7f63-bab3-4a4f26e2a87f"
+    let list = ["{\"event\":\"a\",\"uuid\":\"$u\"}" for u in [id.clone(), "01A2C44B-A757-7F63-BAB3-4A4F26E2A87F", "{$id}", "urn:uuid:$id", "01a2c44ba7577f63bab34a4f26e2a87f"]]
+    let b = read("[${std.text.join(list, ",")}]", .Persistent)?
+    assert b.accepted.len() == 1 && b.accepted[0].event.uuid.text() == id && b.warnings.count(.Duplicate) == 4
+
+    // The same odd text is the same event again; no id at all is a new one.
+    let odd = read("[{\"event\":\"a\",\"uuid\":\"order-1\"},{\"event\":\"a\",\"uuid\":\"order-1\"},{\"event\":\"a\",\"uuid\":\"order-2\"}]", .Persistent)?
+    assert odd.accepted.len() == 2 && odd.warnings.count(.BadUuid) == 3
+    let none = read("[{\"event\":\"a\"},{\"event\":\"a\"},{\"event\":\"a\",\"uuid\":\"00000000-0000-0000-0000-000000000000\"}]", .Persistent)?
+    assert none.accepted.len() == 3 && none.warnings.count(.NoUuid) == 2
+}
+
+test "the clock of the request corrects every event" {
+    let r = post("/batch")
+    r.sent_at = "2026-12-29T10:00:00Z"
+    let body = "[{\"event\":\"a\",\"timestamp\":\"2026-12-29T09:59:00Z\"},{\"event\":\"b\",\"timestamp\":\"2026-12-29T09:59:00Z\",\"options\":{\"disable_skew_correction\":true}},{\"event\":\"c\",\"offset\":2500}]"
+    let b = read_as(r, body, target(.Persistent))?
+    assert [a.event.ts for a in b.accepted] == [NOW - 60_000, NOW - 7_260_000, NOW - 2_500]
+}
+
+test "events older than the site keeps are dropped" {
+    let to = target(.Persistent)
+    to.main.keep_days = 30
+    assert reason("{\"event\":\"a\",\"timestamp\":\"2026-11-20\"}", to)? == .Some(.OlderThanRetention)
+    assert reason("{\"event\":\"a\",\"timestamp\":\"2026-12-20\"}", to)? is .None
+}
+
+test "ids that belong to everybody belong to nobody" {
+    for id in ["undefined", "NULL", "anonymous", "'guest'", "[object Object]", "0", "00000000-0000-0000-0000-000000000000"] {
+        let b = read("{\"event\":\"a\",\"distinct_id\":\"$id\",\"source\":\"server\"}", .Persistent)?
+        assert b.accepted[0].event.id_kind is .None && b.accepted[0].event.distinct_id.is_empty() && b.warnings.count(.BadId) == 1
+    }
+    let linked = read("{\"event\":\"$$create_alias\",\"distinct_id\":\"u1\",\"source\":\"server\",\"properties\":{\"alias\":\"undefined\"}}", .Persistent)?
+    assert linked.accepted[0].event.change is .None && linked.warnings.count(.LinkRefused) == 1
+    assert only("{\"event\":\"a\",\"distinct_id\":42,\"source\":\"server\"}", .Persistent)?.distinct_id == "42"
+}
+
+test "identity events that cannot work say why" {
+    let to = target(.Persistent)
+    assert reason("{\"event\":\"$$set\",\"source\":\"server\",\"$$set\":{\"a\":1}}", to)? == .Some(.MissingDistinctId)
+    assert reason("{\"event\":\"$$create_alias\",\"distinct_id\":\"u\",\"source\":\"server\"}", to)? == .Some(.MissingAlias)
+    assert reason("{\"event\":\"$$groupidentify\",\"properties\":{\"$$group_type\":\"company\"}}", to)? == .Some(.BadGroup)
+    let merge = "{\"event\":\"$$merge_dangerously\",\"distinct_id\":\"u\",\"source\":\"server\",\"properties\":{\"alias\":\"v\"}}"
+    assert reason(merge, to)? == .Some(.NeedsSecretKey)
+    to.trusted = true
+    let e = read_as(post("/i"), merge, to)?.accepted[0].event.clone()
+    assert e.trusted && change(e)?.force_link && change(e)?.link == "v"
+}
+
+test "a nameless event on /engage sets properties" {
+    let b = read_as(post("/engage/"), "{\"distinct_id\":\"u\",\"source\":\"server\",\"$$set\":{\"plan\":\"pro\",\"gone\":null,\"$$browser\":\"Chrome\"},\"$$unset\":[\"old\"]}", target(.Persistent))?
+    let e = b.accepted[0].event.clone()
+    assert e.name == "$$set" && change(e)?.set == [core.Prop { key: "plan", value: .Str("pro") }] && change(e)?.unset == ["old"]
+}
+
+priv fn web(extra: str) -> str { "{\"event\":\"$$pageview\",\"source\":\"web\",\"uuid\":\"01a2c44b-a757-7f63-bab3-4a4f26e2a87f\"$extra}" }
+
+test "who a browser visitor is, by mode and consent" {
+    let anon = web(",\"distinct_id\":\"d1\",\"device_id\":\"d1\"")
+    let yes = web(",\"distinct_id\":\"d1\",\"device_id\":\"d1\",\"consent\":true")
+    let no = web(",\"distinct_id\":\"u1\",\"device_id\":\"d1\",\"consent\":{\"analytics\":false},\"properties\":{\"$$is_identified\":true,\"$$set\":{\"a\":1}}")
+    assert only(anon, .Persistent)?.id_kind is .Device && only(anon, .Consent)?.id_kind is .Cookieless && only(anon, .Cookieless)?.id_kind is .Cookieless && only(anon, .Views)?.id_kind is .None
+    assert only(yes, .Consent)?.id_kind is .Device && only(yes, .Consent)?.device == "d1" && only(yes, .Cookieless)?.id_kind is .Cookieless
+    // A clear no holds in every mode, even for someone the app named.
+    for mode in [core.IdMode.Persistent, core.IdMode.Consent, core.IdMode.Cookieless] {
+        let e = only(no, mode)?
+        assert e.id_kind is .Cookieless && e.device.is_empty() && e.change is .None && e.privacy.consent is .Denied
+    }
+}
+
+test "the daily id tells browsers apart for one day and one site" {
+    let to = target(.Cookieless)
+    let one = read_as(post("/i"), web(""), to)?.accepted[0].event.distinct_id.clone()
+    assert one.len() == 35 && read_as(post("/i"), web(""), to)?.accepted[0].event.distinct_id == one
+    let other_ip = target(.Cookieless)
+    other_ip.ip = "203.0.113.10"
+    let other_site = target(.Cookieless)
+    other_site.main.id = 2
+    let other_day = target(.Cookieless)
+    other_day.salts[0].key = [8; 32]
+    for t in [other_ip, other_site, other_day] { assert read_as(post("/i"), web(""), t)?.accepted[0].event.distinct_id != one }
+
+    let late = read_as(post("/i"), web(",\"timestamp\":\"2026-12-20T00:00:00Z\""), to)?
+    assert late.accepted[0].event.id_kind is .None && late.warnings.count(.NoSalt) == 1
+}
+
+test "a browser that asks not to be sold gets a daily id and no click id" {
+    let r = post("/i")
+    r.opt_out = true
+    let body = "{\"event\":\"$$pageview\",\"source\":\"web\",\"distinct_id\":\"d1\",\"device_id\":\"d1\",\"properties\":{\"$$current_url\":\"https://shop.example.com/?gclid=1\"}}"
+    let e = read_as(r, body, target(.Persistent))?.accepted[0].event.clone()
+    assert e.id_kind is .Cookieless && e.privacy.opt_out && entry(e)?.click.is_empty() && entry(e)?.channel == "Direct"
+    let agreed = read_as(r, body.replace("\"source\"", "\"consent\":\"granted\",\"source\""), target(.Persistent))?.accepted[0].event.clone()
+    assert agreed.id_kind is .Device && entry(agreed)?.click == "google_ads"
+}
+
+test "a site that counts views keeps nothing that names a visitor" {
+    let to = target(.Views)
+    for name in ["$$identify", "$$set", "$$create_alias", "$$groupidentify"] {
+        assert reason("{\"event\":\"$name\",\"distinct_id\":\"u\",\"properties\":{\"alias\":\"x\"}}", to)? == .Some(.ViewsOnly)
+    }
+    let own = "{\"event\":\"$$autocapture\",\"source\":\"web\",\"distinct_id\":\"u\",\"session_id\":\"s\",\"view_id\":\"v\",\"groups\":{\"team\":\"t\"},\"properties\":{\"$$current_url\":\"https://shop.example.com/\",\"$$referrer\":\"https://news.ycombinator.com/item?id=1\",\"target\":\"/play\",\"$$set\":{\"a\":1}}}"
+    let e = only(own, .Views)?
+    assert e.view == "v" && e.session.is_empty() && e.groups.is_empty() && e.change is .None && e.prop("target").text() == "/play"
+    assert entry(e)?.referrer == "news.ycombinator.com" && entry(e)?.channel == "Organic Social"
+    let inner = only(own.replace("https://news.ycombinator.com/item?id=1", "https://shop.example.com/a"), .Views)?
+    assert inner.entry is .None
+}
+
+test "money" {
+    for (name, value, currency, amount, code, warning) in [
+        ("purchase", "19.99", "\"EUR\"", "1999", "EUR", ""),
+        ("purchase", "\"19.99\"", "\"eur\"", "1999", "EUR", ""),
+        ("purchase", "19.990000000000002", "\"EUR\"", "1999", "EUR", ""),
+        ("purchase", "1200", "\"JPY\"", "1200", "JPY", ""),
+        ("purchase", "5", "null", "500", "USD", "no_currency"),
+        ("refund", "5", "\"EUR\"", "-500", "EUR", ""),
+        ("refund", "-5", "\"EUR\"", "-500", "EUR", ""),
+        ("add to cart", "5", "\"EUR\"", "500", "EUR", ""),
+        ("purchase", "5", "\"GEMS\"", "none", "", "bad_money"),
+        ("purchase", "\"$$5\"", "\"USD\"", "none", "", "bad_money"),
+        ("purchase", "1e40", "\"USD\"", "none", "", "bad_money"),
+        ("level done", "5", "null", "none", "", ""),
+    ] {
+        let b = read("{\"event\":\"$name\",\"properties\":{\"value\":$value,\"currency\":$currency}}", .Persistent)?
+        let e = b.accepted[0].event.clone()
+        let got = match e.amount { .Some(n) => "$n", .None => "none" }
+        assert got == amount && e.currency == code
+        // What was not money is still there to look at.
+        assert (e.prop("value") is .Null) == (e.amount is .Some(_))
+        assert b.warnings.count(.NoCurrency) == (if warning == "no_currency" { 1 } else { 0 }) && b.warnings.count(.BadMoney) == (if warning == "bad_money" { 1 } else { 0 })
+    }
+}
+
+test "how a visit began" {
+    let page = "{\"event\":\"$$pageview\",\"properties\":{\"$$current_url\":\"https://www.shop.example.com/a?utm_source=News&ref=x&q=1\",\"$$referrer\":\"REF\"}}"
+    let e = only(page.replace("REF", "https://www.google.com/search?q=shoes"), .Persistent)?
+    assert e.source is .Web && e.host == "www.shop.example.com" && e.path == "/a"
+    assert entry(e)? == core.Entry { referrer: "google.com", utm_source: "News", landing: "/a", channel: "Organic Search" }
+    for own in ["https://shop.example.com/b", "https://checkout.stripe.com/c/pay", "$$direct", ""] {
+        assert only(page.replace("REF", own), .Persistent)?.entry.get()?.referrer.is_empty()
+    }
+    let named = only(page.replace("REF", "").replace("utm_source=News&ref=x", "ref=producthunt"), .Persistent)?
+    assert entry(named)?.utm_source == "producthunt"
+    let invited = only(page.replace("REF", "").replace("utm_source=News&ref=x", "ref=ada42"), .Persistent)?
+    assert entry(invited)?.utm_source.is_empty() && entry(invited)?.channel == "Direct"
+}
+
+test "apps, and pages inside apps" {
+    let ios = only("{\"event\":\"$$screen\",\"distinct_id\":\"d\",\"properties\":{\"$$lib\":\"posthog-ios\",\"$$os_name\":\"iOS\",\"$$screen_name\":\"Home\",\"$$app_version\":\"2.1\"}}", .Consent)?
+    assert ios.source is .Ios && ios.screen == "Home" && ios.release == "iOS 2.1" && ios.id_kind is .User && ios.traffic is .Normal
+    assert entry(ios)?.landing == "Home" && entry(ios)?.channel.is_empty()
+    let mac = only("{\"event\":\"a\",\"properties\":{\"$$lib\":\"posthog-ios\",\"$$os_name\":\"macOS\"}}", .Consent)?
+    assert mac.source is .Desktop
+    let electron = only("{\"event\":\"a\",\"properties\":{\"$$lib\":\"web\",\"$$current_url\":\"file:///Users/ada/shop/index.html\"}}", .Persistent)?
+    assert electron.source is .Desktop && electron.host.is_empty() && electron.path == "/index.html"
+    let cli = only("{\"event\":\"command run\",\"source\":\"cli\",\"distinct_id\":\"6f1b0a52-6a0e-4f0e-9d53-0d3a3a6b7c11\",\"properties\":{\"ci\":true}}", .Consent)?
+    assert cli.source is .Cli && cli.id_kind is .Device && cli.traffic is .Ci && cli.entry is .None
+}
+
+test "local pages go to dev" {
+    let page = "{\"event\":\"$$pageview\",\"properties\":{\"$$current_url\":\"http://localhost:3000/a\"}}"
+    let to = target(.Persistent)
+    let kept = read_as(post("/i"), page, to)?.accepted[0].clone()
+    assert kept.dataset == 1 && kept.event.traffic is .Internal
+    to.dev = .Some(core.Dataset { id: 9, site: "shop", env: .Dev })
+    let moved = read_as(post("/i"), page, to)?.accepted[0].clone()
+    assert moved.dataset == 9 && moved.event.traffic is .Normal
+}
+
+test "pages on other domains are kept and reported" {
+    let b = read("{\"event\":\"$$pageview\",\"properties\":{\"$$current_url\":\"https://copy.example.net/\"}}", .Persistent)?
+    assert b.accepted.len() == 1 && b.warnings.count(.UnknownHost) == 1
+}
+
+test "a backend may name its user's address, which is used and not kept" {
+    let body = "{\"event\":\"a\",\"distinct_id\":\"u\",\"properties\":{\"$$lib\":\"posthog-node\",\"$$ip\":\"198.51.100.7\",\"utm_source\":\"crm\"}}"
+    let b = read(body, .Persistent)?
+    assert b.accepted[0].geo_ip == "198.51.100.7" && !"${b.accepted[0].event}".contains("198.51.100.7")
+    assert b.accepted[0].event.country.is_empty() && b.accepted[0].event.prop("utm_source").text() == "crm"
+    // From a browser it is a claim about somebody else.
+    assert read(body.replace("posthog-node", "web"), .Persistent)?.accepted[0].geo_ip.is_empty()
+}
+
+priv fn crash(message: str, file: str, function: str, line: i64) -> str fails { Refusal, core.Error } {
+    only("{\"event\":\"$$exception\",\"properties\":{\"$$exception_list\":[{\"type\":\"TypeError\",\"value\":\"$message\",\"stacktrace\":{\"frames\":[{\"filename\":\"$file\",\"function\":\"$function\",\"lineno\":$line,\"in_app\":true}]}}]}}", .Persistent)?.prop(core.P_ERROR_KEY).text()
+}
+
+test "one error is one group over builds and lines" {
+    let first = crash("x is undefined", "https://shop.example.com/assets/app.3f2a9c1b.js?v=1", "pay", 10)?
+    assert first == crash("y is undefined", "https://shop.example.com/assets/app.77aa01de.js", "pay", 99)?
+    assert first != crash("x is undefined", "https://shop.example.com/assets/app.3f2a9c1b.js", "ship", 10)?
+    let plain = "{\"event\":\"$$exception\",\"properties\":{\"$$exception_type\":\"E\",\"$$exception_message\":\"order 12 failed\"}}"
+    let e = only(plain, .Persistent)?
+    assert e.prop(core.P_ERROR_KEY) == only(plain.replace("12", "93"), .Persistent)?.prop(core.P_ERROR_KEY) && e.prop(core.P_ERROR_MESSAGE).text() == "order 12 failed"
+    assert e.prop(core.P_ERROR_KEY) != only(plain.replace("order", "ticket"), .Persistent)?.prop(core.P_ERROR_KEY)
+    assert only(plain.replace("\"$$exception_type\"", "\"$$exception_fingerprint\":\"mine\",\"$$exception_type\""), .Persistent)?.prop(core.P_ERROR_KEY).text() == "mine"
+}

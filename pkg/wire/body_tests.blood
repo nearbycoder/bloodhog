@@ -1,0 +1,158 @@
+namespace wire
+
+priv const ONE: str = "{\"event\":\"a\",\"api_key\":\"pk_1\",\"properties\":{\"note\":\"é + & = ?\"}}"
+
+priv fn base64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+
+priv fn text_from(raw: [u8], hint: str) -> str fails { Refusal } { std.text.from_utf8_lossy(unpack(raw, hint)?) }
+
+priv fn refused(raw: [u8], hint: str) -> Option<Refusal> {
+    match try unpack(raw, hint) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+test "every packing of a body gives the same JSON" {
+    let plain = std.bytes.of_str(ONE)
+    let gz = std.compress.gzip.compress(plain)
+    let b64 = base64(plain)
+    let form = "ip=1&data="
+    std.url.encode_component(mut form, b64)
+    let form_gz = "data="
+    std.url.encode_component(mut form_gz, base64(gz))
+    let form_json = "data="
+    std.url.encode_component(mut form_json, ONE)
+
+    assert text_from(plain, "")? == ONE
+    assert text_from(gz, "gzip")? == ONE && text_from(gz, "")? == ONE
+    // A proxy that unpacked the body and kept the header.
+    assert text_from(plain, "gzip")? == ONE && text_from(plain, "br")? == ONE
+    assert text_from(std.bytes.of_str(b64), "")? == ONE
+    assert text_from(std.bytes.of_str(b64.replace("+", " ").replace("=", "")), "")? == ONE
+    assert text_from(std.bytes.of_str(b64.replace("+", "-").replace("/", "_")), "")? == ONE
+    assert text_from(std.bytes.of_str(form), "")? == ONE
+    assert text_from(std.bytes.of_str(form_gz), "")? == ONE
+    assert text_from(std.bytes.of_str(form_json), "")? == ONE
+    assert text_from(std.bytes.of_str("\u{feff} \n$ONE"), "")? == ONE
+    assert text_from(std.compress.gzip.compress(gz), "gzip")? == ONE
+}
+
+test "encodings known only from the header" {
+    // zlib and brotli streams made by node's zlib.
+    let deflated = std.enc.base64_decode_vec("eJyrVkotS80rUbJSKkktLlGqBQAvygWd", .Standard)?
+    let brotlied = std.enc.base64_decode_vec("Gw8A+KVFdPb6piSTaFI53NJYggM=", .Standard)?
+    let zipped = std.compress.zstd.compress(std.bytes.of_str(ONE))
+    assert text_from(deflated, "deflate")? == "{\"event\":\"test\"}"
+    assert text_from(brotlied, "br")? == "{\"event\":\"test\"}"
+    assert text_from(zipped, "zstd")? == ONE && text_from(zipped, "")? == ONE
+    assert refused(deflated, "lzma") == .Some(.UnknownEncoding)
+}
+
+test "what cannot be a body says why" {
+    assert refused(std.bytes.of_str(""), "") == .Some(.EmptyBody)
+    assert refused(std.bytes.of_str(" \n"), "") == .Some(.EmptyBody)
+    assert refused(std.bytes.of_str("hello world!"), "") == .Some(.NotDecodable)
+    assert refused(std.bytes.of_str("****"), "") == .Some(.NotDecodable)
+    let gz = std.compress.gzip.compress(std.bytes.of_str(ONE))
+    assert refused(gz[..gz.len() - 9], "gzip") == .Some(.NotDecodable)
+    assert refused(std.bytes.of_str("x"), "snappy") == .Some(.UnknownEncoding)
+}
+
+priv fn spaces(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(' ') }
+    out
+}
+
+test "a bomb is stopped at the limit, in every format and nested" {
+    let zeros = spaces(MAX_BODY_BYTES + 1)
+    let gz = std.compress.gzip.compress(zeros)
+    assert gz.len() < 100_000
+    assert refused(gz, "gzip") == .Some(.TooLarge)
+    assert refused(std.compress.gzip.compress(gz), "gzip") == .Some(.TooLarge)
+    assert refused(std.compress.zstd.compress(zeros), "") == .Some(.TooLarge)
+    assert refused(spaces(MAX_WIRE_BYTES + 1), "") == .Some(.TooLarge)
+}
+
+test "layers have an end" {
+    let data = std.bytes.of_str(ONE)
+    for _ in 0..3 { data = std.compress.gzip.compress(data) }
+    assert text_from(data, "")? == ONE
+    assert refused(std.compress.gzip.compress(std.compress.gzip.compress(data)), "") == .Some(.NotDecodable)
+}
+
+priv fn why(request: Request, body: str) -> Option<Refusal> {
+    match try request.open(std.bytes.of_str(body)) { .Ok(_) => .None, .Err(r) => .Some(r) }
+}
+
+test "requests with no usable key or event" {
+    let r = post("/e/")
+    assert why(r, "[]") == .Some(.NoEvents)
+    assert why(r, "{}") == .Some(.NoEvents)
+    assert why(r, "{\"api_key\":\"pk_1\",\"batch\":[]}") == .Some(.NoEvents)
+    assert why(r, "{\"api_key\":\"pk_1\",\"batch\":7}") == .Some(.NoEvents)
+    assert why(r, "{\"event\":\"a\"}") == .Some(.NoKey)
+    assert why(r, "{\"event\":\"a\",\"api_key\":\"has space\"}") == .Some(.NoKey)
+    assert why(r, "{\"event\":\"a\",\"api_key\":\"pk_1\"") == .Some(.NotJson)
+    assert why(r, "{\"event\":\"a\",\"api_key\":\"pk_1\"} x") == .Some(.NotJson)
+    r.authorization = "Bearer pk_2"
+    assert why(r, ONE) == .Some(.TwoKeys)
+    r.authorization = "bearer pk_1"
+    assert why(r, ONE) is .None
+    let q = Request { path: "/e/", query: "compression=LZ64", received_at: NOW }
+    assert why(q, ONE) == .Some(.OldEncoding)
+}
+
+test "one more event than allowed refuses the request" {
+    let list = std.text.join(["{\"event\":\"a\"}" for _ in 0..MAX_EVENTS], ",")
+    let r = post("/batch")
+    r.authorization = "Bearer pk_1"
+    assert r.open(std.bytes.of_str("[$list]"))?.count() == MAX_EVENTS
+    assert why(r, "[$list,{\"event\":\"a\"}]") == .Some(.TooManyEvents)
+}
+
+test "one absurdly deep event does not cost the others" {
+    let open = std.text.join(["[" for _ in 0..300], "")
+    let close = std.text.join(["]" for _ in 0..300], "")
+    let b = read("[{\"event\":\"deep\",\"properties\":{\"a\":$open\"]\\\"\"$close,\"b\":1}},{\"event\":\"good\"}]", .Persistent)?
+    assert [a.event.name.clone() for a in b.accepted] == ["deep", "good"]
+    assert b.accepted[0].event.prop("b") == .Int(1)
+    let r = post("/e")
+    assert why(r, "{\"event\":\"a\",\"api_key\":\"pk_1\",\"x\":$open}") == .Some(.NotJson)
+}
+
+test "the key is found wherever a client puts it" {
+    for body in [
+        "{\"event\":\"a\",\"api_key\":\"pk_1\"}",
+        "{\"event\":\"a\",\"token\":\"pk_1\"}",
+        "{\"batch\":[{\"event\":\"a\"}],\"api_key\":\"pk_1\"}",
+        "[{\"event\":\"a\",\"properties\":{\"token\":\"pk_1\"}}]",
+        "[{\"event\":\"a\",\"$$token\":\"pk_1\"}]",
+    ] {
+        assert post("/e").open(std.bytes.of_str(body))?.key == "pk_1"
+    }
+    let r = Request { path: "/i", query: "k=pk_1&_=1798545600000", received_at: NOW }
+    assert r.key() == "pk_1" && r.open(std.bytes.of_str("[{\"event\":\"a\"}]"))?.key == "pk_1"
+    let old = Request { path: "/e", query: "data=${base64(std.bytes.of_str(ONE)).replace("+", "%2B").replace("=", "%3D")}", received_at: NOW }
+    assert old.open(std.bytes.of_str(""))?.count() == 1
+}
+
+test "every refusal has a status, a code and advice" {
+    let body = Refusal.NoKey.reply()
+    assert body.status == 401 && body.body.starts_with("{\"error\":\"no_key\",\"error_description\":\"no key found")
+    assert Refusal.TooLarge.status() == 413 && Refusal.UnknownEncoding.status() == 415 && Refusal.NotJson.status() == 400
+}
+
+test "a batch is read to the byte" (_seed: u64, mut t: std.Tape) {
+    let count = 1 + t.pick(8)
+    let gap = ["", " ", "\n\t"][t.pick(3)]
+    let names: Vec<str> = []
+    let parts: Vec<str> = []
+    for i in 0..count {
+        let name = "e$i é"
+        names.push(name.clone())
+        parts.push("$gap{\"event\":\"$name\",\"properties\":{\"batch\":[{\"event\":\"inner\"}]}}$gap")
+    }
+    let list = "[${std.text.join(parts, ",")}]"
+    let body = if t.pick(2) == 0 { list } else { "{\"extra\":[1,{\"a\":[]}],$gap\"batch\"$gap:$gap$list,\"sent_at\":null}" }
+    let b = read(body, .Persistent)?
+    assert [a.event.name.clone() for a in b.accepted] == names
+}

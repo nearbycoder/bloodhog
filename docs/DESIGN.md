@@ -66,10 +66,21 @@ One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted,
 
 ## Ingest
 
-Paths: `/i/v1/analytics/events` and `/i/v1/ai/events` (PostHog v1); `/batch/`, `/e/`, `/i/v0/e/`, `/capture/`, `/track/`, `/engage/` (v0); `/array/{key}/config` and `/config.js`; `/flags/` and `/decide/`; `/v1/events` (native, same shape as v1). Trailing slash optional.
+Paths: `/i` (neutral name for our own clients), `/i/v1/analytics/events` and `/i/v1/ai/events` (PostHog v1); `/batch/`, `/e/`, `/i/v0/e/`, `/capture/`, `/track/`, `/engage/` (v0); `/array/{key}/config` and `/config.js`; `/flags/` and `/decide/`; `/v1/events` (native, same shape as v1). Trailing slash optional.
 
 - Success is `200 {"status":1,"results":{}}`. Overload or full disk is `503` with `Retry-After`. Unknown key is `401`. A bad event inside a good batch is dropped, counted by reason and visible in ingest health.
 - Bodies are sniffed (gzip magic, JSON, base64, form), never trusted by header. At most 20 MiB compressed and 64 MiB inflated, 64 KiB per event (1 MiB for `$exception` and `$ai_*`), with a cap on bytes in flight.
+- The body decides the protocol, not the path. An event is `event`, `uuid`, `distinct_id`, `timestamp`, `session_id`, `window_id`, `view_id`, `device_id`, `source`, `release`, `consent`, `groups`, `properties`, `options`, `$set`, `$set_once`, `$unset`. Only `event` and the key are required. The PostHog name of each inside `properties` means the same; the outer one wins.
+- At most 1,000 events per request. A property value keeps 24 levels, 200 items per list and 8 KiB per text (whole texts for `$exception` and `$ai_*`).
+- `results` names only dropped events. Reading `Request` and `Target` is all `wire` gets: the server passes time, salts and random bytes in.
+- An event with no `uuid` gets one, so its retry counts twice (warning). An unreadable `uuid` becomes a hash of its text, so its retry does not.
+- Ids such as `undefined`, `guest` or `0` mean no actor. A backend event with `$process_person_profile: false` has none either: posthog-node makes up an id for each.
+- The cookieless id is `HMAC(salt of the event's day, dataset, address, user agent)`. The host is left out because the dataset stands for the site, and a visitor who goes from `www` to `app` is one visitor. It replaces ids the browser made up, never the id of a user the app names, unless that user said no. It is never linked to a person. Events of a day whose salt is gone have no actor.
+- `Sec-GPC` or `DNT` without consent means a cookieless id, no person properties and no click id kind.
+- `$merge_dangerously` needs a secret key.
+- An event that can begin a visit carries `entry`. For posthog-js it comes from `$session_entry_*`, because its `utm_*` and `$referrer` repeat old values on every page. The site's own domains and common checkout and login hosts are not referrers. `?ref=` and `?source=` count as a campaign source only when they hold a known name or a domain, since sites also put invitation codes there.
+- `value` with `currency`, or on `purchase` and `refund`, becomes `amount`. No currency means the site's, with a warning. An unreadable amount stays a property.
+- Values under names such as `password` or `token`, and card numbers in groups, are replaced. URLs anywhere in a text lose their query. Path parts that hold an email address or a random token become `:redacted`.
 - CORS is open on ingest paths only, with no credentials.
 - Clock skew is corrected from the send time. Late events update their real day.
 - The client address is the N-th `X-Forwarded-For` entry from the right (`BLOODHOG_PROXY_HOPS`, default 1), used for rate limits, country and bot marks, then discarded.
@@ -119,7 +130,8 @@ For sites that want to know where visits come from and what gets used, without f
 
 - Events are stored with `id_kind = none` and no `aid`, `device` or `session`. No hash of the address or browser is made, not even a daily one. The tracker writes no cookie and no storage.
 - `view` is a random id held in memory for one page load. It joins a view to its own page-leave and time, and to nothing else.
-- **Source**: referrer domain and UTM fields of the view itself.
+- **Source**: referrer domain and UTM fields of the view itself. A view reached from the same site has no `entry`, so it never counts as direct. posthog-js reports the first page's referrer on every page, so with it only the session's entry page has a source.
+- Events that only say who somebody is (`$identify`, `$set`, `$create_alias`, `$groupidentify`) are dropped with the reason `views_only`.
 - **Reaching a page or an app**: a click on a link that matches a goal, same-site or outbound, sends the target with the source of the view it left. So `source -> /play` is counted on the page that holds the link, and the target needs no tag. Arrivals from elsewhere on an untagged target are not counted, and answers say so. A site can also name an event as its goal.
 - **Time** is optional and off unless turned on: engaged time only (page visible, and input in the last 60 seconds), sent on hide and every 60 seconds. It needs the tag on the page being timed.
 - Answers say "views", never "visitors" or "users". Queries that need an actor (uniques, retention, multi-page funnels, overlap, lifecycle, link groups) are refused for these datasets with the reason, and cross-site answers leave them out of such measures with a note.

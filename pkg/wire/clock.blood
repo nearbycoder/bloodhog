@@ -1,0 +1,75 @@
+/// When an event happened, from a clock that may be wrong.
+namespace wire
+
+pub const FUTURE_MS: i64 = 82_800_000
+/// A larger difference between two clocks is a broken value, not a wrong clock.
+priv const MAX_SKEW_MS: i64 = 315_360_000_000
+/// The last millisecond of the year 9999.
+priv const LAST_MS: i64 = 253_402_300_799_999
+
+/// A moment as clients write it: RFC 3339, the same without offset (taken as UTC), a date, or seconds
+/// or milliseconds since 1970 as a number or text. `.None` for the rest and for years before 1970.
+pub fn read_time(v: core.Value) -> Option<i64> {
+    match v {
+        .Int(n) => from_count(n.to_f64()),
+        .Num(x) => from_count(x),
+        .Str(s) => from_text(s.trim()),
+        .Null | .Bool(_) | .Json(_) => .None,
+    }
+}
+
+/// A count of seconds stays under 1e11 until the year 5138, and one of milliseconds is over it since 1973.
+priv fn from_count(x: f64) -> Option<i64> {
+    let ms = if x < 100_000_000_000.0 { x * 1000.0 } else { x }
+    if ms > 0.0 && ms <= LAST_MS.to_f64() { .Some(ms.to_i64()) } else { .None }
+}
+
+priv fn from_text(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 40 { return .None }
+    if core.Value.Str(s.clone()).number() is .Some(x) { return from_count(x) }
+    if (try std.time.parse_rfc3339(s)) is .Ok(t) { return in_range(t) }
+    // `2026-01-02 03:04:05`, `...05+0100` and Python's `isoformat()` without a zone.
+    let t = if s.len() > 10 && s.byte(10) == ' ' { "${s[..10]}T${s[11..].trim()}" } else { s.clone() }
+    if t.len() == 10 { t.push("T00:00:00") }
+    let n = t.len()
+    if n > 15 && t.byte(n - 1) != 'Z' && t.byte(n - 1) != 'z' {
+        let sign: u64 = 11
+        while sign < n && t.byte(sign) != '+' && t.byte(sign) != '-' { sign += 1 }
+        if sign == n { t.push("Z") } else if n - sign == 5 { t = "${t[..n - 2]}:${t[n - 2..]}" }
+    }
+    let .Ok(at) = try std.time.parse_rfc3339(t) else { return .None }
+    in_range(at)
+}
+
+priv fn in_range(t: std.time.Timestamp) -> Option<i64> {
+    let ms = core.floor_div(t.ns, 1_000_000)
+    if ms > 0 && ms <= LAST_MS { .Some(ms) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Moment {
+    pub ts: i64
+    pub client_ts: Option<i64>
+    pub warn: Option<Warn> = .None
+}
+
+/// Moves the client's time by how wrong its clock was when it sent the request. Both numbers come from
+/// one clock, so an event queued for hours on a phone with a wrong date still lands where it belongs.
+/// `ago` is the older protocol's way: milliseconds between the event and the request.
+pub fn correct(said: Option<i64>, ago: Option<i64>, client_now: Option<i64>, received_at: i64) -> Moment {
+    if ago is .Some(back) && back >= 0 && back <= MAX_SKEW_MS && said is .None {
+        return Moment { ts: std.num.max(received_at - back, 1), client_ts: .None }
+    }
+    let .Some(at) = said else { return Moment { ts: received_at, client_ts: .None } }
+    let ts = at
+    if client_now is .Some(now) {
+        let skew = received_at - now
+        if skew > MAX_SKEW_MS || skew < 0 - MAX_SKEW_MS {
+            return Moment { ts: received_at, client_ts: said, warn: .Some(.BadTime) }
+        }
+        ts = at + skew
+    }
+    if ts > received_at + FUTURE_MS { return Moment { ts: received_at, client_ts: said, warn: .Some(.FutureTime) } }
+    if ts <= 0 { return Moment { ts: received_at, client_ts: said, warn: .Some(.BadTime) } }
+    Moment { ts, client_ts: said }
+}

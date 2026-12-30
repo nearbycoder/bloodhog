@@ -1,0 +1,189 @@
+/// What a property value keeps. Everything here is bounded, whatever a client sends.
+namespace wire
+
+priv const MAX_ITEMS: u64 = 200
+priv const MAX_NESTING: u64 = 24
+pub const MAX_KEY_BYTES: u64 = 200
+
+/// Things worth telling the owner about events that were kept.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Warn {
+    /// No `uuid`: a retry of this event will be counted twice.
+    NoUuid
+    BadUuid
+    /// The same `uuid` twice in one request. The first was kept.
+    Duplicate
+    BadTime
+    FutureTime
+    /// An id shared by many people, such as `undefined`, or too long to be one. Stored with no actor.
+    BadId
+    /// `$create_alias` or `$identify` named an id that must not be linked.
+    LinkRefused
+    BadGroup
+    /// A value under a name such as `password`, or a card number. It was replaced.
+    SecretRemoved
+    TextCut
+    TooManyProps
+    NoCurrency
+    BadMoney
+    /// The page is on a domain the site does not list.
+    UnknownHost
+    /// Cookieless, but too late to be told apart: the day's salt is gone.
+    NoSalt
+}
+
+/// How often each warning came up, in the order they first did.
+@derive(Eq, Show)
+pub struct Tally { pub counts: Vec<(Warn, u64)> = [] }
+
+pub fn Tally.add(mut t: Tally, w: Warn) {
+    for i in 0..t.counts.len() {
+        if t.counts[i].0 == w {
+            t.counts[i].1 += 1
+            return
+        }
+    }
+    t.counts.push((w, 1))
+}
+
+pub fn Tally.count(t: Tally, w: Warn) -> u64 {
+    for (one, n) in t.counts {
+        if one == w { return n }
+    }
+    0
+}
+
+/// How values are cleaned in one request.
+priv struct Rules {
+    /// Query keys a URL may keep.
+    keep: Vec<str>
+    max_text: u64
+}
+
+/// Reads any JSON value and cleans it: secrets replaced, URLs cut before their query, long text cut.
+/// `key` is the name the value stands under.
+priv fn read_value(key: str, c: std.json.Cursor, rules: Rules, mut seen: Tally) -> core.Value fails { std.json.Bad } {
+    if is_secret_name(key) && !(c.kind()? is .Null | .Bool) {
+        seen.add(.SecretRemoved)
+        return .Str(REDACTED)
+    }
+    match c.kind()? {
+        .Str => .Str(clean_text(c.as_str()?, rules, mut seen)),
+        .Array | .Object => {
+            let out = std.bytes.Bytes.new()
+            push_clean(c, rules, 0, mut out, mut seen)?
+            .Json(out.into_str_lossy())
+        },
+        _ => core.Value.from_cursor(c)?,
+    }
+}
+
+priv fn push_clean(c: std.json.Cursor, rules: Rules, depth: u64, mut out: std.bytes.Bytes, mut seen: Tally) fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => std.json.push_str(mut out, clean_text(c.as_str()?, rules, mut seen)),
+        .Null | .Bool | .Number => out.push_bytes(c.raw()?),
+        .Array | .Object if depth == MAX_NESTING => {
+            seen.add(.TextCut)
+            out.push_str("null")
+        },
+        .Array => {
+            let at = c
+            let n: u64 = 0
+            out.push_byte('[')
+            while at.next_elem()? is .Some(item) {
+                if n == MAX_ITEMS {
+                    seen.add(.TextCut)
+                    break
+                }
+                if n > 0 { out.push_byte(',') }
+                push_clean(item, rules, depth + 1, mut out, mut seen)?
+                n += 1
+            }
+            out.push_byte(']')
+        },
+        .Object => {
+            let at = c
+            let n: u64 = 0
+            out.push_byte('{')
+            while at.next_field()? is .Some(f) {
+                if n == MAX_ITEMS {
+                    seen.add(.TextCut)
+                    break
+                }
+                if n > 0 { out.push_byte(',') }
+                let key = f.key_str()?
+                std.json.push_str(mut out, cut(key, MAX_KEY_BYTES))
+                out.push_byte(':')
+                if is_secret_name(key) && !(f.value.kind()? is .Null | .Bool) {
+                    seen.add(.SecretRemoved)
+                    std.json.push_str(mut out, REDACTED)
+                } else {
+                    push_clean(f.value, rules, depth + 1, mut out, mut seen)?
+                }
+                n += 1
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// `s` or its first `max` bytes, on a character boundary.
+priv fn cut(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[..s.floor_char_boundary(max)].clone()
+}
+
+priv fn clean_text(text: str, rules: Rules, mut seen: Tally) -> str {
+    if has_card_number(text) {
+        seen.add(.SecretRemoved)
+        return REDACTED
+    }
+    if text.len() > rules.max_text {
+        seen.add(.TextCut)
+        return scrub(cut(text, rules.max_text), rules.keep)
+    }
+    scrub(text, rules.keep)
+}
+
+/// Names whose value is a secret wherever it stands. Compared without case and separators, so
+/// `accessToken` and `access_token` are one name and `output_tokens` is none.
+pub fn is_secret_name(key: str) -> bool {
+    if key.len() < 3 || key.len() > 40 { return false }
+    let plain = ""
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if std.text.is_ascii_alnum(b) { std.text.push_byte(mut plain, std.text.ascii_lower(b)) }
+    }
+    match plain {
+        "password" | "passwd" | "pwd" | "passphrase" | "newpassword" | "oldpassword" | "currentpassword" | "passwordconfirmation" | "userpassword" => true,
+        "secret" | "clientsecret" | "apisecret" | "secretkey" | "privatekey" | "apikey" | "xapikey" | "accesskey" => true,
+        "token" | "accesstoken" | "refreshtoken" | "idtoken" | "authtoken" | "sessiontoken" | "resettoken" | "csrftoken" | "bearertoken" | "apitoken" | "jwt" => true,
+        "authorization" | "cookie" | "setcookie" | "credentials" => true,
+        "cardnumber" | "creditcard" | "creditcardnumber" | "ccnumber" | "cvc" | "cvv" | "cvv2" | "securitycode" | "cardcvc" => true,
+        "ssn" | "socialsecuritynumber" | "iban" => true,
+        _ => false,
+    }
+}
+
+/// Whether the whole text is a payment card number as people type it: 13 to 19 digits in groups that
+/// pass the Luhn check. Without groups it could be an order id, and one in ten of those passes.
+priv fn has_card_number(text: str) -> bool {
+    if text.len() < 15 || text.len() > 24 { return false }
+    let n: u64 = 0
+    let gaps: u64 = 0
+    let sum: u64 = 0
+    for k in 0..text.len() {
+        let b = text.byte(text.len() - 1 - k)
+        if b == ' ' || b == '-' {
+            gaps += 1
+            continue
+        }
+        if !std.text.is_ascii_digit(b) { return false }
+        let d = (b - '0').to_u64()
+        let twice = d * 2
+        sum += if n % 2 == 0 { d } else if twice > 9 { twice - 9 } else { twice }
+        n += 1
+    }
+    n >= 13 && n <= 19 && gaps >= 2 && sum % 10 == 0
+}

@@ -1,3 +1,11 @@
-/// Turns what clients send into `core.Event`: PostHog v0 and v1 bodies, native bodies, URLs, user
-/// agents, bots and channels.
+/// Turns what clients send into `core.Event`, with no capability and no failure that costs more than
+/// one event.
+///
+/// 1. `Route.of(path)` says what a path is for.
+/// 2. `Request.key()` gives a key that stands outside the body, so an unknown one is refused unread.
+/// 3. `Request.open(body)` unpacks the body and finds the key and the events, or gives a `Refusal`.
+/// 4. The server looks up the key and builds a `Target`.
+/// 5. `Envelope.read(request, site, target)` gives a `Batch`: clean events, dropped ones with a reason,
+///    and warnings.
+/// 6. After the commit, `Batch.reply(request)` is the answer.
 namespace wire

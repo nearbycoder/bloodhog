@@ -1,0 +1,335 @@
+/// One event as the client said it: each known field in its place, whichever protocol put it where,
+/// and everything else cleaned. Nothing is decided here.
+namespace wire
+
+/// Leaves room for the properties `finish_props` writes itself.
+priv const MAX_OWN_PROPS: u64 = 188
+
+/// Texts are trimmed and empty when absent.
+priv struct Facts {
+    name: str = ""
+    uuid: str = ""
+    key: str = ""
+    distinct: str = ""
+    time: core.Value = .Null
+    ago: core.Value = .Null
+    session: str = ""
+    window: str = ""
+    view: str = ""
+    device: str = ""
+    source: str = ""
+    lib: str = ""
+    lib_version: str = ""
+    release: str = ""
+    app_version: str = ""
+    /// The view a `$pageleave` closes.
+    previous_view: str = ""
+    consent: str = ""
+    server: bool = false
+    internal: bool = false
+    ci: bool = false
+    no_skew: bool = false
+    cookieless: bool = false
+    identified: Option<bool> = .None
+    profile: Option<bool> = .None
+    user: str = ""
+
+    url: str = ""
+    host: str = ""
+    path: str = ""
+    screen: str = ""
+    referrer: str = ""
+    referring_domain: str = ""
+    /// `utm_*` and click ids sent as properties. posthog-js repeats those of the first page for ever.
+    tagged: core.Entry = core.Entry {}
+    first_url: str = ""
+    /// `$session_entry_*`: what posthog-js remembers of the session's first page.
+    first: core.Entry = core.Entry {}
+
+    agent: str = ""
+    browser: str = ""
+    browser_version: core.Value = .Null
+    browser_type: str = ""
+    os: str = ""
+    os_version: str = ""
+    device_type: str = ""
+    ip: str = ""
+    country: str = ""
+    r#region: str = ""
+
+    value: core.Value = .Null
+    currency: str = ""
+    txn: str = ""
+    engaged_ms: core.Value = .Null
+
+    groups: Vec<core.GroupKey> = []
+    set: Vec<core.Prop> = []
+    set_once: Vec<core.Prop> = []
+    unset: Vec<str> = []
+    anonymous: str = ""
+    alias: str = ""
+    group_kind: str = ""
+    group_key: str = ""
+    group_set: Vec<core.Prop> = []
+
+    props: Vec<core.Prop> = []
+}
+
+/// `name` is the event's name, already checked.
+priv fn read_facts(event: [u8], name: str, rules: Rules, mut seen: Tally) -> Facts fails { std.json.Bad } {
+    let f = Facts { name: name.clone() }
+    let inner: Option<std.json.Cursor> = .None
+    let options: Option<std.json.Cursor> = .None
+    let at = std.json.Cursor.new(event)
+    while at.next_field()? is .Some(field) {
+        let v = field.value
+        match field.key_str()? {
+            "uuid" => { f.uuid = text_of(v)? },
+            "api_key" | "token" | "$$token" => { f.key = text_of(v)? },
+            "distinct_id" | "$$distinct_id" => fill(mut f.distinct, id_of(v)?),
+            "timestamp" => { f.time = core.Value.from_cursor(v)? },
+            "offset" => { f.ago = core.Value.from_cursor(v)? },
+            "session_id" => { f.session = text_of(v)? },
+            "window_id" => { f.window = text_of(v)? },
+            "view_id" => { f.view = text_of(v)? },
+            "device_id" => { f.device = text_of(v)? },
+            "source" => { f.source = text_of(v)? },
+            "release" => { f.release = text_of(v)? },
+            "consent" => { f.consent = flag_text(v)? },
+            "library" => { f.lib = text_of(v)? },
+            "library_version" => { f.lib_version = text_of(v)? },
+            "groups" => read_groups(v, mut f, mut seen)?,
+            "$$set" => { f.set = read_set(v, rules, mut seen)? },
+            "$$set_once" => { f.set_once = read_set(v, rules, mut seen)? },
+            "$$unset" => { f.unset = read_names(v)? },
+            "properties" => if v.kind()? is .Object { inner = .Some(v) },
+            "options" => if v.kind()? is .Object { options = .Some(v) },
+            _ => {},
+        }
+    }
+    if options is .Some(o) { read_options(o, mut f)? }
+    if inner is .Some(p) {
+        let fields = p
+        while fields.next_field()? is .Some(field) { read_property(field.key_str()?, field.value, rules, mut f, mut seen)? }
+    }
+    f
+}
+
+priv fn read_options(options: std.json.Cursor, mut f: Facts) fails { std.json.Bad } {
+    let at = options
+    while at.next_field()? is .Some(field) {
+        let v = field.value
+        if v.kind()? is .Null { continue }
+        match field.key_str()? {
+            "process_person_profile" => { f.profile = .Some(is_true(v)?) },
+            "cookieless_mode" => { f.cookieless = is_true(v)? },
+            "disable_skew_correction" => { f.no_skew = is_true(v)? },
+            _ => {},
+        }
+    }
+}
+
+/// Places one property. What stands beside `properties` wins over what stands in it.
+priv fn read_property(key: str, v: std.json.Cursor, rules: Rules, mut f: Facts, mut seen: Tally) fails { std.json.Bad } {
+    match key {
+        "token" | "api_key" => fill(mut f.key, text_of(v)?),
+        "distinct_id" | "$$distinct_id" => fill(mut f.distinct, id_of(v)?),
+        "$$device_id" => fill(mut f.device, text_of(v)?),
+        "$$session_id" => fill(mut f.session, text_of(v)?),
+        "$$window_id" => fill(mut f.window, text_of(v)?),
+        "$$pageview_id" | "$$view_id" => fill(mut f.view, text_of(v)?),
+        "$$prev_pageview_id" => { f.previous_view = text_of(v)? },
+        "$$source" => fill(mut f.source, text_of(v)?),
+        "$$consent" => fill(mut f.consent, flag_text(v)?),
+        "$$lib" => { f.lib = text_of(v)? },
+        "$$lib_version" => { f.lib_version = text_of(v)? },
+        "$$release" | "$$app_release" => fill(mut f.release, text_of(v)?),
+        "$$app_version" => { f.app_version = text_of(v)? },
+        "$$is_server" => { f.server = is_true(v)? },
+        "$$is_identified" => { f.identified = .Some(is_true(v)?) },
+        "$$user_id" => { f.user = text_of(v)? },
+        "$$process_person_profile" => if f.profile is .None && !(v.kind()? is .Null) { f.profile = .Some(is_true(v)?) },
+        "$$cookieless_mode" => if is_true(v)? { f.cookieless = true },
+        "$$ignore_sent_at" => if is_true(v)? { f.no_skew = true },
+        "$$internal_or_test_user" => if is_true(v)? { f.internal = true },
+        "$$ci" => if is_true(v)? { f.ci = true },
+        "$$current_url" => { f.url = text_of(v)? },
+        "$$host" => { f.host = text_of(v)? },
+        "$$pathname" => { f.path = text_of(v)? },
+        "$$screen_name" => { f.screen = text_of(v)? },
+        "$$referrer" => { f.referrer = text_of(v)? },
+        "$$referring_domain" => { f.referring_domain = text_of(v)? },
+        "$$raw_user_agent" | "$$user_agent" => { f.agent = text_of(v)? },
+        "$$browser" => { f.browser = text_of(v)? },
+        "$$browser_version" => { f.browser_version = core.Value.from_cursor(v)? },
+        "$$browser_type" => { f.browser_type = text_of(v)? },
+        "$$os_name" => { f.os = text_of(v)? },
+        "$$os" => fill(mut f.os, text_of(v)?),
+        "$$os_version" => { f.os_version = text_of(v)? },
+        "$$device_type" => { f.device_type = text_of(v)? },
+        "$$ip" => { f.ip = text_of(v)? },
+        "$$geoip_country_code" => { f.country = text_of(v)? },
+        "$$geoip_subdivision_1_code" => { f.r#region = text_of(v)? },
+        "value" => { f.value = read_value(key, v, rules, mut seen)? },
+        "currency" => { f.currency = text_of(v)? },
+        "transaction_id" => { f.txn = text_of(v)? },
+        "engaged_ms" | "$$engaged_ms" => { f.engaged_ms = core.Value.from_cursor(v)? },
+        "$$groups" => read_groups(v, mut f, mut seen)?,
+        "$$set" => if f.set.is_empty() { f.set = read_set(v, rules, mut seen)? },
+        "$$set_once" => if f.set_once.is_empty() { f.set_once = read_set(v, rules, mut seen)? },
+        "$$unset" => if f.unset.is_empty() { f.unset = read_names(v)? },
+        "$$anon_distinct_id" => { f.anonymous = id_of(v)? },
+        "alias" if f.name == "$$create_alias" || f.name == "$$merge_dangerously" => { f.alias = id_of(v)? },
+        "$$group_type" => { f.group_kind = text_of(v)? },
+        "$$group_key" => { f.group_key = id_of(v)? },
+        "$$group_set" => { f.group_set = read_set(v, rules, mut seen)? },
+        _ => {
+            if v.kind()? is .Null || is_noise(key) || key.is_empty() { return }
+            if key.starts_with("$$session_entry_") {
+                match key {
+                    "$$session_entry_url" => { f.first_url = text_of(v)? },
+                    "$$session_entry_referring_domain" => { f.first.referrer = text_of(v)? },
+                    _ => { read_tag(key[15..], v, mut f.first)? },
+                }
+                return
+            }
+            if read_tag(key, v, mut f.tagged)? { return }
+            if f.props.len() == MAX_OWN_PROPS {
+                seen.add(.TooManyProps)
+                return
+            }
+            f.props.push(core.Prop { key: cut(key, MAX_KEY_BYTES), value: read_value(key, v, rules, mut seen)? })
+        },
+    }
+}
+
+/// Puts a campaign field or the kind of a click id where it belongs. False when `key` is neither.
+priv fn read_tag(key: str, v: std.json.Cursor, mut to: core.Entry) -> bool fails { std.json.Bad } {
+    match key {
+        "utm_source" => { to.utm_source = tag_text(v)? },
+        "utm_medium" => { to.utm_medium = tag_text(v)? },
+        "utm_campaign" => { to.utm_campaign = tag_text(v)? },
+        "utm_term" => { to.utm_term = tag_text(v)? },
+        "utm_content" => { to.utm_content = tag_text(v)? },
+        _ => {
+            let .Some(kind) = click_kind(key) else { return false }
+            if to.click.is_empty() && !text_of(v)?.is_empty() { to.click = kind }
+        },
+    }
+    true
+}
+
+priv fn tag_text(v: std.json.Cursor) -> str fails { std.json.Bad } { clean_tag(text_of(v)?) }
+
+/// Campaign names are short. An address in one came from a mail merge gone wrong.
+priv fn clean_tag(text: str) -> str { if has_email(text) { REDACTED } else { core.one_line(cut(text, core.MAX_NAME_BYTES)) } }
+
+priv fn fill(mut slot: str, move v: str) { if slot.is_empty() { slot = v } }
+
+/// An id of any JSON type as text. An object is not an id.
+priv fn id_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let text = if c.kind()? is .Bool { if c.as_bool()? { "true" } else { "false" } } else { text_of(c)? }
+    if text.contains("\0") { text.replace("\0", "\u{fffd}") } else { text }
+}
+
+/// `true`, `"granted"` or `{"analytics": true}`.
+priv fn flag_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let v = c
+    if c.kind()? is .Object {
+        let .Some(inner) = c.get_field("analytics")? else { return "" }
+        v = inner
+    }
+    if v.kind()? is .Bool { return if v.as_bool()? { "granted" } else { "denied" } }
+    text_of(v)?
+}
+
+/// SDK bookkeeping, and facts the columns already hold in a better form.
+priv fn is_noise(key: str) -> bool {
+    if !key.starts_with("$$") { return false }
+    if key.starts_with("$$sdk_debug_") || key.ends_with("_server_side") || key.starts_with("$$snapshot_") { return true }
+    match key {
+        "$$insert_id" | "$$time" | "$$sdk_dist_channel" | "$$initialization_time" | "$$configured_session_timeout_ms" | "$$config_defaults" => true,
+        "$$lib_custom_api_host" | "$$lib_rate_limit_remaining_tokens" | "$$recording_status" | "$$last_posthog_reset" | "$$geoip_disable" => true,
+        "$$browser_language_prefix" | "$$timezone_offset" | "$$active_feature_flags" | "$$feature_flag_payloads" | "$$feature_flag_request_id" => true,
+        "$$product_tour_id" | "$$search_engine" | "ph_keyword" => true,
+        _ => false,
+    }
+}
+
+priv fn read_groups(c: std.json.Cursor, mut f: Facts, mut seen: Tally) fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return }
+    let at = c
+    while at.next_field()? is .Some(field) {
+        let kind = field.key_str()?
+        let key = id_of(field.value)?
+        if key.is_empty() { continue }
+        add_group(kind, key, mut f.groups, mut seen)
+    }
+}
+
+/// One group per type and five types, like the columns that hold them. A later one of a type wins.
+priv fn add_group(kind: str, key: str, mut groups: Vec<core.GroupKey>, mut seen: Tally) {
+    if !core.is_group_type(kind) || key.is_empty() || key.len() > core.MAX_ID_BYTES {
+        seen.add(.BadGroup)
+        return
+    }
+    for i in 0..groups.len() {
+        if groups[i].kind == kind {
+            groups[i].key = key.clone()
+            return
+        }
+    }
+    if groups.len() == core.GROUP_SLOTS {
+        seen.add(.BadGroup)
+        return
+    }
+    groups.push(core.GroupKey { kind: kind.clone(), key: key.clone() })
+}
+
+/// Properties for a person or a group, without those every event carries anyway.
+priv fn read_set(c: std.json.Cursor, rules: Rules, mut seen: Tally) -> Vec<core.Prop> fails { std.json.Bad } {
+    let out: Vec<core.Prop> = []
+    if !(c.kind()? is .Object) { return out }
+    let at = c
+    while at.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        if key.is_empty() || field.value.kind()? is .Null || is_page_fact(key) { continue }
+        if out.len() == core.MAX_PROPS {
+            seen.add(.TooManyProps)
+            break
+        }
+        out.push(core.Prop { key: cut(key, MAX_KEY_BYTES), value: read_value(key, field.value, rules, mut seen)? })
+    }
+    out
+}
+
+/// What posthog-js copies from the page to the person by itself. Its `$initial_*` twins are kept,
+/// except for raw click ids and user agents.
+priv fn is_page_fact(key: str) -> bool {
+    if key.starts_with("$$initial_") {
+        let rest = key[9..].clone()
+        return click_kind(rest) is .Some(_) || rest == "raw_user_agent" || rest == "ip"
+    }
+    if key.starts_with("utm_") || click_kind(key) is .Some(_) { return true }
+    match key {
+        "$$current_url" | "$$host" | "$$pathname" | "$$referrer" | "$$referring_domain" | "$$raw_user_agent" | "$$ip" => true,
+        "$$browser" | "$$browser_version" | "$$os" | "$$os_name" | "$$os_version" | "$$device_type" => true,
+        "$$screen_height" | "$$screen_width" | "$$viewport_height" | "$$viewport_width" | "$$search_engine" | "ph_keyword" => true,
+        _ => false,
+    }
+}
+
+/// A list of names, or an object whose keys are the names.
+priv fn read_names(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let at = c
+    match c.kind()? {
+        .Array => while out.len() < core.MAX_PROPS && at.next_elem()? is .Some(item) {
+            let name = text_of(item)?
+            if !name.is_empty() { out.push(cut(name, MAX_KEY_BYTES)) }
+        },
+        .Object => while out.len() < core.MAX_PROPS && at.next_field()? is .Some(field) { out.push(cut(field.key_str()?, MAX_KEY_BYTES)) },
+        _ => {},
+    }
+    out
+}

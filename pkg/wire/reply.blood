@@ -1,0 +1,147 @@
+/// What each client path answers. The bodies are what PostHog SDKs read, checked against the SDKs
+/// themselves; see `scripts/record-sdk-bodies.mjs`.
+namespace wire
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    pub content_type: str = "application/json"
+    pub body: str
+    /// Seconds for `Retry-After`. 0 leaves the header out.
+    pub retry_after: u32 = 0
+}
+
+/// Goes on every answer of a client path. `*` is right because no credentials are ever sent.
+pub const CORS: [(str, str); 6] = [
+    ("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Allow-Methods", "POST, GET, OPTIONS"),
+    ("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-Encoding, PostHog-Sdk-Info, PostHog-Attempt, PostHog-Request-Id, PostHog-Request-Timestamp"),
+    ("Access-Control-Expose-Headers", "Retry-After"),
+    ("Access-Control-Max-Age", "86400"),
+    ("Cross-Origin-Resource-Policy", "cross-origin"),
+]
+
+/// The answer once every accepted event is on disk. It names only the events that were dropped, since
+/// SDKs take a missing one as delivered. Never send it before the commit.
+pub fn Batch.reply(b: Batch, request: Request) -> Reply {
+    if query_value(request.query, "beacon") == .Some("1") { return Reply { status: 204, body: "" } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"status\":1,\"results\":{")
+    let named: std.Set<str> = std.Set.new()
+    for d in b.dropped {
+        if d.uuid.is_empty() || named.contains(d.uuid) { continue }
+        if named.len() > 0 { out.push_byte(',') }
+        named.insert(d.uuid.clone())
+        std.json.push_str(mut out, d.uuid)
+        out.push_str(":{\"result\":\"drop\",\"details\":")
+        out.push_str(std.json.encode(d.reason))
+        out.push_str("}")
+    }
+    out.push_str("}}")
+    Reply { status: 200, body: out.into_str_lossy() }
+}
+
+/// The shape of every refusal on client paths. `code` is for programs, `about` for people.
+pub fn refuse(status: u16, code: str, about: str) -> Reply {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, code)
+    out.push_str(",\"error_description\":")
+    std.json.push_str(mut out, about)
+    out.push_str("}")
+    Reply { status, body: out.into_str_lossy() }
+}
+
+pub fn Refusal.reply(r: Refusal) -> Reply {
+    let code = std.json.encode(r)
+    refuse(r.status(), code[1..code.len() - 1], r.about())
+}
+
+/// 401 where PostHog says 200: a mistyped key would otherwise lose days of data in silence.
+pub fn unknown_key() -> Reply { refuse(401, "unknown_key", "no site has this key: copy it again from the site's settings") }
+
+/// The queue or the disk is full, or the server is stopping. Clients keep their events and come back.
+pub fn busy(seconds: u32) -> Reply requires seconds >= 1 && seconds <= 30 {
+    let r = refuse(503, "busy", "not stored, send the same events again later")
+    r.retry_after = seconds
+    r
+}
+
+/// 400 and not 404, which SDKs retry for ever.
+pub fn not_supported() -> Reply { refuse(400, "not_supported", "bloodhog does not have this feature") }
+
+/// Recordings are thrown away, but the SDK must think they arrived.
+pub fn replay_ignored() -> Reply { Reply { status: 200, body: "{\"status\":1}" } }
+
+/// Settings for web and mobile SDKs in one document. Without it posthog-js never starts autocapture
+/// and sends its bodies in a form that needs a CORS preflight.
+priv fn config_json(has_flags: bool) -> str {
+    let web = "\"supportedCompression\":[\"gzip\",\"gzip-js\",\"base64\"],\"analytics\":{\"endpoint\":\"/i/v0/e/\"},\"elementsChainAsString\":true,\"defaultIdentifiedOnly\":true,\"autocapture_opt_out\":false,\"autocaptureExceptions\":true,\"captureDeadClicks\":false,\"siteApps\":[],\"toolbarParams\":{},\"isAuthenticated\":false"
+    let both = "\"hasFeatureFlags\":$has_flags,\"errorTracking\":{\"autocaptureExceptions\":true},\"capturePerformance\":false,\"sessionRecording\":false,\"surveys\":false,\"heatmaps\":false,\"quotaLimited\":[]"
+    "{$web,$both}"
+}
+
+pub fn config_reply(has_flags: bool) -> Reply { Reply { status: 200, body: config_json(has_flags) } }
+
+/// The same as a script. `key` comes from the path, so it is written as a JSON string and `<` never
+/// appears raw.
+pub fn config_script(key: str, has_flags: bool) -> Reply {
+    let name = std.bytes.Bytes.new()
+    std.json.push_str(mut name, key)
+    let quoted = name.into_str_lossy().replace("<", "\\u003c")
+    let body = "(function(){window._POSTHOG_REMOTE_CONFIG=window._POSTHOG_REMOTE_CONFIG||{};window._POSTHOG_REMOTE_CONFIG[$quoted]={config:${config_json(has_flags)},siteApps:[]};})();"
+    Reply { status: 200, content_type: "text/javascript; charset=utf-8", body }
+}
+
+/// The answer of a site without flags, in the shapes of all versions at once.
+pub fn no_flags(request_id: std.Uuid) -> Reply {
+    Reply { status: 200, body: "{\"flags\":{},\"featureFlags\":{},\"featureFlagPayloads\":{},\"errorsWhileComputingFlags\":false,\"requestId\":\"${request_id.text()}\"}" }
+}
+
+/// Who asks for flags, from a body to `/flags/` or `/decide/`. Nothing here is stored.
+@derive(Eq, Show)
+pub struct FlagCall {
+    pub key: str
+    pub distinct_id: str = ""
+    pub anonymous: str = ""
+    pub device: str = ""
+    pub groups: Vec<core.GroupKey> = []
+    pub person: Vec<core.Prop> = []
+}
+
+pub fn Request.flag_call(r: Request, body: [u8]) -> FlagCall fails { Refusal } {
+    let json = read_json(r, body)?
+    let (inside, out) = read_flag_call(json) catch { std.json.Bad { .. } => fail Refusal.NotJson }
+    out.key = one_key(r.key(), inside)?
+    if !is_key(out.key) { fail .NoKey }
+    out
+}
+
+priv fn read_flag_call(json: [u8]) -> (str, FlagCall) fails { std.json.Bad } {
+    let at = std.json.Cursor.new(json)
+    let key = ""
+    let out = FlagCall { key: "" }
+    if !(at.kind()? is .Object) { return (key, out) }
+    let f = Facts {}
+    let seen = Tally {}
+    while at.next_field()? is .Some(field) {
+        let v = field.value
+        match field.key_str()? {
+            "token" | "api_key" | "$$token" => fill(mut key, text_of(v)?),
+            "distinct_id" | "$$distinct_id" => fill(mut out.distinct_id, id_of(v)?),
+            "$$anon_distinct_id" => { out.anonymous = id_of(v)? },
+            "$$device_id" | "device_id" => fill(mut out.device, text_of(v)?),
+            "groups" | "$$groups" => read_groups(v, mut f, mut seen)?,
+            "person_properties" => if v.kind()? is .Object {
+                let fields = v
+                while out.person.len() < core.MAX_PROPS && fields.next_field()? is .Some(p) {
+                    out.person.push(core.Prop { key: cut(p.key_str()?, MAX_KEY_BYTES), value: core.Value.from_cursor(p.value)? })
+                }
+            },
+            _ => {},
+        }
+    }
+    if is_junk_id(out.distinct_id) { out.distinct_id = "" }
+    out.groups = f.groups.clone()
+    (key, out)
+}

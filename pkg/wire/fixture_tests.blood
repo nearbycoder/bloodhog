@@ -1,0 +1,131 @@
+/// What published PostHog SDKs sent, read end to end.
+namespace wire
+
+/// Every event of one SDK, in the order sent.
+priv fn events_of(sdk: str, mode: core.IdMode) -> Vec<core.Event> fails { Refusal, core.Error } {
+    let out: Vec<core.Event> = []
+    for r in RECORDED {
+        if !r.sdk.starts_with(sdk) || !(Route.of(r.path) is .Some(.Events)) { continue }
+        let q = request_of(r)
+        let b = q.open(bytes_of(r))?.read(q, shop(), target(mode))
+        if !b.dropped.is_empty() || !b.warnings.counts.is_empty() { fail core.Error.bad("${b.dropped} ${b.warnings}", "") }
+        for a in b.accepted { out.push(a.event.clone()) }
+    }
+    out
+}
+
+priv fn named(events: Vec<core.Event>, name: str) -> core.Event fails { core.Error } {
+    for e in events {
+        if e.name == name { return e.clone() }
+    }
+    fail core.Error.bad("no event $name", "")
+}
+
+test "three major versions of posthog-node give the same events" {
+    let versions: u64 = 0
+    for sdk in ["posthog-node-4", "posthog-node-5", "posthog-node-6"] {
+        let all = events_of(sdk, .Consent)?
+        assert all.len() == 6
+        versions += 1
+
+        let paid = named(all, "invoice paid")?
+        assert paid.amount == .Some(4_999) && paid.currency == "EUR" && paid.txn == "inv_1"
+        assert paid.distinct_id == "user_812" && paid.id_kind is .User && paid.source is .Server
+        assert paid.session == "01a2c44b-0000-7000-8000-000000000001"
+        assert paid.groups == [core.GroupKey { kind: "company", key: "acct_77" }]
+        assert paid.country.is_empty() && paid.browser.is_empty() && paid.entry is .None && paid.change is .None
+        assert paid.prop("value") is .Null && paid.prop("$$lib").text() == "posthog-node"
+        // Said to be from January; the recording is from December, and the clocks agree within minutes.
+        assert paid.client_ts == .Some(1_767_323_045_678)
+
+        let cron = named(all, "cron ran")?
+        assert cron.id_kind is .None && cron.distinct_id.is_empty() && cron.prop("took_ms") == .Int(12)
+
+        let who = named(all, "$$identify")?.change.get()?
+        assert who.set == [core.Prop { key: "plan", value: .Str("pro") }] && who.set_once.len() == 1 && who.group is .None
+        assert named(all, "$$create_alias")?.change.get()?.link == "anon-9"
+
+        let group = named(all, "$$groupidentify")?
+        assert group.id_kind is .None
+        assert group.change.get()?.group == .Some(core.GroupKey { kind: "company", key: "acct_77" })
+
+        let crash = named(all, "$$exception")?
+        assert crash.prop(core.P_ERROR_TYPE).text() == "Error" && crash.prop(core.P_ERROR_MESSAGE).text() == "payment failed"
+        assert crash.prop(core.P_ERROR_KEY).text() == "77800c642079704679a052b05b5b2b4d"
+    }
+    assert versions == 3
+}
+
+test "posthog-js in a persistent site" {
+    let all = events_of("posthog-js", .Persistent)?
+    assert all.len() == 12
+    let first = all[0].clone()
+    assert first.name == "$$pageview" && first.source is .Web && first.id_kind is .Device && first.distinct_id == first.device
+    assert first.host == "shop.example.com" && first.path == "/pricing" && first.country == "DE"
+    assert first.browser == "Chrome" && first.os == "macOS" && first.device_type == "desktop"
+    // The recording ran in a headless Chrome.
+    assert first.traffic is .Bot
+    let entry = first.entry.get()?
+    assert entry.utm_source == "spring-news" && entry.click == "google_ads" && entry.landing == "/pricing" && entry.channel == "Email"
+
+    let who = named(all, "$$identify")?
+    assert who.distinct_id == "user_812" && who.id_kind is .User && who.change.get()?.link == first.device
+    let sale = named(all, "purchase")?
+    assert sale.amount == .Some(4_999) && sale.txn == "T-1" && sale.path == "/checkout"
+    assert named(all, "$$pageleave")?.view == first.view
+    let after = named(all, "after reset")?
+    assert after.id_kind is .Device && after.distinct_id != first.distinct_id && after.session != first.session
+}
+
+test "no click id, address of a person in a URL or user agent survives" {
+    for mode in [core.IdMode.Persistent, core.IdMode.Consent, core.IdMode.Views] {
+        for r in RECORDED {
+            if !r.sdk.starts_with("posthog-js") || !(Route.of(r.path) is .Some(.Events)) { continue }
+            let q = request_of(r)
+            let text = "${q.open(bytes_of(r))?.read(q, shop(), target(mode))}"
+            assert !text.contains("Cj0abc") && !text.contains("ada%40") && !text.contains("Mozilla") && !text.contains("203.0.113.9")
+        }
+    }
+}
+
+test "posthog-js in a site that waits for consent" {
+    let all = events_of("posthog-js", .Consent)?
+    let first = all[0].clone()
+    assert first.id_kind is .Cookieless && first.distinct_id.starts_with("cl_") && first.device.is_empty() && first.privacy.cookieless
+    // Whoever the app names is a user, but nothing joins the days before to them.
+    let who = named(all, "$$identify")?
+    assert who.id_kind is .User && who.device.is_empty() && who.change.get()?.link.is_empty()
+    assert named(all, "after reset")?.distinct_id == first.distinct_id
+}
+
+test "posthog-js in a site that only counts views" {
+    let views: u64 = 0
+    for r in RECORDED {
+        if !r.sdk.starts_with("posthog-js") || !(Route.of(r.path) is .Some(.Events)) { continue }
+        let q = request_of(r)
+        let b = q.open(bytes_of(r))?.read(q, shop(), target(.Views))
+        for a in b.accepted {
+            let e = a.event.clone()
+            assert e.id_kind is .None && e.distinct_id.is_empty() && e.device.is_empty() && e.session.is_empty() && e.window.is_empty()
+            assert e.groups.is_empty() && e.change is .None && !e.view.is_empty() && !e.privacy.cookieless
+            if e.name == "$$pageview" { views += 1 }
+            // The second page was reached from the first.
+            if e.path == "/checkout" { assert e.entry is .None }
+            if e.name == "$$pageview" && e.path == "/pricing" { assert e.entry.get()?.utm_source == "spring-news" }
+        }
+        for d in b.dropped { assert d.reason is .ViewsOnly && !d.uuid.is_empty() }
+    }
+    assert views == 2
+}
+
+test "flag requests of every SDK name their caller" {
+    let n: u64 = 0
+    for r in RECORDED {
+        if !(Route.of(r.path) is .Some(.Flags)) { continue }
+        n += 1
+        let call = request_of(r).flag_call(bytes_of(r))?
+        assert call.key == "pk_shop_prod" && !call.distinct_id.is_empty() && !call.person.is_empty()
+        if call.distinct_id == "user_812" { assert call.groups == [core.GroupKey { kind: "company", key: "acct_77" }] }
+    }
+    assert n >= 5
+}

@@ -1,0 +1,218 @@
+/// One request, opened: its key, its send time and where its events stand. What an event means is
+/// read later, once the key has named the site.
+namespace wire
+
+pub const MAX_EVENTS: u64 = 1_000
+priv const MAX_KEY_LEN: u64 = 200
+priv const MAX_DEPTH: u64 = 100
+
+/// What the server knows about a request before it reads the body. Texts are empty when absent.
+@derive(Eq, Show)
+pub struct Request {
+    pub path: str
+    /// Without the `?`.
+    pub query: str = ""
+    /// `Content-Encoding`
+    pub encoding: str = ""
+    pub authorization: str = ""
+    pub origin: str = ""
+    pub user_agent: str = ""
+    /// `PostHog-Sdk-Info`, such as `posthog-python/8.21.0`
+    pub sdk_info: str = ""
+    /// `PostHog-Request-Timestamp`
+    pub sent_at: str = ""
+    /// `Sec-GPC: 1` or `DNT: 1`
+    pub opt_out: bool = false
+    /// When the headers arrived. After the body, a slow upload would look like a wrong clock.
+    pub received_at: i64
+}
+
+@derive(Eq, Show)
+pub struct Envelope {
+    pub key: str
+    /// Old data brought in from elsewhere: no alerts from it.
+    pub historical: bool = false
+    priv json: Vec<u8>
+    /// Start and end of each event in `json`.
+    priv spans: Vec<(u64, u64)>
+    /// The client's clock when it sent the request.
+    priv client_now: Option<i64> = .None
+}
+
+pub fn Envelope.count(e: Envelope) -> u64 { e.spans.len() }
+
+/// The key when it stands outside the body: the header, then the query. The server can refuse an
+/// unknown one before it unpacks anything.
+pub fn Request.key(r: Request) -> str {
+    let a = r.authorization.trim()
+    if a.len() > 7 && std.text.eq_ignore_ascii_case(a[..a.floor_char_boundary(7)], "bearer ") { return a[7..].trim() }
+    for name in ["k", "token", "api_key"] {
+        if query_value(r.query, name) is .Some(key) { return key.trim() }
+    }
+    ""
+}
+
+/// Unpacks a body and finds its events and its key.
+pub fn Request.open(r: Request, body: [u8]) -> Envelope fails { Refusal } {
+    let json = read_json(r, body)?
+    let found = find_events(json) catch { std.json.Bad { .. } => fail Refusal.NotJson }
+    if found.spans.len() > MAX_EVENTS { fail .TooManyEvents }
+    if found.spans.is_empty() { fail .NoEvents }
+    let key = one_key(r.key(), found.key)?
+    if key.is_empty() { key = event_key(json[found.spans[0].0..found.spans[0].1]) ?? "" }
+    if !is_key(key) { fail .NoKey }
+    Envelope { key, historical: found.historical, json, spans: found.spans, client_now: r.client_now(found.sent_at) }
+}
+
+/// The JSON of any client body.
+priv fn read_json(r: Request, body: [u8]) -> Vec<u8> fails { Refusal } {
+    let packing = std.text.ascii_lower_str(query_value(r.query, "compression") ?? "")
+    if packing == "lz64" || packing == "lz-string" { fail .OldEncoding }
+    // Old SDKs put the payload into the query of a GET.
+    let inline = if body.is_empty() { query_value(r.query, "data") ?? "" } else { "" }
+    let json = if inline.is_empty() { unpack(body, r.encoding)? } else { unpack(inline, "")? }
+    // One event with broken text would otherwise cost the whole batch.
+    if !std.bytes.is_valid_utf8(json) { json = std.text.from_utf8_lossy(json).into_bytes().into_vec() }
+    if is_json(json) { return json }
+    // The parser stops at 128 levels, and one absurd event should not cost the batch either.
+    let flat = without_depth(json)
+    if !is_json(flat) { fail .NotJson }
+    flat
+}
+
+/// JSON with `null` for everything nested deeper than `MAX_DEPTH`.
+priv fn without_depth(json: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for b in json {
+        let inside = depth <= MAX_DEPTH
+        if quoted {
+            if escaped { escaped = false } else if b == '\\' { escaped = true } else if b == '"' { quoted = false }
+        } else if b == '"' {
+            quoted = true
+        } else if b == '{' || b == '[' {
+            depth += 1
+            if depth == MAX_DEPTH + 1 { out.push_bytes("null") }
+            inside = depth <= MAX_DEPTH
+        } else if (b == '}' || b == ']') && depth > 0 {
+            depth -= 1
+        }
+        if inside { out.push(b) }
+    }
+    out
+}
+
+priv fn is_json(text: [u8]) -> bool {
+    let c = std.json.Cursor.new(text)
+    (try c.skip_value()).is_ok() && c.at_end()
+}
+
+priv fn one_key(outside: str, inside: str) -> str fails { Refusal } {
+    if outside.is_empty() { return inside.clone() }
+    if !inside.is_empty() && inside != outside { fail .TwoKeys }
+    outside.clone()
+}
+
+priv fn is_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_KEY_LEN { return false }
+    for i in 0..key.len() {
+        if key.byte(i) <= ' ' || key.byte(i) >= 127 { return false }
+    }
+    true
+}
+
+priv fn Request.client_now(r: Request, in_body: core.Value) -> Option<i64> {
+    if read_time(.Str(r.sent_at.clone())) is .Some(t) { return .Some(t) }
+    if read_time(in_body) is .Some(t) { return .Some(t) }
+    for name in ["_", "sent_at"] {
+        let .Some(text) = query_value(r.query, name) else { continue }
+        // jQuery and others put a counter into `_`.
+        if read_time(.Str(text)) is .Some(t) && t > 1_609_459_200_000 { return .Some(t) }
+    }
+    .None
+}
+
+priv struct Found {
+    key: str = ""
+    sent_at: core.Value = .Null
+    historical: bool = false
+    spans: Vec<(u64, u64)> = []
+}
+
+/// `[..]`, `{"batch": [..]}` or one event. Any other object has no events.
+priv fn find_events(json: [u8]) -> Found fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let out = Found {}
+    if root.kind()? is .Array {
+        out.spans = element_spans(root, 0)?
+        return out
+    }
+    let single = false
+    let has_batch = false
+    let at = root
+    while at.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "batch" => if f.value.kind()? is .Array {
+                // The cursor stands at the end of the value it just gave.
+                out.spans = element_spans(f.value, at.offset() - f.value.raw()?.len())?
+                has_batch = true
+            },
+            "api_key" | "token" | "$$token" => if out.key.is_empty() { out.key = text_of(f.value)? },
+            "sent_at" => { out.sent_at = core.Value.from_cursor(f.value)? },
+            "historical_migration" => { out.historical = is_true(f.value)? },
+            "event" | "$$set" | "$$set_once" | "$$unset" => { single = true },
+            _ => {},
+        }
+    }
+    if !has_batch && single {
+        out.spans = [(0, json.len())]
+    }
+    out
+}
+
+/// Where each element stands in the document `list` was taken from, `base` bytes in.
+priv fn element_spans(list: std.json.Cursor, base: u64) -> Vec<(u64, u64)> fails { std.json.Bad } {
+    let out: Vec<(u64, u64)> = []
+    let at = list
+    // One past the limit is enough to refuse the request.
+    while out.len() <= MAX_EVENTS && at.next_elem()? is .Some(item) {
+        let end = base + at.offset()
+        out.push((end - item.raw()?.len(), end))
+    }
+    out
+}
+
+/// The text of a string or number. Empty for `null` and for anything that cannot be a name.
+priv fn text_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => c.as_str()?.trim(),
+        .Number => std.text.from_utf8_lossy(c.raw()?).trim(),
+        .Bool | .Null | .Array | .Object => "",
+    }
+}
+
+/// `true`, `1` or `"true"`.
+priv fn is_true(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match c.kind()? {
+        .Bool => c.as_bool()?,
+        .Str | .Number => match text_of(c)? { "true" | "1" => true, _ => false },
+        .Null | .Array | .Object => false,
+    }
+}
+
+/// The key inside one event, where posthog-js puts it when it sends a bare list.
+priv fn event_key(event: [u8]) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(event)
+    if !(c.kind()? is .Object) { return "" }
+    let inner = ""
+    while c.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "api_key" | "token" | "$$token" => return text_of(f.value)?,
+            "properties" => if f.value.kind()? is .Object && f.value.get_field("token")? is .Some(t) { inner = text_of(t)? },
+            _ => {},
+        }
+    }
+    inner
+}

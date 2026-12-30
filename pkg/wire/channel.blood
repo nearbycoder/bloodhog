@@ -1,0 +1,164 @@
+/// How a visit found the site. The rules are ours; the idea of matching medium first, then source,
+/// follows what web analytics tools share.
+namespace wire
+
+/// Which ad network or mailer put its id in the URL, by query key. The id itself is dropped.
+priv const CLICKS: [(str, str); 23] = [
+    ("gclid", "google_ads"), ("gbraid", "google_ads"), ("wbraid", "google_ads"), ("dclid", "google_ads"), ("gad_source", "google_ads"),
+    ("msclkid", "microsoft_ads"), ("fbclid", "meta"), ("igshid", "instagram"), ("igsh", "instagram"), ("ttclid", "tiktok"), ("twclid", "x"),
+    ("li_fat_id", "linkedin"), ("rdt_cid", "reddit"), ("epik", "pinterest"), ("sccid", "snapchat"), ("ScCid", "snapchat"), ("qclid", "quora"),
+    ("yclid", "yandex"), ("irclickid", "impact"), ("irclid", "impact"), ("mc_cid", "mailchimp"), ("mc_eid", "mailchimp"), ("_kx", "klaviyo"),
+]
+
+/// The kind of click id a query key holds.
+pub fn click_kind(key: str) -> Option<str> {
+    for (name, kind) in CLICKS {
+        if name == key { return .Some(kind.clone()) }
+    }
+    .None
+}
+
+/// The kind of the first click id in a query. Networks that only sell ads stand first in the list.
+pub fn click_in(query: str) -> str {
+    if query.is_empty() { return "" }
+    for (name, kind) in CLICKS {
+        if query_value(query, name) is .Some(_) { return kind.clone() }
+    }
+    ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum Sort {
+    Search
+    Social
+    Video
+    Shopping
+    Mail
+    Assistant
+    Games
+    Store
+}
+
+/// `google.` takes every country's domain. The rest take the domain and its subdomains.
+priv const SITES: [(Sort, str); 8] = [
+    (.Search, " google. bing.com yahoo. duckduckgo.com ecosia.org yandex. baidu.com qwant.com startpage.com search.brave.com kagi.com naver.com seznam.cz sogou.com so.com mojeek.com swisscows.com presearch.com ask.com aol.com "),
+    (.Video, " youtube.com youtu.be vimeo.com twitch.tv dailymotion.com bilibili.com rumble.com nicovideo.jp "),
+    (.Social, " facebook.com instagram.com threads.net threads.com t.co x.com twitter.com linkedin.com lnkd.in reddit.com pinterest. tiktok.com snapchat.com vk.com ok.ru weibo.com tumblr.com quora.com news.ycombinator.com lobste.rs bsky.app mastodon.social discord.com discordapp.com t.me telegram.org telegram.me whatsapp.com wa.me line.me medium.com substack.com producthunt.com xing.com stackoverflow.com dev.to slack.com "),
+    (.Shopping, " amazon. ebay. etsy.com walmart.com aliexpress.com temu.com shopping.google.com alibaba.com target.com zalando. otto.de shein.com mercadolibre.com rakuten.com "),
+    (.Mail, " mail.google.com gmail.com outlook.live.com outlook.office.com outlook.office365.com mail.yahoo.com mail.proton.me proton.me icloud.com fastmail.com mail.ru gmx.net web.de com.google.android.gm "),
+    (.Assistant, " chatgpt.com chat.openai.com openai.com claude.ai perplexity.ai gemini.google.com copilot.microsoft.com bard.google.com poe.com you.com chat.deepseek.com grok.com meta.ai chat.mistral.ai phind.com notebooklm.google.com "),
+    (.Games, " itch.io crazygames.com poki.com newgrounds.com gamejolt.com kongregate.com armorgames.com y8.com addictinggames.com coolmathgames.com miniclip.com store.steampowered.com steamcommunity.com indiedb.com "),
+    (.Store, " apps.apple.com itunes.apple.com play.google.com com.android.vending apps.microsoft.com "),
+]
+
+/// What kind of site a domain is. The longest entry wins, so `mail.google.com` is mail and not search.
+priv fn sort_of(domain: str) -> Option<Sort> {
+    if domain.is_empty() { return .None }
+    let labels = domain.split(".")
+    for from in 0..labels.len() {
+        let rest = std.text.join(labels[from..].to_vec(), ".")
+        for (sort, list) in SITES {
+            if list.contains(" $rest ") { return .Some(sort) }
+        }
+        // A country's own domain, such as google.de or amazon.co.uk.
+        let left = labels.len() - from
+        if left == 2 || (left == 3 && (labels[from + 1] == "co" || labels[from + 1] == "com")) {
+            let family = " ${labels[from]}. "
+            for (sort, list) in SITES {
+                if list.contains(family) { return .Some(sort) }
+            }
+        }
+    }
+    .None
+}
+
+/// Short names people put into `utm_source`.
+priv fn sort_of_source(source: str) -> Option<Sort> {
+    match source {
+        "google" | "bing" | "yahoo" | "duckduckgo" | "baidu" | "yandex" | "ecosia" | "adwords" | "googleads" | "google_ads" => .Some(.Search),
+        "facebook" | "fb" | "instagram" | "ig" | "meta" | "twitter" | "x" | "linkedin" | "reddit" | "pinterest" | "tiktok" | "snapchat" | "threads" | "bluesky" | "mastodon" | "hackernews" | "hn" | "discord" | "telegram" | "whatsapp" | "producthunt" => .Some(.Social),
+        "youtube" | "vimeo" | "twitch" => .Some(.Video),
+        "amazon" | "ebay" | "etsy" | "google_shopping" => .Some(.Shopping),
+        "newsletter" | "email" | "e-mail" | "mail" | "mailchimp" | "klaviyo" | "substack" | "sendgrid" | "customer.io" => .Some(.Mail),
+        "chatgpt" | "openai" | "claude" | "perplexity" | "gemini" | "copilot" => .Some(.Assistant),
+        "itch" | "poki" | "crazygames" | "newgrounds" | "gamejolt" | "steam" => .Some(.Games),
+        "app_store" | "appstore" | "play_store" => .Some(.Store),
+        _ => sort_of(bare(source)),
+    }
+}
+
+priv fn is_paid(medium: str, click: str) -> bool {
+    if medium.starts_with("paid") { return true }
+    match medium {
+        "cpc" | "ppc" | "cpm" | "cpv" | "cpa" | "cpp" | "retargeting" | "remarketing" | "ads" | "ad" | "sem" | "display" | "banner" => true,
+        // Meta, Instagram and Pinterest also mark links in free posts.
+        "" => click == "google_ads" || click == "microsoft_ads" || click == "tiktok" || click == "x" || click == "reddit" || click == "linkedin" || click == "snapchat" || click == "quora" || click == "yandex",
+        _ => false,
+    }
+}
+
+/// The channel of a visit, first match wins.
+pub fn channel_of(e: core.Entry) -> str {
+    let medium = std.text.ascii_lower_str(e.utm_medium)
+    let source = std.text.ascii_lower_str(e.utm_source)
+    let campaign = std.text.ascii_lower_str(e.utm_campaign)
+    let sort = if source.is_empty() { sort_of(e.referrer) } else { sort_of_source(source) }
+    if sort is .None && !source.is_empty() { sort = sort_of(e.referrer) }
+    if campaign.contains("cross-network") || medium == "cross-network" { return "Cross Network" }
+    if is_paid(medium, e.click) {
+        return match sort {
+            .Some(.Search) => "Paid Search",
+            .Some(.Social) => "Paid Social",
+            .Some(.Video) => "Paid Video",
+            .Some(.Shopping) => "Paid Shopping",
+            _ => match e.click {
+                "google_ads" | "microsoft_ads" | "yandex" => if medium == "display" || medium == "banner" { "Display" } else { "Paid Search" },
+                "meta" | "instagram" | "tiktok" | "x" | "linkedin" | "reddit" | "pinterest" | "snapchat" | "quora" => "Paid Social",
+                _ => if medium == "display" || medium == "banner" || medium == "cpm" { "Display" } else { "Paid Other" },
+            },
+        }
+    }
+    match medium {
+        "email" | "e-mail" | "e_mail" | "mail" | "newsletter" => return "Email",
+        "affiliate" | "affiliates" | "partner" => return "Affiliate",
+        "sms" | "text" => return "SMS",
+        "push" | "notification" | "web_push" | "mobile_push" => return "Push",
+        "audio" | "podcast" => return "Audio",
+        "social" | "social-network" | "social-media" | "sm" => return "Organic Social",
+        "video" => return "Organic Video",
+        "organic" => return "Organic Search",
+        _ => {},
+    }
+    if sort is .Some(s) {
+        return match s {
+            .Search => "Organic Search",
+            .Social => "Organic Social",
+            .Video => "Organic Video",
+            .Shopping => "Organic Shopping",
+            .Mail => "Email",
+            .Assistant => "AI Assistant",
+            .Games => "Games Portal",
+            .Store => "App Store",
+        }
+    }
+    match e.click {
+        "meta" | "instagram" | "pinterest" => return "Organic Social",
+        "mailchimp" | "klaviyo" => return "Email",
+        "impact" => return "Affiliate",
+        _ => {},
+    }
+    if !e.referrer.is_empty() { return "Referral" }
+    if source.is_empty() && medium.is_empty() && campaign.is_empty() { "Direct" } else { "Other Campaign" }
+}
+
+/// Checkout and login pages people come back from. A return is not a new visit from there.
+priv const PASS_THROUGH: str = " checkout.stripe.com billing.stripe.com hooks.stripe.com js.stripe.com paypal.com pay.google.com checkout.shopify.com shop.app klarna.com pay.klarna.com checkout.paddle.com buy.paddle.com lemonsqueezy.com adyen.com mollie.com braintreegateway.com squareup.com checkout.square.site accounts.google.com appleid.apple.com login.microsoftonline.com login.live.com auth0.com okta.com clerk.accounts.dev "
+
+pub fn is_pass_through(domain: str) -> bool {
+    let labels = domain.split(".")
+    if labels.len() < 2 { return false }
+    for from in 0..labels.len() - 1 {
+        if PASS_THROUGH.contains(" ${std.text.join(labels[from..].to_vec(), ".")} ") { return true }
+    }
+    false
+}

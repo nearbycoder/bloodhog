@@ -1,0 +1,150 @@
+/// Who an event belongs to, and what it says about them.
+namespace wire
+
+/// Key of the daily id of visitors who may not be told apart for longer. Whoever deletes it after the
+/// day makes the ids of that day impossible to work out again.
+@derive(Copy, Eq, Show)
+pub struct Salt {
+    /// Event times this salt is for: from `from` up to, not including, `to`.
+    pub from: i64
+    pub to: i64
+    pub key: [u8; 32]
+}
+
+priv struct Actor {
+    id: str = ""
+    kind: core.IdKind = .None
+    device: str = ""
+    privacy: core.Privacy = core.Privacy {}
+    /// Whether ids of the browser may be stored and joined.
+    may_link: bool = true
+    /// Whether the event may change a person.
+    may_set: bool = true
+}
+
+/// Ids that broken clients send for everybody. A person made of one would join strangers.
+priv fn is_junk_id(id: str) -> bool {
+    let plain = id.trim()
+    if plain.len() > 1 && (plain.starts_with("\"") && plain.ends_with("\"") || plain.starts_with("'") && plain.ends_with("'")) { plain = plain[1..plain.len() - 1].trim() }
+    if plain.is_empty() || plain.len() > core.MAX_ID_BYTES { return true }
+    match std.text.ascii_lower_str(plain) {
+        "anonymous" | "anonymous-user" | "anonymous_user" | "guest" | "unknown" | "distinctid" | "distinct_id" | "id" | "user" | "user_id" | "userid" => true,
+        "not_authenticated" | "email" | "undefined" | "null" | "nil" | "none" | "nan" | "true" | "false" | "0" | "-1" | "[object object]" => true,
+        "backend" | "system" | "$$posthog_cookieless" | "00000000-0000-0000-0000-000000000000" => true,
+        _ => false,
+    }
+}
+
+priv fn consent_of(text: str) -> core.Consent {
+    match std.text.ascii_lower_str(text) {
+        "granted" | "true" | "yes" | "1" => .Granted,
+        "denied" | "false" | "no" | "0" => .Denied,
+        _ => .Unknown,
+    }
+}
+
+priv fn is_uuid(id: str) -> bool { id.len() == 36 && (try std.Uuid.parse(id)).is_ok() }
+
+/// The actor of an event in a dataset that has actors. `visitor` makes the daily id, or `.None` when
+/// there is no salt for the event's day.
+priv fn actor_of(f: Facts, source: core.Source, mode: core.IdMode, opt_out: bool, daily: Option<str>, mut seen: Tally) -> Actor {
+    let consent = consent_of(f.consent)
+    let out = Actor { privacy: core.Privacy { consent, opt_out } }
+    let is_client = source is .Web | .Ios | .Android | .Desktop | .Cli
+    let id = f.distinct.clone()
+    if f.name == "$$groupidentify" && id.starts_with("$$") && id == "$$${f.group_kind}_${f.group_key}" { id = "" }
+    if is_junk_id(id) {
+        if !id.is_empty() && id != "$$posthog_cookieless" { seen.add(.BadId) }
+        id = ""
+    }
+    if !is_junk_id(f.device) && is_client { out.device = f.device.clone() }
+    if !id.is_empty() {
+        let named = f.identified == .Some(true) || f.name == "$$identify" || (!f.user.is_empty() && f.user == id)
+        let made_up = id == f.device || f.identified == .Some(false) || f.profile == .Some(false) || is_uuid(id)
+        out.kind = if named || !is_client { .User } else if made_up { .Device } else { .User }
+        // posthog-node makes up an id for each event that has none, and says so this way.
+        if !is_client && f.profile == .Some(false) {
+            out.kind = .None
+            id = ""
+        }
+        out.id = id.clone()
+    }
+    if f.profile == .Some(false) { out.may_set = false }
+    if !(source is .Web) { return out }
+
+    let granted = consent is .Granted
+    if opt_out && !granted { out.may_set = false }
+    let one_day = mode is .Cookieless || f.cookieless || f.distinct == "$$posthog_cookieless" || (mode is .Consent && !granted) || (opt_out && !granted) || consent is .Denied
+    if one_day {
+        out.device = ""
+        out.may_link = false
+    }
+    let known = out.kind is .User && !(consent is .Denied)
+    if known || (!one_day && !out.id.is_empty()) { return out }
+    out.may_set = false
+    out.may_link = false
+    out.device = ""
+    out.privacy.cookieless = true
+    match daily {
+        .Some(visitor) => {
+            out.kind = .Cookieless
+            out.id = visitor.clone()
+        },
+        .None => {
+            seen.add(.NoSalt)
+            out.kind = .None
+            out.id = ""
+        },
+    }
+    out
+}
+
+/// The id of one browser at one address on one day. The parts are measured, so no two lists of parts
+/// give the same text.
+priv fn daily_id(salts: Vec<Salt>, dataset: u32, ts: i64, ip: str, agent: str) -> Option<str> {
+    if ip.is_empty() { return .None }
+    for salt in salts {
+        if ts < salt.from || ts >= salt.to { continue }
+        let mac = std.crypto.hmac_sha256(salt.key, "$dataset ${ip.len()} $ip $agent")
+        return .Some("cl_${std.enc.hex_str(mac[..16])}")
+    }
+    .None
+}
+
+/// What the event asks to change, or why it cannot be kept.
+priv fn change_of(f: Facts, a: Actor, trusted: bool, mut seen: Tally) -> Option<core.Change> fails { Drop } {
+    match f.name {
+        "$$groupidentify" => {
+            if !core.is_group_type(f.group_kind) || f.group_key.is_empty() || f.group_key.len() > core.MAX_ID_BYTES { fail .BadGroup }
+            return .Some(core.Change { set: f.group_set.clone(), group: .Some(core.GroupKey { kind: f.group_kind.clone(), key: f.group_key.clone() }) })
+        },
+        "$$merge_dangerously" => if !trusted { fail .NeedsSecretKey },
+        // Nothing a crash report carries is meant for the person.
+        "$$exception" | "$$$$heatmap" => return .None,
+        _ => {},
+    }
+    let asks = f.name == "$$identify" || f.name == "$$create_alias" || f.name == "$$merge_dangerously" || f.name == "$$set"
+    if a.kind is .None && asks && f.distinct.is_empty() { fail .MissingDistinctId }
+    let wants = match f.name { "$$identify" => f.anonymous.clone(), "$$create_alias" | "$$merge_dangerously" => f.alias.clone(), _ => "" }
+    if wants.is_empty() && (f.name == "$$create_alias" || f.name == "$$merge_dangerously") { fail .MissingAlias }
+    if a.kind is .None | .Cookieless {
+        if !wants.is_empty() && a.may_link { seen.add(.LinkRefused) }
+        return .None
+    }
+    let out = core.Change {}
+    if !wants.is_empty() && wants != a.id && a.may_link {
+        if is_junk_id(wants) {
+            seen.add(.LinkRefused)
+        } else {
+            out.link = wants
+            out.force_link = f.name == "$$merge_dangerously"
+        }
+    }
+    if a.may_set {
+        out.set = f.set.clone()
+        out.set_once = f.set_once.clone()
+        out.unset = f.unset.clone()
+    }
+    if out.link.is_empty() && out.set.is_empty() && out.set_once.is_empty() && out.unset.is_empty() { return .None }
+    .Some(out)
+}

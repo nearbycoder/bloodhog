@@ -1,0 +1,57 @@
+namespace wire
+
+test "the usual answer is short, and a beacon gets none" {
+    let b = Batch {}
+    assert b.reply(post("/i")) == Reply { status: 200, body: "{\"status\":1,\"results\":{}}" }
+    assert b.reply(Request { path: "/e/", query: "beacon=1&_=1", received_at: NOW }) == Reply { status: 204, body: "" }
+}
+
+test "an answer names a dropped id once, safely" {
+    let one = Dropped { uuid: "a\"b", event: "x", reason: .TooLarge }
+    let b = Batch { dropped: [one.clone(), one, Dropped { uuid: "", event: "x", reason: .BlankEvent }] }
+    assert b.reply(post("/i")).body == "{\"status\":1,\"results\":{\"a\\\"b\":{\"result\":\"drop\",\"details\":\"too_large\"}}}"
+}
+
+test "refusals clients act on" {
+    assert unknown_key().status == 401 && unknown_key().body.contains("\"error\":\"unknown_key\"")
+    assert busy(5).status == 503 && busy(5).retry_after == 5
+    assert not_supported().status == 400 && not_supported().body.starts_with("{\"error\":\"not_supported\"")
+    assert replay_ignored().status == 200 && replay_ignored().body == "{\"status\":1}"
+}
+
+test "configuration for web and mobile" {
+    let c = config_reply(false)
+    let whole = std.json.Cursor.new(c.body)
+    assert (try whole.skip_value()).is_ok() && whole.at_end()
+    let root = std.json.Cursor.new(c.body)
+    assert root.get_field("hasFeatureFlags")?.get()?.as_bool()? == false
+    assert root.get_field("autocaptureExceptions")?.get()?.as_bool()?
+    assert root.get_field("analytics")?.get()?.get_field("endpoint")?.get()?.as_str()? == "/i/v0/e/"
+    assert config_reply(true).body.contains("\"hasFeatureFlags\":true")
+    let script = config_script("</script>\"x", false)
+    assert script.content_type.starts_with("text/javascript") && !script.body.contains("</script>") && script.body.contains("\\\"x")
+}
+
+test "a site without flags answers every version" {
+    let r = no_flags(std.Uuid.parse("01a2c44b-0000-7000-8000-000000000001")?)
+    assert r.body == "{\"flags\":{},\"featureFlags\":{},\"featureFlagPayloads\":{},\"errorsWhileComputingFlags\":false,\"requestId\":\"01a2c44b-0000-7000-8000-000000000001\"}"
+}
+
+test "a flag request without a key or in pieces is refused" {
+    let r = post("/flags/")
+    assert (try r.flag_call(std.bytes.of_str("{\"distinct_id\":\"u\"}"))) is .Err(.NoKey)
+    assert (try r.flag_call(std.bytes.of_str("{\"token\":"))) is .Err(.NotJson)
+    let call = r.flag_call(std.bytes.of_str("{\"api_key\":\"pk_1\",\"distinct_id\":\"undefined\",\"$$device_id\":\"d\",\"$$anon_distinct_id\":\"a\"}"))?
+    assert call.key == "pk_1" && call.distinct_id.is_empty() && call.device == "d" && call.anonymous == "a"
+}
+
+test "paths, with and without the last slash" {
+    for (path, want) in [
+        ("/i", Route.Events), ("/i/", .Events), ("/v1/events", .Events), ("/i/v1/analytics/events", .Events), ("/i/v1/ai/events", .Events), ("/batch/", .Events), ("/e/", .Events), ("/capture", .Events),
+        ("/engage/", .Engage), ("/flags", .Flags), ("/decide/", .Flags), ("/s/", .Replay), ("/api/surveys/", .NotSupported),
+        ("/array/pk_1/config", .Config { key: "pk_1", script: false }), ("/array/pk_1/config.js", .Config { key: "pk_1", script: true }),
+    ] {
+        assert Route.of(path) == .Some(want.clone())
+    }
+    for path in ["", "/", "/e/x", "/array//config", "/array/pk_1/config/more", "/I", "//e"] { assert Route.of(path) is .None }
+}

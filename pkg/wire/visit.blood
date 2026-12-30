@@ -1,0 +1,132 @@
+/// Where an event came from: the kind of app, the page, and how the visit found it.
+namespace wire
+
+/// `lib` is the SDK's name for itself.
+priv fn source_of(f: Facts, url: Option<Url>, origin: str, agent: str) -> core.Source {
+    match std.text.ascii_lower_str(f.source) {
+        "web" => return .Web,
+        "ios" => return .Ios,
+        "android" => return .Android,
+        "desktop" => return .Desktop,
+        "server" | "backend" => return .Server,
+        "cli" => return .Cli,
+        "import" => return .Import,
+        "other" => return .Other,
+        _ => {},
+    }
+    if f.server || is_server_lib(f.lib) { return .Server }
+    let os = os_name(f.os)
+    if is_app_lib(f.lib) {
+        match os {
+            "iOS" | "tvOS" | "visionOS" | "watchOS" => return .Ios,
+            "Android" => return .Android,
+            "macOS" | "Windows" | "Linux" => return .Desktop,
+            "WebGL" | "Web" => return .Web,
+            _ => return if f.lib == "posthog-ios" { .Ios } else if f.lib == "posthog-android" { .Android } else { .Other },
+        }
+    }
+    let in_shell = match url {
+        .Some(u) => match u.scheme {
+            "http" | "https" => u.host == "tauri.localhost",
+            "capacitor" | "ionic" => return if os == "Android" { .Android } else { .Ios },
+            _ => true,
+        },
+        .None => false,
+    }
+    if in_shell || agent.contains("Electron/") { return .Desktop }
+    if url is .Some(_) || !origin.is_empty() || f.lib == "web" || f.lib == "js" || f.lib == "posthog-js-lite" || f.lib == "@posthog/browser" { return .Web }
+    if os == "iOS" { return .Ios }
+    if os == "Android" { return .Android }
+    .Other
+}
+
+priv fn is_server_lib(lib: str) -> bool {
+    match lib {
+        "posthog-python" | "posthog-node" | "posthog-edge" | "posthog-go" | "posthog-php" | "posthog-ruby" | "posthog-dotnet" | "posthog-elixir" | "posthog-java" | "posthog-server" | "posthog-rs" => true,
+        _ => false,
+    }
+}
+
+priv fn is_app_lib(lib: str) -> bool {
+    match lib {
+        "posthog-ios" | "posthog-android" | "posthog-react-native" | "posthog-flutter" | "posthog-kmp" | "posthog-unity" | "posthog-godot" | "posthog-unreal" | "posthog-roblox" => true,
+        _ => false,
+    }
+}
+
+/// How the visit began, for an event that can begin one. In `views` mode every view is asked for its
+/// own source, and one reached from the same site has none.
+priv fn entry_of(f: Facts, url: Option<Url>, host: str, screen: str, source: core.Source, site: core.Site, rules: Rules, hash_routes: bool, views: bool, no_click: bool) -> Option<core.Entry> {
+    if !source.opens_sessions() || core.is_passive(f.name) { return .None }
+    let out = core.Entry {}
+    let page = url.clone()
+    let from = if f.referring_domain.is_empty() { f.referrer.clone() } else { f.referring_domain.clone() }
+    if !views && !f.first_url.is_empty() {
+        out = f.first.clone()
+        page = Url.parse(f.first_url)
+        from = f.first.referrer.clone()
+    } else if f.lib != "web" {
+        // posthog-js repeats the campaign of the first visit on every later event.
+        out = f.tagged.clone()
+    }
+    if page is .Some(p) {
+        read_query(p.query, mut out)
+        out.landing = p.page(rules.keep, hash_routes)
+    } else {
+        out.landing = screen.clone()
+    }
+    if no_click { out.click = "" }
+    let tagged = !out.utm_source.is_empty() || !out.utm_medium.is_empty() || !out.utm_campaign.is_empty() || !out.click.is_empty()
+    out.referrer = referrer_domain(from)
+    // posthog-js gives the referrer of the session's first page on every page.
+    let is_later = f.lib == "web" && !f.first_url.is_empty() && without_fragment(f.first_url) != without_fragment(f.url)
+    if is_own(out.referrer, host, site) || is_pass_through(out.referrer) || (views && is_later) {
+        out.referrer = ""
+        if views && !tagged { return .None }
+    }
+    // An app has no referrer, so having none says nothing about how it was opened.
+    if source is .Web || tagged || !out.referrer.is_empty() { out.channel = channel_of(out) }
+    .Some(out)
+}
+
+priv fn without_fragment(url: str) -> str { url[..find_byte(url, '#')].clone() }
+
+/// Campaign fields of a URL, where the event did not name them itself.
+priv fn read_query(query: str, mut to: core.Entry) {
+    if query.is_empty() { return }
+    fill(mut to.utm_source, tag_in(query, "utm_source"))
+    fill(mut to.utm_medium, tag_in(query, "utm_medium"))
+    fill(mut to.utm_campaign, tag_in(query, "utm_campaign"))
+    fill(mut to.utm_term, tag_in(query, "utm_term"))
+    fill(mut to.utm_content, tag_in(query, "utm_content"))
+    fill(mut to.click, click_in(query))
+    if !to.utm_source.is_empty() { return }
+    for key in ["ref", "source"] {
+        // Many sites put a member's invitation code here. Only a name we know, or a domain, is a source.
+        let name = std.text.ascii_lower_str(tag_in(query, key))
+        if name.contains(".") && host_of(name) == name || sort_of_source(name) is .Some(_) {
+            to.utm_source = name
+            return
+        }
+    }
+}
+
+priv fn tag_in(query: str, key: str) -> str { clean_tag((query_value(query, key) ?? "").trim()) }
+
+priv fn is_own(domain: str, host: str, site: core.Site) -> bool {
+    if domain.is_empty() { return false }
+    if domain == bare(host) { return true }
+    for d in site.domains {
+        if bare(d.host) == domain || (core.Domain { host: d.host.clone() }).takes(domain, "/") { return true }
+    }
+    false
+}
+
+/// False when the site lists domains and the page is on none of them.
+priv fn is_listed(host: str, path: str, site: core.Site) -> bool {
+    if site.domains.is_empty() || host.is_empty() { return true }
+    for d in site.domains {
+        if d.takes(host, path) || d.takes(bare(host), path) { return true }
+    }
+    false
+}

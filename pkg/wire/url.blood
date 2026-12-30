@@ -1,0 +1,268 @@
+/// URLs without what identifies a person: no user info, no fragment, no query except listed keys, and
+/// `:redacted` for path parts that look like an address or a secret.
+namespace wire
+
+priv const MAX_PATH_BYTES: u64 = 1_024
+priv const MAX_QUERY_VALUE_BYTES: u64 = 200
+pub const REDACTED: str = ":redacted"
+
+@derive(Eq, Show)
+pub struct Url {
+    /// Lower case, `https` or `capacitor`.
+    pub scheme: str
+    /// Lower case, without port or user info.
+    pub host: str
+    /// As sent. `path_of` cleans it.
+    pub path: str
+    pub query: str = ""
+    pub fragment: str = ""
+}
+
+/// Splits an absolute URL. `.None` for anything else. Never fails on odd characters, because browsers
+/// report what is in the address bar.
+pub fn Url.parse(text: str) -> Option<Url> {
+    let t = text.trim()
+    let .Ok(colon) = try t.find("://") else { return .None }
+    if colon == 0 || colon > 32 { return .None }
+    for i in 0..colon {
+        let b = t.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return .None }
+    }
+    let rest: view str = t[colon + 3..]
+    let end: u64 = 0
+    while end < rest.len() && !is_authority_end(rest.byte(end)) { end += 1 }
+    let tail: view str = rest[end..]
+    let hash = find_byte(tail, '#')
+    let before: view str = tail[..hash]
+    let mark = find_byte(before, '?')
+    let scheme = std.text.ascii_lower_str(t[..colon].clone())
+    .Some(Url {
+        scheme,
+        host: host_of(rest[..end]),
+        path: before[..mark].clone(),
+        query: if mark < before.len() { before[mark + 1..].clone() } else { "" },
+        fragment: if hash < tail.len() { tail[hash + 1..].clone() } else { "" },
+    })
+}
+
+priv fn is_authority_end(b: u8) -> bool { b == '/' || b == '?' || b == '#' || b == '\\' }
+
+/// Where `b` first stands in `s`, or the length of `s`.
+priv fn find_byte(s: str, b: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) != b { i += 1 }
+    i
+}
+
+/// The host in `user:password@Host:8080`, or the empty text when it cannot be one.
+pub fn host_of(authority: str) -> str {
+    let at: Option<u64> = try authority.rfind("@")
+    let from = match at { .Some(i) => i + 1, .None => 0 }
+    let name = std.text.ascii_lower_str(authority[from..].trim())
+    if name.starts_with("[") {
+        let close = find_byte(name, ']')
+        return if close < name.len() && close < 48 { name[..close + 1].clone() } else { "" }
+    }
+    name = name[..find_byte(name, ':')].clone()
+    while name.ends_with(".") { name = name[..name.len() - 1].clone() }
+    if name.is_empty() || name.len() > 253 { return "" }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 128 && !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '_' { return "" }
+    }
+    name
+}
+
+/// The page a URL names: its cleaned path, then the query keys in `keep`, then the route after `#`
+/// when the site routes there. Of a `file:` URL only the last part, since the rest names a user's disk.
+pub fn Url.page(u: Url, keep: [str], hash_routes: bool) -> str {
+    let out = if u.scheme == "file" { last_part(u.path) } else { path_of(u.path) }
+    out.push(kept_query(u.query, keep))
+    if hash_routes && (u.fragment.starts_with("/") || u.fragment.starts_with("!/")) {
+        let mark = find_byte(u.fragment, '?')
+        out.push("#")
+        out.push(path_of(u.fragment[..mark]))
+    }
+    out
+}
+
+/// The whole URL, cleaned the same way.
+pub fn Url.clean(u: Url, keep: [str]) -> str { "${u.scheme}://${u.host}${u.page(keep, false)}" }
+
+priv fn last_part(path: str) -> str {
+    let cut: Option<u64> = try path.rfind("/")
+    path_of(path[cut ?? 0..])
+}
+
+/// A path without its secrets, at most 1,024 bytes, never empty.
+pub fn path_of(path: str) -> str {
+    let end: u64 = 0
+    while end < path.len() && path.byte(end) != '?' && path.byte(end) != '#' { end += 1 }
+    if end == 0 { return "/" }
+    let whole: view str = path[..path.floor_char_boundary(std.num.min(end, MAX_PATH_BYTES))]
+    let out = ""
+    let start: u64 = 0
+    loop {
+        let stop = start
+        while stop < whole.len() && whole.byte(stop) != '/' { stop += 1 }
+        // `;` starts parameters such as `;jsessionid=...`.
+        let part: view str = whole[start..stop]
+        let name: view str = part[..find_byte(part, ';')]
+        out.push(if is_private_part(name) { REDACTED } else { core.one_line(name) })
+        if stop >= whole.len() { break }
+        out.push("/")
+        start = stop + 1
+    }
+    if out.is_empty() { "/" } else { out }
+}
+
+/// An email address, a JWT, or a long run of random letters and digits.
+priv fn is_private_part(part: str) -> bool {
+    if part.len() < 6 { return false }
+    let text = ""
+    std.enc.push_percent_decode_lossy(mut text, part)
+    has_email(text) || is_token(text)
+}
+
+/// Whether an email address stands anywhere in `text`. `@name` and `package@1.2.3` are not addresses.
+pub fn has_email(text: str) -> bool {
+    for i in 1..text.len() {
+        if text.byte(i) != '@' || !is_local_part(text.byte(i - 1)) { continue }
+        let j = i + 1
+        let dot: u64 = 0
+        while j < text.len() && (std.text.is_ascii_alnum(text.byte(j)) || text.byte(j) == '-' || text.byte(j) == '.') {
+            if text.byte(j) == '.' { dot = j }
+            j += 1
+        }
+        if dot > i + 1 && j - dot > 2 && std.text.is_ascii_alpha(text.byte(dot + 1)) && std.text.is_ascii_alpha(text.byte(dot + 2)) { return true }
+    }
+    false
+}
+
+priv fn is_local_part(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+' }
+
+/// Random text such as a reset code, a session id or a JWT. A UUID or a slug is not: a UUID is a
+/// name for a thing, and its runs are short.
+pub fn is_token(text: str) -> bool {
+    if text.starts_with("eyJ") && text.len() > 30 && text.contains(".") { return true }
+    let run: u64 = 0
+    let digits: u64 = 0
+    let lowers: u64 = 0
+    let uppers: u64 = 0
+    for i in 0..text.len() + 1 {
+        let b: u8 = if i < text.len() { text.byte(i) } else { '/' }
+        if std.text.is_ascii_alnum(b) {
+            run += 1
+            if std.text.is_ascii_digit(b) { digits += 1 } else if std.text.is_ascii_lower(b) { lowers += 1 } else { uppers += 1 }
+            continue
+        }
+        let mixed = digits > 0 && lowers + uppers > 0
+        if (run >= 20 && mixed && digits > 1) || (run >= 16 && digits > 0 && lowers > 0 && uppers > 0) { return true }
+        run = 0
+        digits = 0
+        lowers = 0
+        uppers = 0
+    }
+    false
+}
+
+/// `?key=value` for the keys in `keep`, in the order of `keep`, so one page has one spelling.
+priv fn kept_query(query: str, keep: [str]) -> str {
+    let out = ""
+    if query.is_empty() { return out }
+    for key in keep {
+        let .Some(value) = query_value(query, key) else { continue }
+        if is_private_part(value) || is_token(value) { continue }
+        out.push(if out.is_empty() { "?" } else { "&" })
+        std.url.encode_component(mut out, key)
+        out.push("=")
+        std.url.encode_component(mut out, value[..value.floor_char_boundary(std.num.min(value.len(), MAX_QUERY_VALUE_BYTES))])
+    }
+    out
+}
+
+/// The first non-empty value of `key`, decoded. Bad escapes stay as they are.
+pub fn query_value(query: str, key: str) -> Option<str> {
+    let start: u64 = 0
+    while start < query.len() {
+        let end = start
+        while end < query.len() && query.byte(end) != '&' { end += 1 }
+        let field: view str = query[start..end]
+        start = end + 1
+        let eq = find_byte(field, '=')
+        if eq + 1 >= field.len() { continue }
+        let name: view str = field[..eq]
+        if name != key {
+            if !name.contains("%") { continue }
+            let plain = ""
+            std.enc.push_percent_decode_form_lossy(mut plain, name)
+            if plain != key { continue }
+        }
+        let value = ""
+        std.enc.push_percent_decode_form_lossy(mut value, field[eq + 1..])
+        return .Some(value)
+    }
+    .None
+}
+
+/// The site a referrer names, without `www.`. Empty for a direct visit. Takes a URL or a bare domain.
+pub fn referrer_domain(text: str) -> str {
+    let t = text.trim()
+    if t.is_empty() || t.starts_with("$$") { return "" }
+    let host = match Url.parse(t) { .Some(u) => u.host, .None => host_of(t[..find_byte(t, '/')]) }
+    bare(host)
+}
+
+/// `host` without `www.`
+pub fn bare(host: str) -> str { if host.starts_with("www.") { host[4..].clone() } else { host.clone() } }
+
+/// Text with every URL in it cut before its query. A text that is one URL is cleaned as a whole.
+pub fn scrub(text: str, keep: [str]) -> str {
+    let mark: Option<u64> = try text.find("?")
+    let has_url = text.contains("://")
+    if !has_url && mark is .None { return text.clone() }
+    let one_word = find_gap(text, 0) == text.len()
+    if one_word && has_url {
+        if Url.parse(text) is .Some(u) { return u.clean(keep) }
+    }
+    if one_word && text.starts_with("/") {
+        let at = mark ?? text.len()
+        return "${path_of(text[..at])}${kept_query(text[std.num.min(at + 1, text.len())..], keep)}"
+    }
+    if !has_url && !text.contains("href=\"") { return text.clone() }
+    cut_queries(text)
+}
+
+/// Where the next space, quote or angle bracket stands: what ends a URL inside other text.
+priv fn find_gap(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= ' ' || b == '"' || b == '\'' || b == '<' || b == '>' || b == '`' { return i }
+        i += 1
+    }
+    i
+}
+
+priv fn cut_queries(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < text.len() {
+        let scheme: u64 = (try text.find_from("://", from)).ok() ?? text.len()
+        let link: u64 = (try text.find_from("href=\"", from)).ok() ?? text.len()
+        let at = std.num.min(scheme, link)
+        if at == text.len() { break }
+        let start = at + if scheme < link { 3 } else { 6 }
+        let end = find_gap(text, start)
+        let cut = start
+        while cut < end && text.byte(cut) != '?' && text.byte(cut) != '#' { cut += 1 }
+        let slash = start
+        while slash < cut && text.byte(slash) != '/' { slash += 1 }
+        let user: Option<u64> = if scheme < link { try text[start..slash].rfind("@") } else { .None }
+        out.push(text[from..start])
+        out.push(text[match user { .Some(i) => start + i + 1, .None => start }..cut])
+        from = end
+    }
+    out.push(text[from..])
+    out
+}

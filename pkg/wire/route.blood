@@ -1,0 +1,44 @@
+/// Which paths clients use, and what each means.
+namespace wire
+
+@derive(Eq, Show)
+pub enum Route {
+    /// Every path events go to. The body decides the protocol, not the path.
+    Events
+    /// Like `Events`, but an event with no name sets properties of a person.
+    Engage
+    /// Settings a PostHog SDK asks for at start.
+    Config { key: str, script: bool }
+    Flags
+    /// Session recordings, which are accepted and thrown away: an error would be retried for ever.
+    Replay
+    /// A product we do not have. Answered with 400, because SDKs retry 404.
+    NotSupported
+}
+
+/// The route of a client path, with or without the trailing slash. `.None` for anything else.
+pub fn Route.of(path: str) -> Option<Route> {
+    let p = path.clone()
+    while p.len() > 1 && p.ends_with("/") { p = p[..p.len() - 1].clone() }
+    match p {
+        "/i" | "/v1/events" | "/i/v1/analytics/events" | "/i/v1/ai/events" | "/batch" | "/e" | "/i/v0/e" | "/capture" | "/track" => .Some(.Events),
+        "/i/v0/ai" | "/i/v0/ai/batch" => .Some(.Events),
+        "/engage" => .Some(.Engage),
+        "/flags" | "/decide" => .Some(.Flags),
+        "/s" => .Some(.Replay),
+        "/flags/definitions" | "/api/surveys" | "/api/early_access_features" | "/api/web_experiments" | "/api/push_subscriptions" | "/api/feature_flag/local_evaluation" => .Some(.NotSupported),
+        "/i/v1/logs" | "/i/v1/metrics" | "/i/v1/traces" | "/i/v0/ai/otel" => .Some(.NotSupported),
+        _ => config_route(p),
+    }
+}
+
+/// `/array/{key}/config` and `/array/{key}/config.js`
+priv fn config_route(path: str) -> Option<Route> {
+    let parts = path.split("/")
+    if parts.len() != 4 || parts[1] != "array" || parts[2].is_empty() { return .None }
+    match parts[3] {
+        "config" => .Some(.Config { key: parts[2].clone(), script: false }),
+        "config.js" => .Some(.Config { key: parts[2].clone(), script: true }),
+        _ => .None,
+    }
+}

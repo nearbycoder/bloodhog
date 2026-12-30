@@ -1,0 +1,55 @@
+/// A shop on shop.example.com and requests to it.
+namespace wire
+
+/// 2026-12-29T12:00:00Z
+priv const NOW: i64 = 1_798_545_600_000
+priv const DAY_MS: i64 = 86_400_000
+priv const PHONE: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+
+priv fn target(mode: core.IdMode) -> Target {
+    let key: [u8; 32] = [7; 32]
+    Target {
+        main: core.Dataset { id: 1, site: "shop", env: .Prod, id_mode: mode },
+        ip: "203.0.113.9",
+        country: "de",
+        r#region: "BE",
+        salts: [Salt { from: NOW - DAY_MS, to: NOW + DAY_MS, key }],
+        seed: key,
+    }
+}
+
+priv fn shop() -> core.Site { core.Site { slug: "shop", name: "Shop", domains: [core.Domain { host: "shop.example.com" }], currency: "USD" } }
+
+priv fn post(path: str) -> Request { Request { path: path.clone(), user_agent: PHONE, received_at: NOW } }
+
+/// Reads one body sent with the key `pk_1`.
+priv fn read(json: str, mode: core.IdMode) -> Batch fails { Refusal } { read_as(post("/i"), json, target(mode))? }
+
+priv fn read_as(request: Request, json: str, to: Target) -> Batch fails { Refusal } {
+    let r = request.clone()
+    if r.authorization.is_empty() { r.authorization = "Bearer pk_1" }
+    r.open(std.bytes.of_str(json))?.read(r, shop(), to)
+}
+
+/// The only event of a body.
+priv fn only(json: str, mode: core.IdMode) -> core.Event fails { Refusal, core.Error } {
+    let b = read(json, mode)?
+    if b.accepted.len() != 1 { fail core.Error.bad("${b.accepted.len()} events", "") }
+    b.accepted[0].event.clone()
+}
+
+priv fn bytes_of(r: Recorded) -> Vec<u8> { std.enc.base64_decode_vec_with(r.body, .Standard, .Lenient) ?? [] }
+
+priv fn request_of(r: Recorded) -> Request {
+    Request {
+        path: r.path.clone(),
+        query: r.query.clone(),
+        encoding: r.encoding.clone(),
+        authorization: r.authorization.clone(),
+        origin: r.origin.clone(),
+        user_agent: r.user_agent.clone(),
+        sdk_info: r.sdk_info.clone(),
+        sent_at: r.sent_at.clone(),
+        received_at: NOW + 86_400_000,
+    }
+}

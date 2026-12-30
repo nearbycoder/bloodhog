@@ -1,0 +1,203 @@
+/// Browser, system and device from a user agent, and whether a program sent it. The text itself is
+/// never kept.
+namespace wire
+
+@derive(Eq, Show)
+pub struct Agent {
+    /// Name only, such as `Chrome`. Empty when unknown.
+    pub browser: str = ""
+    /// Major version, 0 when unknown.
+    pub version: u64 = 0
+    pub os: str = ""
+    pub os_version: str = ""
+    /// `desktop`, `mobile`, `tablet`, `tv`, `console`, `wearable` or empty.
+    pub device: str = ""
+    pub bot: bool = false
+}
+
+/// Token in the user agent, name, token before the version. The first match wins, so browsers built on
+/// Chrome or Safari stand before them.
+priv const BROWSERS: [(str, str, str); 34] = [
+    ("OPR/", "Opera", "OPR/"),
+    ("OPT/", "Opera", "OPT/"),
+    ("Opera Mini", "Opera Mini", "Opera Mini/"),
+    ("Opera", "Opera", "Version/"),
+    ("OculusBrowser/", "Oculus Browser", "OculusBrowser/"),
+    ("SamsungBrowser/", "Samsung Internet", "SamsungBrowser/"),
+    ("Edg/", "Edge", "Edg/"),
+    ("EdgA/", "Edge", "EdgA/"),
+    ("EdgiOS/", "Edge", "EdgiOS/"),
+    ("Edge/", "Edge", "Edge/"),
+    ("Vivaldi/", "Vivaldi", "Vivaldi/"),
+    ("YaBrowser/", "Yandex", "YaBrowser/"),
+    ("Whale/", "Whale", "Whale/"),
+    ("Silk/", "Silk", "Silk/"),
+    ("MicroMessenger/", "WeChat", "MicroMessenger/"),
+    ("QQBrowser/", "QQ Browser", "QQBrowser/"),
+    ("UCBrowser/", "UC Browser", "UCBrowser/"),
+    ("DuckDuckGo/", "DuckDuckGo", "DuckDuckGo/"),
+    ("Ddg/", "DuckDuckGo", "Ddg/"),
+    ("Brave/", "Brave", "Brave/"),
+    ("Electron/", "Electron", "Electron/"),
+    ("Instagram", "Instagram", "Instagram "),
+    ("FBAN/", "Facebook", "FBAV/"),
+    ("FBAV/", "Facebook", "FBAV/"),
+    ("FxiOS/", "Firefox", "FxiOS/"),
+    ("PaleMoon/", "Pale Moon", "PaleMoon/"),
+    ("Waterfox/", "Waterfox", "Waterfox/"),
+    ("Firefox/", "Firefox", "Firefox/"),
+    ("CriOS/", "Chrome", "CriOS/"),
+    ("GSA/", "Google App", "GSA/"),
+    ("Chrome/", "Chrome", "Chrome/"),
+    ("MSIE ", "Internet Explorer", "MSIE "),
+    ("Trident/", "Internet Explorer", "rv:"),
+    ("Version/", "Safari", "Version/"),
+]
+
+/// Lower case. Programs that say what they are, and the libraries people script with.
+priv const BOTS: [str; 58] = [
+    "bot/", "bot;", "bot)", "bot ", "bot-", "bot,", "bot.", "+http", "crawl", "spider", "slurp", "headless", "lighthouse", "pagespeed", "phantomjs", "selenium",
+    "puppeteer", "playwright", "cypress", "lightpanda", "prerender", "screenshot", "ia_archiver", "facebookexternal", "facebookcatalog", "meta-external",
+    "bingpreview", "embedly", "quora link preview", "whatsapp/", "skypeuripreview", "mediapartners", "feedfetcher", "google favicon", "google web preview",
+    "google-read-aloud", "google-inspectiontool", "googleother", "googleweblight", "chatgpt-user", "perplexity-user", "claude-user", "mistralai-", "sitebulb",
+    "screaming frog", "monitor", "pingdom", "uptime", "curl/", "wget/", "python-", "python/", "go-http-client", "okhttp/", "java/", "axios/", "node-fetch", "libwww-perl",
+]
+
+pub fn Agent.parse(text: str) -> Agent {
+    let ua: view str = text[..text.floor_char_boundary(std.num.min(text.len(), 1_000))]
+    if ua.is_empty() { return Agent {} }
+    let (os, os_version) = read_os(ua)
+    let out = Agent { os, os_version, bot: is_bot(ua), device: read_device(ua) }
+    for (token, name, before) in BROWSERS {
+        if !ua.contains(token) { continue }
+        // Safari is what is left when nothing else on an Apple system gave its name.
+        if name == "Safari" && !ua.contains("Safari/") { continue }
+        out.browser = name.clone()
+        out.version = number_after(ua, before)
+        break
+    }
+    if out.browser.is_empty() && ua.contains("AppleWebKit") && (out.os == "iOS" || out.os == "macOS") { out.browser = "Safari" }
+    out
+}
+
+/// Whether the text belongs to a crawler, a monitor, a test browser or a script. CUBOT makes phones.
+pub fn is_bot(ua: str) -> bool {
+    let low = std.text.ascii_lower_str(ua)
+    if low.contains("cubot") { low = low.replace("cubot", "phone") }
+    if low.ends_with("bot") { return true }
+    for token in BOTS {
+        if low.contains(token) { return true }
+    }
+    false
+}
+
+priv fn number_after(ua: str, token: str) -> u64 {
+    let .Ok(at) = try ua.find(token) else { return 0 }
+    let i = at + token.len()
+    let n: u64 = 0
+    while i < ua.len() && n < 100_000 && std.text.is_ascii_digit(ua.byte(i)) {
+        n = n * 10 + (ua.byte(i) - '0').to_u64()
+        i += 1
+    }
+    n
+}
+
+/// `17.5` in `CPU iPhone OS 17_5 like`, at most two parts.
+priv fn version_after(ua: str, token: str) -> str {
+    let .Ok(at) = try ua.find(token) else { return "" }
+    let out = ""
+    let dots: u64 = 0
+    let i = at + token.len()
+    while i < ua.len() && out.len() < 12 {
+        let b = ua.byte(i)
+        if b == '.' || b == '_' {
+            dots += 1
+            if dots == 2 { break }
+            out.push(".")
+        } else if std.text.is_ascii_digit(b) {
+            std.text.push_byte(mut out, b)
+        } else {
+            break
+        }
+        i += 1
+    }
+    if out.ends_with(".") { out[..out.len() - 1].clone() } else { out }
+}
+
+priv fn read_os(ua: str) -> (str, str) {
+    if ua.contains("Xbox") { return ("Xbox", "") }
+    if ua.contains("PlayStation") { return ("PlayStation", "") }
+    if ua.contains("Nintendo") { return ("Nintendo", "") }
+    if ua.contains("Windows Phone") { return ("Windows Phone", version_after(ua, "Windows Phone ")) }
+    if ua.contains("Windows") {
+        let nt = version_after(ua, "Windows NT ")
+        let name = match nt { "10.0" => "10", "6.3" => "8.1", "6.2" => "8", "6.1" => "7", "6.0" => "Vista", "5.1" | "5.2" => "XP", _ => "" }
+        return ("Windows", name)
+    }
+    if ua.contains("iPhone") || ua.contains("iPad") || ua.contains("iPod") {
+        let phone = version_after(ua, "iPhone OS ")
+        return ("iOS", if phone.is_empty() { version_after(ua, "CPU OS ") } else { phone })
+    }
+    if ua.contains("Android") { return ("Android", version_after(ua, "Android ")) }
+    if ua.contains("CrOS") { return ("ChromeOS", "") }
+    if ua.contains("Tizen") { return ("Tizen", version_after(ua, "Tizen ")) }
+    if ua.contains("Web0S") || ua.contains("webOS") { return ("webOS", "") }
+    if ua.contains("Mac OS X") || ua.contains("Macintosh") { return ("macOS", version_after(ua, "Mac OS X ")) }
+    if ua.contains("Linux") || ua.contains("X11") { return ("Linux", "") }
+    ("", "")
+}
+
+priv fn read_device(ua: str) -> str {
+    if ua.contains("Xbox") || ua.contains("PlayStation") || ua.contains("Nintendo") { return "console" }
+    let low = std.text.ascii_lower_str(ua)
+    if low.contains("smart-tv") || low.contains("smarttv") || low.contains("appletv") || low.contains("googletv") || low.contains("hbbtv") || low.contains("web0s") || low.contains("bravia") || low.contains("aftt") { return "tv" }
+    if ua.contains("Watch") { return "wearable" }
+    if ua.contains("iPad") || ua.contains("Tablet") || ua.contains("Silk/") { return "tablet" }
+    if ua.contains("iPhone") || ua.contains("iPod") || ua.contains("Mobi") || ua.contains("Windows Phone") { return "mobile" }
+    // Android tablets leave out `Mobile`.
+    if ua.contains("Android") { return "tablet" }
+    if ua.contains("Windows") || ua.contains("Macintosh") || ua.contains("Linux") || ua.contains("X11") || ua.contains("CrOS") { return "desktop" }
+    ""
+}
+
+/// SDKs and we spell some names differently. One browser gets one name, and the device tells phones apart.
+pub fn browser_name(sdk: str) -> str {
+    match sdk {
+        "Mobile Safari" => "Safari",
+        "Chrome iOS" => "Chrome",
+        "Firefox iOS" => "Firefox",
+        "Microsoft Edge" => "Edge",
+        "Android Mobile" => "Android Browser",
+        "Internet Explorer Mobile" => "Internet Explorer",
+        "Facebook Mobile" => "Facebook",
+        "Google Search App" => "Google App",
+        _ => short_name(sdk),
+    }
+}
+
+pub fn os_name(sdk: str) -> str {
+    match std.text.ascii_lower_str(sdk) {
+        "mac os x" | "macos" | "mac" | "darwin" | "osx" | "mac os" => "macOS",
+        "ios" | "iphone os" | "ipados" => "iOS",
+        "android" => "Android",
+        "windows" | "win32" | "windows_nt" => "Windows",
+        "linux" => "Linux",
+        "chrome os" | "chromeos" => "ChromeOS",
+        _ => short_name(sdk),
+    }
+}
+
+pub fn device_name(sdk: str) -> str {
+    match std.text.ascii_lower_str(sdk) {
+        "mobile" | "phone" | "smartphone" => "mobile",
+        "tablet" => "tablet",
+        "tv" => "tv",
+        "watch" | "wearable" => "wearable",
+        "desktop" | "web" => "desktop",
+        "console" => "console",
+        _ => "",
+    }
+}
+
+/// A client can send any text here, and the column is meant for a few dozen names.
+priv fn short_name(sdk: str) -> str { core.one_line(sdk[..sdk.floor_char_boundary(std.num.min(sdk.len(), 40))].trim()) }

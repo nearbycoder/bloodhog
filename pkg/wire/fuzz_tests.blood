@@ -1,0 +1,121 @@
+/// Whatever arrives, `wire` answers: a refusal, or a batch in which every event keeps the limits.
+namespace wire
+
+priv const PIECES: [str; 40] = [
+    "{", "}", "[", "]", ",", ":", "\"", "null", "true", "1e999", "-0", "\\u0000", "\\ud800", "\"\"", "[]", "{}", "9223372036854775808",
+    "\"event\":\"$$identify\",", "\"event\":\"\",", "\"uuid\":\"x\",", "\"distinct_id\":{},", "\"distinct_id\":\"undefined\",", "\"timestamp\":-1,", "\"timestamp\":\"9999-12-31T23:59:59Z\",",
+    "\"properties\":[],", "\"$$set\":{\"a\":1},", "\"$$groups\":{\"a b\":\"x\"},", "\"value\":\"12,5\",\"currency\":\"EUR\",", "\"$$current_url\":\"://\",", "\"batch\":", "\"sent_at\":0,", "\"offset\":1e300,",
+    "\"event\":\"purchase\",\"properties\":{\"value\":1e18}", "\"$$session_id\":[1],", "\"$$exception_list\":[{\"stacktrace\":{\"frames\":[7]}}],", "\"options\":{\"cookieless_mode\":true},",
+    "\\", "é", "\n", "\"api_key\":\"pk_2\",",
+]
+
+priv const SEEDS: [str; 5] = [
+    "{\"api_key\":\"pk_1\",\"batch\":[{\"event\":\"$$pageview\",\"uuid\":\"01a2c4a6-29ac-7094-8da4-a84d4b2c863c\",\"timestamp\":\"2026-12-29T11:59:00Z\",\"properties\":{\"distinct_id\":\"d1\",\"$$device_id\":\"d1\",\"$$lib\":\"web\",\"$$current_url\":\"https://shop.example.com/a?gclid=1\",\"$$set_once\":{\"plan\":null}}}],\"sent_at\":\"2026-12-29T12:00:00Z\"}",
+    "[{\"event\":\"purchase\",\"api_key\":\"pk_1\",\"distinct_id\":\"u1\",\"properties\":{\"value\":\"19.99\",\"currency\":\"eur\",\"transaction_id\":\"t\"}},{\"event\":\"refund\",\"distinct_id\":7,\"properties\":{\"value\":5}}]",
+    "{\"event\":\"$$exception\",\"token\":\"pk_1\",\"properties\":{\"$$exception_list\":[{\"type\":\"E\",\"value\":\"item 12\",\"stacktrace\":{\"frames\":[{\"filename\":\"/a/b.js\",\"function\":\"f\",\"in_app\":true}]}}]}}",
+    "{\"event\":\"$$groupidentify\",\"api_key\":\"pk_1\",\"distinct_id\":\"u\",\"properties\":{\"$$group_type\":\"company\",\"$$group_key\":\"k\",\"$$group_set\":{\"n\":[1,[2,[3]]]}}}",
+    "{\"event\":\"a\",\"api_key\":\"pk_1\",\"session_id\":\"s\",\"window_id\":\"w\",\"view_id\":\"v\",\"source\":\"ios\",\"release\":\"2.1\",\"consent\":\"denied\",\"groups\":{\"team\":4},\"options\":{\"process_person_profile\":false}}",
+]
+
+/// Removes, repeats, overwrites and inserts, a few times.
+priv fn mutate(start: Vec<u8>, mut t: std.Tape) -> Vec<u8> {
+    let data = start.clone()
+    for _ in 0..t.pick(6) {
+        let at = t.pick(data.len() + 1)
+        let len = std.num.min(t.pick(40), data.len() - at)
+        let out: Vec<u8> = data[..at].to_vec()
+        match t.pick(4) {
+            0 => {},
+            1 => {
+                for b in data[at..at + len] { out.push(b) }
+                for b in data[at..at + len] { out.push(b) }
+            },
+            2 => { for _ in 0..len { out.push(t.pick(256).to_u8()) } },
+            _ => {
+                for b in std.bytes.of_str(PIECES[t.pick(PIECES.len())]) { out.push(b) }
+                for b in data[at..at + len] { out.push(b) }
+            },
+        }
+        for b in data[at + len..] { out.push(b) }
+        data = out
+    }
+    data
+}
+
+priv fn is_whole(value: core.Value) -> bool {
+    match value {
+        .Json(text) => (try core.Value.from_json(text)).is_ok(),
+        .Num(x) => x.is_finite(),
+        _ => true,
+    }
+}
+
+/// Everything the packages behind this one rely on. Gives the first broken promise.
+priv fn broken(e: core.Event, mode: core.IdMode) -> str {
+    if e.name.is_empty() || e.name.len() > core.MAX_NAME_BYTES { return "name" }
+    if e.ts <= 0 || e.ts > e.received_at + FUTURE_MS { return "ts" }
+    if e.uuid.hi == 0 && e.uuid.lo == 0 { return "uuid" }
+    if e.distinct_id.len() > core.MAX_ID_BYTES || e.device.len() > core.MAX_ID_BYTES || e.session.len() > core.MAX_ID_BYTES { return "id length" }
+    if (e.id_kind is .None) != e.distinct_id.is_empty() { return "actor without id" }
+    if e.privacy.cookieless && (e.change is .Some(_) && e.name != "$$groupidentify" || !e.device.is_empty() || e.id_kind is .User | .Device) { return "cookieless" }
+    if mode is .Views && (!e.distinct_id.is_empty() || !e.device.is_empty() || !e.session.is_empty() || !e.groups.is_empty() || e.change is .Some(_)) { return "views" }
+    if e.groups.len() > core.GROUP_SLOTS { return "groups" }
+    if e.amount is .Some(_) != !e.currency.is_empty() { return "money" }
+    if e.path.len() > 4_096 || e.host.len() > 253 || e.screen.len() > 1_000 || e.browser.len() > 200 || e.os.len() > 200 { return "column length" }
+    if e.props.len() > core.MAX_PROPS { return "too many props" }
+    for p in e.props {
+        if p.key.is_empty() || p.key.len() > MAX_KEY_BYTES { return "key" }
+        if !is_whole(p.value) { return "json ${p.key}" }
+    }
+    if e.change is .Some(c) {
+        if c.link == e.distinct_id && !c.link.is_empty() || c.set.len() > core.MAX_PROPS || c.force_link { return "change" }
+        for p in c.set { if !is_whole(p.value) { return "json set ${p.key}" } }
+    }
+    ""
+}
+
+priv fn attempt(data: Vec<u8>, request: Request, mode: core.IdMode) -> str {
+    let opened = match try request.open(data) { .Ok(e) => e, .Err(why) => return if why.status() >= 400 && why.status() < 500 { "" } else { "status" } }
+    let b = opened.read(request, shop(), target(mode))
+    if b.accepted.len() + b.dropped.len() + b.warnings.count(.Duplicate) != opened.count() { return "lost an event" }
+    for a in b.accepted {
+        let wrong = broken(a.event, mode)
+        if !wrong.is_empty() { return wrong }
+    }
+    if (try core.Value.from_json(b.reply(request).body)).is_ok() { "" } else { "reply" }
+}
+
+test "a mutated body never breaks a promise" (_seed: u64, mut t: std.Tape) {
+    let mode = [core.IdMode.Consent, core.IdMode.Persistent, core.IdMode.Cookieless, core.IdMode.Views][t.pick(4)]
+    let (request, start) = if t.pick(3) == 0 {
+        let r = RECORDED[t.pick(RECORDED.len())].clone()
+        (request_of(r), unpack(bytes_of(r), r.encoding)?)
+    } else {
+        (post(["/e/", "/engage", "/i/v1/analytics/events"][t.pick(3)]), std.bytes.of_str(SEEDS[t.pick(SEEDS.len())]))
+    }
+    request.opt_out = t.pick(4) == 0
+    assert attempt(mutate(start, mut t), request, mode) == ""
+}
+
+test "a mutated wire body never breaks a promise" (_seed: u64, mut t: std.Tape) {
+    let r = RECORDED[t.pick(RECORDED.len())].clone()
+    assert attempt(mutate(bytes_of(r), mut t), request_of(r), .Persistent) == ""
+}
+
+priv fn odd_request(word: str, encoding: str) -> Request {
+    Request { path: word.clone(), query: "data=$word&k=$word", encoding: encoding.clone(), authorization: "Bearer $word", origin: word.clone(), user_agent: word.clone(), sdk_info: word.clone(), sent_at: word.clone(), received_at: NOW }
+}
+
+test "random headers are answered" (_seed: u64, mut t: std.Tape) {
+    let raw = t.bytes(40)
+    let r = odd_request(std.text.from_utf8_lossy(raw), ["", "br", "deflate", "gzip", "x"][t.pick(5)])
+    assert attempt(std.bytes.of_str(SEEDS[4].replace("pk_1", "")), r, .Consent) == ""
+    assert Route.of(r.path) is .None || r.path.starts_with("/")
+}
+
+test "random bytes are answered" (_seed: u64, mut t: std.Tape) {
+    let body = t.bytes(400)
+    let r = Request { path: "/e", encoding: ["", "br", "deflate", "gzip", "zstd"][t.pick(5)].clone(), received_at: NOW }
+    assert attempt(body, r, .Consent) == ""
+    assert match try r.flag_call(body) { .Ok(c) => c.key.len() > 0, .Err(_) => true }
+}

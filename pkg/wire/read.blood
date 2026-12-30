@@ -1,0 +1,360 @@
+/// From an opened request to clean events. One bad event is dropped with a reason and never costs the
+/// others.
+namespace wire
+
+/// Where events go, and what the server knows about whoever sent them.
+@derive(Eq, Show)
+pub struct Target {
+    pub main: core.Dataset
+    /// Takes pages on `localhost`. Without it they go to `main`, marked as internal.
+    pub dev: Option<core.Dataset> = .None
+    /// Sent with a secret key.
+    pub trusted: bool = false
+    /// The visitor's address. Used for the daily id and never part of the result.
+    pub ip: str = ""
+    pub country: str = ""
+    pub r#region: str = ""
+    /// The address or the account is the owner's own.
+    pub internal: bool = false
+    pub salts: Vec<Salt> = []
+    /// Query keys that stay in stored URLs.
+    pub keep_query: Vec<str> = []
+    /// The site routes after `#`.
+    pub hash_routes: bool = false
+    /// Random and new for each request. Makes the ids of events that came without one.
+    pub seed: [u8; 32]
+}
+
+/// Why one event was not kept. The name goes back to the client.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Drop {
+    BlankEvent
+    EventNameTooLong
+    NotAnObject
+    Malformed
+    TooLarge
+    MissingDistinctId
+    MissingAlias
+    BadGroup
+    /// The event names another key than the request.
+    WrongKey
+    NeedsSecretKey
+    OlderThanRetention
+    /// Recordings and the like.
+    NotSupported
+    /// It only says who somebody is, and this site keeps no visitors.
+    ViewsOnly
+}
+
+@derive(Eq, Show)
+pub struct Accepted {
+    pub dataset: u32
+    pub event: core.Event
+    /// The end user's address as their backend sent it, for the country lookup. Never store it.
+    pub geo_ip: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Dropped {
+    /// As the client wrote it, because it looks the answer up by this. May be empty.
+    pub uuid: str
+    pub event: str
+    pub reason: Drop
+}
+
+/// Every event of the request is in `accepted`, in `dropped`, or counted as `.Duplicate`.
+@derive(Eq, Show)
+pub struct Batch {
+    pub accepted: Vec<Accepted> = []
+    pub dropped: Vec<Dropped> = []
+    pub warnings: Tally = Tally {}
+    pub historical: bool = false
+}
+
+priv struct Reader {
+    request: Request
+    site: core.Site
+    target: Target
+    key: str
+    client_now: Option<i64>
+}
+
+pub fn Envelope.read(e: Envelope, request: Request, site: core.Site, target: Target) -> Batch {
+    let out = Batch { historical: e.historical }
+    let reader = Reader { request: request.clone(), site: site.clone(), target: target.clone(), key: e.key.clone(), client_now: e.client_now }
+    let known: std.Map<std.Uuid, bool> = std.Map.new()
+    for i in 0..e.spans.len() {
+        let (from, to) = e.spans[i]
+        let label = Dropped { uuid: "", event: "", reason: .Malformed }
+        let one = reader.one(e.json[from..to], i, mut label, mut out.warnings) catch {
+            std.json.Bad { .. } => {
+                out.dropped.push(label)
+                continue
+            },
+            why => {
+                out.dropped.push(Dropped { uuid: label.uuid, event: label.event, reason: why })
+                continue
+            },
+        }
+        if known.contains(one.event.uuid) {
+            out.warnings.add(.Duplicate)
+            continue
+        }
+        known.insert(one.event.uuid, true)
+        out.accepted.push(one)
+    }
+    out
+}
+
+/// `label` gets what a refusal has to name.
+priv fn Reader.one(r: Reader, raw: [u8], index: u64, mut label: Dropped, mut seen: Tally) -> Accepted fails { Drop, std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    if !(c.kind()? is .Object) { fail Drop.NotAnObject }
+    if c.get_field("uuid")? is .Some(u) { label.uuid = cut(text_of(u)?, core.MAX_NAME_BYTES) }
+    let name = match c.get_field("event")? { .Some(n) => core.one_line(text_of(n)?), .None => "" }
+    if name.is_empty() && Route.of(r.request.path) is .Some(.Engage) { name = "$$set" }
+    label.event = cut(name, core.MAX_NAME_BYTES)
+    if name.is_empty() { fail Drop.BlankEvent }
+    if name.len() > core.MAX_NAME_BYTES { fail Drop.EventNameTooLong }
+    if name == "$$snapshot" || name == "$$snapshot_items" || name == "$$performance_event" { fail Drop.NotSupported }
+    if raw.len() > core.max_event_bytes(name) { fail Drop.TooLarge }
+
+    let large = core.max_event_bytes(name) > core.MAX_EVENT_BYTES
+    let rules = Rules { keep: r.target.keep_query.clone(), max_text: if large { core.max_event_bytes(name) } else { core.MAX_TEXT_BYTES } }
+    let f = read_facts(raw, name, rules, mut seen)?
+    if !f.key.is_empty() && f.key != r.key { fail Drop.WrongKey }
+    if f.lib.is_empty() { name_sdk(r.request.sdk_info, mut f) }
+    r.build(f, index, rules, mut seen)?
+}
+
+priv fn name_sdk(info: str, mut f: Facts) {
+    let t = core.one_line(cut(info.trim(), 100))
+    let slash: Option<u64> = try t.rfind("/")
+    let .Some(i) = slash else { return }
+    f.lib = t[..i].clone()
+    fill(mut f.lib_version, t[i + 1..].clone())
+}
+
+priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Tally) -> Accepted fails { Drop } {
+    let to = r.target
+    let url = Url.parse(f.url)
+    let sent_agent = if f.agent.is_empty() { r.request.user_agent.clone() } else { f.agent.clone() }
+    let source = source_of(f, url, r.request.origin, sent_agent)
+    let is_client = source is .Web | .Ios | .Android | .Desktop
+    let host = match url { .Some(u) => u.host.clone(), .None => host_of(f.host) }
+    let local = source is .Web && core.is_local_host(host)
+    if !(source is .Web) && core.is_local_host(host) { host = "" }
+    let set = to.main
+    if local && to.dev is .Some(dev) { set = dev }
+    let views = set.id_mode is .Views
+    if views && says_who(f.name) { fail .ViewsOnly }
+
+    let moment = r.time_of(f, mut seen)
+    let day: i64 = 86_400_000
+    if set.keep_days > 0 && moment.ts < r.request.received_at - set.keep_days.to_i64() * day { fail .OlderThanRetention }
+
+    // The address of a backend, and the user agent of an app's HTTP library, say nothing about a person.
+    let agent_text = if !f.agent.is_empty() || source is .Web || (source is .Desktop && sent_agent.starts_with("Mozilla/")) { sent_agent } else { "" }
+    let agent = Agent.parse(agent_text)
+    let actor = if views {
+        Actor { privacy: core.Privacy { consent: consent_of(f.consent), opt_out: r.request.opt_out } }
+    } else {
+        let daily = daily_id(to.salts, set.id, moment.ts, to.ip, r.request.user_agent)
+        actor_of(f, source, set.id_mode, r.request.opt_out, daily, mut seen)
+    }
+    let change = change_of(f, actor, to.trusted, mut seen)?
+
+    let path = match url { .Some(u) => u.page(rules.keep, to.hash_routes), .None => if f.path.is_empty() { "" } else { path_of(f.path) } }
+    if source is .Web && !local && !is_listed(host, path, r.site) { seen.add(.UnknownHost) }
+    let screen = core.one_line(cut(f.screen, core.MAX_NAME_BYTES))
+    let no_click = r.request.opt_out && !(actor.privacy.consent is .Granted)
+    let entry = entry_of(f, url, host, screen, source, r.site, rules, to.hash_routes, views, no_click)
+    let uuid = r.uuid_of(f.uuid, moment.ts, index, mut seen)
+    let country = country_code(f.country)
+    let geo_ip = if !is_client && country.is_empty() && f.ip.len() <= 45 { f.ip.clone() } else { "" }
+    if is_client {
+        country = country_code(to.country)
+    }
+
+    let e = core.Event {
+        ts: moment.ts,
+        client_ts: moment.client_ts,
+        received_at: r.request.received_at,
+        uuid,
+        name: f.name.clone(),
+        distinct_id: actor.id,
+        id_kind: actor.kind,
+        device: actor.device,
+        session: if views { "" } else { short_id(f.session, mut seen) },
+        window: if views { "" } else { short_id(f.window, mut seen) },
+        view: short_id(if f.view.is_empty() && f.name == "$$pageleave" { f.previous_view } else { f.view }, mut seen),
+        groups: if views { [] } else { f.groups.clone() },
+        source,
+        trusted: to.trusted,
+        traffic: traffic_of(f, agent, source, to.internal || (local && to.dev is .None)),
+        privacy: actor.privacy,
+        host,
+        path,
+        screen,
+        country,
+        r#region: if is_client { to.r#region.clone() } else { cut(core.one_line(f.r#region), 16) },
+        browser: if agent.browser.is_empty() { browser_name(f.browser) } else { agent.browser.clone() },
+        os: if f.os.is_empty() { agent.os.clone() } else { os_name(f.os) },
+        device_type: if device_name(f.device_type).is_empty() { agent.device.clone() } else { device_name(f.device_type) },
+        release: release_of(f, source),
+        entry,
+        change,
+        props: f.props.clone(),
+    }
+    lift_money(f, r.site.currency, mut e, mut seen)
+    finish_props(f, agent, mut e)
+    Accepted { dataset: set.id, event: e, geo_ip }
+}
+
+/// Events with no meaning but who somebody is.
+priv fn says_who(name: str) -> bool {
+    match name { "$$identify" | "$$create_alias" | "$$merge_dangerously" | "$$groupidentify" | "$$set" => true, _ => false }
+}
+
+priv fn Reader.time_of(r: Reader, f: Facts, mut seen: Tally) -> Moment {
+    let said = read_time(f.time)
+    if said is .None && !(f.time is .Null) && !f.time.text().is_empty() { seen.add(.BadTime) }
+    let ago: Option<i64> = match f.ago.number() { .Some(ms) if ms >= 0.0 && ms < 1.0e15 => .Some(ms.to_i64()), _ => .None }
+    let m = correct(said, ago, if f.no_skew { .None } else { r.client_now }, r.request.received_at)
+    if m.warn is .Some(w) { seen.add(w) }
+    m
+}
+
+/// The client's id, in any spelling. Other text still gives the same id each time it is sent, so a
+/// retry is found out.
+priv fn Reader.uuid_of(r: Reader, text: str, ts: i64, index: u64, mut seen: Tally) -> std.Uuid {
+    if text.is_empty() {
+        seen.add(.NoUuid)
+        return r.new_uuid(ts, index)
+    }
+    let plain = text.clone()
+    if plain.starts_with("urn:uuid:") { plain = plain[9..].clone() }
+    if plain.starts_with("{") && plain.ends_with("}") { plain = plain[1..plain.len() - 1].clone() }
+    if plain.len() == 32 && plain.floor_char_boundary(8) == 8 && plain.is_ascii() { plain = "${plain[..8]}-${plain[8..12]}-${plain[12..16]}-${plain[16..20]}-${plain[20..]}" }
+    if (try std.Uuid.parse(plain)) is .Ok(id) {
+        if id.hi != 0 || id.lo != 0 { return id }
+        seen.add(.BadUuid)
+        return r.new_uuid(ts, index)
+    }
+    seen.add(.BadUuid)
+    let h: [u8; 32] = std.hash.blake3(text)
+    std.Uuid { hi: (std.bytes.load_u64_be(h, 0) & 0xffff_ffff_ffff_0fff) | 0x8000, lo: (std.bytes.load_u64_be(h, 8) & std.uuid.LOW_BITS) | 0x8000_0000_0000_0000 }
+}
+
+priv fn Reader.new_uuid(r: Reader, ts: i64, index: u64) -> std.Uuid {
+    let h = std.crypto.hmac_sha256(r.target.seed, "$index")
+    let ms = std.num.min(ts.to_u64(), 0xffff_ffff_ffff)
+    std.Uuid.v7_from(ms, std.bytes.load_u64_be(h, 0) & 0xfff, std.bytes.load_u64_be(h, 8) & std.uuid.LOW_BITS)
+}
+
+priv fn short_id(id: str, mut seen: Tally) -> str {
+    if id.is_empty() { return "" }
+    if id.len() > core.MAX_NAME_BYTES || is_junk_id(id) {
+        seen.add(.BadId)
+        return ""
+    }
+    id.clone()
+}
+
+priv fn country_code(text: str) -> str {
+    if text.len() != 2 || !std.text.is_ascii_alpha(text.byte(0)) || !std.text.is_ascii_alpha(text.byte(1)) { return "" }
+    std.text.ascii_upper_str(text)
+}
+
+priv fn traffic_of(f: Facts, agent: Agent, source: core.Source, internal: bool) -> core.Traffic {
+    if internal || f.internal { return .Internal }
+    if agent.bot || f.browser_type == "bot" { return .Bot }
+    if f.ci { return .Ci }
+    if source is .Cli {
+        for p in f.props {
+            if p.key == "ci" && (p.value is .Bool(true) || p.value.text() == "true" || p.value.text() == "1") { return .Ci }
+        }
+    }
+    .Normal
+}
+
+/// iOS 2.1 and Android 2.1 are different programs.
+priv fn release_of(f: Facts, source: core.Source) -> str {
+    let version = core.one_line(cut(if f.release.is_empty() { f.app_version } else { f.release }, 100))
+    if version.is_empty() { return "" }
+    match source { .Ios => "iOS $version", .Android => "Android $version", _ => version }
+}
+
+/// Moves `value`, `currency` and `transaction_id` to their columns when they are money. What cannot
+/// be read stays a property.
+priv fn lift_money(f: Facts, site_currency: str, mut e: core.Event, mut seen: Tally) {
+    let sale = f.name == "purchase" || f.name == "refund"
+    let has_value = !(f.value is .Null)
+    if has_value && (sale || !f.currency.is_empty()) {
+        if f.currency.is_empty() { seen.add(.NoCurrency) }
+        let said = if f.currency.is_empty() { site_currency.clone() } else { f.currency.clone() }
+        match try core.Money.parse(f.value.text(), said) {
+            .Ok(m) => {
+                e.amount = .Some(if f.name == "refund" && m.minor > 0 { 0 - m.minor } else { m.minor })
+                e.currency = m.currency
+            },
+            .Err(_) => seen.add(.BadMoney),
+        }
+    }
+    if e.amount is .None {
+        if has_value { e.props.push(core.Prop { key: "value", value: f.value.clone() }) }
+        if !f.currency.is_empty() { e.props.push(core.Prop { key: "currency", value: .Str(cut(f.currency, 40)) }) }
+    }
+    if f.txn.is_empty() { return }
+    if (sale || e.amount is .Some(_)) && f.txn.len() <= core.MAX_NAME_BYTES { e.txn = f.txn.clone() } else { e.props.push(core.Prop { key: "transaction_id", value: .Str(cut(f.txn, core.MAX_NAME_BYTES)) }) }
+}
+
+/// Properties that need more than their own value.
+priv fn finish_props(f: Facts, agent: Agent, mut e: core.Event) {
+    if !f.lib.is_empty() { put(mut e.props, "$$lib", .Str(cut(core.one_line(f.lib), 60))) }
+    if !f.lib_version.is_empty() { put(mut e.props, "$$lib_version", .Str(cut(core.one_line(f.lib_version), 60))) }
+    if !f.release.is_empty() && !f.app_version.is_empty() { put(mut e.props, "$$app_version", .Str(cut(core.one_line(f.app_version), 60))) }
+    if f.browser_version.number() is .Some(_) || f.browser_version is .Str(_) {
+        put(mut e.props, "$$browser_version", if f.browser_version is .Str(s) { .Str(cut(s, 60)) } else { f.browser_version.clone() })
+    } else if agent.version > 0 {
+        put(mut e.props, "$$browser_version", .Int(agent.version.to_i64()))
+    }
+    let os_version = if f.os_version.is_empty() { agent.os_version.clone() } else { cut(core.one_line(f.os_version), 60) }
+    if !os_version.is_empty() { put(mut e.props, "$$os_version", .Str(os_version)) }
+    if f.engaged_ms.number() is .Some(ms) && ms > 0.0 {
+        put(mut e.props, core.P_ENGAGED_MS, .Int(if ms > core.SESSION_MAX_MS.to_f64() { core.SESSION_MAX_MS } else { ms.to_i64() }))
+    }
+    if e.entry is .None && f.lib != "web" { keep_tags(f.tagged, mut e.props) }
+    if f.name == "$$exception" { mark_failure(mut e) }
+}
+
+/// Campaign fields a backend set by hand. There is no visit to hold them.
+priv fn keep_tags(t: core.Entry, mut props: Vec<core.Prop>) {
+    for (key, value) in [("utm_source", t.utm_source.clone()), ("utm_medium", t.utm_medium.clone()), ("utm_campaign", t.utm_campaign.clone()), ("utm_term", t.utm_term.clone()), ("utm_content", t.utm_content.clone())] {
+        if !value.is_empty() { put(mut props, key, .Str(value.clone())) }
+    }
+}
+
+/// A client may name its own grouping key. The rest is worked out here, so every SDK groups alike.
+priv fn mark_failure(mut e: core.Event) {
+    let made = match e.prop("$$exception_list") {
+        .Json(list) => (try read_failure(list)).ok() ?? Failure {},
+        _ => Failure {},
+    }
+    if made.key.is_empty() { made = plain_failure(e.prop(core.P_ERROR_TYPE).text(), e.prop(core.P_ERROR_MESSAGE).text()) }
+    let own = if e.prop(core.P_ERROR_KEY) is .Str(s) { core.one_line(s.trim()) } else { "" }
+    put(mut e.props, core.P_ERROR_KEY, .Str(if own.is_empty() || own.len() > 100 { made.key } else { own }))
+    put(mut e.props, core.P_ERROR_TYPE, .Str(made.kind))
+    put(mut e.props, core.P_ERROR_MESSAGE, .Str(made.message))
+}
+
+priv fn put(mut props: Vec<core.Prop>, key: str, move value: core.Value) {
+    for i in 0..props.len() {
+        if props[i].key == key {
+            props[i].value = value
+            return
+        }
+    }
+    props.push(core.Prop { key: key.clone(), value })
+}

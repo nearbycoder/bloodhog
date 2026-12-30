@@ -1,0 +1,146 @@
+/// From the bytes on the wire to JSON. Looks at the bytes, not at the headers: posthog-js sends gzip
+/// as `text/plain` with no `Content-Encoding`, and a proxy may unpack a body but keep the header.
+namespace wire
+
+pub const MAX_WIRE_BYTES: u64 = 20_971_520
+/// The most any one layer may unpack to.
+pub const MAX_BODY_BYTES: u64 = 67_108_864
+/// Form, base64, gzip and the JSON inside is the deepest real client.
+priv const MAX_LAYERS: u64 = 4
+
+/// Why a whole request is refused. Nothing of it is stored.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Refusal {
+    EmptyBody
+    TooLarge
+    TooManyEvents
+    UnknownEncoding
+    /// The LZ-string encoding of SDKs from before 2021.
+    OldEncoding
+    NotDecodable
+    NotJson
+    NoEvents
+    NoKey
+    /// The header and the body name different keys.
+    TwoKeys
+}
+
+pub fn Refusal.status(r: Refusal) -> u16 {
+    match r {
+        .EmptyBody | .OldEncoding | .NotDecodable | .NotJson | .NoEvents => 400,
+        .NoKey | .TwoKeys => 401,
+        .TooLarge | .TooManyEvents => 413,
+        .UnknownEncoding => 415,
+    }
+}
+
+/// What to send instead.
+pub fn Refusal.about(r: Refusal) -> str {
+    match r {
+        .EmptyBody => "the body is empty: send a JSON object with an event name",
+        .TooLarge => "the body is too large: send at most 20 MiB, or 64 MiB after decompression, and split the batch",
+        .TooManyEvents => "too many events in one request: send at most 1000",
+        .UnknownEncoding => "unknown Content-Encoding: use gzip, deflate, br, zstd or none",
+        .OldEncoding => "lz64 bodies are not supported: update the SDK, or send gzip or plain JSON",
+        .NotDecodable => "the body could not be decompressed or decoded",
+        .NotJson => "the body is not valid JSON",
+        .NoEvents => "no event found: send {\"event\": \"name\"} or {\"batch\": [...]}",
+        .NoKey => "no key found: send the header Authorization: Bearer KEY, or api_key in the body",
+        .TwoKeys => "the Authorization header and the body name different keys",
+    }
+}
+
+/// The JSON in `raw`, with every layer of packing removed. `hint` is the `Content-Encoding` header,
+/// used only for formats that cannot be told from their bytes.
+pub fn unpack(raw: [u8], hint: str) -> Vec<u8> fails { Refusal } {
+    if raw.len() > MAX_WIRE_BYTES { fail .TooLarge }
+    let encoding = std.text.ascii_lower_str(hint.trim())
+    let data = raw.to_vec()
+    let hinted = false
+    for _ in 0..MAX_LAYERS {
+        let start = first_byte(data)
+        if start == data.len() { fail .EmptyBody }
+        let b = data[start]
+        if b == '{' || b == '[' { return if b == data[0] { move data } else { data[start..].to_vec() } }
+        if data.len() > 2 && data[0] == 0x1f && data[1] == 0x8b {
+            data = gunzip(data)?
+        } else if data.len() > 4 && std.bytes.load_u32_le(data, 0) == 0xfd2f_b528 {
+            data = unzstd(data)?
+        } else if !hinted && encoding == "deflate" {
+            hinted = true
+            data = inflate(data)?
+        } else if !hinted && encoding == "br" {
+            hinted = true
+            data = unbrotli(data)?
+        } else if form_field(data) is .Some(inner) {
+            data = inner.into_bytes().into_vec()
+        } else if !hinted && !is_known(encoding) {
+            fail .UnknownEncoding
+        } else {
+            data = unbase64(data[start..])?
+        }
+    }
+    fail .NotDecodable
+}
+
+priv fn is_known(encoding: str) -> bool {
+    match encoding { "" | "identity" | "gzip" | "x-gzip" | "deflate" | "br" | "zstd" => true, _ => false }
+}
+
+priv fn first_byte(data: [u8]) -> u64 {
+    let i: u64 = if data.len() > 2 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { 3 } else { 0 }
+    while i < data.len() && (data[i] == ' ' || data[i] == '\n' || data[i] == '\r' || data[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn gunzip(data: [u8]) -> Vec<u8> fails { Refusal } {
+    std.compress.gzip.decompress(data, MAX_BODY_BYTES) catch {
+        std.compress.gzip.Error.OutputTooLarge => fail Refusal.TooLarge,
+        _ => fail Refusal.NotDecodable,
+    }
+}
+
+priv fn unzstd(data: [u8]) -> Vec<u8> fails { Refusal } {
+    std.compress.zstd.decompress(data, MAX_BODY_BYTES) catch {
+        std.compress.zstd.Error.OutputTooLarge => fail Refusal.TooLarge,
+        _ => fail Refusal.NotDecodable,
+    }
+}
+
+priv fn inflate(data: [u8]) -> Vec<u8> fails { Refusal } {
+    std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: MAX_BODY_BYTES }) catch {
+        std.compress.deflate.Error.OutputTooLarge => fail Refusal.TooLarge,
+        _ => fail Refusal.NotDecodable,
+    }
+}
+
+priv fn unbrotli(data: [u8]) -> Vec<u8> fails { Refusal } {
+    brotli.decompress(data, MAX_BODY_BYTES) catch {
+        brotli.Error.OutputTooLarge => fail Refusal.TooLarge,
+        _ => fail Refusal.NotDecodable,
+    }
+}
+
+/// The `data` field of a form body, or `.None` when this is not a form.
+priv fn form_field(data: [u8]) -> Option<str> {
+    let head = std.text.from_utf8_lossy(data[..std.num.min(data.len(), 256)])
+    if !head.starts_with("data=") && !head.contains("&data=") { return .None }
+    query_value(std.text.from_utf8_lossy(data), "data")
+}
+
+/// Both alphabets, with or without padding. A form decoder may have turned `+` into a space.
+priv fn unbase64(data: [u8]) -> Vec<u8> fails { Refusal } {
+    let text = std.bytes.Bytes.with_capacity(data.len())
+    for b in data {
+        match b {
+            ' ' | '-' => text.push_byte('+'),
+            '_' => text.push_byte('/'),
+            '\n' | '\r' => {},
+            _ => text.push_byte(b),
+        }
+    }
+    let out = std.enc.base64_decode_vec_with(text.view_of(), .Standard, .Lenient) catch { _ => fail Refusal.NotDecodable }
+    if out.is_empty() { fail .NotDecodable }
+    out
+}
