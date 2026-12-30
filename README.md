@@ -99,7 +99,7 @@ chatgpt.com|766|1783|827|36%|65.75|119.61|65|8.5%
 
 You need Docker with Compose 2.24 or newer, on amd64 or arm64. The three lines at the top start it: the branch `production` names the newest image that passed every check, and the last line shows the setup token.
 
-Open <http://127.0.0.1:8080> in Chrome and enter the token. The pages lead you through the first user and the first site, show the line to put into it, and say when the first event is there.
+Open <http://127.0.0.1:8080> in Chrome and enter the token. (Safari needs [one setting](docs/self-hosting.md#first-login) as long as there is no HTTPS.) The pages lead you through the first user and the first site, show the line to put into it, and say when the first event is there.
 
 The command line does the same:
 
