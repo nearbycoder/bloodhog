@@ -1,3 +1,5 @@
+<img src="app/assets/icon.svg" width="96" height="96" alt="A red hog whose head is a drop of blood">
+
 # bloodhog
 
 Product analytics that you run yourself, for any web app or application: a SaaS, a shop, a blog, a game, a phone app, a backend or a command line. One container holds many sites. People and AI agents ask it the same questions and get the same answers.

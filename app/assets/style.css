@@ -47,8 +47,7 @@ ul, ol { padding: 0; list-style: none; }
 /* the frame */
 .top { background: var(--bar); color: var(--bar-ink); display: flex; align-items: center; gap: 4px 22px; padding: 0 max(20px, calc((100vw - 1320px) / 2)); min-height: 48px; view-transition-name: top; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 620; font-size: 15px; letter-spacing: -.01em; text-decoration: none; padding: 6px 0; }
-.mark svg { width: 24px; height: 24px; display: block; fill: none; stroke-linecap: round; }
-.m1 { stroke: #4d5c58; } .m2 { stroke: #e4506a; stroke-width: 2.2; }
+.mark svg { width: 26px; height: 26px; display: block; }
 .menu { display: flex; gap: 2px; align-self: stretch; }
 .menu a { display: flex; align-items: center; padding: 0 12px; color: var(--bar-soft); text-decoration: none; box-shadow: inset 0 0 0 transparent; }
 .menu a:hover { color: var(--bar-ink); }
