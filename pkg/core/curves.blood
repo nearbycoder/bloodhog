@@ -58,16 +58,18 @@ priv fn Run.at(r: Run, day: i64) -> Option<(f64, f64)> {
 pub fn Board.has_weeks(b: Board) -> bool { b.interval is .Day && b.buckets.len() >= WEEK * 2 }
 
 /// The mean of each day and the six before it, which can lie before the range. A rate is that of the seven days together.
-/// Nothing for a day that is not over, and for the first days of a site.
+/// Nothing for a day that is not over or not the site's own, and for the first days of a site.
 pub fn Board.site_weeks(b: Board, x: BoardSite, m: Metric, before: bool = false) -> Vec<Option<f64>> {
     if !b.has_weeks() { return x.points(m, before) }
-    means([x.run(m, before)], m, b.buckets.len())
+    let all = means([x.run(m, before)], m, b.buckets.len())
+    [if x.covers[i] is .Outside { .None } else { all[i] } for i in 0..all.len()]
 }
 
 /// The same for all sites together. A day counts when it is over for all of them.
 pub fn Board.weeks(b: Board, m: Metric, before: bool = false) -> Vec<Option<f64>> {
     if !b.has_weeks() { return b.points(m, before) }
-    means([x.run(m, before) for x in b.sites if x.has(m)], m, b.buckets.len())
+    let all = means([x.run(m, before) for x in b.sites if x.has(m)], m, b.buckets.len())
+    [if b.is_shared(i, m, before) { all[i] } else { .None } for i in 0..all.len()]
 }
 
 priv fn means(runs: Vec<Run>, m: Metric, days: u64) -> Vec<Option<f64>> {
@@ -99,7 +101,8 @@ priv fn sum_at(runs: Vec<Run>, m: Metric, day: i64) -> Option<(f64, f64)> {
 }
 
 /// How far a site is from where it began: 0.5 is half as much again as in its first week of the range. Nothing when that
-/// week had fewer than `GROWTH_FLOOR` visitors (or views, where views are counted), and nothing for a range in hours.
+/// week had fewer than `GROWTH_FLOOR` visitors (or views, where views are counted), nothing for
+/// what is before that week or not over, which would look like a loss, and nothing for a range in hours.
 pub fn Board.growth(b: Board, x: BoardSite, m: Metric, weeks: bool) -> Option<Vec<Option<f64>>> {
     let length: u64 = match b.interval { .Day => WEEK, .Week => 1, _ => return .None }
     let first = x.first_full() ?? return .None
@@ -115,5 +118,5 @@ pub fn Board.growth(b: Board, x: BoardSite, m: Metric, weeks: bool) -> Option<Ve
     if people < GROWTH_FLOOR || sum <= 0.0 || of == 0.0 { return .None }
     let base = sum / of
     let list = if weeks { b.site_weeks(x, m) } else { x.points(m) }
-    .Some([match v { .Some(n) => .Some(n / base - 1.0), .None => .None } for v in list])
+    .Some([match list[i] { .Some(n) if i >= first && x.covers[i] is .Whole => .Some(n / base - 1.0), _ => .None } for i in 0..list.len()])
 }
