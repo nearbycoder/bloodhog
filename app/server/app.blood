@@ -51,14 +51,15 @@ priv fn accepts_gzip(header: str) -> bool {
     false
 }
 
-/// An answer of the API, packed when that helps and the client takes it.
+/// Packed when that helps and the client takes it.
+priv fn packed(req: http.Request, status: u16, move body: str) -> http.Response {
+    if body.len() <= 1_024 || !accepts_gzip(req.header("Accept-Encoding") ?? "") { return http.Response.text(status, move body) }
+    http.Response.bytes(status, std.compress.gzip.compress_level(body, 4)).with_header("Content-Encoding", "gzip")
+}
+
+/// An answer of the API.
 priv fn reply(req: http.Request, status: u16, content_type: str, move body: str) -> http.Response {
-    let base = if body.len() > 1_024 && accepts_gzip(req.header("Accept-Encoding") ?? "") {
-        http.Response.bytes(status, std.compress.gzip.compress_level(body, 4)).with_header("Content-Encoding", "gzip")
-    } else {
-        http.Response.text(status, move body)
-    }
-    base.with_content_type(content_type).with_header("Vary", "Accept, Accept-Encoding").with_header("Cache-Control", "no-store")
+    packed(req, status, move body).with_content_type(content_type).with_header("Vary", "Accept, Accept-Encoding").with_header("Cache-Control", "no-store")
 }
 
 priv const JSON: str = "application/json; charset=utf-8"

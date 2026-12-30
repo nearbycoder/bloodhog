@@ -167,3 +167,32 @@ test "names past the cap are counted together, said to be, and found one by one"
         assert list.rows.len() == 2 && list.rows.all({ r => r.any({ c => c.text() == "finish" }) })
     }
 }
+
+test "followed links are named as such, and views are never called visitors" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let page = make(d, s, "page", "docs", ["convert=/play"], .Views)?
+        let seen = event(1, "$$pageview", "", NOON - 9_000)
+        seen.id_kind = .None
+        seen.view = "v1"
+        seen.entry = .Some(core.Entry { referrer: "news.example" })
+        let gone = seen.clone()
+        gone.uuid = number(2)
+        gone.name = "/play"
+        put(s, page, [seen, gone])?
+
+        let a = d.overview(s, admin(), core.OverviewArgs {})?
+        assert cell(a, "page", "views") == "1" && cell(a, "page", "conversions") == "1"
+        assert note(a, "conversions are views that led to @convert") && note(a, "/play: links followed from pages with the counter")
+        assert !a.cols.contains("visitors") && !a.cols.contains("sessions")
+
+        let q = core.Query { kind: .Trend, sites: ["page"], events: ["@convert"], measure: "events", by: .Some("referrer"), interval: .Total }
+        let by = d.query(s, admin(), q)?
+        assert row(by, "news.example") == "news.example|1" && note(by, "People who got there any other way are not counted")
+        assert !note(d.query(s, admin(), core.Query { events: ["$$pageview"], ..q.clone() })?, "links followed")
+        // Nobody can be counted here.
+        assert code_of(try d.query(s, admin(), core.Query { measure: "users", ..q.clone() })) != "ok"
+    }
+}

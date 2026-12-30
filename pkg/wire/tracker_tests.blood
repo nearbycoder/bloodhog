@@ -1,0 +1,39 @@
+/// The browser counter, and how its events are read.
+namespace wire
+
+test "a site that counts views gets the program that cannot store" {
+    let site = shop()
+    site.goals = [core.Goal.parse("convert=/play|joined")?]
+    for (mode, name) in [(core.IdMode.Views, "views"), (core.IdMode.Cookieless, "cookieless"), (core.IdMode.Consent, "consent"), (core.IdMode.Persistent, "persistent")] {
+        let r = tracker_reply("bhp_1", site, mode)
+        assert r.status == 200 && r.content_type.starts_with("text/javascript")
+        assert r.body.ends_with(")({\"k\":\"bhp_1\",\"m\":\"$name\",\"g\":[\"/play\"]});\n")
+        assert r.body.contains("localStorage") == !(mode is .Views)
+        for word in ["cookie", "sessionStorage", "indexedDB"] { assert !r.body.replace("cookieless", "").contains(word) }
+    }
+}
+
+test "a goal cannot break out of the program" {
+    let site = shop()
+    site.goals = [core.Goal { name: "convert", any: [core.Match { event: "/a\"});alert(1);//" }] }]
+    assert tracker_reply("bhp_1", site, .Views).body.ends_with("\"g\":[\"/a\\\"});alert(1);//\"]});\n")
+}
+
+test "a followed link has the source of the view it left, in every id mode" {
+    let sent = "{\"event\":\"/play\",\"view_id\":\"v1\",\"properties\":{\"$$current_url\":\"https://shop.example.com/a?utm_source=news\",\"$$referrer\":\"https://news.example\",\"$$lib\":\"bloodhog\"}}"
+    for mode in [core.IdMode.Views, core.IdMode.Cookieless, core.IdMode.Persistent] {
+        let e = only(sent, mode)?
+        assert e.name == "/play" && e.view == "v1" && e.path == "/a"
+        assert entry(e)?.referrer == "news.example" && entry(e)?.utm_source == "news"
+        // A view reached inside the site did not come from the source again. Where there are visits, the
+        // first page of the visit decides.
+        let inner = only(sent.replace("https://news.example", "https://shop.example.com").replace("?utm_source=news", ""), mode)?
+        if mode is .Views { assert inner.entry is .None } else { assert entry(inner)?.referrer.is_empty() && entry(inner)?.utm_source.is_empty() }
+    }
+}
+
+test "only our own counter says itself whether the part after # is a page" {
+    let sent = "{\"event\":\"$$pageview\",\"source\":\"web\",\"properties\":{\"$$current_url\":\"https://shop.example.com/a#/cart\",\"$$lib\":\"bloodhog\"}}"
+    assert only(sent, .Views)?.path == "/a#/cart"
+    assert only(sent.replace("bloodhog", "web"), .Views)?.path == "/a"
+}

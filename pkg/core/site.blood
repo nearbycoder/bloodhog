@@ -147,6 +147,25 @@ pub struct Goal {
     pub any: Vec<Match>
 }
 
+/// Whether a goal's event is a place a link leads to, such as `/play`, `/docs/*`, `store.example/app/7`
+/// or `steam://run/7`. The browser counter sends one as an event of that name when somebody follows such
+/// a link. A name with a dot but no `/`, such as `order.paid`, is an ordinary event.
+pub fn is_link_target(event: str) -> bool {
+    if event.contains(" ") { return false }
+    if event.starts_with("/") || event.contains("://") { return true }
+    let slash: Option<u64> = try event.find("/")
+    let .Some(end) = slash else { return false }
+    let dot: Option<u64> = try event[..end].find(".")
+    dot is .Some(at) && at > 0
+}
+
+/// The places its goals name, each once.
+pub fn Site.link_targets(s: Site) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in s.goals { for m in g.any { if is_link_target(m.event) && !out.contains(m.event) { out.push(m.event.clone()) } } }
+    out
+}
+
 priv const GOAL_HELP: str = "write NAME=EVENT, NAME=EVENT|EVENT or NAME=EVENT{FILTER,FILTER}, such as subscribe=subscription_changed{props.status=active}. Put a \\ before | , { or } inside a name"
 
 /// Lower-case letters, digits and `_`, at most 40 bytes.

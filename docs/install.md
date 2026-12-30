@@ -1,0 +1,240 @@
+# Install
+
+`stats.example.com` stands for your bloodhog server and `KEY` for the public key of your site. `bloodhog sites my-site` shows both in a line that is ready to copy. The public key can only send events, so it may be in a page.
+
+- [Any page](#any-page)
+- [Who is counted: four modes](#who-is-counted-four-modes)
+- [Count who goes on to a page or an app](#count-who-goes-on-to-a-page-or-an-app)
+- [React, Vue, Svelte, Next and other single-page apps](#react-vue-svelte-next-and-other-single-page-apps)
+- [GitHub Pages and other static hosts](#github-pages-and-other-static-hosts)
+- [Servers, scripts and command lines](#servers-scripts-and-command-lines)
+- [PostHog SDKs](#posthog-sdks)
+- [Content security policy and own domain](#content-security-policy-and-own-domain)
+- [What it cannot see](#what-it-cannot-see)
+
+## Any page
+
+```sh
+bloodhog sites-write create my-site --domains example.com --id-mode views
+```
+
+```html
+<script async src="https://stats.example.com/t.js?k=KEY"></script>
+```
+
+Put the tag anywhere in the page, best in `<head>`. It sends one `$pageview` for each view, and a new one when the address changes without a load or when the browser brings a page back from its cache.
+
+The script has no dependencies and is about 2.5 KB packed for a site that counts views, and 3.7 KB for others. If the server is down, slow or blocked, the page does not notice. Use `async` as shown: with `defer` a slow server would hold up the page's `DOMContentLoaded`.
+
+Pages on `localhost` and `*.local` count for the environment `dev`, also with this key, so look for your first test with `--env dev`.
+
+### Options
+
+Attributes of the tag:
+
+| Attribute | Effect |
+|---|---|
+| `data-time` | Also measures how long a page is in use. Only needed in `views` mode, the others always do |
+| `data-manual` | Sends no view by itself. Call `bloodhog.page()` |
+| `data-hash` | What follows `#` is a page of its own, for routers such as `/#/cart` |
+| `data-release="1.4.0"` | Names the version of your app on every event |
+
+Time in use means: the page is visible and somebody moved, typed, scrolled or tapped in the last 60 seconds.
+
+### Events of your own
+
+In HTML, on anything that can be clicked or on a form. Other `data-bh-` attributes become properties:
+
+```html
+<button data-bh-event="plan_chosen" data-bh-plan="pro">Take Pro</button>
+```
+
+In JavaScript:
+
+```js
+bloodhog.capture('plan_chosen', { plan: 'pro' })
+```
+
+The script may arrive after your code runs. To be safe at any time, start with this line; what is pushed before is kept:
+
+```js
+window.bloodhog = window.bloodhog || []
+bloodhog.push(['capture', 'plan_chosen', { plan: 'pro' }])
+```
+
+| Call | Effect |
+|---|---|
+| `capture(name, props)` | Sends an event |
+| `page()` | Begins a new view |
+| `identify(id, props)` | After a login: this browser is this user. What it did before joins |
+| `reset()` | After a logout: the next person is somebody else |
+| `group(type, id)` | Names the company or team of all later events |
+| `consent(true)` or `consent(false)` | What the visitor said, see below |
+| `error(error, props)` | Reports an error that your code caught. Uncaught ones are reported by themselves |
+
+In `views` mode only `capture` and `page` do something. The others are there and do nothing, so the same code runs in every mode.
+
+## Who is counted: four modes
+
+`bloodhog sites-write update my-site --id-mode MODE` sets it. The page learns the mode with the script, before anything is stored, and a change reaches every page within ten minutes. There is nothing to set in the page.
+
+| Mode | Stored in the browser | Answers |
+|---|---|---|
+| `views` | nothing | Views and their sources. No visitors, no visits |
+| `cookieless` | nothing | Visitors of one day. The server makes an id from address and browser that nobody can repeat after that day |
+| `consent` (default) | nothing until `consent(true)` | As `cookieless`, and after a yes as `persistent` |
+| `persistent` | one random id in `localStorage` | Visitors over time |
+
+No mode writes a cookie. In `views` mode the script sent to the page has no code for storage or ids, and the server drops every id that something else sends.
+
+Call `consent` from your banner:
+
+```js
+bloodhog.push(['consent', true])
+```
+
+A no takes the id away again and what waited to be sent. Only in `persistent` mode the no itself is kept, because the next page would otherwise make a new id. A browser with Global Privacy Control or Do Not Track stores nothing until the visitor says yes to you.
+
+If a site goes from `persistent` or `consent` to `views`, ids that browsers kept from before stay there unused. Run `bloodhog.reset()` or clear `localStorage` keys that begin with `bh_` if you want them gone.
+
+## Count who goes on to a page or an app
+
+Give the goal `convert` a place instead of the name of an event. It is counted where the link is, with the source of that view, so the place itself needs no tag:
+
+```sh
+bloodhog sites-write update my-site --goals 'convert=/play|store.example/app/42'
+bloodhog query trend --sites my-site --events @convert --measure events --by referrer
+```
+
+| Goal | Matches links to |
+|---|---|
+| `/play` | that page of your own site |
+| `/docs/*` | every page below it |
+| `store.example/app/42` | a page of another site, with or without `www.` |
+| `store.example/app?id=42` | the same, when the link has that parameter. It may have others |
+| `steam://run/7` | an app |
+
+Clicks, taps, the middle button, the keyboard and new tabs all count. A place counts once for each view, however often somebody clicks. Links to the page somebody is on do not count.
+
+A link that is not an `<a href>`, such as a button that calls `location.assign`, needs the name of the place:
+
+```html
+<button data-bh-event="/play">Play</button>
+```
+
+## React, Vue, Svelte, Next and other single-page apps
+
+Use the same tag. There is no package to install, and the router needs no code: a change of the path is a new view. A change of only the query, such as a filter, is not.
+
+| Framework | Where the tag goes |
+|---|---|
+| React, Vue or Svelte with Vite | `index.html` |
+| SvelteKit | `src/app.html` |
+| Next | in `app/layout.js` |
+
+```jsx
+import Script from 'next/script'
+
+export default function Layout({ children }) {
+  return <html><body>{children}<Script src="https://stats.example.com/t.js?k=KEY" /></body></html>
+}
+```
+
+Frameworks catch errors themselves, so hand them on:
+
+```js
+const report = error => (window.bloodhog = window.bloodhog || []).push(['error', error])
+
+// React 19
+createRoot(element, { onCaughtError: report, onUncaughtError: report })
+// Vue
+app.config.errorHandler = error => { console.error(error); report(error) }
+```
+
+A strict policy or a tag manager may add the script later. That works too, as long as the tag has its `src` when it is added.
+
+## GitHub Pages and other static hosts
+
+Put the tag in the HTML, or in the layout or head template of your generator. Many projects share `NAME.github.io`, so name the path of the project:
+
+```sh
+bloodhog sites-write create my-project --domains my-name.github.io/my-project --id-mode views --goals 'convert=/my-project/play'
+```
+
+Places in goals begin at the host, so the project's path is part of them. Projects on the same host also share `localStorage`; each keeps its own id under its own key.
+
+## Servers, scripts and command lines
+
+Send to `/v1/events` with the **secret** key, which `bloodhog sites-write rotate_key my-site --key secret` makes; it first says what will happen and gives a `--confirm` to repeat it with. An event sent with it is trusted, which matters for payments. Keep it out of pages and apps.
+
+```sh
+curl -sS "$BLOODHOG_URL/v1/events" -H "Authorization: Bearer $BLOODHOG_KEY" -H 'Content-Type: application/json' \
+  -d "{\"event\":\"deploy_finished\",\"uuid\":\"$(uuidgen)\",\"distinct_id\":\"ci\",\"source\":\"server\"}"
+```
+
+```python
+import datetime, json, os, urllib.request, uuid
+
+def capture(event, user=None, **props):
+    body = {"event": event, "uuid": str(uuid.uuid4()), "distinct_id": user, "source": "server", "properties": props,
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    request = urllib.request.Request(os.environ["BLOODHOG_URL"] + "/v1/events", json.dumps(body).encode(),
+        {"Authorization": "Bearer " + os.environ["BLOODHOG_KEY"], "Content-Type": "application/json"})
+    urllib.request.urlopen(request, timeout=3).read()
+
+capture("purchase", "user-42", value=19.99, currency="EUR", transaction_id="order-7")
+```
+
+```js
+await fetch(process.env.BLOODHOG_URL + '/v1/events', {
+  method: 'POST',
+  headers: { Authorization: 'Bearer ' + process.env.BLOODHOG_KEY, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ event: 'report_made', uuid: crypto.randomUUID(), distinct_id: 'user-42', source: 'server', properties: { pages: 3 } }),
+})
+```
+
+Several events go in one request as `{"batch":[...]}`, up to 1,000. Give each a `uuid`: when you repeat a request after an error, what arrived the first time is not counted again. `200` means stored. After `429` and `503` wait as long as `Retry-After` says.
+
+From a shell, `bloodhog capture deploy_finished --user ci --prop version=1.4.0` does the same.
+
+## PostHog SDKs
+
+Change the host and the key, nothing else:
+
+```js
+posthog.init('KEY', { api_host: 'https://stats.example.com' })
+```
+
+```js
+import { PostHog } from 'posthog-node'
+
+const posthog = new PostHog(process.env.BLOODHOG_KEY, { host: process.env.BLOODHOG_URL })
+posthog.capture({ distinctId: 'user-42', event: 'invited' })
+await posthog.shutdown()
+```
+
+The tests run posthog-node 4 and 6 and what posthog-js 1.467 sends. The other SDKs speak the same protocols but are not tested here. Use a domain of its own as the host and not a path such as `example.com/stats`, because some SDKs drop the path.
+
+- Feature flags, session replay and surveys are not there. Flags are all off, and recordings are thrown away.
+- posthog-js stores its own ids in cookies and `localStorage` whatever the mode of the site is. In `views` mode the server drops them, but the browser has them. Use the script above, or set `persistence: 'memory'`.
+- posthog-js names the source of a visit's first page on every page. In `views` mode only the first page keeps it, and links to a goal are not counted.
+
+## Content security policy and own domain
+
+```
+script-src https://stats.example.com; connect-src https://stats.example.com
+```
+
+The script adds no other script, style or frame and uses no `eval`. If a policy forbids it, it stops after the first try. It changes with the mode and goals of your site, so an `integrity` hash would break it.
+
+Ad blockers may block any analytics server. A domain below your own, such as `stats.example.com` for `example.com`, is blocked less often than a foreign one. If you pass a path on instead, such as `/s/*`, the tag's `src` is enough: events go next to where the script came from. That proxy has to hand on `X-Forwarded-For`, and `BLOODHOG_PROXY_HOPS` has to count it.
+
+## What it cannot see
+
+- People who block it, and people without JavaScript.
+- A link opened with "Open in new tab" from the right-click menu. No browser tells the page.
+- People who reach the place of a goal any other way than by a link on a page with the tag.
+- In `views` and `cookieless` mode, what happens while the server is away, once the visitor leaves the page: waiting events are only in memory. With an id they wait in `localStorage` for up to 7 days.
+- One person on `example.com` and `app.example.com` as one before a login, because each has its own `localStorage`. After `identify` they are one.
+- Visitors over more than 7 days in Safari, when they do not come back in between: it deletes what scripts stored.
+- Browsers that cannot finish a request after the page is gone, such as Firefox before 133, may lose the last events of a page.

@@ -27,15 +27,15 @@ This document is binding. If code needs to differ, change this file in the same 
 | `app/server` | `server` | host | HTTP, the two worker pools, jobs, signing in, MCP over HTTP, static assets, UI pages |
 | `app/ui`, `app/wasm` | `ui`, `island` | none | pages and the WASM island on blood-web |
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
-| `js/` | | | the browser tracker, the only hand-written JavaScript |
+| `js/` | | | the browser counter (`tracker.js`), the only hand-written JavaScript of the product, and its build, which writes `pkg/wire/tracker_js.blood` |
 | `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script |
 | `tests/deploy/` | | | the release script against a repository on disk, and whether the files that say how bloodhog runs agree |
-| `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the MCP SDKs, REST and the CLI, checked against a count made in the test |
+| `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the counter in a real browser, the MCP SDKs, REST and the CLI, checked against a count made in the test |
 | `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
-`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node and, the first time, npm. `node --test tests/deploy/*.test.mjs` needs Node and git. CI runs all three.
+`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node, Google Chrome (or `BROWSER=webkit` and the like) and, the first time, npm. It also fails when `tracker_js.blood` is not what `tracker.js` gives or is over its size limit. `node --test tests/deploy/*.test.mjs` needs Node and git. CI runs all of them.
 
 Files stay under 800 lines. Packages without caps stay pure so they test fast and can compile to WASM.
 
@@ -82,7 +82,7 @@ One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted,
 
 ## Ingest
 
-Paths: `/i` (neutral name for our own clients), `/i/v1/analytics/events` and `/i/v1/ai/events` (PostHog v1); `/batch/`, `/e/`, `/i/v0/e/`, `/capture/`, `/track/`, `/engage/` (v0); `/array/{key}/config` and `/config.js`; `/flags/` and `/decide/`; `/v1/events` (native, same shape as v1). Trailing slash optional.
+Paths: `/i` (neutral name for our own clients), `/i/v1/analytics/events` and `/i/v1/ai/events` (PostHog v1); `/batch/`, `/e/`, `/i/v0/e/`, `/capture/`, `/track/`, `/engage/` (v0); `/array/{key}/config` and `/config.js`; `/flags/` and `/decide/`; `/v1/events` (native, same shape as v1). Trailing slash optional. `GET /t.js?k=KEY` is the browser counter.
 
 - Success is `200 {"status":1,"results":{}}`. Overload or full disk is `503` with `Retry-After`. Unknown key is `401`. A bad event inside a good batch is dropped, counted by reason and visible in ingest health. `not_stored` is the reason when nothing is wrong with the event but the database refused it; the log then says why.
 - Bodies are sniffed (gzip magic, JSON, base64, form), never trusted by header. At most 20 MiB compressed and 64 MiB inflated, 64 KiB per event (1 MiB for `$exception` and `$ai_*`), with a cap on bytes in flight.
@@ -152,7 +152,13 @@ The CLI reads its address and token from `BLOODHOG_URL` and `BLOODHOG_TOKEN`, or
 
 ## Client side
 
-- The tracker is hand-written JavaScript, because a WASM one measured 15 times larger. It handles SPA routes, bfcache, page leave, consent, GPC, sessions in `localStorage`, retries with stable event ids, errors, and `data-bh-event`. It uses `fetch` with `keepalive`, not `sendBeacon`. Storage names include the site key.
+- The counter is hand-written JavaScript, because a WASM one measured 15 times larger. It handles SPA routes, bfcache, page leave, consent, GPC, sessions in `localStorage`, retries with stable event ids, errors, and `data-bh-event`. It uses `fetch` with `keepalive`, not `sendBeacon`. Storage names include the site key. It never writes a cookie, so subdomains are joined by a login only.
+- **The page knows its id mode before anything runs.** The key is in the address of the script (`<script async src="ORIGIN/t.js?k=KEY">`), so the server answers with the program for that site, called with its mode and the places its goals name. A setting in the tag could disagree with the server, and asking first would cost a request and leave a time without a mode.
+- There are two programs from one source. The one for `views` has no code for storage, ids, consent or errors: the build removes it, and a test reads the result for such words.
+- `/t.js` may be kept for 10 minutes and has an `ETag`, so a new mode or goal is everywhere after that. It has no fixed version with an `integrity` hash, because its text depends on the site's settings.
+- The tag is `async`. With `defer` a server that hangs would delay the page's `DOMContentLoaded`.
+- A view that a reload, the back button, the browser's page cache or a route change began does not name the source again.
+- `docs/install.md` is the guide, and `tests/e2e/install.test.mjs` runs its commands and server examples.
 - `id_mode` per dataset:
   - `views`: no visitor identity of any kind. See below.
   - `cookieless`: a daily rotating id made on the server; nothing is stored in the browser.
@@ -168,8 +174,8 @@ For sites that want to know where visits come from and what gets used, without f
 - `view` is a random id held in memory for one page load. It joins a view to its own page-leave and time, and to nothing else.
 - **Source**: referrer domain and UTM fields of the view itself. A view reached from the same site has no `entry`, so it never counts as direct. posthog-js reports the first page's referrer on every page, so with it only the session's entry page has a source.
 - Events that only say who somebody is (`$identify`, `$set`, `$create_alias`, `$groupidentify`) are dropped with the reason `views_only`.
-- **Reaching a page or an app**: a click on a link that matches a goal, same-site or outbound, sends the target with the source of the view it left. So `source -> /play` is counted on the page that holds the link, and the target needs no tag. Arrivals from elsewhere on an untagged target are not counted, and answers say so. A site can also name an event as its goal.
-- **Time** is optional and off unless turned on: engaged time only (page visible, and input in the last 60 seconds), sent on hide and every 60 seconds. It needs the tag on the page being timed.
+- **Reaching a page or an app**: a goal may name a place instead of an event: `/play`, `/docs/*`, `store.example/app/7` or `steam://run/7` (`core.is_link_target`). A click on a link that matches, same-site or outbound, sends an event with that name and the source of the view it left, once for each view and place. The link's real address is not sent. This works in every id mode. So `source -> /play` is counted on the page that holds the link, and the target needs no tag. Arrivals from elsewhere on an untagged target are not counted, and answers say so. A site can also name an event as its goal.
+- **Time** is optional and off unless turned on: engaged time only (page visible, and input in the last 60 seconds), sent on hide and every 60 seconds as `$pageleave` with the `engaged_ms` since the last one. `data-time` on the tag turns it on, because it belongs to a page and not to a site. It needs the tag on the page being timed.
 - Answers say "views", never "visitors" or "users". Queries that need an actor (uniques, retention, multi-page funnels, overlap, lifecycle, link groups) are refused for these datasets with the reason, and cross-site answers leave them out of such measures with a note.
 - PostHog SDKs work by changing their host.
 
