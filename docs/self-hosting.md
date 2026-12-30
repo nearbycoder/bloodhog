@@ -9,6 +9,8 @@ You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is
 - [A proxy in front](#a-proxy-in-front)
 - [Countries](#countries)
 - [Coolify](#coolify)
+- [Your own account](#your-own-account)
+- [Change many sites at once](#change-many-sites-at-once)
 - [Email](#email)
 - [Backup](#backup)
 - [Restore](#restore)
@@ -63,6 +65,28 @@ Nobody may read data about single people until it is granted by name, not even t
 ```sh
 docker compose exec bloodhog bloodhog members set you@example.com --as you@example.com --grant persons:read
 ```
+
+## Your own account
+
+```sh
+bloodhog account name 'Ann Example' --as you@example.com
+bloodhog account sign-ins --as you@example.com
+bloodhog account end ID --as you@example.com        # or --all
+bloodhog members withdraw eve@example.com --as you@example.com
+```
+
+The list of sign-ins says when each began and when it ends. The server does not keep the browser or the address, so it cannot say which device it was. The last line takes back an invitation that nobody has used yet: its link stops working.
+
+## Change many sites at once
+
+`update`, `archive` and `restore` take several sites: `a,b`, `tag:NAME` or `'*'`. The first call says what would change, the second does it with the token from the first:
+
+```sh
+bloodhog sites-write update tag:docs --keep-days 400 --add-tags small
+bloodhog sites-write update tag:docs --keep-days 400 --add-tags small --confirm TOKEN
+```
+
+A shorter `--keep-days` says how many events it deletes, also for one site. They are deleted after the next midnight UTC, whole months only.
 
 ## A proxy in front
 
@@ -139,7 +163,7 @@ If a deployment stops with `error from registry: denied`, the server has a saved
 
 ## Email
 
-The [README](../README.md#email) has the steps for Nightmail. You need `BLOODHOG_NIGHTMAIL_KEY`, `BLOODHOG_MAIL_FROM` and `BLOODHOG_URL`. While one is missing, no email is sent, and **Settings, Email** and `bloodhog mail status` name the one.
+The [README](../README.md#email) has the steps for Nightmail. You need `BLOODHOG_NIGHTMAIL_KEY`, `BLOODHOG_MAIL_FROM` and `BLOODHOG_URL`. While one is missing, no email is sent, and **Settings, Server** and `bloodhog mail status` name the one.
 
 **Compose:** put them into `.env` beside the compose file and run `docker compose up -d`. A sender with a name needs no quotes: `BLOODHOG_MAIL_FROM=bloodhog <hello@example.com>`. **Coolify:** the fields are under **Environment Variables**. Fill them in, lock the key so that nobody can read it there again, and deploy.
 
@@ -161,7 +185,7 @@ docker compose exec bloodhog bloodhog mail mine --weekly on --alerts on --tz Eur
 
 So it does not ask how long a site is quiet, but whether it is quiet when it never is. A shop that sleeps at night raises no alarm at night, and a site with two visits a day never raises one. The price: such a small site can break without an alert. A busy site is noticed after 2 to 3 hours, a slower one later. Sites that stop together come in one mail, and each comes once more when events arrive again. After that a site is watched again when it was steady for seven days. A summary or an alert that cannot be worked out, because the report needs too much memory or time, is in the log with the user or site; the others get theirs.
 
-**When a mail cannot be sent** it waits in the database and is tried again after 30 seconds, then after twice that, up to an hour, and not before Nightmail allows it. It keeps its `Idempotency-Key`, so that a mail whose answer was lost is not sent twice. That includes a wrong key, a sender that is not verified and an empty balance: mend it, restart if a setting changed, and what waits is sent at its next try. An error about the mail itself, such as an address that bounced, ends it at once. A mail also ends when it is no longer useful: a link for a new password after an hour, an alert after 12 hours, a summary on Wednesday, an invitation after 7 days. When Nightmail refuses a mail for good, its link stops working at once. When a mail ran out of time, an earlier try may have arrived, so its link works until its own end. **Settings, Email** shows the mails of the last 30 days with the reason. "Handed over" means that Nightmail took it, not that it arrived.
+**When a mail cannot be sent** it waits in the database and is tried again after 30 seconds, then after twice that, up to an hour, and not before Nightmail allows it. It keeps its `Idempotency-Key`, so that a mail whose answer was lost is not sent twice. That includes a wrong key, a sender that is not verified and an empty balance: mend it, restart if a setting changed, and what waits is sent at its next try. An error about the mail itself, such as an address that bounced, ends it at once. A mail also ends when it is no longer useful: a link for a new password after an hour, an alert after 12 hours, a summary on Wednesday, an invitation after 7 days. When Nightmail refuses a mail for good, its link stops working at once. When a mail ran out of time, an earlier try may have arrived, so its link works until its own end. **Settings, Server** shows the mails of the last 30 days with the reason. "Handed over" means that Nightmail took it, not that it arrived.
 
 **What is stored.** Of a link only a hash. The mail with the link in it stays in the database until it was handed over or given up, then its texts are deleted. A backup made while it waits holds it too; the link in it is good for as long as said above. The key is only in the environment of the server. It is never shown, logged or returned.
 
@@ -171,11 +195,17 @@ So it does not ask how long a site is quiet, but whether it is quiet when it nev
 
 ## Backup
 
-The server copies its database once a day to `/data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`). Each copy gets its name only after everything in it was read back. A copy is as large as the database, and it is skipped unless another 256 MiB, or half the size of the database if that is more, stay free for new events. The log then says `no copy was made` and how much is missing, so with two copies plan for a disk of about four times the database. To make one now, and to check any copy:
+The server copies its database once a day to `/data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`). Each copy gets its name only after everything in it was read back. A copy is as large as the database, and it is skipped unless another 256 MiB, or half the size of the database if that is more, stay free for new events. The log then says `no copy was made` and how much is missing, so with two copies plan for a disk of about four times the database. To make one now press **Make a copy now** under **Settings, Server, Backups**, or use the command line, which also checks any copy:
 
 ```sh
 docker compose exec bloodhog bloodhog backup
 docker compose exec bloodhog bloodhog backup --check /data/backups/bloodhog-20260101-030000.db
+```
+
+How the server is, with the copies it has, the free disk, email and the sites that stopped sending:
+
+```sh
+docker compose exec bloodhog bloodhog status --as you@example.com
 ```
 
 **These copies are on the same disk.** They help against mistakes, not against losing the machine, so take them away regularly:
@@ -246,7 +276,7 @@ The next push to main releases again.
 | Many `429` answers | `BLOODHOG_PROXY_HOPS` is too low, so all visitors share the address of your CDN and with it one limit |
 | `counts visitors, but their address does not arrive` in the log | The proxy does not set `X-Forwarded-For`. Views, pages and sources are right, but visitors and countries stay unknown for what arrives until it does |
 | `BLOODHOG_MAIL_FROM` or `BLOODHOG_NIGHTMAIL_KEY` in the log, and the server does not start | The value cannot be used. The line says how to write it |
-| No email arrives | **Settings, Email** or `bloodhog mail status` shows why. `handed over` there means: look into the spam folder, then at the list of emails in Nightmail |
+| No email arrives | **Settings, Server** or `bloodhog mail status` shows why. `handed over` there means: look into the spam folder, then at the list of emails in Nightmail |
 | `the table of countries is damaged` in the log | The program was built from a broken file. Everything else works, but events get no country. Take another release |
 | The container stops at once with exit code 132 | An image built with another `BLOOD_CPU` than `generic` on an older processor |
 
