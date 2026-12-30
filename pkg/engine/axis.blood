@@ -108,6 +108,10 @@ priv fn read_who(mut r: Reader, ask: Ask, part: Part, mut c: Crowd) needs { Shel
     let l = lane_of(r, c.column)
     r.who.clear()
     if c.actor is .Person {
+        if !r.daily {
+            load(mut r, ask, part, [C_ID_KIND])?
+            r.daily = has_daily(r.lanes[lane_of(r, C_ID_KIND)])
+        }
         let people = part.people.view_of()
         c.top = c.base + part.people.len()
         check_actors(c.top)?
@@ -130,6 +134,26 @@ priv fn read_who(mut r: Reader, ask: Ask, part: Part, mut c: Crowd) needs { Shel
         }
         r.who.push(who.to_u32())
     }
+}
+
+/// The largest code of an id kind is that of ids that change every day.
+priv fn has_daily(kinds: Lane) -> bool { kinds.shape is .Int && kinds.base + kinds.top.to_i64() - 1 == core.IdKind.Cookieless.code().to_i64() }
+
+/// Drops the events of ids that change every day: nobody can come back with one.
+priv fn drop_daily(mut r: Reader, ask: Ask, part: Part) needs { Shelf } fails { core.Error } {
+    load(mut r, ask, part, [C_ID_KIND])?
+    let l = lane_of(r, C_ID_KIND)
+    if !has_daily(r.lanes[l]) { return }
+    r.daily = true
+    let kept: u64 = 0
+    for i in 0..r.pick.len() {
+        if id_at(r.lanes[l], r.pick[i].to_u64()) == core.IdKind.Cookieless.code().to_u64() { continue }
+        r.pick[kept] = r.pick[i]
+        r.mask[kept] = r.mask[i]
+        kept += 1
+    }
+    r.pick.truncate(kept)
+    r.mask.truncate(kept)
 }
 
 priv fn check_actors(top: u64) fails { core.Error } {

@@ -137,7 +137,7 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
         grow_visits(mut v)
         if engaged != 0 { load(mut r, ask, part, [C_PROPS + engaged.to_u32()])? }
         let time = if engaged == 0 { NO_LANE } else { lane_of(r, C_PROPS + engaged.to_u32()) }
-        read_stays(r, part, s, of, rows, time, mut v)?
+        read_stays(mut r, part, s, of, rows, time, mut v)?
         read_facts(mut r, ask, part, s, rows, mut v)?
         spend(r, v.size())?
     }
@@ -168,11 +168,12 @@ priv fn opens(lanes: Vec<Lane>, source: u64, row: u64) -> bool {
     (core.Source.from_code(id_at(lanes[source], row).to_u8()) ?? .Other).opens_sessions()
 }
 
-priv fn read_stays(r: Reader, part: Part, s: Scan, of: VisitLanes, rows: Vec<u32>, time: u64, mut v: Visits) fails { core.Error } {
+priv fn read_stays(mut r: Reader, part: Part, s: Scan, of: VisitLanes, rows: Vec<u32>, time: u64, mut v: Visits) fails { core.Error } {
     let name = lane_of(r, C_NAME)
     let source = lane_of(r, C_SOURCE)
     let kind = lane_of(r, C_ID_KIND)
     check_names(r.lanes[name], part.names.len())?
+    if has_daily(r.lanes[kind]) { r.daily = true }
     let user = core.IdKind.User.code().to_u64()
     for i in 0..rows.len() {
         let row = r.pick[i].to_u64()

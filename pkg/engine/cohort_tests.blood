@@ -1,0 +1,196 @@
+namespace engine
+
+/// An event of an actor, with the actor's name.
+priv struct Move { who: str, person: u32, ts: i64, steps: Vec<u64> }
+
+/// Every event of one site that says somebody was there, without ids that change every day.
+priv fn moves(t: Truth, c: Case, part: u64, range: core.Range) -> Vec<Move> fails { core.Error } {
+    let a = t.ask.plan.actor.clone()
+    let out: Vec<Move> = []
+    for h in hits(t, c, part, range, true, false)? {
+        let x = c.world.rows[h.row]
+        let who = true_actor(t, c, h.row, a)
+        if who.is_empty() || (a is .Person && x.event.id_kind is .Cookieless) { continue }
+        out.push(Move { who, person: if a is .Person { person_for(x.ids.aid) } else { 0 }, ts: h.ts, steps: h.steps.clone() })
+    }
+    out
+}
+
+/// Where the calendar period `n` after the one of `ts` begins.
+priv fn period_after(t: Truth, part: u64, ts: i64, n: u64) -> i64 {
+    core.period_starts(ts, n + 1, t.ask.parts[part].zone, t.ask.plan.interval, t.ask.parts[part].site.week_start)[n]
+}
+
+priv fn was_old(t: Truth, part: u64, m: Move) -> bool { t.ask.plan.actor is .Person && t.ask.parts[part].old.contains(m.person) }
+
+/// Actors of the cohort that begins in `bucket`, each once.
+priv fn true_cohort(t: Truth, part: u64, all: Vec<Move>, range: core.Range, bucket: core.Bucket) -> Set<str> {
+    let out = Set.new<str>()
+    for m in all {
+        if m.ts < bucket.from || m.ts >= bucket.to || !m.steps.contains(0) { continue }
+        let earlier = all.any({ x => x.who == m.who && x.steps.contains(0) && x.ts < bucket.from && (t.ask.plan.cohort is .FirstEver || x.ts >= range.from) })
+        let joins = match t.ask.plan.cohort { .Recurring => true, .First => !earlier, .FirstEver => !earlier && !was_old(t, part, m) }
+        if joins { let _ = out.insert(m.who.clone()) }
+    }
+    out
+}
+
+priv fn cohort_problem(c: Case, q: core.Query) -> str {
+    try { if q.kind is .Retention { check_retention(c, q)? } else if q.kind is .Lifecycle { check_lifecycle(c, q)? } else { check_overlap(c, q)? } } catch {
+        Wrong { what } => return what.clone(),
+        core.Error { message, fix, .. } => return "$q failed: $message. $fix",
+    }
+    ""
+}
+
+priv fn check_retention(c: Case, q: core.Query) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, q)?)
+    let p = t.ask.plan
+    let got = ask_engine(c, t.ask)?
+    let .Retention(r) = got.data else { fail Wrong { what: "not retention" } }
+    let by_site = q.by is .Some(_)
+    if r.groups.len() != (if by_site { t.ask.parts.len() } else { 1 }) { fail Wrong { what: "$q: ${r.groups.len()} groups" } }
+    let back: u64 = if p.events.len() > 1 { 1 } else { 0 }
+    // (group, label) -> size and what is kept, `-1` for a period that is not over somewhere.
+    let want: Map<(u64, str), Vec<i64>> = Map.new()
+    for i in 0..t.ask.parts.len() {
+        let range = frame_for(t, i)?.range
+        let all = moves(t, c, i, core.Range { from: if p.cohort is .FirstEver { PAST } else { range.from }, to: c.now })?
+        for b in frame_for(t, i)?.buckets {
+            let who = true_cohort(t, i, all, range, b)
+            let key = (if by_site { i } else { 0 }, b.label.clone())
+            let row = want.get(key) ?? Vec.filled<i64>(p.periods.len() + 1, 0)
+            row[0] += who.len().to_i64()
+            for k in 0..p.periods.len() {
+                let from = period_after(t, i, b.from, p.periods[k])
+                let to = period_after(t, i, b.from, p.periods[k] + 1)
+                let there = Set.new<str>()
+                for m in all { if m.steps.contains(back) && m.ts >= from && m.ts < to && who.contains(m.who) { let _ = there.insert(m.who.clone()) } }
+                row[k + 1] = if to > c.now || row[k + 1] < 0 { -1 } else { row[k + 1] + there.len().to_i64() }
+            }
+            want.insert(key, row)
+        }
+    }
+    for g in 0..r.groups.len() {
+        for row in r.groups[g].rows {
+            let have: Vec<i64> = [row.size.to_i64()]
+            for n in row.kept { have.push(match n { .Some(x) => x.to_i64(), .None => -1 }) }
+            let need = want.get((g, row.label.clone())) ?? []
+            if have != need && !(need.is_empty() && row.size == 0) { fail Wrong { what: "$q group $g ${row.label}: got $have, want $need" } }
+        }
+    }
+    let rows: u64 = 0
+    for g in r.groups { rows += g.rows.len() }
+    if rows != want.len() { fail Wrong { what: "$q: $rows rows, want ${want.len()}" } }
+}
+
+priv fn active_in(all: Vec<Move>, from: i64, to: i64) -> Set<str> {
+    let out = Set.new<str>()
+    for m in all { if m.ts >= from && m.ts < to { let _ = out.insert(m.who.clone()) } }
+    out
+}
+
+priv fn check_lifecycle(c: Case, q: core.Query) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, q)?)
+    let got = ask_engine(c, t.ask)?
+    let .Lifecycle(l) = got.data else { fail Wrong { what: "not a lifecycle" } }
+    let by_site = q.by is .Some(_)
+    let want: Map<(u64, str), core.Flow> = Map.new()
+    for i in 0..t.ask.parts.len() {
+        let all = moves(t, c, i, core.Range { from: PAST, to: c.now })?
+        for b in frame_for(t, i)?.buckets {
+            let from = period_after(t, i, b.from, 0)
+            let to = period_after(t, i, b.from, 1)
+            let here = active_in(all, from, to)
+            let last = active_in(all, period_after(t, i, from - 1, 0), from)
+            let past = active_in(all, PAST, from)
+            let flow = core.Flow { dormant: .Some(0) }
+            for who in here.items() {
+                if last.contains(who) { flow.returning += 1 } else if past.contains(who) || is_old_name(t, i, who) { flow.resurrected += 1 } else { flow.fresh += 1 }
+            }
+            let gone: u64 = 0
+            for who in last.items() { if !here.contains(who) { gone += 1 } }
+            flow.dormant = if to > c.now { .None } else { .Some(gone) }
+            let key = (if by_site { i } else { 0 }, b.label.clone())
+            let sum = join_flows(want.get(key) ?? core.Flow { dormant: .Some(0) }, flow)
+            want.insert(key, sum)
+        }
+    }
+    for g in 0..l.groups.len() {
+        for b in 0..l.buckets.len() {
+            let need = want.get((g, l.buckets[b].label.clone())) ?? core.Flow {}
+            if l.groups[g].points[b] != need { fail Wrong { what: "$q group $g ${l.buckets[b].label}: got ${l.groups[g].points[b]}, want $need" } }
+        }
+    }
+}
+
+priv fn is_old_name(t: Truth, part: u64, who: str) -> bool { t.ask.plan.actor is .Person && t.ask.parts[part].old.any({ p => who == "${part + 1}:$p" }) }
+
+priv fn check_overlap(c: Case, q: core.Query) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, q)?)
+    let got = ask_engine(c, t.ask)?
+    let .Overlap(o) = got.data else { fail Wrong { what: "not an overlap" } }
+    let sites: Vec<Set<str>> = []
+    let everyone = Set.new<str>()
+    for i in 0..t.ask.parts.len() {
+        let here = Set.new<str>()
+        for h in hits(t, c, i, frame_for(t, i)?.range, true, false)? {
+            let x = c.world.rows[h.row]
+            if aid_of(x) == 0 { continue }
+            let person = person_for(x.ids.aid)
+            let name = if member_of(person) == 0 { "$i:$person" } else { "m${member_of(person)}" }
+            let _ = here.insert(name.clone())
+            let _ = everyone.insert(name)
+        }
+        if o.sites[i].actors != here.len() { fail Wrong { what: "$q site $i: got ${o.sites[i].actors}, want ${here.len()}" } }
+        sites.push(here)
+    }
+    if o.people != everyone.len() { fail Wrong { what: "$q: ${o.people} people, want ${everyone.len()}" } }
+    let by_count: Vec<u64> = Vec.filled<u64>(sites.len(), 0)
+    for who in everyone.items() {
+        let n: u64 = 0
+        for s in sites { if s.contains(who) { n += 1 } }
+        by_count[n - 1] += 1
+    }
+    if o.by_count != by_count { fail Wrong { what: "$q: by count ${o.by_count}, want $by_count" } }
+    for a in 0..sites.len() {
+        for b in a + 1..sites.len() {
+            let n: u64 = 0
+            for who in sites[a].items() { if sites[b].contains(who) { n += 1 } }
+            let at = o.pairs.find_index({ x => x.a == a && x.b == b })
+            let have = match at { .Some(k) => o.pairs[k].actors, .None => 0 }
+            if have != n { fail Wrong { what: "$q sites $a and $b: got $have, want $n" } }
+        }
+    }
+}
+
+test "retention, lifecycle and overlap equal the plain sets of actors" {
+    for seed in 31..35 {
+        let c = new_case(seed, 1200, 3, 45)?
+        let r = std.rand.seeded(seed + 400)
+        for _ in 0..45 {
+            let (from, to) = random_dates(mut r, 45)
+            if from == "24h" { continue }
+            let kind: core.Kind = match r.below(3) { 0 => .Retention, 1 => .Lifecycle, _ => .Overlap }
+            let events: Vec<str> = match r.below(4) { 0 => ["@mix"], 1 => ["$$pageview"], 2 => ["@mail"], _ => [] }
+            if kind is .Retention {
+                events = match r.below(3) { 0 => ["$$pageview"], 1 => ["@mix", "$$pageview"], _ => ["signup", "@buy"] }
+            }
+            let interval: core.Interval = if kind is .Overlap { .Auto } else { match r.below(3) { 0 => .Day, 1 => .Week, _ => .Month } }
+            let problem = cohort_problem(c, core.Query {
+                kind,
+                events,
+                actor: if kind is .Overlap { "person" } else { pick(mut r, ["person", "person", "device", "group:company"]) },
+                where: if chance(mut r, 50) { [] } else { random_filters(mut r) },
+                by: if !(kind is .Overlap) && chance(mut r, 40) { .Some("site") } else { .None },
+                interval,
+                cohort: match r.below(3) { 0 => .FirstEver, 1 => .First, _ => .Recurring },
+                periods: if chance(mut r, 50) { [] } else { [1, 2, 3, 5] },
+                from,
+                to,
+                traffic: if chance(mut r, 80) { .Normal } else { .All },
+            })
+            std.test.assert_eq_str("seed $seed", problem, "")
+        }
+    }
+}

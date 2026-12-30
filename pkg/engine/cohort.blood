@@ -1,0 +1,216 @@
+/// Who comes back: retention and lifecycle, from the calendar periods each actor was active in.
+namespace engine
+
+/// Set on a period when the range has ended and only returns still count.
+priv const CLOSED: u32 = 1 << 31
+priv const NO_PERIOD: u32 = std.u32.MAX
+
+/// The first period of every actor of one part, by number. `NO_PERIOD` for actors that were never there.
+priv struct Firsts { at: Vec<u32> }
+
+priv fn see(mut f: Firsts, who: u64, period: u32) {
+    grow_to(mut f.at, who + 1, NO_PERIOD)
+    if period < f.at[who] { f.at[who] = period }
+}
+
+/// People with older events than are stored cannot be new.
+priv fn drop_old(mut f: Firsts, part: Part, actor: core.Actor) { if actor is .Person { for p in part.old { see(mut f, p.to_u64(), 0) } } }
+
+/// Before everything that is stored, so that a period 0 holds all of the past.
+priv const PAST: i64 = std.i64.MIN / 2
+
+/// The scan a cohort is built from. `history` is where it begins.
+priv fn cohort_scan(ask: Ask, part: Part, history: i64, to: i64, facts: Vec<core.Column>) -> Scan fails { core.Error } {
+    let p = ask.plan
+    let s = plain_scan(part, history, to, p.traffic)
+    s.active = true
+    add_steps(mut s, part, part.site.steps(p.events)?, facts)?
+    add_filters(mut s, part, p.where, facts)?
+    s
+}
+
+/// The visits a scan needs when a filter or goal asks for a fact of them.
+priv fn cohort_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>) -> Visits needs { Shelf } fails { core.Error } {
+    if facts.is_empty() { return Visits.none() }
+    read_visits(mut r, ask, part, if from == PAST { PAST } else { from - CREDIT_MS }, to, facts)?
+}
+
+priv fn retention(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core.Retention needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let use = with_actors(ask, "retention", mut notes)?
+    let groups: Vec<core.CohortGroup> = []
+    let split = splits_sites(p)
+    let rows = [core.CohortRow { label: b.label.clone(), partial: b.partial, size: 0, kept: [.Some(0) for _ in p.periods] } for b in axis.buckets]
+    let crowd = new_crowd(p.actor)
+    for i in 0..ask.parts.len() {
+        if !use[i] { continue }
+        let mine = cohorts(mut r, ask, axis, i, mut crowd)?
+        if split {
+            groups.push(core.CohortGroup { key: .Is(ask.parts[i].site.slug.clone()), rows: mine })
+            continue
+        }
+        for b in 0..mine.len() {
+            let row = rows[axis.places[i][b].to_u64()].clone()
+            row.size += mine[b].size
+            // Over for the whole cohort only when it is over at every site.
+            for k in 0..p.periods.len() { row.kept[k] = if row.kept[k] is .Some(a) && mine[b].kept[k] is .Some(n) { .Some(a + n) } else { .None } }
+            rows[axis.places[i][b].to_u64()] = row
+        }
+    }
+    if !split { groups.push(core.CohortGroup { key: .All, rows }) }
+    core.Retention { interval: p.interval, periods: p.periods.clone(), groups }
+}
+
+/// The cohorts of one site, one for each of its own buckets.
+priv fn cohorts(mut r: Reader, ask: Ask, axis: Axis, i: u64, mut crowd: Crowd) -> Vec<core.CohortRow> needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let part = ask.parts[i]
+    let frame = axis.frames[i].clone()
+    let buckets = frame.buckets.len()
+    // One more than the buckets, for a day the zone skipped.
+    let count = buckets + 1 + p.periods[p.periods.len() - 1]
+    let starts = core.period_starts(frame.range.from, count, part.zone, p.interval, part.site.week_start)
+    let history = if p.cohort is .FirstEver { PAST } else { frame.range.from }
+    let to = std.num.min(ask.now, starts[count])
+    let ruler = cohort_ruler(starts, history, frame.range)
+    let facts = plan_facts(p, part)?
+    let visits = cohort_visits(mut r, ask, part, history, to, facts)?
+    let s = cohort_scan(ask, part, history, to, facts)?
+    s.tell = .Some(frame.range)
+    let back_bit: u32 = if p.events.len() > 1 { 2 } else { 1 }
+    let first = Firsts { at: [] }
+    let cohort = Uniq.new()
+    let back = Uniq.new()
+    enter(mut crowd, part)
+    for piece in pieces(ask, part, history, to) {
+        select(mut r, ask, part, visits, s, piece)?
+        if p.actor is .Person { drop_daily(mut r, ask, part)? }
+        if r.pick.is_empty() { continue }
+        read_who(mut r, ask, part, mut crowd)?
+        read_when(mut r, ask, part, ruler)?
+        for k in 0..r.pick.len() {
+            if r.who[k] == NOBODY { continue }
+            let who = r.who[k].to_u64() - crowd.base
+            let when = r.when[k]
+            let period = (when & (CLOSED - 1)).to_u64()
+            if r.mask[k] & back_bit != 0 && period > 0 { let _ = back.add(period, who) }
+            if r.mask[k] & 1 == 0 || when >= CLOSED { continue }
+            if p.cohort is .Recurring { let _ = cohort.add(period, who) } else { see(mut first, who, when) }
+        }
+        spend(r, visits.size() + first.at.len() * 4 + cohort.size() + back.size() + crowd.sessions.size())?
+    }
+    if p.cohort is .FirstEver { drop_old(mut first, part, p.actor) }
+    for who in 0..first.at.len() { if first.at[who] != 0 && first.at[who] != NO_PERIOD { let _ = cohort.add(first.at[who].to_u64(), who) } }
+    let kept: Vec<u64> = Vec.filled<u64>((count + 1) * p.periods.len(), 0)
+    cohort.each { c, who => for k in 0..p.periods.len() { if back.has(c + p.periods[k], who) { kept[c * p.periods.len() + k] += 1 } } }
+    let sizes = cohort.counts(count + 1)
+    let out: Vec<core.CohortRow> = []
+    for b in frame.buckets {
+        let c = first_row(starts, b.from + 1)
+        out.push(core.CohortRow {
+            label: b.label.clone(),
+            partial: b.partial,
+            size: sizes[c],
+            kept: [if starts[c + p.periods[k]] <= ask.now { .Some(kept[c * p.periods.len() + k]) } else { .None } for k in 0..p.periods.len()],
+        })
+    }
+    out
+}
+
+/// Period 0 is everything before the range, and period `c` begins at `starts[c - 1]`. What comes after the
+/// range is `CLOSED`.
+priv fn cohort_ruler(starts: Vec<i64>, history: i64, range: core.Range) -> Ruler {
+    let edges: Vec<i64> = [history, range.from]
+    let places: Vec<u32> = [0]
+    for c in 1..starts.len() {
+        let end = starts[c]
+        let from = edges[edges.len() - 1]
+        if from < range.to && end > range.to {
+            edges.push(range.to)
+            places.push(c.to_u32())
+        }
+        edges.push(end)
+        places.push(if end > range.to { c.to_u32() | CLOSED } else { c.to_u32() })
+    }
+    Ruler { edges, places }
+}
+
+priv fn lifecycle(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core.Lifecycle needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let use = with_actors(ask, "a lifecycle", mut notes)?
+    let split = splits_sites(p)
+    let all: Vec<core.Flow> = Vec.filled<core.Flow>(axis.buckets.len(), core.Flow { dormant: .Some(0) })
+    let groups: Vec<core.FlowGroup> = []
+    let crowd = new_crowd(p.actor)
+    for i in 0..ask.parts.len() {
+        if !use[i] { continue }
+        let mine = flows(mut r, ask, axis, i, mut crowd)?
+        let points: Vec<core.Flow> = if split { Vec.filled<core.Flow>(axis.buckets.len(), core.Flow {}) } else { [] }
+        for b in 0..mine.len() {
+            let at = axis.places[i][b].to_u64()
+            if split { points[at] = mine[b] } else { all[at] = join_flows(all[at], mine[b]) }
+        }
+        if split { groups.push(core.FlowGroup { key: .Is(ask.parts[i].site.slug.clone()), points }) }
+    }
+    if !split { groups.push(core.FlowGroup { key: .All, points: all }) }
+    core.Lifecycle { buckets: axis.buckets.clone(), groups }
+}
+
+priv fn join_flows(a: core.Flow, b: core.Flow) -> core.Flow {
+    core.Flow { fresh: a.fresh + b.fresh, returning: a.returning + b.returning, resurrected: a.resurrected + b.resurrected, dormant: if a.dormant is .Some(x) && b.dormant is .Some(y) { .Some(x + y) } else { .None } }
+}
+
+/// The flows of one site in each of its buckets. Periods that the range cuts are read whole, because half a
+/// week says nothing about who is gone.
+priv fn flows(mut r: Reader, ask: Ask, axis: Axis, i: u64, mut crowd: Crowd) -> Vec<core.Flow> needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let part = ask.parts[i]
+    let buckets = axis.frames[i].buckets.clone()
+    let count = buckets.len()
+    let starts = core.period_starts(buckets[0].from, 1, part.zone, p.interval, part.site.week_start)
+    let ends = core.period_starts(buckets[count - 1].from, 1, part.zone, p.interval, part.site.week_start)
+    let before = core.period_starts(starts[0] - 1, 1, part.zone, p.interval, part.site.week_start)
+    // Period 0 is the past, 1 the one before the range, and 2 the first bucket.
+    let edges: Vec<i64> = [PAST, before[0], starts[0]]
+    for b in 1..count { edges.push(buckets[b].from) }
+    edges.push(ends[1])
+    let ruler = Ruler { edges, places: [k.to_u32() for k in 0..count + 2] }
+    let to = std.num.min(ask.now, ends[1])
+    let facts = plan_facts(p, part)?
+    let visits = cohort_visits(mut r, ask, part, PAST, to, facts)?
+    let s = cohort_scan(ask, part, PAST, to, facts)?
+    s.tell = .Some(axis.frames[i].range)
+    let first = Firsts { at: [] }
+    let active = Uniq.new()
+    enter(mut crowd, part)
+    for piece in pieces(ask, part, PAST, to) {
+        select(mut r, ask, part, visits, s, piece)?
+        if p.actor is .Person { drop_daily(mut r, ask, part)? }
+        if r.pick.is_empty() { continue }
+        read_who(mut r, ask, part, mut crowd)?
+        read_when(mut r, ask, part, ruler)?
+        for k in 0..r.pick.len() {
+            if r.who[k] == NOBODY { continue }
+            let who = r.who[k].to_u64() - crowd.base
+            see(mut first, who, r.when[k])
+            if r.when[k] > 0 { let _ = active.add(r.when[k].to_u64(), who) }
+        }
+        spend(r, visits.size() + first.at.len() * 4 + active.size() + crowd.sessions.size())?
+    }
+    drop_old(mut first, part, p.actor)
+    let out: Vec<core.Flow> = Vec.filled<core.Flow>(count, core.Flow {})
+    let gone = active.counts(count + 2)
+    active.each { period, who =>
+        if period < 2 { return }
+        if active.has(period - 1, who) {
+            out[period - 2].returning += 1
+            gone[period - 1] -= 1
+        } else if first.at[who].to_u64() == period {
+            out[period - 2].fresh += 1
+        } else {
+            out[period - 2].resurrected += 1
+        }
+    }
+    for b in 0..count { if ruler.edges[b + 3] <= ask.now { out[b].dormant = .Some(gone[b + 1]) } }
+    out
+}

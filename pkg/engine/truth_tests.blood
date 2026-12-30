@@ -22,6 +22,9 @@ priv fn new_case(seed: u64, count: u64, parts: u32, days: i64) -> Case fails { c
 /// Every second id of the first 20 belongs to the person of the id before it.
 priv fn person_for(aid: u32) -> u32 { if aid == GONE || aid == GONE + 1 { HIDDEN } else if aid <= 20 { (aid + 1) / 2 * 2 - 1 } else { aid } }
 
+/// Every site knows some of its people under a name of the link group. 0 for the others.
+priv fn member_of(person: u32) -> u32 { if person % 5 == 0 { 0 } else { person % 9 + 1 } }
+
 priv fn tier_of(person: u32) -> core.Value { if person % 3 == 0 { .Null } else { .Str(TIERS[(person % 3).to_u64()].clone()) } }
 
 priv fn test_site(i: u64) -> core.Site fails { core.Error } {
@@ -52,6 +55,8 @@ priv fn test_ask(c: Case, q: core.Query, views: Vec<u64> = []) -> Ask fails { co
             groups: ["company", "team", "seat"],
             people: [if a == 0 { 0 } else { person_for(a.to_u32()) } for a in 0..41],
             outside,
+            old: [7, 21],
+            members: [member_of(q.to_u32()) for q in 0..41],
         })
     }
     Ask { now: c.now, plan, parts, fresh: c.stored.fresh.clone(), seed: 99 }

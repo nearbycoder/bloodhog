@@ -1,0 +1,71 @@
+/// People who use several sites of one link group.
+namespace engine
+
+priv fn overlap(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core.Overlap needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    let use = with_actors(ask, "people shared between sites", mut notes)?
+    let slugs = [ask.parts[i].site.slug.clone() for i in 0..ask.parts.len() if use[i]]
+    let sites = [core.SiteActors { site: s.clone(), actors: 0 } for s in slugs]
+    // (member, site), and people of one site only.
+    let seen: Vec<u64> = []
+    let alone: u64 = 0
+    let at: u64 = 0
+    let crowd = new_crowd(.Person)
+    for i in 0..ask.parts.len() {
+        if !use[i] { continue }
+        let part = ask.parts[i]
+        let range = axis.frames[i].range
+        let facts = plan_facts(p, part)?
+        let visits = cohort_visits(mut r, ask, part, range.from, range.to, facts)?
+        let s = cohort_scan(ask, part, range.from, range.to, facts)?
+        s.tell = .Some(range)
+        let here = Uniq.new()
+        let strangers = Uniq.new()
+        enter(mut crowd, part)
+        for piece in pieces(ask, part, range.from, range.to) {
+            select(mut r, ask, part, visits, s, piece)?
+            if r.pick.is_empty() { continue }
+            read_who(mut r, ask, part, mut crowd)?
+            for who32 in r.who {
+                if who32 == NOBODY { continue }
+                let who = who32.to_u64() - crowd.base
+                let member = if who < part.members.len() { part.members[who].to_u64() } else { 0 }
+                let _ = if member == 0 { strangers.add(0, who) } else { here.add(0, member) }
+            }
+            spend(r, visits.size() + here.size() + strangers.size() + seen.len() * 8)?
+        }
+        sites[at].actors = here.len() + strangers.len()
+        alone += strangers.len()
+        here.each { _, member => seen.push(member << 32 | at) }
+        at += 1
+    }
+    spend(r, seen.len() * 8)?
+    if alone > 0 { notes.push("$alone of them have no id that other sites know, and count as people of one site") }
+    count_shared(ask.link, sites, seen, alone)
+}
+
+priv fn count_shared(link: str, move sites: Vec<core.SiteActors>, move seen: Vec<u64>, alone: u64) -> core.Overlap {
+    seen.sort()
+    let shared = Map.new<u64, u64>()
+    let by_count: Vec<u64> = Vec.filled<u64>(sites.len(), 0)
+    let people = alone
+    by_count[0] = alone
+    let i: u64 = 0
+    while i < seen.len() {
+        let end = i + 1
+        while end < seen.len() && seen[end] >> 32 == seen[i] >> 32 { end += 1 }
+        people += 1
+        by_count[end - i - 1] += 1
+        for a in i..end {
+            for b in a + 1..end {
+                let key = (seen[a] & 0xffff_ffff) << 32 | seen[b] & 0xffff_ffff
+                shared.insert(key, (shared.get(key) ?? 0) + 1)
+            }
+        }
+        i = end
+    }
+    let pairs: Vec<core.Shared> = []
+    shared.for_each { key, n => pairs.push(core.Shared { a: key >> 32, b: key & 0xffff_ffff, actors: n }) }
+    pairs.sort_by { x, y => if x.actors != y.actors { y.actors.cmp(x.actors) } else if x.a != y.a { x.a.cmp(y.a) } else { x.b.cmp(y.b) } }
+    core.Overlap { group: link.clone(), sites, pairs, people, by_count }
+}

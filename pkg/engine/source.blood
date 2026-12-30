@@ -45,6 +45,8 @@ pub struct Ask {
     pub parts: Vec<Part>
     /// What is not in a segment yet. May hold other datasets too.
     pub fresh: Vec<Fresh>
+    /// For overlaps: the link group of these sites.
+    pub link: str = ""
     /// About how many bytes the query may hold.
     pub memory: u64 = 268_435_456
     /// Random, because visitors choose the texts that are hashed with it.
@@ -120,6 +122,8 @@ priv struct Reader {
     when: Vec<u32>
     who: Vec<u32>
     excluded: core.Excluded
+    /// Some counted actor has an id that changes every day.
+    daily: bool
     seed: u64
     memory: u64
 }
@@ -140,6 +144,7 @@ priv fn new_reader(ask: Ask) -> Reader {
         when: [],
         who: [],
         excluded: core.Excluded {},
+        daily: false,
         seed: ask.seed,
         memory: ask.memory,
     }
