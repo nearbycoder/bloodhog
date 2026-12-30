@@ -55,6 +55,8 @@ priv struct Facts {
     device_type: str = ""
     ip: str = ""
     country: str = ""
+    /// The sender does not want an address to be looked up.
+    no_lookup: bool = false
     r#region: str = ""
 
     value: core.Value = .Null
@@ -168,6 +170,7 @@ priv fn read_property(key: str, v: std.json.Cursor, rules: Rules, mut f: Facts, 
         "$$os_version" => { f.os_version = text_of(v)? },
         "$$device_type" => { f.device_type = text_of(v)? },
         "$$ip" => { f.ip = text_of(v)? },
+        "$$geoip_disable" => { f.no_lookup = is_true(v)? },
         "$$geoip_country_code" => { f.country = text_of(v)? },
         "$$geoip_subdivision_1_code" => { f.r#region = text_of(v)? },
         "value" => { f.value = read_value(key, v, rules, mut seen)? },
@@ -249,7 +252,7 @@ priv fn is_noise(key: str) -> bool {
     if key.starts_with("$$sdk_debug_") || key.ends_with("_server_side") || key.starts_with("$$snapshot_") { return true }
     match key {
         "$$insert_id" | "$$time" | "$$sdk_dist_channel" | "$$initialization_time" | "$$configured_session_timeout_ms" | "$$config_defaults" => true,
-        "$$lib_custom_api_host" | "$$lib_rate_limit_remaining_tokens" | "$$recording_status" | "$$last_posthog_reset" | "$$geoip_disable" => true,
+        "$$lib_custom_api_host" | "$$lib_rate_limit_remaining_tokens" | "$$recording_status" | "$$last_posthog_reset" => true,
         "$$browser_language_prefix" | "$$timezone_offset" | "$$active_feature_flags" | "$$feature_flag_payloads" | "$$feature_flag_request_id" => true,
         "$$product_tour_id" | "$$search_engine" | "ph_keyword" => true,
         _ => false,

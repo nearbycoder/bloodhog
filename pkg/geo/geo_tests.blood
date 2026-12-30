@@ -1,0 +1,53 @@
+/// The table inside the program, and what reading a broken one does.
+namespace geo
+
+priv fn at(t: view Table, ip: str) -> str fails { std.Malformed } { t.country(std.sys.IpAddr.parse(ip)?) }
+
+test "addresses of organisations that never move are in their country" {
+    let t = Table.built_in()?
+    for (ip, country) in [
+        ("8.8.8.8", "US"), ("193.0.6.139", "NL"), ("133.11.0.1", "JP"), ("129.132.1.1", "CH"), ("200.160.0.8", "BR"), ("131.111.8.1", "GB"),
+        ("2001:4860:4860::8888", "US"), ("2001:67c:2e8::1", "NL"), ("2001:200::1", "JP"), ("2001:12ff::1", "BR"),
+        // An IPv4 address in the clothes of IPv6, in both spellings
+        ("::ffff:193.0.6.139", "NL"), ("::ffff:c100:68b", "NL"),
+    ] { assert at(t, ip)? == country }
+}
+
+test "addresses that nobody has on the internet are in no country" {
+    let t = Table.built_in()?
+    for ip in [
+        "0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "169.254.1.1", "172.16.0.1", "172.31.255.255", "192.168.1.1", "192.0.2.1", "198.51.100.7", "203.0.113.9",
+        "224.0.0.1", "240.0.0.1", "255.255.255.255", "::", "::1", "::ffff:10.0.0.1", "::ffff:127.0.0.1", "::8.8.8.8", "fc00::1", "fd12:3456::1", "fe80::1", "ff02::1",
+        "2001:db8::1", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+    ] { assert at(t, ip)?.is_empty() }
+}
+
+/// DE has 0.0.0.10 to 19 and three networks, FR has 0.0.0.20 to 29, and AT the very last address of IPv4.
+priv fn small() -> Vec<u8> { b"\x03ATDEFR\x04\0\0\0\x0a\x0a\x0a\xe1\xff\xff\xff\x0f\x02\x03\x00\x01\x02\0\0\0\x01\x03\x02\x00" }
+
+test "the first and the last address of a stretch belong to it, and those beside it do not" {
+    let raw = small()
+    let t = table_of(raw)?
+    for (ip, country) in [("0.0.0.9", ""), ("0.0.0.10", "DE"), ("0.0.0.19", "DE"), ("0.0.0.20", "FR"), ("0.0.0.29", "FR"), ("0.0.0.30", ""), ("255.255.255.254", ""), ("255.255.255.255", "AT"),
+        ("0:0:0:0:ffff::", ""), ("0:0:0:1::", "DE"), ("0:0:0:3:ffff:ffff:ffff:ffff", "DE"), ("0:0:0:4::", "")] { assert at(t, ip)? == country }
+}
+
+test "a damaged table is an error, never a crash" {
+    let raw = small()
+    for n in 0..raw.len() { assert (try table_of(raw.view_of()[..n])) is .Err(_) }
+    // Whatever one changed byte does, it is read or refused.
+    let read: u64 = 0
+    for n in 0..raw.len() {
+        for value in 0u32..256 {
+            let bad = raw.clone()
+            bad[n] = value.to_u8()
+            if (try table_of(bad)) is .Ok(t) {
+                read += 1
+                for ip in ["0.0.0.0", "0.0.0.15", "255.255.255.255", "::", "0:0:0:2::", "ffff::"] { assert at(t, ip)?.len() != 1 }
+            }
+        }
+    }
+    assert read > 0
+    for bad in ["", "\0", "\0\0\0\0\0", "\x01de\0\0\0\0\0\0\0\0", "\0\0\0\0\0\0\0\0\0x"] { assert (try table_of(std.bytes.of_str(bad))) is .Err(_) }
+    assert (try table_of(std.bytes.of_str("\0\0\0\0\0\0\0\0\0"))) is .Ok(_)
+}

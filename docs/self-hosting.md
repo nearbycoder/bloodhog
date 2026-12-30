@@ -7,6 +7,7 @@ You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is
 - [Start](#start)
 - [First login](#first-login)
 - [A proxy in front](#a-proxy-in-front)
+- [Countries](#countries)
 - [Coolify](#coolify)
 - [Email](#email)
 - [Backup](#backup)
@@ -104,6 +105,20 @@ BLOODHOG_ALIAS=bloodhog
 ```
 
 `proxy` stands for the name that `docker network ls` shows. The network must exist. The proxy then reaches the server at `http://bloodhog:8080`, and that name stays the same when the container is replaced. Choose another alias if two installations share a network.
+
+## Countries
+
+Each event of a visitor gets a country, worked out from the address in `X-Forwarded-For` with a table that is part of the program. No other service is asked and nothing has to be set.
+
+- **What is kept** are two letters on the event, such as `DE`. The address itself is used for that, for the limits and for the daily id, and is never written to the disk or the log. Copies of the database have the two letters too.
+- **How right it is.** The table agrees with other free ones for about 95 of 100 IPv4 addresses. A VPN shows the country of the VPN, or what its operator says about it. Private and reserved addresses have no country.
+- **A header of your CDN** wins if you name it, such as `BLOODHOG_COUNTRY_HEADER=CF-IPCountry`. Only name one that your CDN always sets itself, or visitors can choose their country. When it says `XX`, the table is asked. `T1`, which stands for Tor, means no country.
+- **Off:** `BLOODHOG_COUNTRY=off`. Then no address is looked up. A header still counts, and so does what a backend [names itself](https://github.com/nearbycoder/bloodhog/blob/main/docs/install.md#servers-scripts-and-command-lines). Events that are stored already keep their country.
+- **Events before this version**, or before you turned it on, stay without a country. Their address is not known any more.
+
+**A newer table** comes with a newer release. The log says at each start from which day it is: `countries come from the table of 2026-12-25`. Addresses move slowly, so a table some months old is good enough. If you build the program yourself, `node scripts/build-geo.mjs` fetches the newest one, compares its hash, refuses it when it looks wrong, and writes `pkg/geo/table.blood`. Build again after it.
+
+**Licence of the data.** The table is `user-country` of [ip-location-db](https://github.com/sapics/ip-location-db), dedicated to the public domain under the PDDL 1.0. You need not name it anywhere. Its makers build it from the statistics of the five address registries, from public routing tables and from lists in which network operators say where their addresses are used. They say that many of those lists name no licence of their own.
 
 ## Coolify
 
@@ -232,6 +247,7 @@ The next push to main releases again.
 | `counts visitors, but their address does not arrive` in the log | The proxy does not set `X-Forwarded-For`. Views, pages and sources are right, but visitors and countries stay unknown for what arrives until it does |
 | `BLOODHOG_MAIL_FROM` or `BLOODHOG_NIGHTMAIL_KEY` in the log, and the server does not start | The value cannot be used. The line says how to write it |
 | No email arrives | **Settings, Email** or `bloodhog mail status` shows why. `handed over` there means: look into the spam folder, then at the list of emails in Nightmail |
+| `the table of countries is damaged` in the log | The program was built from a broken file. Everything else works, but events get no country. Take another release |
 | The container stops at once with exit code 132 | An image built with another `BLOOD_CPU` than `generic` on an older processor |
 
 The image has `sqlite3` for looking into the database. Only read with it: `docker compose exec bloodhog sqlite3 -readonly /data/bloodhog.db`.

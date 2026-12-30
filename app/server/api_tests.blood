@@ -155,4 +155,6 @@ test "settings come from the environment, and a bad one is named" {
     for (name, value) in [("BLOODHOG_PORT", "70000"), ("PORT", "http"), ("BLOODHOG_IP_PER_SEC", "0"), ("BLOODHOG_URL", "stats.example"), ("BLOODHOG_INGEST_WORKERS", "1000"), ("BLOODHOG_PROXY_HOPS", "-1")] {
         assert (try read_env([(name.clone(), value.clone())])) is .Err(BadConfig { value: v, .. }) && v == value
     }
+    for (said, want) in [("off", false), ("OFF", false), ("0", false), ("on", true), ("", true)] { assert read_env([("BLOODHOG_COUNTRY", said.clone())])?.country_table == want }
+    assert (try read_env([("BLOODHOG_COUNTRY", "DE")])) is .Err(BadConfig { name: "BLOODHOG_COUNTRY", .. })
 }
