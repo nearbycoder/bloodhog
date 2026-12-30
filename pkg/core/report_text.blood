@@ -182,7 +182,8 @@ priv fn visit_cells(now: Visit, before: Option<Visit>, goal: bool, compare: bool
         Cell.count(now.sessions),
         Cell.share(now.bounced, now.sessions),
         Cell.mean(now.duration_ms.to_f64() / 1000.0, now.sessions),
-        Cell.mean(now.engaged_ms.to_f64() / 1000.0, now.sessions),
+        // Without visits it is the time of each view.
+        Cell.mean(now.engaged_ms.to_f64() / 1000.0, if now.sessions == 0 { now.views } else { now.sessions }),
     ]
     if goal { add_cells(mut out, [Cell.count(now.converted), Cell.share(now.converted, now.visitors)]) }
     if compare {
@@ -355,9 +356,9 @@ priv fn head_text(a: About, p: Plan) -> str {
 pub fn Excluded.note(x: Excluded) -> Option<str> {
     if x.bot + x.internal + x.ci == 0 { return .None }
     let parts: Vec<str> = []
-    if x.bot > 0 { parts.push("${x.bot} bot") }
-    if x.internal > 0 { parts.push("${x.internal} internal") }
-    if x.ci > 0 { parts.push("${x.ci} CI") }
+    if x.bot > 0 { parts.push("${grouped(x.bot)} bot") }
+    if x.internal > 0 { parts.push("${grouped(x.internal)} internal") }
+    if x.ci > 0 { parts.push("${grouped(x.ci)} CI") }
     .Some("left out ${std.text.join(parts, ", ")} events. traffic=all includes them")
 }
 

@@ -290,3 +290,12 @@ pub fn Site.steps(s: Site, events: Vec<EventRef>) -> Vec<Step> fails { Error } {
     }
     out
 }
+
+/// What a page needs to be counted, without a way for the server to hold it up. A `<script src>` delays the
+/// page's `load` event for as long as the server does not answer, also with `async`, and brings the server
+/// the cookies of the whole domain. `import` alone would delay it in Safari, so `fetch` waits for the
+/// server, and `import` finds in the browser's cache what it brought.
+pub fn tracker_tag(origin: str, key: str) -> str { "<script>(async u=>{try{await fetch(u);await import(u)}catch{}})(\"$origin/t.js?k=$key\")</script>" }
+
+/// The same for pages whose policy forbids inline scripts.
+pub fn tracker_file_tag(origin: str, key: str) -> str { "<script async crossorigin=\"anonymous\" src=\"$origin/t.js?k=$key\"></script>" }

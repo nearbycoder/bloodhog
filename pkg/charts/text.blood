@@ -80,7 +80,11 @@ priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 priv fn percent(x: f64) -> str {
     if !x.is_finite() { return "" }
     if x == 0.0 || x == 1.0 { return "${trimmed(x * 100.0, 0)}%" }
-    "${std.text.fmt_f64_fixed(x * 100.0, 1)}%"
+    let size = if x < 0.0 { 0.0 - x } else { x } * 100.0
+    if size < 999.95 { return "${std.text.fmt_f64_fixed(x * 100.0, 1)}%" }
+    let text = std.text.fmt_f64_fixed(size, 1)
+    let whole: Option<u64> = try std.num.parse_u64(text[..text.len() - 2])
+    match whole { .Some(n) => "${if x < 0.0 { "-" } else { "" }}${grouped(n)}${text[text.len() - 2..]}%", .None => "$text%" }
 }
 
 /// A value in full, as tooltips and tables show it.

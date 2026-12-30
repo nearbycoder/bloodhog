@@ -54,10 +54,11 @@ priv fn is_app_lib(lib: str) -> bool {
     }
 }
 
-/// How the visit began, for an event that can begin one. In `views` mode every view is asked for its
-/// own source, and one reached from the same site has none.
+/// How the visit began, for an event that can begin one. Where nobody is told apart (`views`) every view
+/// is asked for its own source, one reached from the same site has none, and what is said later about a
+/// view, such as how long it was used, names its source too.
 priv fn entry_of(f: Facts, url: Option<Url>, host: str, screen: str, source: core.Source, site: core.Site, rules: Rules, hash_routes: bool, views: bool, no_click: bool) -> Option<core.Entry> {
-    if !source.opens_sessions() || core.is_passive(f.name) { return .None }
+    if !source.opens_sessions() || (core.is_passive(f.name) && !views) { return .None }
     let out = core.Entry {}
     let page = url.clone()
     let from = if f.referring_domain.is_empty() { f.referrer.clone() } else { f.referring_domain.clone() }

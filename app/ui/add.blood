@@ -122,7 +122,6 @@ pub struct Install {
     pub note: Option<Note> = .None
 }
 
-pub fn tracker_tag(origin: str, key: str) -> str { "<script async src=\"$origin/t.js?k=$key\"></script>" }
 
 priv fn posthog_tag(origin: str, key: str) -> str {
     "import posthog from 'posthog-js'\n\nposthog.init('$key', {\n  api_host: '$origin',\n  persistence: 'memory',\n})"
@@ -152,7 +151,12 @@ pub fn install_page(f: Frame, i: Install) -> Vec<u8> {
             v.section(class: "step") { v =>
                 v.h2 { v => v.text("Any website") }
                 v.p { v => v.text("Put this before </head> on every page. It counts views, also when a single-page app changes the page.") }
-                copyable(mut v, tracker_tag(i.origin, i.key), "Script tag")
+                copyable(mut v, core.tracker_tag(i.origin, i.key), "Script tag")
+                v.el("details", class: "twin") { v =>
+                    v.el("summary") { v => v.text("If your site's security policy forbids inline scripts") }
+                    v.p(class: "hint") { v => v.text("Use this one. It counts the same, but while the server hangs, the page's load event waits for it.") }
+                    copyable(mut v, core.tracker_file_tag(i.origin, i.key), "Script tag without inline code")
+                }
                 v.p(class: "hint") { v =>
                     v.text("To count who follows a link to your app or a shop, name its address as a goal. The place it leads to needs no tag. ")
                     go(mut v, "/sites/${i.site.slug}/settings#goals", "Set a goal", "")

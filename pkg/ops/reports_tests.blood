@@ -30,6 +30,29 @@ test "overview puts one row for each site, and does not call views visitors" {
     }
 }
 
+test "a site whose visitors came without an address is counted by its views, with a note why" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "https://stats.example")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let set = make(d, s, "shop", "apps", ["convert=sign_up"], .Consent)?
+        let events: Vec<core.Event> = []
+        for i in 0..4u64 {
+            for name in ["$$pageview", "sign_up"] {
+                if name == "sign_up" && i > 0 { continue }
+                let e = event(i * 2 + name.len(), name, "", NOON - 9_000)
+                e.id_kind = .None
+                e.view = "v$i"
+                events.push(e)
+            }
+        }
+        put(s, set, events)?
+        let a = d.overview(s, admin(), core.OverviewArgs {})?
+        assert cell(a, "shop", "views") == "4" && !a.cols.contains("visitors") && cell(a, "shop", "conversions") == "1" && cell(a, "shop", "rate") == "25%"
+        assert note(a, "4 page loads of shop came without the visitor's address")
+    }
+}
+
 test "a token sees its own sites and nothing about the others" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let d = Desk.new(Limits {}, "")?

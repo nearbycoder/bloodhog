@@ -100,5 +100,5 @@ priv fn add(mut rows: Vec<Vec<core.Cell>>, name: str, value: str) { if !value.is
 /// Our own counter, and posthog-js or any other PostHog SDK pointed at this server.
 priv fn snippets(origin: str, key: str) -> Vec<(str, str)> {
     let at = if origin.is_empty() { "https://ADDRESS-OF-THIS-SERVER" } else { origin.clone() }
-    [("install", "<script async src=\"$at/t.js?k=$key\"></script>"), ("install posthog-js", "posthog.init('$key', { api_host: '$at' })")]
+    [("install", core.tracker_tag(at, key)), ("install posthog-js", "posthog.init('$key', { api_host: '$at' })")]
 }

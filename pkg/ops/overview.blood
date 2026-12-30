@@ -7,7 +7,7 @@ pub const MAIN_GOAL: str = "convert"
 priv struct Line {
     slug: str
     dataset: u32
-    /// Views are counted here, never people.
+    /// Views are counted here and not people: always, or because nobody could be told apart.
     blind: bool
     has_goal: bool
     now: core.Visit = core.Visit {}
@@ -75,6 +75,7 @@ priv fn fill_lines(s: view store.Store, t: Turn, a: core.OverviewArgs, mut lines
             let people = report(s, t, ids, core.Query { kind: .Trend, compare: .Previous, ..base.clone() }.check(now)?)?
             for (i, n) in site_counts(people, lines) { lines[i].people = n }
             for (i, n) in counts_before(people, lines) { lines[i].people_before = n }
+            for i in 0..lines.len() { if lines[i].people == 0 && lines[i].now.views > 0 { lines[i].blind = true } }
         }
         // Sites without the goal would refuse the question.
         let asked = [l.dataset for l in lines if l.blind == blind && l.has_goal]

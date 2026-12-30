@@ -21,6 +21,7 @@ test "numbers read the way people write them" {
     assert [compact(x) for x in [0.0f64, 0.25, 950.0, 9_999.0, 12_900.0, 999_960.0, 4_200_000.0]] == ["0", "0.25", "950", "9,999", "12.9K", "1M", "4.2M"]
     assert [duration(x) for x in [0.0f64, 59.4, 59.6, 185.0, 7_800.0, 180_000.0]] == ["0s", "59s", "1m 00s", "3m 05s", "2h 10m", "2d 2h"]
     assert [Unit.Share.full(x) for x in [0.0f64, 0.07, 0.123, 0.9999, 1.0]] == ["0%", "7.0%", "12.3%", "100.0%", "100%"]
+    assert [Unit.Share.full(x) for x in [9.994f64, 9.9996, 10.342, -10.342]] == ["999.4%", "1,000.0%", "1,034.2%", "-1,034.2%"]
     assert Unit.Count.full(2.0) == "2"
 }
 

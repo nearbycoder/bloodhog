@@ -31,6 +31,8 @@ pub enum Warn {
     UnknownHost
     /// Cookieless, but too late to be told apart: the day's salt is gone.
     NoSalt
+    /// Cookieless, but no proxy said where the visitor is, so nobody could be told apart.
+    NoAddress
 }
 
 /// How often each warning came up, in the order they first did.

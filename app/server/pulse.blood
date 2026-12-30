@@ -21,9 +21,11 @@ pub struct Pulse {
     at: std.sync.Atomic<i64>
     /// Set once, when the background tasks shall end.
     ending: std.sync.Atomic<bool>
+    /// Whether the log said already that visitors come without an address.
+    told_hidden: std.sync.Atomic<bool>
 }
 
-pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0), ending: std.sync.Atomic.new(false) } }
+pub fn Pulse.new() -> Pulse { Pulse { health: std.sync.Mutex.new(Health {}), at: std.sync.Atomic.new(0), ending: std.sync.Atomic.new(false), told_hidden: std.sync.Atomic.new(false) } }
 
 pub fn Pulse.close(move p: Pulse) {
     let Pulse { health, .. } = move p
@@ -32,6 +34,13 @@ pub fn Pulse.close(move p: Pulse) {
 
 pub fn Pulse.end(p: Pulse) { p.ending.store(true, .Release) }
 pub fn Pulse.is_ending(p: Pulse) -> bool { p.ending.load(.Acquire) }
+
+/// True once, for the first event whose visitor came without an address.
+pub fn Pulse.is_first_hidden(p: Pulse) -> bool {
+    if p.told_hidden.load(.Acquire) { return false }
+    p.told_hidden.store(true, .Release)
+    true
+}
 
 /// A round of upkeep can take a while when it merges.
 priv const STALE_MS: i64 = 120_000

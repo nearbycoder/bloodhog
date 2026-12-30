@@ -18,6 +18,8 @@ priv struct Stay {
     person_at: i64
     /// The person comes from a login and not from a device.
     login: bool
+    /// A page load nobody could be told apart in, on a site that counts visitors. See `loose_id`.
+    loose: bool
 }
 
 priv const NEVER: i64 = std.i64.MAX
@@ -63,12 +65,12 @@ priv fn wanted_facts(fields: Vec<core.Field>) -> Vec<core.Column> {
 }
 
 /// The lanes that say which visit an event belongs to. `NO_LANE` for those that were not read.
-priv struct VisitLanes { session: u64, view: u64, aid: u64, ts: u64, piece: Piece }
+priv struct VisitLanes { session: u64, view: u64, aid: u64, ts: u64, source: u64, piece: Piece }
 
 priv const NO_LANE: u64 = std.u64.MAX
 
 priv fn visit_lanes(r: Reader) -> VisitLanes {
-    VisitLanes { session: lane_or_none(r, C_SESSION), view: lane_or_none(r, C_VIEW), aid: lane_or_none(r, C_AID), ts: lane_or_none(r, C_TS), piece: r.piece }
+    VisitLanes { session: lane_or_none(r, C_SESSION), view: lane_or_none(r, C_VIEW), aid: lane_or_none(r, C_AID), ts: lane_or_none(r, C_TS), source: lane_or_none(r, C_SOURCE), piece: r.piece }
 }
 
 priv fn lane_or_none(r: Reader, column: u32) -> u64 { if r.slot[column.to_u64()] == 0 { NO_LANE } else { lane_of(r, column) } }
@@ -76,14 +78,32 @@ priv fn lane_or_none(r: Reader, column: u32) -> u64 { if r.slot[column.to_u64()]
 priv const VISIT_COLUMNS: [u32; 4] = [C_SESSION, C_AID, C_TS, C_VIEW]
 
 priv fn load_visit_columns(mut r: Reader, ask: Ask, part: Part) needs { Shelf } fails { core.Error } {
-    let columns = [c for c in VISIT_COLUMNS if c != C_VIEW || part.dataset.id_mode is .Views]
-    load(mut r, ask, part, columns)?
+    let blind = part.dataset.id_mode is .Views
+    load(mut r, ask, part, [c for c in VISIT_COLUMNS if c != C_VIEW || blind])?
+    if blind { return }
+    // Ids of page loads are long and different each time, so they are read only where something needs them.
+    let (session, aid) = (lane_of(r, C_SESSION), lane_of(r, C_AID))
+    if r.pick.any({ row => id_at(r.lanes[session], row.to_u64()) == 0 && id_at(r.lanes[aid], row.to_u64()) == 0 }) { load(mut r, ask, part, [C_VIEW, C_SOURCE])? }
 }
 
 /// The id of the event's visit, or 0. Where nobody is told apart, one page load is a visit.
 @inline
 priv fn visit_id(part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u64) -> u64 {
-    if !(part.dataset.id_mode is .Views) { return id_at(lanes[of.session], row) }
+    if !(part.dataset.id_mode is .Views) {
+        let id = id_at(lanes[of.session], row)
+        return if id != 0 || of.view == NO_LANE || id_at(lanes[of.aid], row) != 0 { id } else { loose_id(lanes, of, row) }
+    }
+    page_id(lanes, of, row)
+}
+
+priv const LOOSE: u64 = 1 << 63
+
+/// A site that counts visitors gets events without one when a proxy hides their address. They are page
+/// loads then, as in a site that counts views, so that views, pages and sources are still right. An
+/// event of a server is none.
+priv fn loose_id(lanes: Vec<Lane>, of: VisitLanes, row: u64) -> u64 { if opens(lanes, of.source, row) { page_id(lanes, of, row) | LOOSE } else { 0 } }
+
+priv fn page_id(lanes: Vec<Lane>, of: VisitLanes, row: u64) -> u64 {
     let code = lanes[of.view].codes[row]
     if code == 0 { std.rand.splitmix_mix(row_key(of.piece, row)) } else { std.hash.xxh64(lanes[of.view].text(code.to_u64()), 1) | 1 }
 }
@@ -117,6 +137,7 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
     let engaged = part.keys.find_index({ k => k == core.P_ENGAGED_MS }) ?? 0
     let views = part.dataset.id_mode is .Views
     let rows: Vec<u32> = []
+    let loose: Vec<u64> = []
     for piece in pieces(ask, part, s.from, s.to) {
         select(mut r, ask, part, Visits.none(), s, piece)?
         if r.pick.is_empty() { continue }
@@ -130,11 +151,15 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
             if id == 0 { continue }
             r.pick[kept] = r.pick[i]
             kept += 1
-            rows.push(v.index.add(id).to_u32())
+            let at = v.index.add(id)
+            if !views && id & LOOSE != 0 && id_at(r.lanes[of.session], r.pick[i].to_u64()) == 0 { loose.push(at) }
+            rows.push(at.to_u32())
         }
         r.pick.truncate(kept)
         r.mask.truncate(kept)
         grow_visits(mut v)
+        for at in loose { v.stays[at].loose = true }
+        loose.clear()
         if engaged != 0 { load(mut r, ask, part, [C_PROPS + engaged.to_u32()])? }
         let time = if engaged == 0 { NO_LANE } else { lane_of(r, C_PROPS + engaged.to_u32()) }
         read_stays(mut r, part, s, of, rows, time, mut v)?
@@ -151,7 +176,7 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
 
 priv fn grow_visits(mut v: Visits) {
     let n = v.index.len()
-    grow_to(mut v.stays, n, Stay { start: NEVER, end: 0, views: 0, events: 0, actions: 0, engaged: 0, person: NOBODY, person_at: NEVER, login: false })
+    grow_to(mut v.stays, n, Stay { start: NEVER, end: 0, views: 0, events: 0, actions: 0, engaged: 0, person: NOBODY, person_at: NEVER, login: false, loose: false })
     for f in mut v.facts {
         let never = if f.column is .Exit { std.i64.MIN } else { NEVER }
         grow_fact(mut f, n, never)

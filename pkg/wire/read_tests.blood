@@ -253,3 +253,42 @@ test "one error is one group over builds and lines" {
     assert e.prop(core.P_ERROR_KEY) != only(plain.replace("order", "ticket"), .Persistent)?.prop(core.P_ERROR_KEY)
     assert only(plain.replace("\"$$exception_type\"", "\"$$exception_fingerprint\":\"mine\",\"$$exception_type\""), .Persistent)?.prop(core.P_ERROR_KEY).text() == "mine"
 }
+
+test "a visitor whose address did not arrive is nobody, and each of their views stands for itself" {
+    let to = target(.Consent)
+    to.ip = ""
+    let view = web(",\"view_id\":\"v\",\"properties\":{\"$$current_url\":\"https://shop.example.com/\",\"$$referrer\":\"https://news.ycombinator.com/\"}")
+    let b = read_as(post("/i"), view, to)?
+    let e = b.accepted[0].event.clone()
+    assert e.id_kind is .None && e.distinct_id.is_empty() && e.view == "v" && entry(e)?.referrer == "news.ycombinator.com"
+    // The owner has to hear the right reason.
+    assert b.warnings.count(.NoAddress) == 1 && b.warnings.count(.NoSalt) == 0
+    // There is no visit that a second page could belong to, so it must not look like somebody new who came directly.
+    let inner = read_as(post("/i"), view.replace("https://news.ycombinator.com/", "https://shop.example.com/a"), to)?
+    assert inner.accepted[0].event.entry is .None
+    // Whoever is known without an address stays known.
+    let named = read_as(post("/i"), web(",\"distinct_id\":\"d1\",\"device_id\":\"d1\",\"consent\":true"), to)?
+    assert named.accepted[0].event.id_kind is .Device && named.warnings.count(.NoAddress) == 0
+}
+
+test "a site that counts views keeps no traits of the browser, only its name" {
+    let traits = "\"$$timezone\":\"Europe/Berlin\",\"$$browser_language\":\"de-DE\",\"$$screen_width\":2560,\"$$viewport_height\":900,\"$$browser_version\":\"140.0.7339.80\",\"$$os_version\":\"15.6.1\",\"$$device_model\":\"x\",\"title\":\"Inbox of Ann\",\"$$lib\":\"web\""
+    let json = "{\"event\":\"$$pageview\",\"source\":\"web\",\"properties\":{$traits,\"plan\":\"pro\",\"$$web_vitals_LCP_value\":12,\"$$engaged_ms\":900}}"
+    let e = only(json, .Views)?
+    let keys = [p.key.clone() for p in e.props]
+    keys.sort()
+    assert keys == ["$$engaged_ms", "$$lib", "$$web_vitals_LCP_value", "plan"]
+    assert e.browser == "Safari" && e.os == "iOS" && e.device_type == "mobile"
+    // A title that the app sends itself is about its own event.
+    assert only(json.replace("$$pageview", "song played"), .Views)?.prop("title").text() == "Inbox of Ann"
+    let all = only(json, .Persistent)?
+    for key in ["$$timezone", "$$browser_language", "$$screen_width", "title"] { assert !(all.prop(key) is .Null) }
+}
+
+test "the end of a view names the source of the view, where only views are counted" {
+    let leave = "{\"event\":\"$$pageleave\",\"source\":\"web\",\"view_id\":\"v\",\"properties\":{\"$$lib\":\"bloodhog\",\"$$current_url\":\"https://shop.example.com/?utm_source=spring\",\"$$referrer\":\"https://news.ycombinator.com/\",\"engaged_ms\":4000}}"
+    let e = only(leave, .Views)?
+    assert entry(e)?.referrer == "news.ycombinator.com" && entry(e)?.utm_source == "spring"
+    // Elsewhere the visit knows its source, and leaving a page begins none.
+    assert only(leave, .Persistent)?.entry is .None
+}

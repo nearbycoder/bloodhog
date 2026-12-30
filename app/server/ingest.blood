@@ -117,6 +117,9 @@ priv fn take_events(app: view App, req: http.Request, r: wire.Request) -> wire.R
     let main = door.main.id
     for d in batch.dropped { app.store.count(main, "dropped: ${core.wire_name(d.reason)}", 1) }
     for (what, n) in batch.warnings.counts { app.store.count(main, "warning: ${core.wire_name(what)}", n) }
+    if batch.warnings.count(.NoAddress) > 0 && app.pulse.is_first_hidden() {
+        std.Log.warn("${door.site.slug} counts visitors, but their address does not arrive: ${if forwarded_for(req).is_empty() { "requests have no X-Forwarded-For" } else { "X-Forwarded-For has no address at the place BLOODHOG_PROXY_HOPS=${app.cfg.proxy_hops} names" }}. Until the proxy in front of this server sends it, such events are views without a visitor. This is said once")
+    }
     if door.key.state is .Retired { app.store.count(main, "warning: retired_key", batch.accepted.len()) }
 
     let sets: Vec<u32> = []

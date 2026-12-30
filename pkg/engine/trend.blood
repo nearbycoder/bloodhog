@@ -71,6 +71,7 @@ priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool
     let actor: core.Actor = if p.measure is .Sessions { .Session } else { p.actor.clone() }
     let crowd = new_crowd(actor)
     let silent = false
+    let nobody: u64 = 0
     for i in 0..ask.parts.len() {
         if !use[i] { continue }
         let part = ask.parts[i]
@@ -96,6 +97,7 @@ priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool
                     read_who(mut r, ask, part, mut crowd)?
                     split_by(mut r, ask, part, visits, by, mut names.words)?
                     count_users(r, names.steps, mut t)?
+                    if s.named { for who in r.who { if who == NOBODY { nobody += 1 } } }
                 }
                 .Events => {
                     split_by(mut r, ask, part, visits, by, mut names.words)?
@@ -110,7 +112,8 @@ priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool
         }
         if s.active && !s.named { silent = silent || !pieces(ask, part, range.from, range.to).is_empty() }
     }
-    if !earlier && silent && t.whole.len() == 0 { notes.push("there are events, but none that makes somebody active: those of servers and passive ones do not. Name an event to count its users") }
+    if !earlier && silent && t.whole.len() == 0 { notes.push("there are events, but none that makes somebody active: those of servers, passive ones and those of visitors whose address did not arrive do not. Name an event to count its users") }
+    if !earlier && nobody > 0 && t.whole.len() == 0 { notes.push("$nobody ${if nobody == 1 { "event matches" } else { "events match" }}, but none says who did it. Measure events counts them") }
     t
 }
 

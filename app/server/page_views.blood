@@ -104,16 +104,18 @@ priv fn site_answers(app: view App, who: core.Access, f: ops.SiteFacts, look: ui
     let _ = core.Span.parse(look.from, look.to)?.resolve(zone, site.week_start, now_ms())?
     let _ = core.parse_filters(look.where)?
     let first = answers_to(app, who, ui.first_questions(site, mode, look))?
-    let metric = ui.metric_of(mode, look, first)
-    let rest = answers_to(app, who, ui.more_questions(site, mode, look, metric, zone, now_ms())?)?
+    let shown = if ui.is_nameless(mode, first) { core.IdMode.Views } else { mode }
+    let metric = ui.metric_of(shown, look, first)
+    let rest = answers_to(app, who, ui.more_questions(site, shown, look, metric, zone, now_ms())?)?
     let others = [(x.site.slug.clone(), x.site.name.clone()) for x in app.desk.site_lines(app.store, who, false)?]
     let elsewhere: Vec<(core.Env, u64)> = []
     let fresh = true
+    let hidden = ui.Hidden {}
     for a in f.arrived {
-        if a.env == look.env { fresh = a.last is .None } else if a.stored > 0 { elsewhere.push((a.env, a.stored)) }
+        if a.env == look.env { fresh = a.last is .None; hidden = ui.Hidden { events: a.hidden, of: a.stored } } else if a.stored > 0 { elsewhere.push((a.env, a.stored)) }
     }
     let live = live_of(app, who, site, mode, look.env, zone)?
-    ui.SitePage { site, mode, look: look.clone(), metric, first: move first, rest: move rest, live, others, elsewhere, fresh }
+    ui.SitePage { site, mode, look: look.clone(), metric, first: move first, rest: move rest, live, others, elsewhere, hidden, fresh }
 }
 
 priv fn live_of(app: view App, who: core.Access, site: core.Site, mode: core.IdMode, env: core.Env, zone: core.Zone) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -145,6 +147,7 @@ priv fn arrival_of(f: ops.SiteFacts) -> ui.Arrival needs { std.sys.Clock } {
     for a in f.arrived {
         if a.last is .Some(at) { out.seen.push((a.env, at, a.stored)) }
         for (why, n) in a.refused { out.refused.push((why.clone(), n)) }
+        out.hidden = ui.Hidden { events: out.hidden.events + a.hidden, of: out.hidden.of + a.stored }
     }
     out
 }

@@ -85,7 +85,7 @@ test('the setup token of the log makes the first user and leads to the first sit
   await page.after(() => page.click('main form .button'))
   assert.match(await page.text('h1'), /^Tiny Game is ready/)
   tag = await page.text('.copy pre')
-  assert.ok(tag.trim().startsWith(`<script async src="${s.url}/t.js?k=bhp_`), tag)
+  assert.ok(tag.trim().includes(`("${s.url}/t.js?k=bhp_`), tag)
   assert.match(await page.text('.wait'), /Waiting for the first event/)
   clean(page)
 })

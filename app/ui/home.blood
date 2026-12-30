@@ -185,10 +185,11 @@ priv fn sort_column(mut v: web.View<web.Empty>, p: HomePage, text: str, sort: st
 
 priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, b: SiteBrief, cols: Vec<u64>) {
     let slug = b.site.slug.clone()
-    let blind = b.mode is .Views
     let people = cell_of(p.table, slug, "visitors").number() ?? 0.0
     let views = cell_of(p.table, slug, "views").number() ?? 0.0
     let events = cell_of(p.table, slug, "events").number() ?? 0.0
+    // Views without anybody: the site counts views only, or the visitors' addresses do not arrive.
+    let blind = b.mode is .Views || (people == 0.0 && views > 0.0)
     // A backend has neither, so it is measured by its events.
     let quiet = people == 0.0 && views == 0.0 && events > 0.0
     let (count, unit) = if quiet { (events, "events") } else if blind { (views, "views") } else { (people, "visitors") }
@@ -209,13 +210,33 @@ priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, b: SiteBrief, cols: Ve
         for i in cols {
             let name = SITE_COLUMNS[i].0
             let c = cell_of(p.table, slug, name)
-            say(mut v, "td", "c-$name", match c { .Int(n) => charts.grouped(n.to_u64()), .Cash(m) => money(m), .Share(x) => charts.Unit.Share.full(x), _ => c.text() })
+            if name == "revenue" {
+                v.el("td", class: "c-revenue") { v => for m in amounts(c) { say(mut v, "div", "", m) } }
+                continue
+            }
+            say(mut v, "td", "c-$name", match c { .Int(n) => charts.grouped(n.to_u64()), .Share(x) => charts.Unit.Share.full(x), _ => c.text() })
         }
         v.el("td", class: "soft c-last") { v => match b.last {
             .Some(at) => v.text(ago(at, p.now)),
             .None => v.link("/sites/$slug/install") { v => v.text("never, install it") },
         } }
     }
+}
+
+/// Money as it is read, one line for each currency.
+priv fn amounts(c: core.Cell) -> Vec<str> {
+    match c {
+        .Cash(m) => [money(m)],
+        .Empty => [],
+        _ => [money_text(x) for x in c.text().split(" + ")],
+    }
+}
+
+/// `9740.67 USD` with its thousands apart.
+priv fn money_text(s: str) -> str {
+    let parts = s.split(" ")
+    if parts.len() != 2 { return s.clone() }
+    match try core.Money.parse(parts[0], parts[1]) { .Ok(m) => money(m), .Err(_) => s.clone() }
 }
 
 priv fn cell_change(c: core.Cell) -> str {

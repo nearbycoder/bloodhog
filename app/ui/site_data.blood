@@ -14,7 +14,7 @@ pub enum Ask {
     Before
     /// The chosen goal, over time
     Goal
-    /// All goals of the site, in total
+    /// All goals of the site, in total. One query takes `core.MAX_STEPS` of them, so there can be several.
     Goals
     Revenue
     Channels
@@ -59,7 +59,7 @@ pub fn goal_of(site: core.Site, l: Look) -> str {
 /// `first_questions`.
 pub fn metric_of(mode: core.IdMode, l: Look, first: Answers) -> str {
     let blind = mode is .Views
-    let known: Vec<str> = if blind { ["views", "goal", "events"] } else { ["people", "visits", "views", "bounce", "engaged", "goal", "events"] }
+    let known: Vec<str> = if blind { ["views", "engaged", "goal", "events"] } else { ["people", "visits", "views", "bounce", "engaged", "goal", "events"] }
     if known.contains(l.metric) { return l.metric.clone() }
     if is_quiet(first) { "events" } else if blind { "views" } else { "people" }
 }
@@ -70,6 +70,15 @@ pub fn is_quiet(first: Answers) -> bool {
     let views = visit_figure(visits_of(first.get(.Visits)), "views").now ?? 0.0
     let all = trend_figure(trend_of(first.get(.All)), false).now ?? 0.0
     people == 0.0 && views == 0.0 && all > 0.0
+}
+
+/// A site that counts visitors and has views, but could tell nobody apart. It is shown like one that
+/// counts views, and says why.
+pub fn is_nameless(mode: core.IdMode, first: Answers) -> bool {
+    if mode is .Views || first.get(.People) is .None { return false }
+    let people = trend_figure(trend_of(first.get(.People)), false).now ?? 0.0
+    let views = visit_figure(visits_of(first.get(.Visits)), "views").now ?? 0.0
+    people == 0.0 && views > 0.0
 }
 
 /// The range before that of `l`, as exact moments. Its days line up with those of the range itself.
@@ -109,9 +118,10 @@ pub fn more_questions(site: core.Site, mode: core.IdMode, l: Look, metric: str, 
     ]
     if !goal.is_empty() {
         out.push((.Goal, core.Query { compare, ..hits.clone() }))
-        // The page shows as many as one query takes.
-        let names = ["@${site.goals[i].name}" for i in 0..std.num.min(site.goals.len(), 10)]
-        out.push((.Goals, core.Query { measure: actors.clone(), events: names, compare, interval: .Total, ..base.clone() }))
+        for part in 0..(site.goals.len() + core.MAX_STEPS - 1) / core.MAX_STEPS {
+            let names = ["@${site.goals[i].name}" for i in part * core.MAX_STEPS..std.num.min(site.goals.len(), (part + 1) * core.MAX_STEPS)]
+            out.push((.Goals, core.Query { measure: actors.clone(), events: names, compare, interval: .Total, ..base.clone() }))
+        }
     }
     if l.compare {
         let past = earlier(l, zone, site.week_start, now)?
@@ -164,7 +174,11 @@ priv fn visit_number(v: core.Visit, metric: str) -> Option<f64> {
         "visits" => .Some(visits),
         "views" => .Some(v.views.to_f64()),
         "bounce" => if v.sessions == 0 { .None } else { .Some(v.bounced.to_f64() / visits) },
-        "engaged" => if v.sessions == 0 { .None } else { .Some(v.engaged_ms.to_f64() / 1_000.0 / visits) },
+        // Where nobody is told apart there are no visits, and each view has a time of its own.
+        "engaged" => {
+            let of = if v.sessions == 0 { v.views } else { v.sessions }
+            if of == 0 { .None } else { .Some(v.engaged_ms.to_f64() / 1_000.0 / of.to_f64()) }
+        }
         _ => .None,
     }
 }
@@ -176,6 +190,22 @@ priv fn visit_figure(v: Option<core.Visits>, metric: str) -> Figure {
 }
 
 priv fn unit_of(metric: str) -> charts.Unit { match metric { "bounce" => .Share, "engaged" => .Seconds, _ => .Count } }
+
+/// A goal in the answers to the questions about all of them. Not known when the one it was in failed.
+priv fn goal_figure(a: Answers, name: str, compare: bool) -> Figure {
+    let failed = false
+    for i in 0..a.list.len() {
+        if a.list[i].0 != Ask.Goals { continue }
+        let .Ok(r) = a.list[i].1 else { failed = true; continue }
+        let .Some(t) = trend_of(.Some(r.clone())) else { continue }
+        for s in t.series {
+            if s.name != name { continue }
+            return Figure { now: s.total.number(), before: match s.before { .Some(c) => c.number(), .None => .None } }
+        }
+    }
+    if failed { return Figure {} }
+    Figure { now: .Some(0.0), before: if compare { .Some(0.0) } else { .None } }
+}
 
 /// One value for each bucket, whichever kind of report it is.
 priv fn points_of(r: core.Report, metric: str) -> Vec<Option<f64>> {

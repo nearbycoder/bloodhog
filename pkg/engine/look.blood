@@ -66,7 +66,8 @@ priv fn look_columns(look: Look) -> Vec<u32> {
         .Name => [C_NAME, C_SPELLED],
         .Outside { at: _, column, person: _ } => [column],
         .Extra(_) => [C_PROPS],
-        .Visit(_) => [C_SESSION, C_AID, C_TS],
+        // `load_visit_columns` knows which of them a piece needs.
+        .Visit(_) => [],
     }
 }
 
@@ -130,6 +131,7 @@ priv fn look_up(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look)
             .Coded(part.outside[at].values.len())
         }
         .Visit(at) => {
+            load_visit_columns(mut r, ask, part)?
             let of = visit_lanes(r)
             for row in r.pick {
                 let v = visit_of(visits, part, r.lanes, of, row.to_u64())?

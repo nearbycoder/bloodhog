@@ -22,6 +22,7 @@ test "a trend over time has one row for each period and never adds up users" {
     assert a.cols == ["day", "@signup"]
     assert a.rows == [[.Text("2026-12-27"), .Int(5)], [.Text("2026-12-28"), .Empty], [.Text("2026-12-29*"), .Int(7)]]
     assert has_note(a, "9 users (+50% against 2026-12-24 to 2026-12-26 12:00), each counted once")
+    assert Excluded { bot: 1_421, ci: 3 }.note() == .Some("left out 1,421 bot, 3 CI events. traffic=all includes them")
     assert has_note(a, "* is a period") && has_note(a, "left out 4 bot events") && !a.public
 }
 

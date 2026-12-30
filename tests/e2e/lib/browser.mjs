@@ -29,6 +29,8 @@ export class Web {
   /** The path `mode` is for. Empty for the script too. */
   only = ''
   delay = 0
+  /** What the proxy says about the visitor. Null when it says nothing, like one that is not set up. */
+  address = '203.0.113.7'
 
   constructor(server) {
     this.server = server
@@ -79,7 +81,8 @@ export class Web {
     }
     const deaf = mode === 'deaf'
     if (this.delay) await wait(this.delay)
-    const headers = { ...req.headers, host: STATS, 'x-forwarded-for': '203.0.113.7' }
+    const headers = { ...req.headers, host: STATS, 'x-forwarded-for': this.address }
+    if (!this.address) delete headers['x-forwarded-for']
     delete headers['proxy-connection']
     call.open = true
     await new Promise((done, failed) => {
@@ -129,6 +132,7 @@ export class Web {
     this.mode = 'pass'
     this.only = ''
     this.delay = 0
+    this.address = '203.0.113.7'
     const end = Date.now() + 10_000
     for (let seen = -1; seen !== this.calls.length || this.busy; await wait(150)) {
       if (Date.now() > end) throw new Error('pages go on sending')
@@ -138,7 +142,11 @@ export class Web {
   }
 }
 
-export const tag = (key, attributes = '') => `<script async src="${ORIGIN}/t.js?k=${key}" ${attributes}></script>`
+/** What the install page and the guide give. `attributes` are options of the counter. */
+export const tag = (key, attributes = '') => `<script ${attributes}>(async u=>{try{await fetch(u);await import(u)}catch{}})("${ORIGIN}/t.js?k=${key}")</script>`
+
+/** The one for pages whose policy forbids inline scripts. */
+export const fileTag = (key, attributes = '') => `<script async crossorigin="anonymous" src="${ORIGIN}/t.js?k=${key}" ${attributes}></script>`
 
 /** Waits until the counter runs in the page. */
 export const ready = page => page.waitForFunction(() => window.bloodhog && window.bloodhog.capture)

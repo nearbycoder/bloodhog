@@ -183,3 +183,51 @@ test "guessing passwords in the form is slowed down like in the API" {
         assert res[39].header("Retry-After") is .Some(_) && body_of(res[39]).contains("Busy")
     }
 }
+
+/// Views and goals of three page loads as a browser sends them, two from news.example.
+priv fn browsed(key: str, address: str = "") -> http.TestReq {
+    let all: Vec<str> = []
+    for i in 0..3 {
+        for name in ["$$pageview", "joined"] {
+            let from = if i < 2 { "https://news.example/" } else { "" }
+            let id = pad12(i * 10 + name.len())
+            all.push("{\"event\":\"$name\",\"uuid\":\"01a2c44b-0000-7000-8000-$id\",\"view_id\":\"v$i\",\"timestamp\":\"2026-10-05T11:59:00Z\",\"properties\":{\"$$current_url\":\"https://shop.example/a\",\"$$referrer\":\"$from\",\"$$lib\":\"bloodhog\"}}")
+        }
+    }
+    let agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    let r = http.TestReq.post("/i").host(HOST).header("User-Agent", agent).body_text("{\"api_key\":\"$key\",\"batch\":[${std.text.join(all, ",")}]}")
+    if address.is_empty() { r } else { r.header("X-Forwarded-For", address) }
+}
+
+test "without a proxy that names visitors a site still shows its views, and says what is missing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Update, site: "shop", id_mode: .Some(.Consent) })?
+        let res = play(app, [browsed(k.public), page_get("/sites/shop", k.cookie), page_get("/", k.cookie), page_get("/ui/live/shop", k.cookie), page_get("/ui/wait/shop", k.cookie), page_get("/sites/shop?where=referrer%3Dnews.example", k.cookie)])?
+        assert statuses(res) == [200, 200, 200, 200, 200, 200]
+        let site = body_of(res[1])
+        for text in [">Views</span><strong>3</strong>", ">@signup</span><strong>3</strong>", "Where they come from", "news.example", "Direct, or from within the site", "What they look at", "X-Forwarded-For", "BLOODHOG_PROXY_HOPS"] { std.test.assert_eq_str("", if site.contains(text) { "" } else { "no $text" }, "") }
+        assert !site.contains(">Visitors<") && !site.contains("Bounce rate")
+        assert body_of(res[2]).contains("3<small> views</small>")
+        assert body_of(res[3]).contains(" views<") && body_of(res[4]).contains("X-Forwarded-For")
+        assert body_of(res[5]).contains(">Views</span><strong>2</strong>")
+    }
+}
+
+test "with the visitor's address the same views have a visitor, and nothing is said about addresses" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Update, site: "shop", id_mode: .Some(.Consent) })?
+        let res = play(app, [browsed(k.public, "203.0.113.9"), page_get("/sites/shop?from=7d&where=page%3D%2Fa", k.cookie)])?
+        let site = body_of(res[1])
+        assert site.contains(">Visitors</span><strong>1</strong>") && site.contains(">Views</span><strong>3</strong>") && !site.contains("X-Forwarded-For")
+        // The way to the report keeps the range and the filter.
+        assert site.contains("/reports?site=shop&amp;measure=events&amp;by=event&amp;from=7d&amp;where=page%3D%2Fa\"")
+        // Nobody named a campaign, which is an answer.
+        assert site.contains("No campaign")
+    }
+}

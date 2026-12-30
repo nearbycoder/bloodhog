@@ -1,0 +1,148 @@
+// Sites with long words and large numbers: every page has to keep them inside their boxes and readable, on
+// a wide window and on a phone. The made-up traffic of `seed.mjs` has none of them.
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { OWNER, PASSWORD, Server } from '../e2e/lib/server.mjs'
+import { Browser } from './browser.mjs'
+import { signIn, STICKS_OUT } from './pages.mjs'
+
+const WIDTHS = [1920, 1440, 1280, 1024, 768, 390]
+const LONG = '/guides/how-to-move-a-large-collection-of-old-notes-from-another-program-without-losing-any-of-the-dates'
+const GOALS = Array.from({ length: 12 }, (_, i) => `goal_${String(i + 1).padStart(2, '0')}`)
+
+let b, s, page
+
+/** `n` events of as many visitors, all within the last hours. */
+async function send(key, events) {
+  const batch = events.map(([event, properties = {}, who = 'visitor-1'], i) => ({
+    event, properties, distinct_id: who, session_id: `session-of-${who}`, source: 'web', timestamp: new Date(Date.now() - 3_600_000 - i * 1_000).toISOString(),
+  }))
+  const r = await s.post('/v1/events', { batch }, { authorization: `Bearer ${key}` })
+  const said = await r.json()
+  assert.equal(r.status, 200, JSON.stringify(said))
+  assert.deepEqual(said.results, {})
+}
+
+before(async () => {
+  ;[b, s] = await Promise.all([Browser.start(), Server.start()])
+  await s.login()
+  const at = path => ({ $current_url: `https://shop.example${path}` })
+  const shop = await s.site('big-shop', { name: 'Big Shop', domains: ['shop.example'], preset: 'commerce', id_mode: 'persistent' })
+  const pages = [LONG, '/', ...Array.from({ length: 16 }, (_, i) => `/page-${i + 1}`)]
+  await send(shop, [
+    ...Array.from({ length: 40 }, (_, i) => ['$pageview', at(LONG), `visitor-${i}`]),
+    ...pages.map(p => ['$pageview', at(p)]),
+    ...Array.from({ length: 20 }, (_, i) => [`something_happened_${i + 1}`]),
+    ['purchase', { value: 9_876_543.21, currency: 'USD', transaction_id: 'T-1' }],
+    ['purchase', { value: 8_765_432.1, currency: 'EUR', transaction_id: 'T-2' }],
+    ['$exception', { $exception_list: [{ type: 'TypeError', value: 'x' }] }],
+  ])
+  const game = await s.site('small-game', { name: 'Small Game', domains: ['game.example'], id_mode: 'views', goals: GOALS.map((g, i) => `${g}=step_${i + 1}`) })
+  await send(game, [
+    ...[30_000, 50_000].map(ms => ['$pageview', { $current_url: 'https://game.example/', engaged_ms: ms }]),
+    // The first goal once, the last one twelve times.
+    ...GOALS.flatMap((_, i) => Array.from({ length: i + 1 }, () => [`step_${i + 1}`, { $current_url: 'https://game.example/' }])),
+  ])
+  page = await b.page()
+  await signIn(page, s.url, OWNER, PASSWORD)
+})
+
+after(async () => {
+  await b?.stop()
+  await s?.remove()
+})
+
+async function atEach(widths, where, check) {
+  for (const width of widths) {
+    await page.look({ width })
+    await page.go(s.url + where)
+    assert.deepEqual(await page.run(STICKS_OUT), [], `${where} at ${width}`)
+    await check(width)
+  }
+  await page.look()
+  assert.deepEqual(page.problems.splice(0), [])
+}
+
+/** What `selector` finds, as boxes in the window. */
+const boxes = selector => page.run(`[...document.querySelectorAll(${JSON.stringify(selector)})].filter(e => e.getClientRects().length).map(e => {
+  const r = e.getBoundingClientRect()
+  return { text: e.innerText ?? '', left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, cut: e.scrollWidth - e.clientWidth }
+})`)
+
+test('the list of all sites keeps its charts beside large sums in two currencies', async () => {
+  // Also where the list is about to give up a column.
+  await atEach([...WIDTHS, 1279, 1061, 1060, 861, 761, 760, 621, 620, 320], '/', async width => {
+    const charts = await boxes('.sites .line .spark')
+    assert.equal(charts.length, 2)
+    for (const c of charts) assert.ok(c.width >= (width < 621 ? 50 : 98), `a chart of ${c.width} px at ${width}`)
+    const heads = await boxes('.sites thead th')
+    if (width > 620) assert.ok(heads[0].width >= 140, `names have ${heads[0].width} px at ${width}`)
+    for (let i = 1; i < heads.length; i++) assert.ok(heads[i].left >= heads[i - 1].right - 1, `columns overlap at ${width}`)
+    const money = await boxes('.sites .c-revenue div')
+    if (width > 620) assert.deepEqual(money.map(m => m.text).sort(), ['8,765,432.10 EUR', '9,876,543.21 USD'], `at ${width}`)
+    for (const m of money) assert.ok(m.cut <= 0, `${m.text} is cut at ${width}`)
+  })
+})
+
+test('a sum of millions stays within its box, and no box is cut', async () => {
+  await atEach(WIDTHS, '/sites/big-shop', async width => {
+    const stats = await boxes('.stat'), numbers = await boxes('.stat strong')
+    assert.equal(numbers.filter(n => /[\d,]{9}\.\d\d/.test(n.text)).length, 2, 'both currencies are there')
+    const [row] = await boxes('.stats')
+    // The text itself is measured: an element that is too narrow for it says nothing.
+    const texts = await page.run(`[...document.querySelectorAll('.stat strong')].map(e => { const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect().right })`)
+    stats.forEach((box, i) => {
+      assert.ok(texts[i] <= box.right - 8, `${numbers[i].text} ends at ${texts[i]}, its box at ${box.right}, at ${width}`)
+      assert.ok(box.right <= row.right + 1, `the box of ${numbers[i].text} is cut at ${width}`)
+    })
+  })
+})
+
+test('a report by page shows a long address and its number together', async () => {
+  await atEach(WIDTHS, '/reports?kind=trend&site=big-shop&e=$pageview&by=page', async width => {
+    const place = await page.run(`(() => {
+      const row = [...document.querySelectorAll('.nums tbody tr')].find(r => r.cells[0].textContent.includes(${JSON.stringify(LONG)}))
+      const inner = row.closest('.scroll')?.getBoundingClientRect() ?? { right: innerWidth }
+      const cell = row.cells[1], r = document.createRange()
+      r.selectNodeContents(cell)
+      return { text: cell.textContent, right: r.getBoundingClientRect().right, end: inner.right }
+    })()`)
+    assert.equal(place.text, '40', 'forty people saw it')
+    assert.ok(place.right <= place.end + 0.5, `the number ends at ${place.right}, the view at ${place.end}, at ${width}`)
+  })
+})
+
+test('a filter on a long address can still be taken away', async () => {
+  await atEach(WIDTHS, `/sites/big-shop?where=${encodeURIComponent(`page=${LONG}`)}`, async width => {
+    const [chip] = await boxes('.chip'), [x] = await boxes('.chip .x')
+    assert.ok(x.width > 0 && x.right <= chip.right && x.right <= width, `the cross ends at ${x.right}, the filter at ${chip.right}, at ${width}`)
+    const hit = await page.run(`document.elementFromPoint(${(x.left + x.right) / 2}, ${(x.top + x.bottom) / 2})?.closest('.chip') !== null`)
+    assert.ok(hit, `nothing to press at ${width}`)
+  })
+  await page.look({ width: 390 })
+  await page.after(() => page.click('.chip .x'))
+  assert.equal(await page.run('location.search.includes("where")'), false)
+  await page.look()
+})
+
+test('how many more there are and the link to a report stand on lines of their own', async () => {
+  await atEach(WIDTHS, '/sites/big-shop', async width => {
+    const more = await boxes('.more')
+    const link = more.find(e => e.text === 'Build a report from these')
+    const events = more[more.indexOf(link) - 1]
+    assert.ok(link)
+    assert.match(events.text, /^and \d+ more$/)
+    assert.ok(link.top >= events.bottom, `the link starts at ${link.top}, the count ends at ${events.bottom}, at ${width}`)
+  })
+})
+
+test('a site that counts views shows the time per view and each of its twelve goals', async () => {
+  await page.go(`${s.url}/sites/small-game?compare=no`)
+  const stats = await page.run(`[...document.querySelectorAll('.stat')].map(e => [e.querySelector('.name').innerText, e.querySelector('strong').innerText])`)
+  assert.deepEqual(stats.find(x => x[0] === 'Time per view'), ['Time per view', '40s'], JSON.stringify(stats))
+  const goals = await page.run(`[...document.querySelectorAll('.goals tbody tr')].map(r => [r.cells[0].innerText, r.cells[1].innerText])`)
+  assert.deepEqual(goals.map(g => [g[0].trim().replace('@', ''), g[1].trim()]), GOALS.map((g, i) => [g, String(i + 1)]))
+  await page.after(() => page.run(`[...document.querySelectorAll('.stat')].find(e => e.innerText.includes('Time per view')).click()`))
+  assert.match(await page.text('main'), /Time per view per day/)
+  assert.deepEqual(page.problems.splice(0), [])
+})

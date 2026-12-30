@@ -225,3 +225,64 @@ test "a set of pairs counts the same as bitsets and as a table" {
         assert u.has(pair.0, pair.1) == truth.contains(pair)
     }
 }
+
+/// A page load of a site that counts visitors, by somebody whose address did not arrive.
+priv fn loose_row(at: i64, name: u32, view: str, path: str, referrer: str, source: core.Source = .Web) -> core.Row {
+    let row = core.Row {
+        dataset: 1,
+        ids: core.Ids { name },
+        event: core.Event { ts: START + at, received_at: START, uuid: std.Uuid.nil(), name: NAMES[name.to_u64()].clone(), source, view: view.clone(), path: path.clone() },
+    }
+    if !referrer.is_empty() { row.event.entry = .Some(core.Entry { referrer: referrer.clone(), landing: path.clone() }) }
+    row
+}
+
+test "views of visitors whose address did not arrive are counted as views, with pages, sources and goals" {
+    let w = World { rows: [], parts: 1, days: 2 }
+    for i in 0..12u64 {
+        let at = i.to_i64() * 60_000
+        w.rows.push(loose_row(at, 1, "v$i", if i % 3 == 0 { "/docs" } else { "/" }, if i < 5 { "news.example" } else { "" }))
+        if i % 4 == 0 { w.rows.push(loose_row(at + 500, 10, "v$i", "/", "")) }
+        // A backend that does not say who it was for is no page load.
+        w.rows.push(loose_row(at + 900, 11, "", "", "", .Server))
+    }
+    let base = core.Query { kind: .Web, events: ["play"], from: "2026-10-01", tz: .Some("UTC") }
+    let c = Case { world: w, stored: store_world(w, 3)?, now: START + core.DAY_MS }
+    let got = ask_engine(c, test_ask(c, core.Query { by: .Some("referrer"), ..base.clone() })?)?
+    let .Visits(v) = got.data else { assert false; return }
+    assert v.total.now == core.Visit { views: 12, converted: 3 }
+    let news = v.rows.find_index({ x => x.key == core.Slice.Is("news.example") }) ?? 9
+    // Page loads 0 and 4 went on to play.
+    assert v.rows[news].now == core.Visit { views: 5, converted: 2 }
+    assert got.about.notes.any({ n => n.contains("12 page loads of site-1") && n.contains("X-Forwarded-For") })
+    let pages = ask_engine(c, test_ask(c, core.Query { by: .Some("page"), where: ["referrer=news.example"], ..base.clone() })?)?
+    let .Visits(p) = pages.data else { assert false; return }
+    assert [(x.key.text([]), x.now.views) for x in p.rows] == [("/", 3), ("/docs", 2)]
+    // A filter by source works for events too, because they share the page load.
+    let hits = ask_engine(c, test_ask(c, core.Query { kind: .Trend, measure: "events", interval: .Total, where: ["referrer=news.example"], ..base.clone() })?)?
+    let .Trend(t) = hits.data else { assert false; return }
+    assert t.series[0].total == core.Cell.Int(2)
+    // Nobody can be counted, and the answer says so instead of a bare zero.
+    let users = ask_engine(c, test_ask(c, core.Query { kind: .Trend, interval: .Total, ..base.clone() })?)?
+    let .Trend(u) = users.data else { assert false; return }
+    assert u.series[0].total == core.Cell.Int(0) && users.about.notes.any({ n => n.contains("3 events match, but none says who did it") })
+}
+
+test "where some visitors are known, page loads without one add views but no conversions" {
+    let w = World { rows: [], parts: 1, days: 2 }
+    for i in 0..4u64 {
+        for name in [1u32, 10] {
+            let row = loose_row(i.to_i64() * 1000 + name.to_i64(), name, "v$i", "/", "")
+            if i == 0 {
+                row.ids.aid = 3
+                row.ids.session = 7
+                row.event.id_kind = .Device
+            }
+            w.rows.push(row)
+        }
+    }
+    let c = Case { world: w, stored: store_world(w, 3)?, now: START + core.DAY_MS }
+    let got = ask_engine(c, test_ask(c, core.Query { kind: .Sessions, events: ["play"], from: "2026-10-01", tz: .Some("UTC") })?)?
+    let .Visits(v) = got.data else { assert false; return }
+    assert v.total.now.views == 4 && v.total.now.visitors == 1 && v.total.now.sessions == 1 && v.total.now.converted == 1
+}

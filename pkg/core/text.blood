@@ -109,3 +109,14 @@ priv fn edits(a: str, b: str) -> u64 {
     }
     row[m]
 }
+
+/// `12,904`, for numbers in a sentence. Cells of an answer stay plain, because programs read them.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

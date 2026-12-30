@@ -15,8 +15,10 @@
   const safe = fn => function () { try { return fn.apply(this, arguments) } catch (e) { /* the page matters more */ } }
 
   safe(() => {
-    const tag = doc.currentScript || doc.querySelector('script[src*="' + key + '"]')
-    const base = new URL('.', tag.src).href
+    // Loaded by `import` it has no element of its own: the one that names it has the options, if any, and
+    // the first address in a stack is that of this file.
+    const tag = doc.currentScript || [...doc.scripts].find(s => (s.src + s.text).includes('k=' + key)) || doc.createElement('script')
+    const base = new URL('.', tag.src || /https?:[^\s)]+/.exec(Error().stack)[0]).href
     const options = tag.dataset
     const manual = 'manual' in options, hashRoutes = 'hash' in options
     // A site that counts views only has to ask for time.

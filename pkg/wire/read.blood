@@ -165,7 +165,7 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
         Actor { privacy: core.Privacy { consent: consent_of(f.consent), opt_out: r.request.opt_out } }
     } else {
         let daily = daily_id(to.salts, set.id, moment.ts, to.ip, r.request.user_agent)
-        actor_of(f, source, set.id_mode, r.request.opt_out, daily, mut seen)
+        actor_of(f, source, set.id_mode, r.request.opt_out, daily, to.ip.is_empty(), mut seen)
     }
     let change = change_of(f, actor, to.trusted, mut seen)?
 
@@ -173,7 +173,9 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
     if source is .Web && !local && !is_listed(host, path, r.site) { seen.add(.UnknownHost) }
     let screen = core.one_line(cut(f.screen, core.MAX_NAME_BYTES))
     let no_click = r.request.opt_out && !(actor.privacy.consent is .Granted)
-    let entry = entry_of(f, url, host, screen, source, r.site, rules, hash_routes, views, no_click)
+    // Without a visit each view stands for itself, as it does where only views are counted.
+    let alone = views || (actor.kind is .None && f.session.is_empty())
+    let entry = entry_of(f, url, host, screen, source, r.site, rules, hash_routes, alone, no_click)
     let uuid = r.uuid_of(f.uuid, moment.ts, index, mut seen)
     let country = country_code(f.country)
     let geo_ip = if !is_client && country.is_empty() && f.ip.len() <= 45 { f.ip.clone() } else { "" }
@@ -209,11 +211,23 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
         release: release_of(f, source),
         entry,
         change,
-        props: f.props.clone(),
+        props: if views { [p.clone() for p in f.props if is_kept_in_views(p.key, f)] } else { f.props.clone() },
     }
     lift_money(f, r.site.currency, mut e, mut seen)
-    finish_props(f, agent, mut e)
+    finish_props(f, agent, views, mut e)
     Accepted { dataset: set.id, event: e, geo_ip }
+}
+
+/// Properties that a site which counts views keeps: those of the app itself, and of the ones an SDK adds
+/// (`$...`) only those that say what happened. The others describe the browser: time zone, language,
+/// size of the screen, ids. Together they can tell people apart.
+priv fn is_kept_in_views(key: str, f: Facts) -> bool {
+    if !key.starts_with("$$") {
+        // posthog-js sends the title of the page, which may name whoever is signed in.
+        return !(key == "title" && f.lib == "web" && (f.name == "$$pageview" || f.name == "$$pageleave"))
+    }
+    for part in ["$$exception", "$$web_vitals", "$$ai_", "$$feature_flag", "$$el", "$$event_type", "$$external_click_url"] { if key.starts_with(part) { return true } }
+    false
 }
 
 /// Events with no meaning but who somebody is.
@@ -315,17 +329,19 @@ priv fn lift_money(f: Facts, site_currency: str, mut e: core.Event, mut seen: Ta
 }
 
 /// Properties that need more than their own value.
-priv fn finish_props(f: Facts, agent: Agent, mut e: core.Event) {
+priv fn finish_props(f: Facts, agent: Agent, views: bool, mut e: core.Event) {
     if !f.lib.is_empty() { put(mut e.props, "$$lib", .Str(cut(core.one_line(f.lib), 60))) }
     if !f.lib_version.is_empty() { put(mut e.props, "$$lib_version", .Str(cut(core.one_line(f.lib_version), 60))) }
     if !f.release.is_empty() && !f.app_version.is_empty() { put(mut e.props, "$$app_version", .Str(cut(core.one_line(f.app_version), 60))) }
-    if f.browser_version.number() is .Some(_) || f.browser_version is .Str(_) {
+    if views {
+        // The name of the browser and the system is enough. Versions help to tell people apart.
+    } else if f.browser_version.number() is .Some(_) || f.browser_version is .Str(_) {
         put(mut e.props, "$$browser_version", if f.browser_version is .Str(s) { .Str(cut(s, 60)) } else { f.browser_version.clone() })
     } else if agent.version > 0 {
         put(mut e.props, "$$browser_version", .Int(agent.version.to_i64()))
     }
     let os_version = if f.os_version.is_empty() { agent.os_version.clone() } else { cut(core.one_line(f.os_version), 60) }
-    if !os_version.is_empty() { put(mut e.props, "$$os_version", .Str(os_version)) }
+    if !os_version.is_empty() && !views { put(mut e.props, "$$os_version", .Str(os_version)) }
     if f.engaged_ms.number() is .Some(ms) && ms > 0.0 {
         put(mut e.props, core.P_ENGAGED_MS, .Int(if ms > core.SESSION_MAX_MS.to_f64() { core.SESSION_MAX_MS } else { ms.to_i64() }))
     }

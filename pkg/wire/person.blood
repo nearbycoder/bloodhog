@@ -46,8 +46,8 @@ priv fn consent_of(text: str) -> core.Consent {
 priv fn is_uuid(id: str) -> bool { id.len() == 36 && (try std.Uuid.parse(id)).is_ok() }
 
 /// The actor of an event in a dataset that has actors. `visitor` makes the daily id, or `.None` when
-/// there is no salt for the event's day.
-priv fn actor_of(f: Facts, source: core.Source, mode: core.IdMode, opt_out: bool, daily: Option<str>, mut seen: Tally) -> Actor {
+/// there is no salt for the event's day or, with `hidden`, no address.
+priv fn actor_of(f: Facts, source: core.Source, mode: core.IdMode, opt_out: bool, daily: Option<str>, hidden: bool, mut seen: Tally) -> Actor {
     let consent = consent_of(f.consent)
     let out = Actor { privacy: core.Privacy { consent, opt_out } }
     let is_client = source is .Web | .Ios | .Android | .Desktop | .Cli
@@ -91,7 +91,7 @@ priv fn actor_of(f: Facts, source: core.Source, mode: core.IdMode, opt_out: bool
             out.id = visitor.clone()
         },
         .None => {
-            seen.add(.NoSalt)
+            seen.add(if hidden { .NoAddress } else { .NoSalt })
             out.kind = .None
             out.id = ""
         },

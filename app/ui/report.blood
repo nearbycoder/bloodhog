@@ -46,7 +46,7 @@ pub fn Wish.read(f: web.Form) -> Wish {
     }
 }
 
-priv fn Wish.href(w: Wish) -> str {
+pub fn Wish.href(w: Wish) -> str {
     let all: Vec<(str, str)> = [("kind", if w.kind is .Trend { "" } else { core.wire_name(w.kind) }), ("site", w.site.clone())]
     for e in w.events { all.push(("e", e.clone())) }
     if w.kind is .Trend { all.push(("measure", if w.measure == "users" { "" } else { w.measure.clone() })) }
@@ -169,7 +169,7 @@ priv fn builder_form(mut v: web.View<web.Empty>, p: ReportPage) {
             select(mut v, "measure", "Count", w.measure, measures)
         }
         if !(w.kind is .Retention) {
-            let splits: Vec<(str, str)> = [("", "nothing"), ("site", "site"), ("channel", "channel"), ("referrer", "source"), ("utm_campaign", "campaign"), ("page", "page"), ("country", "country"), ("device_type", "device"), ("browser", "browser"), ("os", "system"), ("release", "release")]
+            let splits: Vec<(str, str)> = [("", "nothing"), ("site", "site"), ("channel", "channel"), ("referrer", "source"), ("utm_campaign", "campaign"), ("page", "page"), ("country", "country"), ("device_type", "device"), ("browser", "browser"), ("os", "system"), ("release", "release"), ("event", "event")]
             if !splits.any({ s => s.0 == w.by }) { splits.push((w.by.clone(), w.by.clone())) }
             select(mut v, "by", "Split by", w.by, splits)
         }
@@ -199,7 +199,11 @@ priv fn result(mut v: web.View<web.Empty>, f: Frame, p: ReportPage) {
     let title = question(p.wish)
     panel(mut v, title, "") { v =>
         match p.result {
-            .None => nothing(mut v, if p.wish.kind is .Funnel { "Name at least two steps." } else { "Name the event people start with." }, "Goals start with @, such as @signup. Suggestions appear once you choose a site.")
+            .None => if p.sites.is_empty() {
+                nothing(mut v, "There is no site to ask about yet.", "Reports show what your sites and apps send. Add a site first.")
+            } else {
+                nothing(mut v, if p.wish.kind is .Funnel { "Name at least two steps." } else { "Name the event people start with." }, "Goals start with @, such as @signup. Suggestions appear once you choose a site.")
+            }
             .Some(.Err(e)) => failed(mut v, e)
             .Some(.Ok(r)) => {
                 v.p(class: "dates") { v => v.text("${read_days(r.about.dates)}, ${if r.about.mixed_zones { "each site in its own time zone" } else { "times in ${r.about.zone}" }}") }

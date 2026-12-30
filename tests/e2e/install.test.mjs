@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { ORIGIN, fileTag, tag as pageTag } from './lib/browser.mjs'
 import { Server, plainEnv } from './lib/server.mjs'
 
 const here = import.meta.dirname
@@ -61,6 +62,10 @@ test('the commands work in the order of the guide, and their goals are links the
 test('the guide names the tag that a site shows', async () => {
   const key = await server.site('shown')
   const rows = Object.fromEntries((await server.op('sites', { site: 'shown' })).rows)
-  const tag = block('html', 't.js?k=').trim()
+  const tag = block('html', 'await import(u)').trim()
   assert.equal(rows.install.replace(key, 'KEY').replace(/https?:\/\/[^/]+/, 'https://stats.example.com'), tag)
+  // The browser tests run what the guide says.
+  const plain = html => html.replace(ORIGIN, 'https://stats.example.com').replace(/ +>/, '>').replace(/<script +/, '<script ').replace('<script >', '<script>')
+  assert.equal(plain(pageTag('KEY')), tag)
+  assert.equal(plain(fileTag('KEY')), block('html', 'crossorigin').trim())
 })

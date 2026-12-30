@@ -48,6 +48,52 @@ test "money keeps its places and its sign" {
     assert money(core.Money { minor: 5_000, currency: "JPY" }) == "5,000 JPY"
 }
 
+test "money and shares have their thousands apart on every page" {
+    assert amounts(.Cash(core.Money { minor: 974_067, currency: "USD" })) == ["9,740.67 USD"]
+    assert amounts(.Text("9740.67 USD + 1200 JPY")) == ["9,740.67 USD", "1,200 JPY"]
+    assert amounts(.Text("a lot")) == ["a lot"] && amounts(.Empty).is_empty()
+    assert change_text(Figure { now: .Some(11_342.0), before: .Some(1_000.0) }) == "▲ 1,034.2%"
+}
+
+/// The answer to one question about goals: each with its number.
+priv fn goal_answer(names: Vec<str>, first: i64) -> core.Report {
+    let about = core.About { sites: ["a"], zone: "UTC", mixed_zones: false, range: core.Range { from: 0, to: 1 }, dates: "", before_dates: .None }
+    core.Report { about, data: .Trend(core.Trend { buckets: [], series: [core.Series { name: names[i].clone(), key: .All, points: [], total: .Int(first + i.to_i64()) } for i in 0..names.len()] }) }
+}
+
+test "every goal of a site is asked for and shown with its own number, however many there are" {
+    let site = core.Site { slug: "a", name: "A", goals: [core.Goal.parse("g$i=done$i")? for i in 0..23] }
+    let asked = [q.1.events.clone() for q in more_questions(site, .Persistent, Look {}, "people", core.Zone.utc(), 1_791_201_600_000)? if q.0 is .Goals]
+    assert [x.len() for x in asked] == [10, 10, 3] && asked[2][2] == "@g22"
+    let a = Answers.new()
+    a.add(.Goals, .Ok(goal_answer(asked[0], 100)))
+    a.add(.Goals, .Ok(goal_answer(asked[1], 200)))
+    a.add(.Goals, .Ok(goal_answer(asked[2], 300)))
+    assert goal_figure(a, "@g0", false).now == .Some(100.0) && goal_figure(a, "@g11", false).now == .Some(201.0) && goal_figure(a, "@g22", false).now == .Some(302.0)
+    assert goal_figure(a, "@other", false).now == .Some(0.0)
+    // One answer is missing: its goals are not known, which is not the same as zero.
+    let b = Answers.new()
+    b.add(.Goals, .Ok(goal_answer(asked[0], 100)))
+    b.add(.Goals, .Err(core.Error.new(.Timeout, "too late", "ask for less")))
+    assert goal_figure(b, "@g3", false).now == .Some(103.0) && goal_figure(b, "@g11", false).now is .None
+}
+
+test "a report says what is missing, for the kind it is" {
+    let f = frame()
+    let none = ReportPage { wish: Wish {}, sites: [], mode: .None, names: [], result: .None, query: .None }
+    assert text_of(report_page(f, none)).contains("There is no site to ask about yet") && !text_of(report_page(f, none)).contains("people start with")
+    let retention = ReportPage { wish: Wish { kind: .Retention }, sites: [("a", "A")], mode: .None, names: [], result: .None, query: .None }
+    assert text_of(report_page(f, retention)).contains("Name the event people start with")
+}
+
+test "that addresses are missing is said when it concerns more than a few events" {
+    assert hidden_note(Hidden {}) is .None && hidden_note(Hidden { events: 4, of: 100 }) is .None
+    assert hidden_note(Hidden { events: 5, of: 100 }).get()?.text.starts_with("Some visitors cannot be told apart")
+    let all = hidden_note(Hidden { events: 1_200, of: 1_200 }).get()?
+    assert all.text.starts_with("Visitors cannot be told apart") && all.text.contains("1,200 events") && all.fix.contains("X-Forwarded-For")
+    assert arrival_html(Arrival { slug: "a", seen: [(.Prod, 9_000, 3)], hidden: Hidden { events: 3, of: 3 }, now: 10_000 }).contains("X-Forwarded-For")
+}
+
 test "a site that counts views is asked only what it can answer" {
     let w = Wish { kind: .Retention, site: "kiosk", events: ["play"] }
     let fit = w.fits(.Some(.Views))

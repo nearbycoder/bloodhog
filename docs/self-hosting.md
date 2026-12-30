@@ -196,6 +196,7 @@ The next push to main releases again.
 | The new container starts but does not get ready | Another one still holds the data. It waits 60 seconds (`BLOODHOG_LOCK_WAIT_S`), then gives up |
 | `/readyz` answers 503, `/healthz` 200 | The disk is full. Reading and deleting still work. Ingest goes on by itself once there is room |
 | Many `429` answers | `BLOODHOG_PROXY_HOPS` is too low, so all visitors share the address of your CDN and with it one limit |
+| `counts visitors, but their address does not arrive` in the log | The proxy does not set `X-Forwarded-For`. Views, pages and sources are right, but visitors and countries stay unknown for what arrives until it does |
 | The container stops at once with exit code 132 | An image built with another `BLOOD_CPU` than `generic` on an older processor |
 
 The image has `sqlite3` for looking into the database. Only read with it: `docker compose exec bloodhog sqlite3 -readonly /data/bloodhog.db`.

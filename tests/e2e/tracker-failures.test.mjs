@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { Server, wait } from './lib/server.mjs'
-import { BROWSER, ORIGIN, Web, ready, tag } from './lib/browser.mjs'
+import { BROWSER, ORIGIN, Web, fileTag, ready, tag } from './lib/browser.mjs'
 import { blood, build } from '../../js/build.mjs'
 
 const root = path.join(import.meta.dirname, '..', '..')
@@ -97,6 +97,7 @@ test('persistent: pages seen while the server was away arrive with the next page
   assert.equal(await count('persistent') - was, 5)
   // The last thing a page sends has no reader for the answer, so the next page sends it again.
   await page.goto('http://persistent.example/')
+  await ready(page)
   await page.evaluate(() => bloodhog.capture('end'))
   await web.until(l => l.some(e => e.event === 'end'))
   await wait(100)
@@ -107,11 +108,19 @@ test('persistent: pages seen while the server was away arrive with the next page
 
 test('a server that never answers does not hold up the page', async () => {
   web.mode = 'hang'
-  web.put('views.example/slow', `${tag(key.views)}<script>addEventListener('DOMContentLoaded', () => { window.done = performance.now() })</script><a id="play" href="/play">play</a>`)
+  const watch = `<script>for (const [on, name] of [[document, 'DOMContentLoaded'], [window, 'load']]) on.addEventListener(name, () => { window[name] = performance.now() })</script>`
+  web.put('views.example/slow', `${tag(key.views)}${watch}<a id="play" href="/play">play</a>`)
+  web.put('views.example/slow-file', `${fileTag(key.views)}${watch}`)
   const person = await web.person()
   const page = await person.newPage()
-  await page.goto('http://views.example/slow', { waitUntil: 'domcontentloaded' })
-  assert.ok(await page.evaluate(() => window.done) < 1500)
+  // The tag that needs no inline script holds up `load`, as the guide says, and nothing before it.
+  await page.goto('http://views.example/slow-file', { waitUntil: 'domcontentloaded' })
+  assert.ok(await page.evaluate(() => window.DOMContentLoaded) < 1500)
+  await page.goto('http://views.example/slow', { waitUntil: 'load', timeout: 3000 })
+  await wait(100)
+  assert.ok(web.calls.some(c => c.path === '/t.js' && c.status === 0), 'the script was asked for and did not come')
+  const [ready, load] = await page.evaluate(() => [window.DOMContentLoaded, window.load])
+  assert.ok(ready < 1500 && load < 1500, `${ready} ${load}`)
   await page.click('#play', { noWaitAfter: true })
   await page.waitForURL('**/play', { waitUntil: 'commit' })
   assert.deepEqual(person.trouble, [])
@@ -121,7 +130,7 @@ test('a server that never answers does not hold up the page', async () => {
 test('a policy that forbids the server: the page works and is not asked again and again', async () => {
   const reports = []
   const policy = `default-src 'self' 'unsafe-inline'; script-src 'unsafe-inline' ${ORIGIN}`
-  web.put('views.example/strict', { headers: { 'content-security-policy': policy }, body: `${tag(key.views)}<script>window.blocked = 0; document.addEventListener('securitypolicyviolation', () => { window.blocked++ })</script><a id="play" href="/play">play</a>` })
+  web.put('views.example/strict', { headers: { 'content-security-policy': policy }, body: `${fileTag(key.views)}<script>window.blocked = 0; document.addEventListener('securitypolicyviolation', () => { window.blocked++ })</script><a id="play" href="/play">play</a>` })
   web.put('views.example/stricter', { headers: { 'content-security-policy': "default-src 'self' 'unsafe-inline'" }, body: `${tag(key.views)}<a id="play" href="/play">play</a>` })
   const person = await web.person()
   const page = await person.newPage()
@@ -141,24 +150,90 @@ test('a policy that forbids the server: the page works and is not asked again an
   assert.deepEqual([reports, person.trouble], [[], []])
   await person.close()
   // The policy docs/install.md gives is enough.
-  web.put('views.example/right', { headers: { 'content-security-policy': `default-src 'none'; script-src ${ORIGIN}; connect-src ${ORIGIN}` }, body: tag(key.views) })
-  web.forget()
+  web.put('views.example/right', { headers: { 'content-security-policy': `default-src 'none'; script-src ${ORIGIN}; connect-src ${ORIGIN}` }, body: fileTag(key.views) })
+  web.put('views.example/nonce', { headers: { 'content-security-policy': `default-src 'none'; script-src 'nonce-r4nd0m' ${ORIGIN}; connect-src ${ORIGIN}` }, body: tag(key.views, 'nonce="r4nd0m"') })
   const other = await web.person()
-  await (await other.newPage()).goto('http://views.example/right')
-  await web.until(l => l.length === 1)
+  for (const where of ['right', 'nonce']) {
+    web.forget()
+    await (await other.newPage()).goto(`http://views.example/${where}`)
+    await web.until(l => l.length === 1, where)
+  }
   await other.close()
 })
 
+test('the server never gets a cookie of the site, not even one for the whole domain', async () => {
+  // The usual place for the server is below the site's own domain.
+  for (const [where, how] of [['/', tag], ['/file', fileTag]]) {
+    web.put(`shop.stats.example${where}`, { headers: { 'set-cookie': 'session=SECRET; Domain=stats.example; Path=/' }, body: how(key.views) })
+  }
+  const person = await web.person()
+  const page = await person.newPage()
+  for (const where of ['/', '/file']) {
+    web.forget()
+    await page.goto(`http://shop.stats.example${where}`)
+    await ready(page)
+    await web.until(l => l.length === 1, where)
+    assert.match(await page.evaluate(() => document.cookie), /SECRET/)
+    assert.ok(web.calls.length > 0)
+    for (const c of web.calls) assert.equal(c.headers.cookie, undefined, `${where} ${c.path}`)
+  }
+  await person.close()
+})
+
+test('the script is asked for once, although the tag waits for it before it runs it', { skip: BROWSER === 'webkit' && 'its test profile keeps no cache' }, async () => {
+  const person = await web.person()
+  const page = await person.newPage()
+  await page.goto('http://views.example/')
+  await ready(page)
+  await page.goto('http://views.example/two')
+  await ready(page)
+  await web.until(l => l.length === 2)
+  assert.equal(web.calls.filter(c => c.path === '/t.js').length, 1)
+  await person.close()
+})
+
+test('a proxy that does not name the visitor: views, pages and sources are there, and the reason is told', async () => {
+  web.address = null
+  const site = await server.site('hidden', { goals: ['convert=/play'] })
+  for (const where of ['/', '/play']) web.put(`hidden.example${where}`, `${tag(site)}<a id="play" href="/play">play</a>`)
+  for (let i = 0; i < 2; i++) {
+    const person = await web.person()
+    const page = await person.newPage()
+    await page.goto('http://hidden.example/?utm_source=news.example')
+    await ready(page)
+    await page.click('#play')
+    await page.waitForURL('**/play')
+    await ready(page)
+    await web.until(l => l.filter(e => e.event === '$pageview').length === 2 * (i + 1))
+    await person.close()
+  }
+  const ask = (args, col) => server.op('query', { kind: 'web', sites: ['hidden'], ...args }).then(a => [Object.fromEntries(a.rows.map(r => [r[0], r[a.cols.indexOf(col)]])), a.notes.join('\n')])
+  const [pages, notes] = await ask({ by: 'page' }, 'views')
+  assert.deepEqual([pages['/'], pages['/play']], [2, 2])
+  assert.match(notes, /4 page loads of hidden came without the visitor's address.*X-Forwarded-For/)
+  assert.deepEqual((await ask({ by: 'utm_source', events: ['@convert'] }, 'converted'))[0]['news.example'], 2)
+  const over = await server.op('overview', { sites: ['hidden'] })
+  assert.equal(over.rows[0][over.cols.indexOf('views')], 4)
+  const said = server.log.split('\n').filter(l => l.includes('hidden counts visitors, but their address does not arrive'))
+  assert.equal(said.length, 1, server.log)
+  assert.match(said[0], /requests have no X-Forwarded-For/)
+})
+
 test('a page with hostile surroundings', async () => {
+  // Without a working fetch nothing can be counted. The page must not hear of it.
+  web.put('persistent.example/no-fetch', `<script>window.fetch = () => { throw new Error('no fetch here') }; window.addEventListener('error', () => { window.failed = true })</script>${tag(key.persistent)}`)
   web.put('persistent.example/odd', `<script>
     Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('denied', 'SecurityError') } })
     window.fetch = () => { throw new Error('no fetch here') }
     window.addEventListener('click', e => { window.clicks = (window.clicks || 0) + 1 })
     const real = history.pushState
     history.pushState = function () { window.pushed = true; return real.apply(this, arguments) }
-  </script>${tag(key.persistent)}<a id="play" href="/play" data-bh-event="go">play</a><a id="bad" href="http://[bad">bad</a>`)
+  </script>${fileTag(key.persistent)}<a id="play" href="/play" data-bh-event="go">play</a><a id="bad" href="http://[bad">bad</a>`)
   const person = await web.person()
   const page = await person.newPage()
+  await page.goto('http://persistent.example/no-fetch')
+  await wait(100)
+  assert.deepEqual(await page.evaluate(() => [window.failed, typeof window.bloodhog]), [undefined, 'undefined'])
   await page.goto('http://persistent.example/odd')
   await ready(page)
   await page.evaluate(() => {

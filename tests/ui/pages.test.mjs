@@ -56,9 +56,10 @@ test('from the setup token to the first event of a new site', async () => {
     await p.click('input[value=cookieless]')
     await p.after(() => p.click('main form .button'))
     assert.match(await p.text('h1'), /^My <b>app<\/b> is ready/)
-    const [tag, snippet] = await p.run(`[...document.querySelectorAll('.copy pre')].map(e => e.innerText.trim())`)
+    const [tag, plain, snippet] = await p.run(`[...document.querySelectorAll('.copy pre')].map(e => e.textContent.trim())`)
     const key = /bhp_[\w-]+/.exec(tag)[0]
-    assert.equal(tag, `<script async src="${fresh.url}/t.js?k=${key}"></script>`)
+    assert.equal(tag, `<script>(async u=>{try{await fetch(u);await import(u)}catch{}})("${fresh.url}/t.js?k=${key}")</script>`)
+    assert.equal(plain, `<script async crossorigin="anonymous" src="${fresh.url}/t.js?k=${key}"></script>`, 'for sites that allow no inline script')
     assert.ok(snippet.includes(`posthog.init('${key}'`) && snippet.includes(`api_host: '${fresh.url}'`), snippet)
     assert.match(await p.text('.wait'), /Waiting for the first event/)
 
@@ -81,7 +82,7 @@ test('from the setup token to the first event of a new site', async () => {
 })
 
 test('every page fits wide and narrow, names its fields and breaks no rule of its policy', async () => {
-  for (const width of [1440, 768, 390, 320]) {
+  for (const width of [1440, 1280, 1024, 768, 390, 320]) {
     await page.look({ width })
     for (const [name, where] of PAGES) {
       await page.go(s.url + where)

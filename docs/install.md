@@ -19,27 +19,33 @@ bloodhog sites-write create my-site --domains example.com --id-mode views
 ```
 
 ```html
-<script async src="https://stats.example.com/t.js?k=KEY"></script>
+<script>(async u=>{try{await fetch(u);await import(u)}catch{}})("https://stats.example.com/t.js?k=KEY")</script>
 ```
 
 Put the tag anywhere in the page, best in `<head>`. It sends one `$pageview` for each view, and a new one when the address changes without a load or when the browser brings a page back from its cache.
 
-The script has no dependencies and is about 2.5 KB packed for a site that counts views, and 3.7 KB for others. If the server is down, slow or blocked, the page does not notice. Use `async` as shown: with `defer` a slow server would hold up the page's `DOMContentLoaded`.
+The script has no dependencies and is about 2.5 KB packed for a site that counts views, and 3.7 KB for others. If the server is down, slow or blocked, the page does not notice. That is why the tag is not a plain `<script src>`: a browser would hold back the page's `load` event until the server answers, also with `async`, and everything that waits for `load` with it. A plain one would also send your server the cookies of your whole domain. For a policy without inline scripts there is [another tag](#content-security-policy-and-own-domain).
 
 Pages on `localhost` and `*.local` count for the environment `dev`, also with this key, so look for your first test with `--env dev`.
 
 ### Options
 
-Attributes of the tag:
+Attributes of the tag, such as `<script data-time>(async u=>...`:
 
 | Attribute | Effect |
 |---|---|
-| `data-time` | Also measures how long a page is in use. Only needed in `views` mode, the others always do |
+| `data-time` | Also measures how long a page is in use. Only needed in `views` mode, the others always do. See below |
 | `data-manual` | Sends no view by itself. Call `bloodhog.page()` |
 | `data-hash` | What follows `#` is a page of its own, for routers such as `/#/cart` |
 | `data-release="1.4.0"` | Names the version of your app on every event |
 
 Time in use means: the page is visible and somebody moved, typed, scrolled or tapped in the last 60 seconds.
+
+The page of a site shows it as "Time per visit", or as "Time per view" in `views` mode once a page has sent some. For each page or source it is the column `engaged_s`, in seconds. A view without the attribute counts as 0, so ask for the pages that have it:
+
+```sh
+bloodhog query web --sites my-site --by page
+```
 
 ### Events of your own
 
@@ -136,7 +142,9 @@ Use the same tag. There is no package to install, and the router needs no code: 
 import Script from 'next/script'
 
 export default function Layout({ children }) {
-  return <html><body>{children}<Script src="https://stats.example.com/t.js?k=KEY" /></body></html>
+  return <html><body>{children}<Script id="stats">
+    {'(async u=>{try{await fetch(u);await import(u)}catch{}})("https://stats.example.com/t.js?k=KEY")'}
+  </Script></body></html>
 }
 ```
 
@@ -151,7 +159,7 @@ createRoot(element, { onCaughtError: report, onUncaughtError: report })
 app.config.errorHandler = error => { console.error(error); report(error) }
 ```
 
-A strict policy or a tag manager may add the script later. That works too, as long as the tag has its `src` when it is added.
+A tag manager may add the script later. That works too. So does `import('https://stats.example.com/t.js?k=KEY')` in code of your own; options need a tag.
 
 ## GitHub Pages and other static hosts
 
@@ -217,17 +225,26 @@ The tests run posthog-node 4 and 6 and what posthog-js 1.467 sends. The other SD
 
 - Feature flags, session replay and surveys are not there. Flags are all off, and recordings are thrown away.
 - posthog-js stores its own ids in cookies and `localStorage` whatever the mode of the site is. In `views` mode the server drops them, but the browser has them. Use the script above, or set `persistence: 'memory'`.
+- posthog-js describes the browser on every event: time zone, language, sizes, exact versions, the title of the page. In `views` mode the server keeps none of that, only the names of browser, system and kind of device.
 - posthog-js names the source of a visit's first page on every page. In `views` mode only the first page keeps it, and links to a goal are not counted.
 
 ## Content security policy and own domain
 
 ```
-script-src https://stats.example.com; connect-src https://stats.example.com
+script-src 'nonce-VALUE' https://stats.example.com; connect-src https://stats.example.com
 ```
+
+The tag is an inline script, so it needs the page's nonce: `<script nonce="VALUE">`. A policy without a nonce and without `'unsafe-inline'` takes this one instead, with only the address in `script-src`:
+
+```html
+<script async crossorigin="anonymous" src="https://stats.example.com/t.js?k=KEY"></script>
+```
+
+It counts the same. The one difference: while the server accepts connections but does not answer, the page's `load` event waits for it.
 
 The script adds no other script, style or frame and uses no `eval`. If a policy forbids it, it stops after the first try. It changes with the mode and goals of your site, so an `integrity` hash would break it.
 
-Ad blockers may block any analytics server. A domain below your own, such as `stats.example.com` for `example.com`, is blocked less often than a foreign one. If you pass a path on instead, such as `/s/*`, the tag's `src` is enough: events go next to where the script came from. That proxy has to hand on `X-Forwarded-For`, and `BLOODHOG_PROXY_HOPS` has to count it.
+Ad blockers may block any analytics server. A domain below your own, such as `stats.example.com` for `example.com`, is blocked less often than a foreign one. If you pass a path on instead, such as `/s/*`, change the address in the tag and nothing else: events go next to where the script came from. That proxy has to hand on `X-Forwarded-For`, and `BLOODHOG_PROXY_HOPS` has to count it.
 
 ## What it cannot see
 

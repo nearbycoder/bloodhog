@@ -28,12 +28,13 @@ pub fn live_questions(slug: str, mode: core.IdMode, env: core.Env, now: i64) -> 
 /// The inside of the live panel. The browser asks for it again every few seconds.
 pub fn live_html(l: Live) -> str {
     web.render_html { v =>
-        let blind = l.mode is .Views
+        let count_people = trend_figure(trend_of(l.answers.get(.People)), false).now ?? 0.0
+        let views: u64 = match visits_of(l.answers.get(.Pages)) { .Some(x) => x.total.now.views, .None => 0 }
+        // Visitors whose address did not arrive are only views.
+        let blind = l.mode is .Views || (count_people == 0.0 && views > 0)
         let all = event_rows(trend_of(l.answers.get(.Events)))
         let (pages, _) = rows_of(l.answers.get(.Pages), blind)
-        let count = if blind {
-            match visits_of(l.answers.get(.Pages)) { .Some(x) => x.total.now.views, .None => 0 }
-        } else { (trend_figure(trend_of(l.answers.get(.People)), false).now ?? 0.0).to_u64() }
+        let count = if blind { views } else { count_people.to_u64() }
         if l.answers.error(.Events) is .Some(e) {
             failed(mut v, e)
             return
@@ -116,6 +117,7 @@ pub struct Arrival {
     pub seen: Vec<(core.Env, i64, u64)> = []
     /// Reasons for events that were refused, with how often.
     pub refused: Vec<(str, u64)> = []
+    pub hidden: Hidden = Hidden {}
     pub now: i64 = 0
 }
 
@@ -138,6 +140,7 @@ pub fn arrival_html(a: Arrival) -> str {
                 }
                 go(mut v, Look { env: a.seen[0].0 }.href("/sites/${a.slug}"), "Show the numbers", "button")
             }
+            if hidden_note(a.hidden) is .Some(n) { v.p(class: "bad") { v => v.text("${n.text} ${n.fix}") } }
             if !a.refused.is_empty() {
                 v.p(class: "bad") { v => v.text("Some events were refused in the last 7 days:") }
                 v.ul { v => for (why, n) in a.refused { say(mut v, "li", "", "${charts.grouped(n)} × ${refusal_name(why)}") } }
