@@ -1,0 +1,211 @@
+/// Deleting one person for good.
+///
+/// First the ids are written to a file next to the database, as keyed hashes. A backup from before the
+/// deletion that is restored later reads that file when it opens and deletes the person again. Then
+/// one transaction removes the raw ids and properties, and from there on nothing names the person.
+/// The events go next, segment by segment, and a restart goes on where a crash stopped.
+namespace store
+
+/// How large the database may be to be rewritten as a whole after a deletion.
+priv const VACUUM_BYTES: u64 = 536_870_912
+
+@derive(Eq, Show)
+pub struct Erased {
+    /// Raw ids the person had.
+    pub ids: u64
+    /// A query still reads the old data, or a step failed. `Store.maintain` finishes the work.
+    pub pending: bool
+}
+
+priv fn erased_path(path: str) -> str { "$path.erased" }
+
+/// Deletes the person who has the raw id `raw`, with all their ids, events and visits. Events of theirs
+/// that arrive later but happened before now are refused.
+pub fn Store.erase_person(s: view Store, dataset: u32, raw: str) -> Erased needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let at = now_ms()
+    let keys = with_writer<Vec<Vec<u8>>, core.Error>(s) { mut w => keys_of_person(mut w, dataset, raw)? }?
+    if keys.is_empty() { fail core.Error.new(.NotFound, "no person has this id", "send the exact distinct id, as events shows it") }
+    add_line(erased_path(s.options.path), dataset, at, keys)?
+    begin_erase(s, dataset, keys, at)?
+    let r = try resume_erasures(s)
+    let left = with_writer<i64, core.Error>(s) { mut w => conn_int(mut w.conn, "SELECT count(*) FROM erased WHERE done=0", [])? }?
+    Erased { ids: keys.len(), pending: r.is_err() || left > 0 }
+}
+
+priv fn keys_of_person(mut w: Writer, dataset: u32, raw: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { core.Error } {
+    let secret = w.state.folk.secret
+    let row = conn_int(mut w.conn, "SELECT id FROM actor_key WHERE k=?", [blob(key_of(secret, dataset, KEY_ACTOR, raw))])?
+    if row == 0 { return [] }
+    let out: Vec<Vec<u8>> = []
+    for id in ids_of(mut w.conn, dataset, read_actor(mut w.conn, row)?.person)? {
+        let r = conn_first(mut w.conn, "SELECT text FROM actor WHERE id=?", [int(first_row(dataset, id))])?
+        if r is .Some(cells) { out.push(key_of(secret, dataset, KEY_ACTOR, as_text(cells[0]))) }
+    }
+    out
+}
+
+/// One line for each deletion: format, dataset, time, keys.
+priv fn add_line(path: str, dataset: u32, at: i64, keys: Vec<Vec<u8>>) needs { std.sys.Fs } fails { core.Error } {
+    let fd = std.sys.Fs.open(path, .Append) catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let line = "1 $dataset $at ${std.text.join([std.enc.hex_str(k) for k in keys], ",")}\n"
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line)) catch { e => fail io_error(e) }
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail io_error(e) }
+}
+
+/// Runs the deletions this database does not know, because it was restored from an older backup.
+priv fn replay_erasures(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let path = erased_path(s.options.path)
+    if !(std.sys.Fs.exists(path) catch { e => fail io_error(e) }) { return }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { e => fail io_error(e) })
+    for line in text.lines() {
+        let parts = line.split(" ")
+        // The last line may be cut off by a crash. Its deletion was not promised.
+        if parts.len() != 4 || parts[0] != "1" { continue }
+        let dataset = std.num.parse_u64(parts[1]) ?? 0
+        let at = std.num.parse_i64(parts[2]) ?? 0
+        let keys: Vec<Vec<u8>> = []
+        for h in parts[3].split(",") {
+            let k = std.enc.hex_decode_vec(h) ?? []
+            if k.len() == 16 { keys.push(k) }
+        }
+        let known = with_writer<bool, core.Error>(s) { mut w => is_erased(mut w.conn, keys, at)? }?
+        if !known { begin_erase(s, dataset.to_u32(), keys, at)? }
+    }
+}
+
+priv fn is_erased(mut c: Conn, keys: Vec<Vec<u8>>, at: i64) -> bool needs { std.sys.Fs } fails { core.Error } {
+    for k in keys { if conn_int(mut c, "SELECT at FROM erased_key WHERE k=?", [blob(k)])? < at { return false } }
+    true
+}
+
+/// Removes raw ids and properties, and notes which events have to go.
+priv fn begin_erase(s: view Store, dataset: u32, keys: Vec<Vec<u8>>, at: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let ids = with_writer<Vec<u32>, core.Error>(s) { mut w =>
+        let ids = conn_tx<Vec<u32>, core.Error>(mut w.conn) { mut c => erase_rows(mut c, dataset, keys, at)? }?
+        forget_books(mut w)
+        ids
+    }?
+    s.live.with { mut l => for id in ids { note_actor(mut l.crowds, dataset, id, 0, std.i64.MAX) } }
+}
+
+priv fn erase_rows(mut c: Conn, dataset: u32, keys: Vec<Vec<u8>>, at: i64) -> Vec<u32> needs { std.sys.Fs } fails { core.Error } {
+    let ids: Vec<u32> = []
+    for k in keys {
+        let _ = conn_run(mut c, "INSERT INTO erased_key(k,at) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET at=max(at, excluded.at)", [blob(k), int(at)])?
+        let row = conn_int(mut c, "SELECT id FROM actor_key WHERE k=?", [blob(k)])?
+        if row == 0 { continue }
+        let person = read_actor(mut c, row)?.person
+        delete_actor(mut c, row, k)?
+        delete_lonely(mut c, dataset, person)?
+        ids.push(low_id(row))
+    }
+    for r in conn_rows(mut c, "SELECT id, ids FROM merge WHERE dataset=?", [int(dataset.to_i64())])? {
+        if !read_ids(as_bytes(r[1])).any({ x => ids.contains(x) }) { continue }
+        let _ = conn_run(mut c, "UPDATE merge SET props=zeroblob(length(props)) WHERE id=?", [int(as_int(r[0]))])?
+        let _ = conn_run(mut c, "DELETE FROM merge WHERE id=?", [int(as_int(r[0]))])?
+    }
+    let _ = conn_run(mut c, "INSERT INTO erased(dataset,at,ids,done) VALUES(?,?,?,0)", [int(dataset.to_i64()), int(at), blob(id_bytes(ids))])?
+    ids
+}
+
+/// Finishes deletions that are not done. Every step can be repeated.
+priv fn resume_erasures(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let j = take_jobs(s)?
+    defer give_jobs(s, move j)
+    let open = with_writer<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut w => conn_rows(mut w.conn, "SELECT id, dataset, ids FROM erased WHERE done=0", [])? }?
+    if open.is_empty() { return }
+    let _ = flush_with(s, mut j, true)?
+    for r in open { erase_events(s, mut j, as_u32(r[1]), read_ids(as_bytes(r[2])))? }
+    sweep(s)?
+    let busy = s.live.with { mut l => !l.dead.is_empty() }
+    if busy { return }
+    scrub(s)?
+    with_writer<(), core.Error>(s) { mut w =>
+        for r in open { let _ = conn_run(mut w.conn, "UPDATE erased SET done=1, ids=x'' WHERE id=?", [int(as_int(r[0]))])? }
+    }?
+}
+
+priv fn erase_events(s: view Store, mut j: Jobs, dataset: u32, ids: Vec<u32>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let segments = s.live.with { mut l => [g.clone() for g in l.segments if g.dataset == dataset] }
+    for g in segments { if names_any(s, g, ids)? { replace_segments(s, mut j, [g.clone()], engine.Erase { aids: ids.clone() })? } }
+    let last = std.i64.MIN
+    loop {
+        let from = last
+        let (next, visits) = visits_of(s, dataset, ids, from)?
+        with_writer<(), core.Error>(s) { mut w => conn_tx<(), core.Error>(mut w.conn) { mut c => for v in visits { delete_visit(mut c, v)? } }? }?
+        if next == from { break }
+        last = next
+    }
+    with_writer<(), core.Error>(s) { mut w => forget_books(mut w) }?
+}
+
+/// Whether the segment has an event of one of these ids.
+priv fn names_any(s: view Store, g: engine.Segment, ids: Vec<u32>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !g.has(engine.C_AID) { return false }
+    let data = std.bytes.Bytes.new()
+    let c = take_reader(s)?
+    let r = try read_blob(mut c, g.id, engine.C_AID, mut data)
+    give_reader(s, move c)
+    r?
+    let codec = engine.Codec.new()
+    let lane = engine.Lane.new()
+    codec.decode(data.view_of(), engine.C_AID, g.rows, mut lane) catch { _ => fail core.Error.new(.Corrupt, "segment ${g.id} cannot be read", "restore the newest backup") }
+    for row in 0..g.rows { if lane.int(row) is .Some(id) && ids.contains(id.to_u32()) { return true } }
+    false
+}
+
+/// The visits of these ids among the next few thousand after row `from`, and the last row looked at.
+priv fn visits_of(s: view Store, dataset: u32, ids: Vec<u32>, from: i64) -> (i64, Vec<i64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let c = take_reader(s)?
+    let start = std.num.max(from, first_session(dataset, 0))
+    let r = try conn_rows(mut c, "SELECT id, data FROM session WHERE id>? AND id<? ORDER BY id LIMIT 4000", [int(start), int(first_session(dataset + 1, 0))])
+    give_reader(s, move c)
+    let last = from
+    let out: Vec<i64> = []
+    for row in r? {
+        last = as_int(row[0])
+        if ids.contains(read_visit(session_low(last), as_bytes(row[1]))?.of.aid) { out.push(last) }
+    }
+    (last, out)
+}
+
+priv fn delete_visit(mut c: Conn, row: i64) needs { std.sys.Fs } fails { core.Error } {
+    let r = conn_first(mut c, "SELECT k FROM session WHERE id=?", [int(row)])?
+    if r is .Some(cells) { let _ = conn_run(mut c, "DELETE FROM session_key WHERE k=?", [blob(as_bytes(cells[0]))])? }
+    let _ = conn_run(mut c, "UPDATE session SET data=zeroblob(length(data)) WHERE id=?", [int(row)])?
+    let _ = conn_run(mut c, "DELETE FROM session WHERE id=?", [int(row)])?
+}
+
+/// Overwrites what deleted rows left in free pages. A small file is written again as a whole, which
+/// also gives the space back; in a large one the free pages are filled with zeros.
+priv fn scrub(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w => tidy_log(mut w)? }?
+    if file_size(s.options.path) <= VACUUM_BYTES {
+        with_writer<(), core.Error>(s) { mut w =>
+            let _ = conn_run(mut w.conn, "VACUUM", [])?
+            tidy_log(mut w)?
+        }?
+        return
+    }
+    with_writer<(), core.Error>(s) { mut w => let _ = conn_run(mut w.conn, "CREATE TABLE IF NOT EXISTS filler(x BLOB)", [])? }?
+    loop {
+        let more = with_writer<bool, core.Error>(s) { mut w => fill_free(mut w)? }?
+        if !more { break }
+    }
+    with_writer<(), core.Error>(s) { mut w =>
+        let _ = conn_run(mut w.conn, "DROP TABLE filler", [])?
+        tidy_log(mut w)?
+    }?
+}
+
+/// Fills up to 16 MiB of free pages. Answers whether some are left.
+priv fn fill_free(mut w: Writer) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let free = conn_int(mut w.conn, "PRAGMA freelist_count", [])?
+    if free <= 0 { return false }
+    let page = conn_int(mut w.conn, "PRAGMA page_size", [])?
+    // Each row takes one page of its own and a chain of others.
+    let _ = conn_run(mut w.conn, "INSERT INTO filler(x) VALUES(zeroblob(?))", [int(std.num.max(std.num.min(free - 1, 4_000), 1) * (page - 4))])?
+    tidy_log(mut w)?
+    true
+}

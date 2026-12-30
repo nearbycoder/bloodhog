@@ -1,0 +1,108 @@
+namespace store
+
+/// How often a text is in the database, its log or the notes about deletions.
+priv fn traces(what: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for file in ["/bloodhog.db", "/bloodhog.db-wal", "/bloodhog.db.erased"] {
+        if !std.sys.Fs.exists(file)? { continue }
+        let text = std.sys.Fs.read(file)?
+        let want = std.bytes.of_str(what)
+        for i in 0..text.len() { if text[i] == want[0] && text.view_range(i, text.len()).starts_with(want) { n += 1 } }
+    }
+    n
+}
+
+priv fn crowd(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let events: Vec<core.Event> = []
+    for n in 0u64..300 {
+        let who = if n % 3 == 0 { "victim@example.com" } else { "user-$n" }
+        let e = event(n, "click", who, NOON - n.to_i64())
+        e.session = "sess-$who"
+        e.change = .Some(core.Change { set: [prop("mail", .Str(who))] })
+        events.push(e)
+    }
+    events.push(anon(400, "view", "victim-device", NOON - 900))
+    send(s, events)?
+    send(s, [identify(401, "victim@example.com", "victim-device", NOON)])?
+}
+
+test "an erased person leaves no trace, and nobody else loses anything" {
+    for flushed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            {
+                let s = open_test(SMALL)?
+                defer Store.close(move s)
+                crowd(s)?
+                if flushed { let _ = s.flush()? }
+                std.sys.Clock.Test.advance(std.time.seconds(1))
+                assert s.erase_person(1, "victim-device")? == Erased { ids: 2, pending: false }
+                assert all_rows(s)?.len() == 200
+                assert ask(s, "SELECT count(*) FROM actor")? == 200
+                assert ask(s, "SELECT count(*) FROM session")? == 200
+                assert ask(s, "SELECT count(*) FROM person")? == 200
+                assert (try s.erase_person(1, "victim-device")) is .Err(e) && e.code == .NotFound
+                check_people(s)?
+
+                let old = event(500, "click", "victim@example.com", NOON)
+                let late = s.ingest(Batch { dataset: 1, events: [old, event(501, "click", "victim@example.com", NOON + 5_000)] })?
+                assert late.stored == 1 && late.dropped == [Drop { at: 0, why: "the person was erased" }]
+            }
+            let s = reopen_test(SMALL)?
+            defer Store.close(move s)
+            assert all_rows(s)?.len() == 201
+            assert s.erase_person(1, "victim@example.com")?.ids == 1
+            assert traces("victim")? == 0
+            assert traces("user-1")? > 0
+        }
+    }
+}
+
+test "a restored backup erases the person again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        {
+            let s = open_test(SMALL)?
+            defer Store.close(move s)
+            crowd(s)?
+        }
+        let backup = std.sys.Fs.read("/bloodhog.db")?
+        {
+            let s = reopen_test(SMALL)?
+            defer Store.close(move s)
+            let _ = s.erase_person(1, "victim@example.com")?
+        }
+        std.sys.Fs.write("/bloodhog.db", backup)?
+        assert traces("victim")? > 0
+        let s = reopen_test(SMALL)?
+        defer Store.close(move s)
+        assert ask(s, "SELECT count(*) FROM actor WHERE text LIKE 'victim%'")? == 0
+        assert s.maintain().errors.is_empty()
+        assert all_rows(s)?.len() == 200
+        assert traces("victim")? == 0
+    }
+}
+
+test "old months go, with their visits and the people who never came back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test(SMALL)?
+        defer Store.close(move s)
+        for m in 0u64..4 {
+            send(s, [event(m * 100 + n, "click", if n == 0 { "loyal" } else { "u$m-$n" }, NOON - m.to_i64() * 31 * core.DAY_MS) for n in 0..50])?
+        }
+        let _ = s.flush(true)?
+        assert s.status()?.segments == 4
+        let w = take_writer(s)?
+        let r = try conn_run(mut w.conn, "UPDATE dataset SET keep_days=40 WHERE id=1", [])
+        forget_books(mut w)
+        give_writer(s, move w)
+        assert r.is_ok()
+        // 40 days before the 5th of October is in August, and that month is kept whole.
+        for _ in 0..2 { assert s.maintain().errors.is_empty() }
+        assert all_rows(s)?.len() == 150
+        assert ask(s, "SELECT count(*) FROM actor")? == 148
+        assert ask(s, "SELECT count(*) FROM actor_key")? == 148
+        assert s.ingest(Batch { dataset: 1, events: [event(900, "click", "x", NOON - 60 * core.DAY_MS)] })?.dropped.len() == 1
+        send(s, [event(901, "click", "loyal", NOON)])?
+        assert ask(s, "SELECT count(*) FROM actor")? == 148
+        check_people(s)?
+    }
+}

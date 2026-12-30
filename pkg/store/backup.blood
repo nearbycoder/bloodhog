@@ -1,0 +1,122 @@
+/// Copies of the database while it is in use, and the check that a copy can be trusted.
+///
+/// With the write-ahead log emptied and checkpoints held back, the main file does not change: new
+/// events only go to the log. So a plain copy of it is the database as it was at that moment.
+namespace store
+
+/// What a database file holds, as counted by reading all of it.
+@derive(Eq, Show)
+pub struct Contents {
+    pub bytes: u64
+    pub segments: u64
+    pub events: u64
+}
+
+priv const COPY_CHUNK: u64 = 4_194_304
+
+/// Writes a checked copy to `to`, which must not exist. Ingest and queries go on meanwhile, other
+/// background work waits.
+pub fn Store.backup(s: view Store, to: str) -> Contents needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let j = take_jobs(s)?
+    defer give_jobs(s, move j)
+    if std.sys.Fs.exists(to) catch { e => fail io_error(e) } { fail core.Error.new(.Conflict, "$to exists", "choose another name") }
+    let part = "$to.part"
+    defer drop_copy(part)
+    pin(s)?
+    let copied = try copy_file(s.options.path, part)
+    let steady = unpin(s)?
+    copied?
+    if !steady { fail core.Error.new(.Busy, "the database changed during the copy", "retry at a quieter time") }
+    let found = check_file(part)?
+    std.sys.Fs.rename(part, to) catch { e => fail io_error(e) }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder_of(to))) catch { e => fail io_error(e) }
+    found
+}
+
+priv fn folder_of(path: str) -> str {
+    let slash: Option<u64> = try path.rfind("/")
+    match slash { .Some(0) => "/", .Some(at) => path[..at].clone(), .None => "." }
+}
+
+/// Removes an unfinished copy and what reading it left beside it.
+priv fn drop_copy(part: str) needs { std.sys.Fs } { for end in ["", "-wal", "-shm"] { drop_file("$part$end") } }
+
+/// Empties the log and keeps the main file as it is until `unpin`.
+priv fn pin(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    for _ in 0..100 {
+        let empty = with_writer<bool, core.Error>(s) { mut w =>
+            let empty = conn_checkpoint(mut w.conn)?
+            if empty { w.pinned = true }
+            empty
+        }?
+        if empty { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail core.Error.new(.Busy, "queries keep the log in use", "retry the backup later")
+}
+
+/// Whether the main file stayed as it was.
+priv fn unpin(s: view Store) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<bool, core.Error>(s) { mut w =>
+        let steady = w.pinned
+        w.pinned = false
+        tidy_log(mut w)?
+        steady
+    }?
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { core.Error } {
+    let source = std.sys.Fs.open(from, .Read) catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open(to, .Truncate) catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move target)
+    let size = std.sys.Fs.size(source) catch { e => fail io_error(e) }
+    let at: u64 = 0
+    while at < size {
+        let part = std.sys.Fs.read_exact_at(source, at, std.num.min(COPY_CHUNK, size - at)) catch { e => fail io_error(e) }
+        std.sys.Fs.write_all(target, part) catch { e => fail io_error(e) }
+        at += part.len()
+    }
+    std.sys.Fs.sync(target, .Stable) catch { e => fail io_error(e) }
+}
+
+/// Reads a whole database file that nobody has open and fails when anything in it is damaged. Run it
+/// before trusting a backup.
+pub fn check_file(path: str) -> Contents needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let raw = random_bytes(16)?
+    let seed: [u8; 16] = [0; 16]
+    for i in 0..16 { seed[i] = raw[i] }
+    let c = conn_open(path, false, std.crypto.SipKey.from_bytes(seed))?
+    let r = try check_conn(mut c)
+    conn_close(move c)
+    let out = r?
+    out.bytes = file_size(path)
+    out
+}
+
+priv fn check_conn(mut c: Conn) -> Contents needs { std.sys.Fs } fails { core.Error } {
+    if conn_int(mut c, "PRAGMA application_id", [])? != APPLICATION_ID { fail core.Error.new(.BadArgument, "this is not a bloodhog database", "give the path of a backup") }
+    let state = conn_first(mut c, "PRAGMA integrity_check", [])?
+    let said = match state { .Some(r) => as_text(r[0]), .None => "no answer" }
+    if said != "ok" { fail core.Error.new(.Corrupt, "the file is damaged: ${core.clip(said, 200)}", "use another backup") }
+    let out = Contents { bytes: 0, segments: 0, events: 0 }
+    let codec = engine.Codec.new()
+    let lane = engine.Lane.new()
+    let data = std.bytes.Bytes.new()
+    for g in load_segments(mut c)? {
+        for column in g.columns {
+            data.clear()
+            read_blob(mut c, g.id, column, mut data)?
+            codec.decode(data.view_of(), column, g.rows, mut lane) catch { d => fail core.Error.new(.Corrupt, "segment ${g.id} column $column is damaged: $d", "use another backup") }
+        }
+        out.segments += 1
+        out.events += g.rows
+    }
+    let hot: u64 = 0
+    conn_each<core.Error>(mut c, "SELECT data FROM hot", []) { st =>
+        hot += read_chunk(as_bytes(cell(st, 0)?))?.len()
+        true
+    }?
+    out.events += hot
+    out
+}

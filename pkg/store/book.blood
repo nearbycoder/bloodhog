@@ -53,8 +53,8 @@ priv struct Book {
     dirty_visits: Vec<u64>
 }
 
-/// A cached visit. `prev` is the one before it with the same key.
-priv struct Held { visit: Visit, prev: u64, dirty: bool }
+/// A cached visit. `key` is its row in `session_key`, `prev` the visit before it with the same key.
+priv struct Held { visit: Visit, key: Vec<u8>, prev: u64, dirty: bool }
 
 /// Names past this share one entry. A client that puts an id into its event names would else fill the dictionary.
 pub const MAX_NAMES: u64 = 5_000

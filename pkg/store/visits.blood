@@ -17,8 +17,8 @@ priv fn fits(v: Visit, by_id: bool, ts: i64) -> bool {
 
 priv fn load_visit(mut c: Conn, mut b: Book, id: u64) -> bool needs { std.sys.Fs } fails { core.Error } {
     if b.visits.contains(id) { return true }
-    let .Some(r) = conn_first(mut c, "SELECT data, prev FROM session WHERE id=?", [int(first_session(b.dataset, id))])? else { return false }
-    b.visits.insert(id, Held { visit: read_visit(id, as_bytes(r[0]))?, prev: as_uint(r[1]), dirty: false })
+    let .Some(r) = conn_first(mut c, "SELECT data, prev, k FROM session WHERE id=?", [int(first_session(b.dataset, id))])? else { return false }
+    b.visits.insert(id, Held { visit: read_visit(id, as_bytes(r[0]))?, key: as_bytes(r[2]), prev: as_uint(r[1]), dirty: false })
     true
 }
 
@@ -57,11 +57,12 @@ priv fn visit_of(mut c: Conn, mut b: Book, mut f: Folk, e: core.Event, aid: u32)
     let fresh = b.next_session
     b.next_session += 1
     b.moved = true
+    let key = key_of(f.secret, b.dataset, KEY_SESSION, name)
     let newest = last == 0 || !b.visits.contains(last) || starts_before(b, last, e.ts)
-    b.visits.insert(fresh, Held { visit: new_visit(fresh, e, aid), prev: if newest { last } else { 0 }, dirty: false })
+    b.visits.insert(fresh, Held { visit: new_visit(fresh, e, aid), key: key.clone(), prev: if newest { last } else { 0 }, dirty: false })
     if newest {
         b.visit_at.insert(name.clone(), fresh)
-        let _ = conn_run(mut c, "INSERT INTO session_key(k,id) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET id=excluded.id", [blob(key_of(f.secret, b.dataset, KEY_SESSION, name)), int(first_session(b.dataset, fresh))])?
+        let _ = conn_run(mut c, "INSERT INTO session_key(k,id) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET id=excluded.id", [blob(key), int(first_session(b.dataset, fresh))])?
     }
     add_event(mut b, fresh, e, aid)
     fresh
@@ -125,7 +126,7 @@ priv fn save_visits(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.
         let .Some(at) = b.visits.index_of_opt(id) else { continue }
         let held: view Held = b.visits.values_view()[at]
         let start = held.visit.of.start
-        let _ = conn_run(mut c, "INSERT INTO session(id,prev,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [int(first_session(b.dataset, id)), uint(held.prev), blob(visit_bytes(held.visit))])?
+        let _ = conn_run(mut c, "INSERT INTO session(id,prev,k,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [int(first_session(b.dataset, id)), uint(held.prev), blob(held.key), blob(visit_bytes(held.visit))])?
         b.visits.with_value_mut(at) { mut x => x.dirty = false }
         let have = blocks.lookup(id / BLOCK) ?? (start, start)
         blocks.insert(id / BLOCK, (std.num.min(have.0, start), std.num.max(have.1, start)))

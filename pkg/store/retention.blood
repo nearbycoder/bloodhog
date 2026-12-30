@@ -1,0 +1,100 @@
+/// Forgetting old data, whole months at a time.
+namespace store
+
+/// Rows removed in one transaction, so that ingest never waits long.
+priv const TRIM_ROWS: i64 = 2_000
+
+/// Counts in `health` are kept this long.
+priv const HEALTH_DAYS: i64 = 90
+
+/// Runs retention when a new day has begun.
+priv fn trim_daily(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let j = take_jobs(s)?
+    defer give_jobs(s, move j)
+    let today = core.floor_div(now_ms(), core.DAY_MS)
+    if today <= j.trimmed { return }
+    let rows = with_writer<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut w =>
+        let _ = conn_run(mut w.conn, "DELETE FROM health WHERE day<?", [int(today - HEALTH_DAYS)])?
+        let _ = conn_run(mut w.conn, "DELETE FROM login WHERE expires<?", [int(now_ms())])?
+        conn_rows(mut w.conn, "SELECT id, keep_days FROM dataset WHERE keep_days>0", [])?
+    }?
+    for r in rows { trim_dataset(s, as_u32(r[0]), month_start(now_ms() - as_int(r[1]) * core.DAY_MS))? }
+    j.trimmed = today
+}
+
+/// The first moment of the UTC month `ts` is in.
+priv fn month_start(ts: i64) -> i64 {
+    let date = std.time.civil_from_days(core.floor_div(ts, core.DAY_MS))
+    std.time.days_from_civil(std.time.Date { day: 1, ..date }) * core.DAY_MS
+}
+
+/// Removes everything of the months before `cutoff`: events, visits, and people with nothing since.
+priv fn trim_dataset(s: view Store, dataset: u32, cutoff: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let month = engine.month_of(cutoff)
+    let old = s.live.with { mut l => [g.id for g in l.segments if g.dataset == dataset && g.month < month] }
+    if !old.is_empty() { swap_segments(s, old, [])? }
+    let blocks = with_writer<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut w =>
+        let _ = conn_run(mut w.conn, "DELETE FROM prop_change WHERE dataset=? AND ts<?", [int(dataset.to_i64()), int(cutoff)])?
+        let _ = conn_run(mut w.conn, "DELETE FROM merge WHERE dataset=? AND at<?", [int(dataset.to_i64()), int(cutoff)])?
+        conn_rows(mut w.conn, "SELECT id FROM session_block WHERE id>=? AND id<? AND hi<?", [int(first_session(dataset, 0)), int(first_session(dataset + 1, 0)), int(cutoff)])?
+    }?
+    for b in blocks { with_writer<(), core.Error>(s) { mut w => drop_block(mut w, dataset, session_low(as_int(b[0])))? }? }
+    loop {
+        let more = with_writer<bool, core.Error>(s) { mut w => trim_actors(s, mut w, dataset, cutoff)? }?
+        if !more { break }
+    }
+}
+
+priv fn drop_block(mut w: Writer, dataset: u32, block: u64) needs { std.sys.Fs } fails { core.Error } {
+    let from = first_session(dataset, block * BLOCK)
+    let to = first_session(dataset, (block + 1) * BLOCK)
+    conn_tx<(), core.Error>(mut w.conn) { mut c =>
+        for r in conn_rows(mut c, "SELECT k FROM session WHERE id>=? AND id<?", [int(from), int(to)])? {
+            let _ = conn_run(mut c, "DELETE FROM session_key WHERE k=? AND id<?", [blob(as_bytes(r[0])), int(to)])?
+        }
+        let _ = conn_run(mut c, "DELETE FROM session WHERE id>=? AND id<?", [int(from), int(to)])?
+        let _ = conn_run(mut c, "DELETE FROM session_block WHERE id=?", [int(first_session(dataset, block))])?
+    }?
+    forget_books(mut w)
+}
+
+/// Removes some raw ids without an event since `cutoff`. Answers whether there may be more.
+priv fn trim_actors(s: view Store, mut w: Writer, dataset: u32, cutoff: i64) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let rows = conn_rows(mut w.conn, "SELECT id, text, person FROM actor WHERE id>=? AND id<? AND last_ts<? LIMIT ?", [int(first_row(dataset, 0)), int(first_row(dataset + 1, 0)), int(cutoff - COARSE_MS), int(TRIM_ROWS)])?
+    if rows.is_empty() { return false }
+    let secret = w.state.folk.secret
+    conn_tx<(), core.Error>(mut w.conn) { mut c =>
+        for r in rows { delete_actor(mut c, as_int(r[0]), key_of(secret, dataset, KEY_ACTOR, as_text(r[1])))? }
+        for r in rows { delete_lonely(mut c, dataset, low_id(as_int(r[2])))? }
+    }?
+    forget_books(mut w)
+    s.live.with { mut l => for r in rows { note_actor(mut l.crowds, dataset, low_id(as_int(r[0])), 0, std.i64.MAX) } }
+    rows.len().to_i64() == TRIM_ROWS
+}
+
+/// The text is overwritten first: a deleted row leaves its bytes in the page.
+priv fn delete_actor(mut c: Conn, row: i64, key: Vec<u8>) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "UPDATE actor SET text=zeroblob(length(CAST(text AS BLOB))) WHERE id=?", [int(row)])?
+    let _ = conn_run(mut c, "DELETE FROM actor WHERE id=?", [int(row)])?
+    let _ = conn_run(mut c, "DELETE FROM actor_key WHERE k=?", [blob(key)])?
+}
+
+/// Removes the properties of a person who has no raw id left.
+priv fn delete_lonely(mut c: Conn, dataset: u32, person: u32) needs { std.sys.Fs } fails { core.Error } {
+    if ids_of(mut c, dataset, person)?.is_empty() { delete_person_rows(mut c, dataset, person)? }
+}
+
+priv fn delete_person_rows(mut c: Conn, dataset: u32, person: u32) needs { std.sys.Fs } fails { core.Error } {
+    let row = int(first_row(dataset, person))
+    let _ = conn_run(mut c, "UPDATE person SET props=zeroblob(length(props)) WHERE id=?", [row.clone()])?
+    let _ = conn_run(mut c, "DELETE FROM person WHERE id=?", [row])?
+    let owner = [int(dataset.to_i64()), int(OWNER_PERSON), int(person.to_i64())]
+    let _ = conn_run(mut c, "UPDATE prop_change SET old=zeroblob(length(CAST(old AS BLOB))), new=zeroblob(length(CAST(new AS BLOB))) WHERE dataset=? AND kind=? AND owner=?", owner)?
+    let _ = conn_run(mut c, "DELETE FROM prop_change WHERE dataset=? AND kind=? AND owner=?", owner)?
+}
+
+/// Throws away what the writer remembers, after rows it may know have changed.
+priv fn forget_books(mut w: Writer) {
+    w.state.books = []
+    w.state.book_at.clear()
+}

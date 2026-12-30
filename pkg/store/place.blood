@@ -23,7 +23,6 @@ priv struct State {
     dedupe: Dedupe
     /// The id of the next row of `hot`.
     next_hot: i64
-    next_segment: u64
 }
 
 /// One row of `hot` holds many events, up to about this many bytes.
@@ -47,7 +46,6 @@ priv fn load_state(mut c: Conn, sip: std.crypto.SipKey) -> State needs { std.sys
         folk: Folk { secret: key, moved: [], counts: Map.new() },
         dedupe: load_dedupe(mut c)?,
         next_hot: std.num.max(top_hot, meta_int(mut c, "flushed_to")?) + 1,
-        next_segment: std.num.max(conn_int(mut c, "SELECT max(id) FROM segment", [])?, meta_int(mut c, "segment_to")?).to_u64() + 1,
     }
 }
 

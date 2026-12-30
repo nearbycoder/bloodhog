@@ -1,0 +1,123 @@
+namespace store
+
+priv const SMALL: engine.Limits = engine.Limits { rows: 100, bytes: 1_048_576 }
+
+/// The user ids and times of all events of dataset 1, read through the engine from segments and memory.
+priv fn all_rows(s: view Store) -> Vec<(i64, i64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot([1], 60_000)?
+    let r = try rows_in(snap)
+    s.release(move snap)
+    r?
+}
+
+priv fn rows_in(snap: view Snapshot) -> Vec<(i64, i64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out: Vec<(i64, i64)> = []
+    let codec = engine.Codec.new()
+    let blob = std.bytes.Bytes.new()
+    let ts = engine.Lane.new()
+    let aid = engine.Lane.new()
+    provide { StoredShelf(snap) } {
+        for g in snap.segments {
+            for column in [engine.C_TS, engine.C_AID] {
+                blob.clear()
+                engine.Shelf.read(g.id, column, mut blob)?
+                let r = if column == engine.C_TS { try codec.decode(blob.view_of(), column, g.rows, mut ts) } else { try codec.decode(blob.view_of(), column, g.rows, mut aid) }
+                assert r.is_ok()
+            }
+            for i in 0..g.rows { out.push((ts.int(i) ?? 0, aid.int(i) ?? 0)) }
+        }
+    }
+    let w = engine.Writer.new(1)
+    for f in snap.fresh {
+        let id: u64 = 1
+        for x in f.encode(mut id, mut w) {
+            for b in x.blobs {
+                if b.column == engine.C_TS { codec.decode(b.data, b.column, x.segment.rows, mut ts) catch { _ => fail damaged("segment") } }
+                if b.column == engine.C_AID { codec.decode(b.data, b.column, x.segment.rows, mut aid) catch { _ => fail damaged("segment") } }
+            }
+            for i in 0..x.segment.rows { out.push((ts.int(i) ?? 0, aid.int(i) ?? 0)) }
+        }
+    }
+    out.sort()
+    out
+}
+
+test "flushing and merging move events without changing one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let want: Vec<(i64, i64)> = []
+        {
+            let s = open_test(SMALL)?
+            defer Store.close(move s)
+            for round in 0u64..12 {
+                for n in 0u64..150 {
+                    let ts = NOON - (n % 5).to_i64() * 20 * core.DAY_MS - n.to_i64()
+                    want.push((ts, (n % 7).to_i64() + 1))
+                }
+                send(s, [event(round * 1_000 + n, "click", "u${n % 7}", NOON - (n % 5).to_i64() * 20 * core.DAY_MS - n.to_i64()) for n in 0..150])?
+                want.sort()
+                assert all_rows(s)? == want
+                assert s.flush()?
+                assert !s.flush()?
+                assert all_rows(s)? == want
+            }
+            assert ask(s, "SELECT count(*) FROM hot")? == 0
+            let before = s.status()?.segments
+            assert before == 48
+            for _ in 0..3 {
+                assert s.maintain().errors.is_empty()
+                assert all_rows(s)? == want
+            }
+            assert s.status()?.segments == 4
+            assert ask(s, "SELECT count(*) FROM segment")? == 4
+            assert ask(s, "SELECT count(DISTINCT id >> 11) FROM seg_col")? == 4
+            send(s, [event(50_000, "click", "u1", NOON)])?
+        }
+        let s = reopen_test(SMALL)?
+        defer Store.close(move s)
+        want.push((NOON, 2))
+        want.sort()
+        assert all_rows(s)? == want
+    }
+}
+
+test "a running query keeps the segments it started with" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test(SMALL)?
+        defer Store.close(move s)
+        for round in 0u64..9 {
+            send(s, [event(round * 1_000 + n, "click", "ann", NOON - n.to_i64()) for n in 0..100])?
+            let _ = s.flush()?
+        }
+        {
+            let snap = s.snapshot([1], 60_000)?
+            defer s.release(move snap)
+            assert snap.segments.len() == 9
+            for _ in 0..3 { assert s.maintain().errors.is_empty() }
+            assert s.status()?.segments == 1
+            assert rows_in(snap)?.len() == 900
+        }
+        assert ask(s, "SELECT count(*) FROM segment")? == 10
+        assert s.maintain().errors.is_empty()
+        assert ask(s, "SELECT count(*) FROM segment")? == 1
+        assert all_rows(s)?.len() == 900
+    }
+}
+
+test "a query past its time is stopped, and a missing column is an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test(SMALL)?
+        defer Store.close(move s)
+        send(s, [event(n, "click", "ann", NOON) for n in 0..100])?
+        let _ = s.flush()?
+        let snap = s.snapshot([1], 1_000)?
+        errdefer s.release(move snap)
+        let early = provide { StoredShelf(snap) } { try engine.Shelf.check() }
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        let late = provide { StoredShelf(snap) } { try engine.Shelf.check() }
+        let blob = std.bytes.Bytes.new()
+        let lost = provide { StoredShelf(snap) } { try engine.Shelf.read(snap.segments[0].id, engine.C_TXN, mut blob) }
+        s.release(move snap)
+        assert early.is_ok() && late is .Err(e) && e.code == .Timeout
+        assert lost is .Err(e) && e.code == .Corrupt
+    }
+}

@@ -1,0 +1,69 @@
+namespace store
+
+test "a backup taken in the middle of ingest is whole and opens as a store" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        {
+            let s = open_test(TINY)?
+            defer Store.close(move s)
+            for b in 0u64..9 {
+                assert s.ingest(Batch { dataset: 1, events: batch_of(b) })?.stored == 10
+                if b == 3 { let _ = s.maintain() }
+            }
+            let c = s.backup("/copy.db")?
+            assert c.events == 90 && c.segments == 1 && c.bytes > 0
+            assert (try s.backup("/copy.db")) is .Err(e) && e.code == .Conflict
+            assert !std.sys.Fs.exists("/copy.db.part")?
+            assert s.ingest(Batch { dataset: 1, events: batch_of(9) })?.stored == 10
+        }
+        std.sys.Fs.write("/bloodhog.db", std.sys.Fs.read("/copy.db")?)?
+        let s = reopen_test(TINY)?
+        defer Store.close(move s)
+        assert check_prefix(s, Told { sent: 9, stored: 9 })? == 9
+        assert s.ingest(Batch { dataset: 1, events: batch_of(8) })?.duplicates == 10
+    }
+}
+
+test "events stored while the file is being copied are not in the copy and not lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test(TINY)?
+        defer Store.close(move s)
+        for b in 0u64..3 { let _ = s.ingest(Batch { dataset: 1, events: batch_of(b) })? }
+        pin(s)?
+        let before = std.hash.blake3(std.sys.Fs.read("/bloodhog.db")?)
+        for b in 3u64..14 { let _ = s.ingest(Batch { dataset: 1, events: batch_of(b) })? }
+        assert std.hash.blake3(std.sys.Fs.read("/bloodhog.db")?) == before
+        copy_file("/bloodhog.db", "/copy.db")?
+        assert unpin(s)?
+        assert check_file("/copy.db")?.events == 30
+        assert check_prefix(s, Told { sent: 14, stored: 14 })? == 14
+    }
+}
+
+test "a damaged file is recognised" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        {
+            let s = open_test(TINY)?
+            defer Store.close(move s)
+            for b in 0u64..5 { let _ = s.ingest(Batch { dataset: 1, events: batch_of(b) })? }
+            let _ = s.flush(true)?
+            let _ = s.backup("/copy.db")?
+        }
+        let good = std.sys.Fs.read("/copy.db")?
+        let marks: u64 = 0
+        for i in 0..good.len() - 20 {
+            // The start of the blob of an int column of 50 rows.
+            if good[i] == engine.FORMAT && good[i + 5] == 50 && good[i + 6] == 0 && good[i + 3] == engine.C_AID.to_u8() && good[i + 4] == 0 {
+                let bad = good.clone()
+                bad[i + 18] = bad[i + 18] ^ 1
+                std.sys.Fs.write("/bad.db", bad)?
+                assert (try check_file("/bad.db")) is .Err(e) && e.code == .Corrupt
+                marks += 1
+            }
+        }
+        assert marks > 0
+        std.sys.Fs.write("/bad.db", good.slice(0, good.len() / 2))?
+        assert (try check_file("/bad.db")).is_err()
+        std.sys.Fs.write("/bad.db", std.bytes.of_str("not a database at all, only some text"))?
+        assert (try check_file("/bad.db")).is_err()
+    }
+}

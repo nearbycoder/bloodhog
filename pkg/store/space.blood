@@ -1,4 +1,7 @@
-/// A full disk. A file of zeros next to the database is given up so that deletes still have room.
+/// A full disk, and keeping the store in shape.
+///
+/// A file of zeros next to the database is given up when the disk is full, so that deletes still have
+/// room. Ingest is refused until the file is back.
 namespace store
 
 priv fn reserve_path(path: str) -> str { "$path.reserve" }
@@ -6,5 +9,106 @@ priv fn reserve_path(path: str) -> str { "$path.reserve" }
 /// Refuses ingest from now on and frees the reserve.
 priv fn set_full(s: view Store, mut w: Writer) needs { std.sys.Fs } {
     w.full = true
-    let _ = try std.sys.Fs.remove(reserve_path(s.options.path))
+    drop_file(reserve_path(s.options.path))
+}
+
+priv fn drop_file(path: str) needs { std.sys.Fs } {
+    // Gone already is as good.
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Makes sure the reserve is there with `size` bytes.
+priv fn keep_reserve(path: str, size: u64) needs { std.sys.Fs } fails { core.Error } {
+    let file = reserve_path(path)
+    if (try std.sys.Fs.stat(file)) is .Ok(st) && st.len == size { return }
+    errdefer drop_file(file)
+    let fd = std.sys.Fs.open(file, .Truncate) catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let zeros: Vec<u8> = Vec.filled<u8>(std.num.min(size, 1_048_576), 0)
+    let left = size
+    while left > 0 {
+        let n = std.num.min(left, zeros.len())
+        std.sys.Fs.write_all(fd, zeros.view_range(0, n)) catch { e => fail io_error(e) }
+        left -= n
+    }
+    std.sys.Fs.sync(fd, .Ordered) catch { e => fail io_error(e) }
+}
+
+/// Takes ingest up again when there is room. After a large delete the room is inside the database
+/// file, which does not shrink, so then a smaller reserve is enough.
+priv fn leave_full(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let w = take_writer(s)?
+    defer give_writer(s, move w)
+    if !w.full { return }
+    if w.stale { revive(s, mut w)? }
+    tidy_log(mut w)?
+    let free = conn_int(mut w.conn, "PRAGMA freelist_count", [])?.to_u64() * conn_int(mut w.conn, "PRAGMA page_size", [])?.to_u64()
+    let size = s.options.reserve
+    for part in [1u64, 4, 16] {
+        if part > 1 && free < size { break }
+        if (try keep_reserve(s.options.path, size / part)).is_ok() {
+            w.full = false
+            return
+        }
+    }
+}
+
+/// What one round of upkeep did.
+@derive(Eq, Show)
+pub struct Upkeep {
+    pub flushed: bool = false
+    pub merged: u64 = 0
+    /// Steps that failed. They are tried again in the next round.
+    pub errors: Vec<core.Error> = []
+}
+
+/// Everything that has to happen now and then: call it about once a second, from one task.
+pub fn Store.maintain(s: view Store) -> Upkeep needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out = Upkeep {}
+    note(mut out, try leave_full(s))
+    match try s.flush() {
+        .Ok(yes) => out.flushed = yes,
+        .Err(e) => out.errors.push(e),
+    }
+    match try s.merge() {
+        .Ok(n) => out.merged = n,
+        .Err(e) => out.errors.push(e),
+    }
+    note(mut out, try sweep(s))
+    note(mut out, try resume_erasures(s))
+    note(mut out, try trim_daily(s))
+    out
+}
+
+priv fn note(mut out: Upkeep, r: Result<(), core.Error>) { if r is .Err(e) { out.errors.push(e.clone()) } }
+
+@derive(Eq, Show)
+pub struct Status {
+    /// Ingest is refused because the disk is full.
+    pub full: bool
+    pub database_bytes: u64
+    pub log_bytes: u64
+    /// Events in no segment yet.
+    pub hot_events: u64
+    pub segments: u64
+    pub waiting_bytes: u64
+}
+
+pub fn Store.status(s: view Store) -> Status needs { std.sys.Fs } fails { core.Error } {
+    let w = take_writer(s)?
+    let full = w.full
+    give_writer(s, move w)
+    let (hot, segments) = s.live.with { mut l => (l.mem.rows() + match l.old { .Some(m) => m.rows(), .None => 0 }, l.segments.len()) }
+    Status {
+        full,
+        database_bytes: file_size(s.options.path),
+        log_bytes: file_size("${s.options.path}-wal"),
+        hot_events: hot,
+        segments,
+        waiting_bytes: s.load.with { mut q => q.bytes },
+    }
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) { .Ok(st) => st.len, .Err(_) => 0 }
 }

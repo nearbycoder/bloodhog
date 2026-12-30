@@ -75,8 +75,6 @@ priv fn note_actor(mut crowds: Map<u32, Crowd>, dataset: u32, aid: u32, person: 
     }
 }
 
-priv const SEG_LIVE: i64 = 1
-
 priv fn load_segments(mut c: Conn) -> Vec<engine.Segment> needs { std.sys.Fs } fails { core.Error } {
     let out: Vec<engine.Segment> = []
     conn_each<core.Error>(mut c, "SELECT id, dataset, month, min_ts, max_ts, rows, raw, cols FROM segment WHERE state=1 ORDER BY id", []) { st =>
@@ -99,16 +97,23 @@ priv fn load_segments(mut c: Conn) -> Vec<engine.Segment> needs { std.sys.Fs } f
 /// the outcome of.
 priv fn catch_up(mut c: Conn, mut l: Live) needs { std.sys.Fs } fails { core.Error } {
     conn_each<core.Error>(mut c, "SELECT id, data FROM hot WHERE id>? ORDER BY id", [int(l.tail_to)]) { st =>
-        let chunk = Cut { data: as_bytes(cell(st, 1)?) }
-        while chunk.at < chunk.data.len() {
-            let n = cut_uint(mut chunk)?
-            if n > chunk.data.len() - chunk.at { fail damaged("row") }
-            l.mem.add(read_row(chunk.data.slice(chunk.at, chunk.at + n))?)
-            chunk.at += n
-        }
+        for row in read_chunk(as_bytes(cell(st, 1)?))? { l.mem.add(row) }
         l.tail_to = as_int(cell(st, 0)?)
         true
     }?
+}
+
+/// The events in one row of `hot`.
+priv fn read_chunk(move data: Vec<u8>) -> Vec<core.Row> fails { core.Error } {
+    let chunk = Cut { data }
+    let out: Vec<core.Row> = []
+    while chunk.at < chunk.data.len() {
+        let n = cut_uint(mut chunk)?
+        if n > chunk.data.len() - chunk.at { fail damaged("row") }
+        out.push(read_row(chunk.data.slice(chunk.at, chunk.at + n))?)
+        chunk.at += n
+    }
+    out
 }
 
 priv fn people_of(l: Live, dataset: u32) -> People {

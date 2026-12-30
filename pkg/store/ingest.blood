@@ -119,7 +119,7 @@ priv fn store_group(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Cl
 
 priv fn store_items(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if w.full { fail db_error(.Full) }
-    if w.stale { reload(s, mut w)? }
+    if w.stale { revive(s, mut w)? }
     let bytes: u64 = 0
     for i in items { bytes += i.row.event.size() }
     let room = s.live.with { mut l => l.mem.has_room(items.len(), bytes) }
@@ -139,7 +139,11 @@ priv fn store_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fate
     if why.code is .DiskFull { set_full(s, mut w) }
     reload(s, mut w)?
     if why.code is .DiskFull | .Busy | .Corrupt { fail why }
-    if why.code is .TooExpensive { let _ = conn_checkpoint(mut w.conn)? }
+    if why.code is .TooExpensive {
+        // The log is at its limit. A backup that runs has to start again.
+        w.pinned = false
+        tidy_log(mut w)?
+    }
     if to - from > 1 {
         let half = from + (to - from) / 2
         store_range(s, mut w, mut items, mut fates, from, half)?
@@ -150,7 +154,7 @@ priv fn store_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fate
     let second = try commit_range(s, mut w, mut items, mut fates, from, to)
     let .Err(again) = second else { return }
     reload(s, mut w)?
-    conn_tx<(), core.Error>(mut w.conn) { mut c => meta_put_int(mut c, "probe", now_ms())? }?
+    probe(mut w.conn)?
     count_in(mut w.state.folk.counts, items[from].row.dataset, "dropped: cannot be stored", 1)
     fates[from] = .Dropped("cannot be stored: ${again.message}")
 }
@@ -188,6 +192,22 @@ priv fn reload(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, 
     let r = s.live.with { mut l => try refresh(mut w.conn, mut l) }
     r?
     w.stale = false
+}
+
+/// Reads the file again after a failure, and learns whether the disk was full.
+priv fn revive(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    reload(s, mut w)?
+    let r = try probe(mut w.conn)
+    if r is .Err(e) {
+        w.stale = true
+        if e.code == .DiskFull { set_full(s, mut w) }
+    }
+    r?
+}
+
+/// Whether anything at all can be written.
+priv fn probe(mut c: Conn) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    conn_tx<(), core.Error>(mut c) { mut c => meta_put_int(mut c, "probe", now_ms())? }?
 }
 
 priv fn refresh(mut c: Conn, mut l: Live) needs { std.sys.Fs } fails { core.Error } {

@@ -1,0 +1,185 @@
+/// Moves events from the hot log into segments, and small segments into larger ones.
+///
+/// All reading and encoding happens without the writer. New segments are written as `pending` in
+/// small transactions between ingest commits; one last transaction makes them count and removes what
+/// they replace, so a crash at any point leaves each event stored exactly once.
+namespace store
+
+/// Buffers and numbering of the background work. Whoever holds it is the only one doing any.
+priv struct Jobs {
+    engine: engine.Writer
+    next_segment: u64
+    /// Something failed half way, so there may be pending segments to throw away.
+    litter: bool
+    /// The day retention last ran.
+    trimmed: i64
+}
+
+priv const SEG_PENDING: i64 = 0
+priv const SEG_LIVE: i64 = 1
+priv const SEG_DEAD: i64 = 2
+
+/// Segments merged in one call, so that other jobs get their turn.
+priv const MERGES_PER_CALL: u64 = 4
+
+priv fn take_jobs(s: view Store) -> Jobs fails { core.Error } {
+    s.jobs.recv() catch { _ => fail core.Error.new(.Internal, "the store is closed", "restart bloodhog") }
+}
+
+priv fn give_jobs(s: view Store, move j: Jobs) { let _ = s.jobs.try_send(move j) }
+
+/// Writes the events in memory to segments when there are enough of them, or any number when `force`.
+/// Answers whether it wrote some.
+pub fn Store.flush(s: view Store, force: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let j = take_jobs(s)?
+    defer give_jobs(s, move j)
+    flush_with(s, mut j, force)?
+}
+
+priv fn flush_with(s: view Store, mut j: Jobs, force: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let due = s.live.with { mut l => l.old.is_some() || l.mem.is_full() || force && l.mem.rows() > 0 }
+    if !due { return false }
+    clear_litter(s, mut j)?
+    let datasets = with_writer<Vec<u32>, core.Error>(s) { mut w =>
+        s.live.with { mut l => set_aside(mut l) }
+        [as_u32(r[0]) for r in conn_rows(mut w.conn, "SELECT id FROM dataset", [])?]
+    }?
+    let fresh = s.live.with { mut l => aside(l, datasets) }
+    let made = fresh.encode(mut j.next_segment, mut j.engine)
+    j.litter = true
+    for x in made { save_pending(s, x)? }
+    with_writer<(), core.Error>(s) { mut w =>
+        let to = s.live.with { mut l => l.old_to }
+        conn_tx<(), core.Error>(mut w.conn) { mut c =>
+            for x in made { set_state(mut c, x.segment.id, SEG_LIVE)? }
+            meta_put_int(mut c, "flushed_to", to)?
+            let _ = conn_run(mut c, "DELETE FROM hot WHERE id<=?", [int(to)])?
+        }?
+        s.live.with { mut l =>
+            for x in made { l.segments.push(x.segment.clone()) }
+            l.version += 1
+            l.old = .None
+        }
+        tidy_log(mut w)?
+    }?
+    j.litter = false
+    true
+}
+
+priv fn set_aside(mut l: Live) {
+    if l.old.is_some() { return }
+    l.old = .Some(std.mem.replace<engine.MemTable>(mut l.mem, engine.MemTable.new(l.limits)))
+    l.old_to = l.tail_to
+}
+
+priv fn aside(l: Live, datasets: Vec<u32>) -> engine.Fresh {
+    match l.old { .Some(m) => m.snapshot(datasets), .None => engine.MemTable.new().freeze() }
+}
+
+/// Runs `body` with the writer. When it fails the file is read again before the next use.
+priv fn with_writer<R, E>(s: view Store, body: (mut Writer) -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, E } {
+    let w = take_writer(s)?
+    defer give_writer(s, move w)
+    if w.stale { revive(s, mut w)? }
+    errdefer w.stale = true
+    body(mut w)?
+}
+
+priv fn save_pending(s: view Store, x: engine.Encoded) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w =>
+        conn_tx<(), core.Error>(mut w.conn) { mut c =>
+            let g: view engine.Segment = x.segment
+            let _ = conn_run(mut c, "INSERT INTO segment(id,dataset,month,min_ts,max_ts,rows,raw,state,cols) VALUES(?,?,?,?,?,?,?,0,?)", [uint(g.id), int(g.dataset.to_i64()), int(g.month.to_i64()), int(g.first), int(g.last), uint(g.rows), uint(g.bytes), blob(id_bytes(g.columns))])?
+            for b in x.blobs { let _ = conn_run(mut c, "INSERT INTO seg_col(id,data) VALUES(?,?)", [int(blob_row(g.id, b.column)), blob(b.data)])? }
+        }?
+    }?
+}
+
+priv fn set_state(mut c: Conn, segment: u64, state: i64) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "UPDATE segment SET state=? WHERE id=?", [int(state), uint(segment)])?
+}
+
+priv fn delete_segment(mut c: Conn, id: u64) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "DELETE FROM seg_col WHERE id>=? AND id<?", [int(blob_row(id, 0)), int(blob_row(id + 1, 0))])?
+    let _ = conn_run(mut c, "DELETE FROM segment WHERE id=?", [uint(id)])?
+}
+
+/// Deletes segments that do not count: those a crash or a failure left half written, and at the start
+/// also those that were replaced.
+priv fn delete_state(mut c: Conn, state: i64) needs { std.sys.Fs } fails { core.Error } {
+    for r in conn_rows(mut c, "SELECT id FROM segment WHERE state=?", [int(state)])? {
+        conn_tx<(), core.Error>(mut c) { mut c => delete_segment(mut c, as_uint(r[0]))? }?
+    }
+}
+
+priv fn clear_litter(s: view Store, mut j: Jobs) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !j.litter { return }
+    with_writer<(), core.Error>(s) { mut w => delete_state(mut w.conn, SEG_PENDING)? }?
+    j.litter = false
+}
+
+/// Empties the write-ahead log. Skipped while a backup copies the main file.
+priv fn tidy_log(mut w: Writer) needs { std.sys.Fs } fails { core.Error } {
+    if !w.pinned { let _ = conn_checkpoint(mut w.conn)? }
+}
+
+/// Joins small segments of one dataset and month. Answers how many sets it joined.
+pub fn Store.merge(s: view Store) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let j = take_jobs(s)?
+    defer give_jobs(s, move j)
+    merge_with(s, mut j)?
+}
+
+priv fn merge_with(s: view Store, mut j: Jobs) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let all = s.live.with { mut l => l.segments.clone() }
+    let done: u64 = 0
+    for set in engine.merge_plan(all) {
+        if done == MERGES_PER_CALL { break }
+        replace_segments(s, mut j, [all[i].clone() for i in set], engine.Erase {})?
+        done += 1
+    }
+    done
+}
+
+/// Writes `parts` again as one segment without the events of `erase`.
+priv fn replace_segments(s: view Store, mut j: Jobs, parts: Vec<engine.Segment>, erase: engine.Erase) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    clear_litter(s, mut j)?
+    let snap = s.snapshot([], std.i32.MAX.to_i64())?
+    let r = provide { StoredShelf(snap) } { try engine.merge(parts, erase, j.next_segment, mut j.engine) }
+    s.release(move snap)
+    let made: Vec<engine.Encoded> = match r? { .Some(x) => [x], .None => [] }
+    j.next_segment += 1
+    j.litter = true
+    for x in made { save_pending(s, x)? }
+    swap_segments(s, [p.id for p in parts], made)?
+    j.litter = false
+}
+
+/// `made` counts from now on and `gone` does not.
+priv fn swap_segments(s: view Store, gone: Vec<u64>, made: Vec<engine.Encoded>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w =>
+        conn_tx<(), core.Error>(mut w.conn) { mut c =>
+            for x in made { set_state(mut c, x.segment.id, SEG_LIVE)? }
+            for id in gone { set_state(mut c, id, SEG_DEAD)? }
+        }?
+        s.live.with { mut l =>
+            l.version += 1
+            l.segments.retain { g => !gone.contains(g.id) }
+            for x in made { l.segments.push(x.segment.clone()) }
+            for id in gone { l.dead.push(Dead { id, version: l.version }) }
+        }
+    }?
+}
+
+/// Deletes replaced segments that no running query can still ask for.
+priv fn sweep(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let free = s.live.with { mut l =>
+        let oldest = std.u64.MAX
+        for v in l.held.keys_view() { oldest = std.num.min(oldest, v) }
+        [d.id for d in l.dead if d.version <= oldest]
+    }
+    for id in free {
+        with_writer<(), core.Error>(s) { mut w => conn_tx<(), core.Error>(mut w.conn) { mut c => delete_segment(mut c, id)? }? }?
+        s.live.with { mut l => l.dead.retain { d => d.id != id } }
+    }
+}

@@ -1,0 +1,137 @@
+/// Power loss and full disks, on a simulated disk that forgets what was not synced.
+namespace store
+
+priv const TINY: engine.Limits = engine.Limits { rows: 40, bytes: 1_048_576 }
+
+priv struct Told { sent: u64, stored: u64 }
+
+/// Sends batches of ten, with upkeep in between, until something fails. Answers how many batches were
+/// promised, and how many were sent.
+priv fn run_until_failure(from: u64, to: u64) -> Told needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let told = Told { sent: from, stored: from }
+    let opened = try reopen_test(TINY)
+    let s = match move opened {
+        .Ok(s) => move s,
+        .Err(_) => return told,
+    }
+    defer Store.close(move s)
+    for b in from..to {
+        told.sent = b + 1
+        if (try s.ingest(Batch { dataset: 1, events: batch_of(b) })).is_err() { break }
+        told.stored = b + 1
+        if b % 3 == 2 && !s.maintain().errors.is_empty() { break }
+    }
+    told
+}
+
+/// Ten events of batch `b`, by ten people. The time tells which one it is.
+priv fn batch_of(b: u64) -> Vec<core.Event> {
+    [event(b * 10 + i, "click", "u$i", NOON - (b * 10 + i).to_i64()) for i in 0..10]
+}
+
+/// All promised batches must be there whole, the one in flight whole or not at all, and nothing twice.
+priv fn check_prefix(s: view Store, told: Told) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let rows = all_rows(s)?
+    let whole = rows.len() / 10
+    assert rows.len() % 10 == 0
+    assert whole >= told.stored && whole <= told.sent
+    for i in 0..rows.len() { assert rows[i].0 == NOON - (rows.len() - 1 - i).to_i64() }
+    if whole > 0 {
+        assert ask(s, "SELECT events FROM name")? == rows.len().to_i64()
+        assert ask(s, "SELECT count(*) FROM actor")? == 10
+        assert ask_text(s, "PRAGMA integrity_check")? == "ok"
+    }
+    whole
+}
+
+priv fn faults(eio_at: u64, space: u64) -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at, space } }
+
+/// One run that dies at write number `cut`, and what is left after the power comes back. Answers whether
+/// the run got that far.
+priv fn die_at(cut: u64, before: bool, seed: u64) -> bool needs { std.sys.Fs, std.sim.Disk, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random } fails { core.Error, std.sys.IoError } {
+    { Store.close(move open_test(TINY)?) }
+    let _ = std.sim.Disk.run(.Cut { at: cut, before })?
+    let told = run_until_failure(0, 14)
+    let hit = std.sim.Disk.run(.CutState)? is .Cut { hit: true, .. }
+    let _ = std.sim.Disk.run(.CutCrash { seed })?
+    let s = reopen_test(TINY)?
+    defer Store.close(move s)
+    let whole = check_prefix(s, told)?
+    // The client sends everything it got no answer for again.
+    for b in told.stored..told.sent {
+        let r = s.ingest(Batch { dataset: 1, events: batch_of(b) })?
+        assert r == if b < whole { Receipt { duplicates: 10 } } else { Receipt { stored: 10 } }
+    }
+    assert check_prefix(s, Told { sent: told.sent, stored: told.sent })? == told.sent
+    hit
+}
+
+test "after a power loss at any write every promised event is there once" {
+    let runs: u64 = 0
+    for cut in 1u64..10_000 {
+        // Every write of the first commits and the first flush, then some of the rest.
+        if cut > 150 && cut % 13 != 0 { continue }
+        let hit: bool = false
+        for before in [true, false] {
+            provide { std.sim.SimDisk } {
+                provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } { hit = die_at(cut, before, cut * 2 + if before { 1 } else { 0 })? }
+            }
+            if hit { runs += 1 }
+        }
+        if !hit { break }
+    }
+    assert runs > 250
+}
+
+test "one failed write is repaired and nobody notices" {
+    for bad in [5u64, 40, 77, 120, 161, 200] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
+                { Store.close(move open_test(TINY)?) }
+                let s = reopen_test(TINY)?
+                defer Store.close(move s)
+                std.sim.Disk.faults(faults(bad, 0))
+                for b in 0u64..12 {
+                    for _ in 0..3 { if (try s.ingest(Batch { dataset: 1, events: batch_of(b) })).is_ok() { break } }
+                    let _ = s.maintain()
+                }
+                std.sim.Disk.faults(faults(0, 0))
+                assert check_prefix(s, Told { sent: 12, stored: 12 })? == 12
+            }
+        }
+    }
+}
+
+test "a full disk refuses events, loses none, and takes them again after a deletion" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let s = open_test(TINY)?
+            defer Store.close(move s)
+            let stored: u64 = 0
+            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db-wal") + 1_048_576
+            std.sim.Disk.faults(faults(0, used + 900_000))
+            let why = core.Error.new(.Internal, "", "")
+            for b in 0u64..2_000 {
+                let r = try s.ingest(Batch { dataset: 1, events: batch_of(b) })
+                if r is .Err(e) {
+                    why = e
+                    break
+                }
+                stored = b + 1
+                let _ = s.maintain()
+            }
+            assert why.code == .DiskFull && stored > 10
+            assert s.status()?.full
+            assert (try s.ingest(Batch { dataset: 1, events: batch_of(stored) })) is .Err(e) && e.code == .DiskFull
+            assert check_prefix(s, Told { sent: stored, stored })? == stored
+            // Deleting still works with the room of the reserve.
+            assert s.erase_person(1, "u3")?.ids == 1
+            assert all_rows(s)?.len() == stored * 9
+            std.sim.Disk.faults(faults(0, used + 9_000_000))
+            assert s.maintain().errors.is_empty()
+            assert !s.status()?.full
+            // Nine, because one of the ten was erased a moment after this happened.
+            assert s.ingest(Batch { dataset: 1, events: batch_of(stored) })?.stored == 9
+        }
+    }
+}
