@@ -29,7 +29,7 @@ html:has(.set) { scroll-padding-top: 16px; }
 .set .state { white-space: nowrap; } .set .state.warn { color: var(--warn); }
 
 .set .button { border-radius: 8px; font-weight: 580; white-space: nowrap; } .set .button.quiet { background: var(--panel); border-color: var(--edge); font-weight: 540; } .set .button.quiet:hover { background: var(--sunk); }
-.set .button.strong { background: var(--thread); border-color: var(--thread); } .set .button.quiet.strong { background: var(--panel); color: var(--bad); border-color: var(--bad); } .set .button.quiet.strong:hover { background: var(--bad-wash); }
+/* White on it can be read in the dark, too. */ .set .button.strong { background: #c4213d; border-color: #c4213d; } .set .button.strong:hover { background: #a91c34; } .set .button.quiet.strong { background: var(--panel); color: var(--bad); border-color: var(--bad); } .set .button.quiet.strong:hover { background: var(--bad-wash); }
 .set .button.low { min-height: 28px; padding: 0 10px; font-size: 13px; border-radius: 7px; }
 .set .textual { background: none; border: 0; cursor: pointer; color: var(--soft); font-size: 13px; padding: 3px 0; min-height: 24px; white-space: nowrap; text-decoration: none; } .set .textual:hover { color: var(--ink); text-decoration: underline; } .set .textual.bad { color: var(--bad); }
 .set .slab { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
