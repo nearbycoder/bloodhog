@@ -84,6 +84,12 @@ test "growth goes below zero and says what it is" {
     assert axis_of(Many { tracks: [track("flat", 1, [0.0, 0.0, 0.0, 0.0])], ..p }).top >= 0.2
 }
 
+test "no growth at all is a line at 0%, and not nothing" {
+    let flat = Many { growth: true, tracks: [track("shop", 1, [0.0, 0.0, 0.0, 0.0])], crowd: [], ..board() }
+    assert !flat.is_empty() && flat.draw().contains(">shop</a><b>0%</b>") && !flat.draw().contains("NaN")
+    assert Many { growth: false, ..flat.clone() }.is_empty() && Many { tracks: [], ..flat.clone() }.is_empty()
+}
+
 test "the nearest line is found, and a coloured one before a grey one" {
     let p = board()
     let top = axis_of(p).top

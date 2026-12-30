@@ -125,7 +125,8 @@ priv fn axis_of(p: Many) -> Axis {
 /// Nothing to draw: no line, or none with a number.
 pub fn Many.is_empty(p: Many) -> bool {
     let some = false
-    p.each_value { x => if x != 0.0 { some = true } }
+    // A site that stayed as it was has a growth of 0, which is a number like any other.
+    p.each_value { x => if x != 0.0 || p.growth { some = true } }
     !some
 }
 

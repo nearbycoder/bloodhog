@@ -44,6 +44,8 @@ test "a hidden site looks like a missing one and is not suggested" {
     let hidden = (try a.choose([.Slug("blog")], all)).err()
     let missing = (try a.choose([.Slug("blag")], all)).err()
     assert hidden is .Some(x) && missing is .Some(y) && x.code is .NotFound && x.fix == y.fix && !x.fix.contains("blog")
+    // A person has no token.
+    assert (try Access { person: true, ..a.clone() }.choose([.Slug("quite-another")], all)).err() is .Some(z) && z.fix == "it is not there, or you may not see it"
     let near = (try caller([.All]).choose([.Slug("shpo")], all)).err()
     assert near is .Some(x) && x.fix.contains("did you mean shop")
     assert (try caller([.All]).choose([.Tag("nope")], all)).is_err()

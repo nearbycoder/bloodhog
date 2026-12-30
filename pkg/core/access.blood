@@ -220,7 +220,7 @@ priv fn unknown_site(a: Access, r: SiteRef, all: Vec<Site>) -> Error {
         }
     }
     let what = if r is .Tag(_) { "no site has" } else { "no site" }
-    Error.new(.NotFound, "$what '${r.text()}'", hint(r.text(), names, "sites lists the ones this token can see"))
+    Error.new(.NotFound, "$what '${r.text()}'", hint(r.text(), names, if a.person { "it is not there, or you may not see it" } else { "sites lists the ones this token can see" }))
 }
 
 /// The one site `slug` names, as a position in `all`.
