@@ -32,11 +32,11 @@ function project(name) {
     git('push', '-q', 'origin', 'main')
     return git('rev-parse', 'HEAD')
   }
-  const release = img => {
-    const r = spawnSync('bash', ['deploy/release.sh', img], { cwd: dir, env, encoding: 'utf8' })
+  const release = (img, ...what) => {
+    const r = spawnSync('bash', ['deploy/release.sh', img, ...what], { cwd: dir, env, encoding: 'utf8' })
     return { code: r.status, said: r.stdout + r.stderr }
   }
-  const tip = () => execFileSync('git', ['-C', origin, 'rev-parse', 'production'], { env, encoding: 'utf8' }).trim()
+  const tip = (branch = 'production') => execFileSync('git', ['-C', origin, 'rev-parse', '--verify', '-q', `refs/heads/${branch}`], { env, encoding: 'utf8' }).trim()
   const show = what => execFileSync('git', ['-C', origin, 'show', what], { env, encoding: 'utf8' })
   return { dir, origin, git, commit, release, tip, show }
 }
@@ -107,4 +107,45 @@ test('an image without a digest is refused, and so is a compose file without the
   p.commit('two')
   assert.equal(p.release(image(1)).code, 1)
   assert.throws(() => p.tip(), 'production exists although nothing was released')
+})
+
+test('the website is released on a branch of its own, which holds one compose file and no source', () => {
+  const p = project('site')
+  const source = p.commit('one')
+  assert.equal(p.release(image(1)).code, 0)
+  const app = p.tip()
+  const r = p.release(image(7), 'site')
+  assert.equal(r.code, 0, r.said)
+  assert.equal(p.tip(), app, 'production moved with the website')
+  const files = execFileSync('git', ['-C', p.origin, 'ls-tree', '-r', '--name-only', 'production-site'], { env, encoding: 'utf8' }).trim().split('\n')
+  assert.deepEqual(files, ['LICENSE', 'README.md', 'docker-compose.site.yml'])
+  const text = p.show('production-site:docker-compose.site.yml')
+  assert.deepEqual(text.match(/^ *image: .*$/gm), [`    image: ${image(7)}`])
+  assert.doesNotMatch(text, /build:|BLOODHOG_|\$\{/)
+  const same = fs.readFileSync(path.join(p.dir, 'deploy/docker-compose.site.yml'), 'utf8').split('\n').filter(l => !/^ *image:/.test(l))
+  assert.deepEqual(text.split('\n').filter(l => !/^ *image:/.test(l)), same)
+  assert.ok(p.show('production-site:README.md').includes(image(7)))
+  assert.match(execFileSync('git', ['-C', p.origin, 'log', '-1', '--format=%B', 'production-site'], { env, encoding: 'utf8' }), new RegExp(`^Source: ${source}$`, 'm'))
+})
+
+test('releases of the website keep their own order, and do not touch those of bloodhog', () => {
+  const p = project('site-order')
+  const one = p.commit('one')
+  assert.equal(p.release(image(1), 'site').code, 0)
+  const first = p.tip('production-site')
+  assert.throws(() => p.tip(), 'the website made the branch production')
+  p.commit('two')
+  assert.equal(p.release(image(2), 'site').code, 0)
+  const second = p.tip('production-site')
+  assert.equal(p.release(image(2), 'site').code, 0)
+  assert.equal(p.tip('production-site'), second)
+  assert.equal(execFileSync('git', ['-C', p.origin, 'rev-parse', 'production-site^'], { env, encoding: 'utf8' }).trim(), first)
+  p.git('checkout', '-q', one)
+  const old = p.release(image(1), 'site')
+  assert.equal(old.code, 1)
+  assert.match(old.said, /newer than/)
+  assert.equal(p.tip('production-site'), second)
+  // An older commit can still be the first release of bloodhog itself.
+  assert.equal(p.release(image(3)).code, 0)
+  assert.equal(p.release(image(3), 'page').code, 2)
 })

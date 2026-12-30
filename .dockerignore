@@ -12,6 +12,7 @@
 **/.env.*
 .DS_Store
 docs
+site
 tests
 *.md
 deploy/*
