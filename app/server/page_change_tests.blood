@@ -248,3 +248,26 @@ test "a copy is made from the page, and the page says when it failed" {
         assert body_of(res[2]).contains("bloodhog-20261005-120000.db") && body_of(res[2]).contains("Running since 5 Oct 2026, 12:00 UTC")
     }
 }
+
+test "many sites say how many events go, and take a week and a currency" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        add_site(app, "docs", [])?
+        let _ = play(app, [post("/batch/", old_event(k.secret))])?
+        let sites = "sites=docs%2Cshop"
+        let look = play(app, [page_post(CHANGE, "do=look&what=keep&$sites&keep=30", k.cookie), page_post(CHANGE, "do=look&what=keep&$sites&keep=9999", k.cookie), page_post(CHANGE, "do=look&what=keep&$sites&keep=many", k.cookie)])?
+        assert statuses(look) == [200, 200, 400] && set_now(app, .Prod)?.keep_days == 0
+        assert body_of(look[0]).contains("class=\"quest red\"") && body_of(look[0]).contains("1 event from before") && body_of(look[0]).contains("Change 2 sites and delete")
+        assert !body_of(look[1]).contains("class=\"quest red\"") && body_of(look[1]).contains("No event is that old today.")
+        let token = ui.url_part(value_in(body_of(look[0]), "confirm"))
+        assert statuses(play(app, [page_post(CHANGE, "do=apply&what=keep&$sites&keep=30&confirm=$token", k.cookie)])?) == [303] && set_now(app, .Prod)?.keep_days == 30
+        for (what, value) in [("week", "week_start=sunday"), ("currency", "currency=jpy")] {
+            let ask = play(app, [page_post(CHANGE, "do=look&what=$what&$sites&$value", k.cookie)])?
+            let sure = ui.url_part(value_in(body_of(ask[0]), "confirm"))
+            assert statuses(play(app, [page_post(CHANGE, "do=apply&what=$what&$sites&$value&confirm=$sure", k.cookie)])?) == [303]
+        }
+        assert app.store.catalog().sites.all({ x => x.week_start is .Sunday && x.currency == "JPY" })
+    }
+}
