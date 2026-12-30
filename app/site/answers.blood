@@ -26,7 +26,11 @@ priv fn answer(site: view Site, req: http.Request) -> http.Response {
     let path = std.text.from_utf8_lossy(req.path())
     if path == "/healthz" { return http.Response.text(200, "ok").with_header("Cache-Control", "no-store") }
     if path == "/login" { return moved(307, LOGIN) }
-    if path == START { return moved(308, "/") }
+    if path == START {
+        // The query names the campaign somebody came from, and the counter on the page reads it.
+        let query = std.text.from_utf8_lossy(req.query())
+        return moved(308, if query.is_empty() { "/" } else { "/?$query" })
+    }
     match site.files.get_view(path) {
         .Some(f) => send(req, f),
         .None => {
@@ -69,10 +73,12 @@ priv fn accepts_gzip(header: str) -> bool {
     for part in header.split(",") {
         let bits = part.split(";")
         if !bits[0].trim().eq_ignore_ascii_case("gzip") { continue }
-        if bits.len() < 2 { return true }
-        // Without its zeros a zero weight is `q=` or `q=.`.
-        let weight = bits[1].trim().lower().replace("0", "")
-        return weight != "q=" && weight != "q=."
+        for i in 1..bits.len() {
+            // Without its zeros a zero weight is `q=` or `q=.`. Spaces do not belong there, but what they say is clear.
+            let weight = bits[i].lower().replace(" ", "").replace("\t", "").replace("0", "")
+            if weight.starts_with("q=") { return weight != "q=" && weight != "q=." }
+        }
+        return true
     }
     false
 }

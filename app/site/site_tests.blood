@@ -74,6 +74,16 @@ test "only the exact path of a file finds it" {
     }
 }
 
+test "the long name of the start page leads to the short one, with the campaign" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        for (path, to) in [("/index.html", "/"), ("/index.html?", "/"), ("/index.html?utm_source=x&b=%0d%0aX:1", "/?utm_source=x&b=%0d%0aX:1"), ("/index.html?//evil.example", "/?//evil.example")] {
+            let r = ask(site, [http.TestReq.get(path)])?
+            assert r[0].status == 308 && r[0].header("Location") == .Some(to)
+        }
+    }
+}
+
 test "every answer has the safety headers, and a file its type, tag and age" {
     provide { std.sys.MemFs } {
         let site = build()?
@@ -118,6 +128,8 @@ test "what is not smaller packed is sent as it is" {
 
 test "a client that refuses gzip gets none" {
     assert accepts_gzip("gzip, br") && accepts_gzip("br;q=1.0, GZIP;q=0.5")
+    assert accepts_gzip("gzip;x=1") && accepts_gzip("gzip;x=0;q=0.1") && accepts_gzip("gzip; q = 1")
+    for no in ["gzip;q = 0", "gzip;q= 0", "gzip ; Q\t=\t0.0", "gzip;x=1;q=0", "br, gzip;x=1; q=0.000;y=1"] { assert !accepts_gzip(no) }
     assert !accepts_gzip("gzip;q=0") && !accepts_gzip("gzip;q=0.000, br") && !accepts_gzip("") && !accepts_gzip("br, xgzip")
 }
 
