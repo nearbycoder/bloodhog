@@ -1,0 +1,264 @@
+/// Segments: up to 65,536 events of one dataset and one UTC month, one blob for each column.
+namespace engine
+
+pub const SEGMENT_ROWS: u64 = 65_536
+pub const SEGMENT_BYTES: u64 = 33_554_432
+
+/// How the engine reaches stored data and learns that it should stop. The caller provides it, so that
+/// this package needs no files, no clock and no database.
+pub service Shelf {
+    /// Appends the blob of one column to `out`. Only asked for columns the segment lists, so a blob
+    /// that is not there is an error and never an empty column.
+    fn read(segment: u64, column: u32, mut out: std.bytes.Bytes) fails { core.Error };
+    /// Asked before every block of rows. Fails when the deadline has passed or nobody waits any more.
+    fn check() fails { core.Error };
+}
+
+/// A line of the segment directory.
+@derive(Eq, Show)
+pub struct Segment {
+    pub id: u64
+    pub dataset: u32
+    /// See `month_of`.
+    pub month: i32
+    /// Times of the first and the last event, both included.
+    pub first: i64
+    pub last: i64
+    pub rows: u64
+    /// See `MemTable.bytes`.
+    pub bytes: u64
+    /// The columns that have a blob, in order.
+    pub columns: Vec<u32>
+}
+
+pub fn Segment.has(s: Segment, column: u32) -> bool { (try s.columns.binary_search(column)).is_ok() }
+
+pub struct Blob { pub column: u32, pub data: Vec<u8> }
+
+/// A segment to store, with all its blobs.
+pub struct Encoded { pub segment: Segment, pub blobs: Vec<Blob> }
+
+/// Buffers for flushing and merging. Keep one for the life of the writer.
+pub struct Writer {
+    codec: Codec
+    builders: Vec<Builder>
+    lanes: Vec<Lane>
+    seed: u64
+}
+
+/// `seed` should be random, because visitors choose the texts that are hashed with it.
+pub fn Writer.new(seed: u64) -> Writer { Writer { codec: Codec.new(), builders: [], lanes: [], seed } }
+
+priv fn make_room(mut builders: Vec<Builder>, mut lanes: Vec<Lane>, count: u64, seed: u64) {
+    while builders.len() < count { builders.push(Builder.new(seed)) }
+    while lanes.len() < count { lanes.push(Lane.new()) }
+}
+
+/// Writes every row out, at least one segment for each dataset and month. New ids count up from `next_id`.
+pub fn Fresh.encode(f: Fresh, mut next_id: u64, mut w: Writer) -> Vec<Encoded> {
+    let out: Vec<Encoded> = []
+    for run in f.runs {
+        let from = run.from
+        while from < run.to {
+            let to = from
+            let bytes: u64 = 0
+            while to < run.to && to - from < SEGMENT_ROWS {
+                let size = f.mem.size[f.order[to].to_u64()].to_u64()
+                if to > from && bytes + size > SEGMENT_BYTES { break }
+                bytes += size
+                to += 1
+            }
+            let columns = fresh_columns(f, from, to)
+            make_room(mut w.builders, mut w.lanes, columns.len(), w.seed)
+            read_fresh(f, from, to, columns, mut w.builders, mut w.lanes)
+            let blobs: Vec<Blob> = []
+            for i in 0..columns.len() {
+                w.codec.encode(w.lanes[i], columns[i])
+                blobs.push(Blob { column: columns[i], data: w.codec.out.clone() })
+            }
+            out.push(Encoded { segment: Segment { id: next_id, dataset: run.dataset, month: run.month, first: fresh_ts(f, from), last: fresh_ts(f, to - 1), rows: to - from, bytes, columns }, blobs })
+            next_id += 1
+            from = to
+        }
+    }
+    out
+}
+
+/// Fewer small segments than this in one dataset and month stay as they are.
+pub const MERGE_AT: u64 = 8
+
+priv fn is_small(s: Segment) -> bool { s.rows < SEGMENT_ROWS / 2 && s.bytes < SEGMENT_BYTES / 2 }
+
+/// Sets of small segments that are worth making one, as indexes into `all`. Each set fits one segment.
+/// Old months count too, because late events leave small segments there.
+pub fn merge_plan(all: Vec<Segment>) -> Vec<Vec<u64>> {
+    let small: Map<(u32, i32), Vec<u64>> = Map.new()
+    for i in 0..all.len() { if is_small(all[i]) { small.push_entry((all[i].dataset, all[i].month), i) } }
+    let out: Vec<Vec<u64>> = []
+    small.for_each { _, list =>
+        if list.len() < MERGE_AT { return }
+        let order = list.clone()
+        order.sort_by { a, b => if all[a].first != all[b].first { all[a].first.cmp(all[b].first) } else { all[a].id.cmp(all[b].id) } }
+        let set: Vec<u64> = []
+        let rows: u64 = 0
+        let bytes: u64 = 0
+        for i in order {
+            if rows + all[i].rows > SEGMENT_ROWS || bytes + all[i].bytes > SEGMENT_BYTES {
+                if set.len() > 1 { out.push(set.clone()) }
+                set.clear()
+                rows = 0
+                bytes = 0
+            }
+            set.push(i)
+            rows += all[i].rows
+            bytes += all[i].bytes
+        }
+        if set.len() > 1 { out.push(set.clone()) }
+    }
+    out
+}
+
+/// Events to leave out of a rewrite: those of these ids, and those in these visits.
+@derive(Eq, Show)
+pub struct Erase { pub aids: Vec<u32> = [], pub sessions: Vec<u64> = [] }
+
+/// Reads and checks one blob. A segment that does not list the column has no value in it.
+priv fn fetch(s: Segment, column: u32, mut codec: Codec, mut blob: std.bytes.Bytes, mut out: Lane) needs { Shelf } fails { core.Error } {
+    if !s.has(column) {
+        out.reset(s.rows)
+        zero_codes(mut out.codes, s.rows)
+        return
+    }
+    blob.clear()
+    Shelf.read(s.id, column, mut blob)?
+    try { codec.decode(blob.view_of(), column, s.rows, mut out)? } catch {
+        Damage.Version(v) => fail core.Error.new(.Corrupt, "segment ${s.id} column $column has format $v and this release reads up to $FORMAT", "run the newer release that wrote it"),
+        d => fail core.Error.new(.Corrupt, "segment ${s.id} column $column cannot be read: ${std.text.ascii_lower_str("$d")}", "restore the database from a backup"),
+    }
+}
+
+/// Joins segments of one dataset and month into one, sorted by time, without the events of `erase`.
+/// `.None` when nothing is left. The inputs stay valid until the caller drops them.
+pub fn merge(parts: Vec<Segment>, erase: Erase, id: u64, mut w: Writer) -> Option<Encoded> needs { Shelf } fails { core.Error } {
+    let rows: u64 = 0
+    for s in parts {
+        rows += s.rows
+        if s.dataset != parts[0].dataset || s.month != parts[0].month { fail core.Error.new(.Internal, "segments of different datasets or months cannot be merged", "merge only what merge_plan returns") }
+    }
+    if rows == 0 { return .None }
+    if rows > SEGMENT_ROWS && parts.len() > 1 { fail core.Error.new(.Internal, "$rows events do not fit one segment", "merge only what merge_plan returns") }
+    // Segment ids count up, so events of the same millisecond stay in the order they came.
+    let from = parts.clone()
+    from.sort_by_key { s => s.id }
+    make_room(mut w.builders, mut w.lanes, from.len(), w.seed)
+    let blob = std.bytes.Bytes.new()
+    let ts: Vec<i64> = Vec.with_capacity<i64>(rows)
+    let at: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(rows)
+    for i in 0..from.len() {
+        fetch(from[i], C_TS, mut w.codec, mut blob, mut w.lanes[i])?
+        for r in 0..from[i].rows {
+            ts.push(w.lanes[i].wide[r])
+            at.push((i.to_u32(), r.to_u32()))
+        }
+    }
+    let order = kept_rows(from, erase, mut w, mut blob)?
+    if order.is_empty() { return .None }
+    let _ = sort_rows(ts, mut order)
+    let columns: Vec<u32> = []
+    for s in from { columns.append_copy(s.columns) }
+    columns.sort()
+    columns.dedup()
+    let out = Encoded { segment: Segment { id, dataset: from[0].dataset, month: from[0].month, first: ts[order[0].to_u64()], last: ts[order[order.len() - 1].to_u64()], rows: order.len(), bytes: 0, columns: [] }, blobs: [] }
+    for s in from { out.segment.bytes += s.bytes }
+    out.segment.bytes = out.segment.bytes * order.len() / rows
+    let whole = Lane.new()
+    for column in columns {
+        if column == C_TS {
+            whole.reset(order.len())
+            whole.shape = .Times
+            for r in order { whole.wide.push(ts[r.to_u64()]) }
+        } else {
+            for i in 0..from.len() { fetch(from[i], column, mut w.codec, mut blob, mut w.lanes[i])? }
+            join_lanes(w.lanes, at, order, mut w.builders[0])
+            w.builders[0].finish(order.len(), mut whole)
+        }
+        if whole.shape is .Empty { continue }
+        w.codec.encode(whole, column)
+        out.segment.columns.push(column)
+        out.blobs.push(Blob { column, data: w.codec.out.clone() })
+    }
+    .Some(out)
+}
+
+/// Rows, numbered through all inputs, that `erase` does not name.
+priv fn kept_rows(from: Vec<Segment>, erase: Erase, mut w: Writer, mut blob: std.bytes.Bytes) -> Vec<u32> needs { Shelf } fails { core.Error } {
+    let out: Vec<u32> = []
+    let aids = Set.new<i64>()
+    let sessions = Set.new<i64>()
+    for a in erase.aids { let _ = aids.insert(a.to_i64()) }
+    for s in erase.sessions { let _ = sessions.insert(s.to_i64()) }
+    let base: u64 = 0
+    for s in from {
+        let gone: Vec<bool> = Vec.filled<bool>(s.rows, false)
+        mark_gone(s, C_AID, aids, mut gone, mut w, mut blob)?
+        mark_gone(s, C_SESSION, sessions, mut gone, mut w, mut blob)?
+        for r in 0..s.rows { if !gone[r] { out.push((base + r).to_u32()) } }
+        base += s.rows
+    }
+    out
+}
+
+priv fn mark_gone(s: Segment, column: u32, ids: Set<i64>, mut gone: Vec<bool>, mut w: Writer, mut blob: std.bytes.Bytes) needs { Shelf } fails { core.Error } {
+    if ids.len() == 0 || !s.has(column) { return }
+    fetch(s, column, mut w.codec, mut blob, mut w.lanes[0])?
+    for r in 0..s.rows { if w.lanes[0].int(r) is .Some(id) && ids.contains(id) { gone[r] = true } }
+}
+
+priv fn join_lanes(lanes: Vec<Lane>, at: Vec<(u32, u32)>, order: Vec<u32>, mut b: Builder) {
+    let codes: Vec<Vec<u32>> = []
+    for lane in lanes { codes.push(Vec.filled<u32>(lane.entries() + 1, 0)) }
+    for i in 0..order.len() {
+        let (part, r) = at[order[i].to_u64()]
+        let p = part.to_u64()
+        let row = r.to_u64()
+        match lanes[p].shape {
+            .Empty => {}
+            .Int | .Wide | .Times => if lanes[p].int(row) is .Some(n) { b.int(i, n) },
+            .Real => if !lanes[p].reals[row].is_nan() { b.real(i, lanes[p].reals[row]) },
+            .Dict => {
+                let code = lanes[p].codes[row].to_u64()
+                if code == 0 { continue }
+                if codes[p][code] == 0 { codes[p][code] = b.intern(lanes[p].text(code)) }
+                b.code(i, codes[p][code])
+            }
+        }
+    }
+}
+
+/// Blobs in memory, for tests, benchmarks and small tools.
+pub struct Blobs { held: Map<u64, Vec<u8>> }
+
+pub fn Blobs.new() -> Blobs { Blobs { held: Map.new() } }
+
+priv fn blob_key(segment: u64, column: u32) -> u64 { segment << 11 | column.to_u64() }
+
+pub fn Blobs.put(mut b: Blobs, e: Encoded) { for x in e.blobs { b.held.insert(blob_key(e.segment.id, x.column), x.data.clone()) } }
+
+pub fn Blobs.drop_segment(mut b: Blobs, s: Segment) { for c in s.columns { let _ = b.held.remove(blob_key(s.id, c)) } }
+
+/// Bytes of all blobs.
+pub fn Blobs.size(b: Blobs) -> u64 {
+    let n: u64 = 0
+    b.held.for_each { _, data => n += data.len() }
+    n
+}
+
+pub layer Shelf.Memory(blobs: view Blobs): Shelf {
+    fn read(segment: u64, column: u32, mut out: std.bytes.Bytes) fails { core.Error } {
+        let .Some(data) = blobs.held.get_view(blob_key(segment, column)) else {
+            fail core.Error.new(.Corrupt, "segment $segment column $column is missing", "restore the database from a backup")
+        }
+        out.push_bytes(data.view_of())
+    }
+    fn check() fails { core.Error } {}
+}

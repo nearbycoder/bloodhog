@@ -1,0 +1,253 @@
+/// Tests of the segment format, the MemTable, flushing and merging.
+namespace engine
+
+priv fn round_trip(lane: Lane, column: u32) -> Lane fails { Damage } {
+    let c = Codec.new()
+    let out = Lane.new()
+    c.encode(lane, column)
+    let blob = c.out.clone()
+    assert blob[0] == FORMAT
+    c.decode(blob, column, lane.rows, mut out)?
+    out
+}
+
+priv fn values(lane: Lane) -> Vec<core.Value> { [lane.value(i, true) for i in 0..lane.rows] }
+
+priv fn lane_of(xs: Vec<core.Value>) -> Lane {
+    let b = Builder.new(7)
+    let lane = Lane.new()
+    for i in 0..xs.len() {
+        match xs[i] {
+            .Null => {}
+            .Int(n) => b.int(i, n),
+            .Num(x) => b.real(i, x),
+            _ => b.text(i, xs[i].to_json()),
+        }
+    }
+    b.finish(xs.len(), mut lane)
+    lane
+}
+
+test "integers keep their sign and all 64 bits" {
+    let near: Vec<core.Value> = [.Int(-5), .Null, .Int(0), .Int(-300), .Int(70_000)]
+    let lane = lane_of(near)
+    assert lane.shape is .Int && values(round_trip(lane, C_AMOUNT)?) == near
+    let far: Vec<core.Value> = [.Int(std.i64.MIN), .Int(std.i64.MAX), .Null, .Int(-1), .Int(0)]
+    let wide = lane_of(far)
+    assert wide.shape is .Wide && values(round_trip(wide, C_AMOUNT)?) == far
+    // The last distance that still fits a code of 32 bits, and the first that does not.
+    let edge: Vec<core.Value> = [.Int(-10), .Int(4_294_967_283)]
+    assert lane_of(edge).shape is .Int && values(round_trip(lane_of(edge), C_AMOUNT)?) == edge
+    let past: Vec<core.Value> = [.Int(-10), .Int(4_294_967_284)]
+    assert lane_of(past).shape is .Wide && values(round_trip(lane_of(past), C_AMOUNT)?) == past
+}
+
+test "every code width survives" {
+    for top in [1u64, 255, 256, 65_535, 65_536, 16_777_215, 16_777_216] {
+        let xs: Vec<core.Value> = [.Int(100), .Null, .Int(99 + top.to_i64())]
+        assert values(round_trip(lane_of(xs), C_AID)?) == xs
+    }
+}
+
+test "numbers, text and nested values in one column come back as they were" {
+    let xs: Vec<core.Value> = [.Num(1.25), .Null, .Int(3), .Num(-0.5)]
+    assert lane_of(xs).shape is .Real && values(round_trip(lane_of(xs), C_PROPS + 1)?) == xs
+    let mixed: Vec<core.Value> = [.Str("3"), .Int(3), .Num(2.5), .Bool(false), .Null, .Json("[1,{\"a\":null}]"), .Str("")]
+    assert lane_of(mixed).shape is .Dict && values(round_trip(lane_of(mixed), C_PROPS + 1)?) == mixed
+    // A float cannot hold this integer, so the column becomes text and keeps every digit.
+    let exact: Vec<core.Value> = [.Int(9_007_199_254_740_993), .Num(0.5)]
+    assert lane_of(exact).shape is .Dict && values(round_trip(lane_of(exact), C_PROPS + 1)?) == exact
+}
+
+test "a blob that was changed, cut, or put elsewhere is refused" {
+    let c = Codec.new()
+    let out = Lane.new()
+    c.encode(lane_of([.Str("a"), .Str("b"), .Str("a")]), C_PATH)
+    let blob = c.out.clone()
+    for i in 0..blob.len() {
+        let bad = blob.clone()
+        bad[i] = bad[i] ^ 4
+        assert (try c.decode(bad, C_PATH, 3, mut out)) is .Err(_)
+        let cut = blob.view_of()[..i]
+        assert (try c.decode(cut, C_PATH, 3, mut out)) is .Err(_)
+    }
+    assert (try c.decode(blob, C_HOST, 3, mut out)) == .Err(Damage.Misplaced)
+    assert (try c.decode(blob, C_PATH, 4, mut out)) == .Err(Damage.Misplaced)
+    blob[0] = 9
+    assert (try c.decode(blob, C_PATH, 3, mut out)) == .Err(Damage.Version(9))
+}
+
+/// One line for each event with everything the engine keeps of it, sorted.
+priv fn lines_of(rows: Vec<core.Row>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        let e = r.event.clone()
+        let props = [(r.ids.props[i], e.props[i].value.to_json()) for i in 0..e.props.len() if r.ids.props[i] != core.PROP_OVERFLOW]
+        props.sort_by { a, b => a.0.cmp(b.0) }
+        let rare = e.prop("rare")
+        let aid = if e.id_kind is .None { 0 } else { r.ids.aid }
+        let entry = e.entry ?? core.Entry { channel: "-" }
+        out.push("${r.dataset} ${e.ts} ${r.ids.name} $aid ${r.ids.device} ${r.ids.session.to_i64()} ${r.ids.groups[0]} ${r.ids.groups[2]} ${e.source.code()} ${e.traffic.code()} ${e.path} ${e.country} ${e.amount} ${e.currency} ${e.txn} ${entry.channel} ${entry.landing} ${e.received_at} ${e.client_ts} $props ${rare.to_json()}")
+    }
+    out.sort()
+    out
+}
+
+priv fn number_at(lanes: Vec<Lane>, column: u32, row: u64) -> i64 { lanes[column.to_u64()].int(row) ?? 0 }
+
+priv fn text_at(lanes: Vec<Lane>, column: u32, row: u64) -> str { lanes[column.to_u64()].value(row, false).text() }
+
+priv fn lines_in(dataset: u32, rows: u64, lanes: Vec<Lane>, mut out: Vec<str>) {
+    for i in 0..rows {
+        let ts = number_at(lanes, C_TS, i)
+        let props = [(id, lanes[(C_PROPS + id).to_u64()].value(i, true).to_json()) for id in 1u32..8 if !(lanes[(C_PROPS + id).to_u64()].value(i, true) is .Null)]
+        let extra = lanes[C_PROPS.to_u64()].value(i, true)
+        let rare = if extra is .Json(s) { s[8..s.len() - 1].clone() } else { "null" }
+        let client = lanes[C_CLIENT.to_u64()].int(i)
+        let client_ts: Option<i64> = match client { .Some(d) => .Some(ts + d), .None => .None }
+        let channel = if number_at(lanes, C_ENTRY, i) == 1 { text_at(lanes, C_CHANNEL, i) } else { "-" }
+        out.push("$dataset $ts ${number_at(lanes, C_NAME, i)} ${number_at(lanes, C_AID, i)} ${number_at(lanes, C_DEVICE, i)} ${number_at(lanes, C_SESSION, i)} ${number_at(lanes, C_GROUP, i)} ${number_at(lanes, C_GROUP + 2, i)} ${number_at(lanes, C_SOURCE, i)} ${number_at(lanes, C_TRAFFIC, i)} ${text_at(lanes, C_PATH, i)} ${text_at(lanes, C_COUNTRY, i)} ${lanes[C_AMOUNT.to_u64()].int(i)} ${text_at(lanes, C_CURRENCY, i)} ${text_at(lanes, C_TXN, i)} $channel ${text_at(lanes, C_LANDING, i)} ${ts + number_at(lanes, C_RECEIVED, i)} $client_ts $props $rare")
+    }
+}
+
+/// Everything in `s`, read back column by column.
+priv fn stored_lines(s: Stored) -> Vec<str> fails { core.Error } {
+    let out: Vec<str> = []
+    let codec = Codec.new()
+    let blob = std.bytes.Bytes.new()
+    let columns: Vec<u32> = [c for c in 0u32..C_PROPS + 8]
+    let lanes: Vec<Lane> = [Lane.new() for _ in columns]
+    let builders: Vec<Builder> = [Builder.new(1) for _ in columns]
+    for seg in s.segments {
+        provide { Shelf.Memory(s.blobs) } { for c in columns { fetch(seg, c, mut codec, mut blob, mut lanes[c.to_u64()])? } }
+        for i in 1..seg.rows { assert lanes[0].wide[i - 1] <= lanes[0].wide[i] }
+        assert lanes[0].wide[0] == seg.first && lanes[0].wide[seg.rows - 1] == seg.last
+        assert month_of(seg.first) == seg.month && month_of(seg.last) == seg.month
+        lines_in(seg.dataset, seg.rows, lanes, mut out)
+    }
+    for f in s.fresh {
+        for run in f.runs {
+            read_fresh(f, run.from, run.to, columns, mut builders, mut lanes)
+            lines_in(run.dataset, run.to - run.from, lanes, mut out)
+        }
+    }
+    out.sort()
+    out
+}
+
+test "flushing, merging and snapshots keep every event exactly" {
+    for seed in 1u64..6 {
+        let w = random_world(seed, 900, 3, 75)
+        let s = store_world(w, seed + 100)?
+        assert stored_lines(s)? == lines_of(w.rows)
+    }
+}
+
+test "a flush makes one segment for each dataset and month, also for a thousand datasets" {
+    let m = MemTable.new()
+    let template = random_world(3, 1, 1, 1).rows[0].clone()
+    for i in 0u64..3000 {
+        let row = template.clone()
+        row.dataset = (i * 7 % 1000).to_u32() + 1
+        row.event.ts = START + (if i % 3 == 0 { 31 } else { 0 }) * core.DAY_MS + (3000 - i).to_i64()
+        m.add(row)
+    }
+    let next_id: u64 = 50
+    let made = m.freeze().encode(mut next_id, mut Writer.new(1))
+    // Of the three events of each dataset, one is a month later.
+    assert made.len() == 2000 && next_id == 2050
+    let rows: u64 = 0
+    for i in 0..made.len() {
+        rows += made[i].segment.rows
+        assert made[i].segment.id == 50 + i && made[i].segment.month == (if i % 2 == 0 { 24_321 } else { 24_322 })
+        assert made[i].segment.dataset.to_u64() == i / 2 + 1
+    }
+    assert rows == 3000
+}
+
+test "segments close at the row limit and at the byte limit" {
+    let m = MemTable.new()
+    let row = random_world(3, 1, 1, 1).rows[0].clone()
+    row.ids.props = []
+    row.event.props = []
+    row.event.entry = .None
+    for i in 0..SEGMENT_ROWS + 10 {
+        row.event.ts = START + i.to_i64()
+        m.add(row)
+    }
+    let next_id: u64 = 1
+    assert m.is_full()
+    assert [e.segment.rows for e in m.freeze().encode(mut next_id, mut Writer.new(1))] == [SEGMENT_ROWS, 10]
+    let big = MemTable.new()
+    prop(mut row, 7, .Str("x".repeat(900_000)))
+    for _ in 0..80 { big.add(row) }
+    assert big.is_full() && big.rows() == 80
+    let made = big.freeze().encode(mut next_id, mut Writer.new(1))
+    assert made.len() == 3
+    for e in made { assert e.segment.bytes <= SEGMENT_BYTES }
+}
+
+test "a table that is being flushed still has room, but not without end" {
+    let m = MemTable.new(Limits { rows: 10, bytes: 1_000_000 })
+    let row = random_world(3, 1, 1, 1).rows[0].clone()
+    for _ in 0..10 { m.add(row) }
+    assert m.is_full() && m.has_room(30, 100) && !m.has_room(31, 100) && !m.has_room(1, 4_000_000)
+}
+
+test "values are bounded by what core says an event measures" {
+    let w = random_world(8, 300, 2, 5)
+    let m = MemTable.new()
+    let most: u64 = 0
+    for r in w.rows {
+        m.add(r)
+        most += r.event.size()
+    }
+    assert m.bytes() > 300 * 50 && m.bytes() < most
+}
+
+test "merging erases the events of a person and of a visit" {
+    let w = random_world(9, 400, 1, 20)
+    let s = store_world(w, 1)?
+    let writer = Writer.new(1)
+    let erase = Erase { aids: [3, 4], sessions: [w.rows[0].ids.session] }
+    let left: u64 = 0
+    let gone: u64 = 0
+    for seg in s.segments {
+        let made = provide { Shelf.Memory(s.blobs) } { merge([seg.clone()], erase, 900 + seg.id, mut writer)? }
+        if made is .Some(e) {
+            left += e.segment.rows
+            assert e.segment.rows == seg.rows || e.segment.bytes < seg.bytes
+        }
+        gone += seg.rows
+    }
+    let kept: u64 = 0
+    let flushed: u64 = 0
+    for f in s.fresh { flushed += f.rows() }
+    for r in w.rows.view_of()[..w.rows.len() - flushed] {
+        let aid = if r.event.id_kind is .None { 0 } else { r.ids.aid }
+        if aid != 3 && aid != 4 && r.ids.session != w.rows[0].ids.session { kept += 1 }
+    }
+    assert left == kept && gone == w.rows.len() - flushed && kept < gone
+}
+
+priv fn directory(rows: Vec<u64>, month: i32) -> Vec<Segment> {
+    [Segment { id: i, dataset: 1, month, first: i.to_i64(), last: i.to_i64(), rows: rows[i], bytes: rows[i] * 300, columns: [0] } for i in 0..rows.len()]
+}
+
+test "merges wait for eight small segments and never outgrow one" {
+    assert merge_plan(directory([10, 10, 10, 10, 10, 10, 10], 1)).is_empty()
+    assert merge_plan(directory([10, 10, 10, 60_000, 10, 10, 10, 10, 10], 1)) == [[0, 1, 2, 4, 5, 6, 7, 8]]
+    let large = merge_plan(directory([30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000], 1))
+    assert large == [[0, 1], [2, 3], [4, 5], [6, 7]]
+    let two = directory([10, 10, 10, 10], 1)
+    two.append_cloned(directory([10, 10, 10, 10], 2))
+    assert merge_plan(two).is_empty()
+}
+
+test "a listed blob that is not there stops a merge" {
+    let s = store_world(random_world(5, 300, 1, 10), 2)?
+    let first = s.segments[0].clone()
+    let _ = s.blobs.held.remove(blob_key(first.id, C_NAME))
+    let got = provide { Shelf.Memory(s.blobs) } { try merge([first], Erase {}, 99, mut Writer.new(1)) }
+    assert got is .Err(e) && e.code is .Corrupt
+}

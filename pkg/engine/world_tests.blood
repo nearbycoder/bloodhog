@@ -1,0 +1,156 @@
+/// Random events, and a random way of storing them, for every test of this package.
+namespace engine
+
+/// 2026-10-01T00:00:00Z
+priv const START: i64 = 1_790_812_800_000
+
+priv const NAMES: [str; 12] = ["", "$$pageview", "$$screen", "signup", "click", "purchase", "refund", "$$exception", "$$web_vitals", "$$pageleave", "play", "sync"]
+priv const KEYS: [str; 8] = ["", "plan", "ms", "level", "mixed", "$$exception_fingerprint", "$$engaged_ms", "url"]
+
+priv struct World {
+    rows: Vec<core.Row>
+    parts: u32
+    days: i64
+}
+
+priv fn pick(mut r: std.rand.Rng, xs: [str]) -> str { xs[r.below(xs.len)].clone() }
+
+priv fn chance(mut r: std.rand.Rng, percent: u64) -> bool { r.below(100) < percent }
+
+priv fn prop(mut row: core.Row, id: u32, move value: core.Value) {
+    row.ids.props.push(id)
+    row.event.props.push(core.Prop { key: KEYS[id.to_u64()].clone(), value })
+}
+
+/// Visits of a small crowd in `parts` datasets over `days` days, with late events, equal times and gaps.
+priv fn random_world(seed: u64, count: u64, parts: u32, days: i64) -> World {
+    let r = std.rand.seeded(seed)
+    let w = World { rows: [], parts, days }
+    let session: u64 = 0
+    while w.rows.len() < count {
+        session += 1
+        let dataset = 1 + r.below(parts.to_u64()).to_u32()
+        let aid = 1 + r.below(40).to_u32()
+        let kind: core.IdKind = if aid <= 20 { .User } else if aid <= 34 { .Device } else { .Cookieless }
+        let web = chance(mut r, 80)
+        let country = pick(mut r, ["DE", "US", "", "BR"])
+        let os = pick(mut r, ["iOS", "Linux", "Windows"])
+        let channel = pick(mut r, ["Direct", "Search", "Email"])
+        let at = START + r.below((days * core.DAY_MS).to_u64()).to_i64()
+        let length = 1 + r.below(7)
+        for k in 0..length {
+            // Every few events share a millisecond, and times are rounded so that visits do too.
+            if !chance(mut r, 25) { at += (1 + r.below(if chance(mut r, 10) { 1_500_000 } else { 20_000 })).to_i64() }
+            let name: u32 = if k == 0 && web { if chance(mut r, 85) { 1 } else { 2 } } else { 1 + r.below(11).to_u32() }
+            let source: core.Source = if !web || name == 11 { .Server } else if aid % 3 == 0 { .Ios } else { .Web }
+            let row = core.Row {
+                dataset,
+                ids: core.Ids {
+                    name,
+                    aid,
+                    device: aid % 7 + 1,
+                    session: if web || chance(mut r, 30) { session_id(session) } else { 0 },
+                    groups: [if chance(mut r, 60) { aid % 4 + 1 } else { 0 }, 0, r.below(3).to_u32(), 0, 0],
+                },
+                event: core.Event {
+                    ts: at,
+                    received_at: at + r.below(5000).to_i64(),
+                    client_ts: if chance(mut r, 50) { .Some(at - 400) } else { .None },
+                    uuid: std.Uuid.nil(),
+                    name: NAMES[name.to_u64()].clone(),
+                    id_kind: if chance(mut r, 97) { kind } else { .None },
+                    source,
+                    trusted: source is .Server,
+                    traffic: if chance(mut r, 92) { .Normal } else if chance(mut r, 50) { .Bot } else { .Internal },
+                    host: "app.example",
+                    path: if name == 1 { pick(mut r, ["/", "/pricing", "/docs"]) } else { "" },
+                    screen: if name == 2 { "Home" } else { "" },
+                    country: country.clone(),
+                    os: os.clone(),
+                    release: pick(mut r, ["1.0", "1.1"]),
+                },
+            }
+            fill(mut r, mut row, k, channel, session)
+            w.rows.push(row)
+        }
+    }
+    w
+}
+
+/// Some stores hand out small session ids, others hash them.
+priv fn session_id(n: u64) -> u64 { if n % 5 == 0 { std.rand.splitmix_mix(n) } else { n } }
+
+/// The engine keeps whole numbers as integers, however they were sent.
+priv fn eighths(n: u64) -> core.Value { if n % 8 == 0 { .Int((n / 8).to_i64()) } else { .Num(n.to_f64() / 8.0) } }
+
+priv fn fill(mut r: std.rand.Rng, mut row: core.Row, k: u64, channel: str, session: u64) {
+    if k == 0 && row.event.source.opens_sessions() {
+        row.event.entry = .Some(core.Entry { channel: channel.clone(), referrer: if channel == "Direct" { "" } else { "ref.example" }, landing: row.event.path.clone(), utm_source: if channel == "Email" { "news" } else { "" } })
+    }
+    match row.ids.name {
+        5 | 6 => {
+            row.event.amount = .Some(if row.ids.name == 5 { r.below(9000).to_i64() } else { 0 - r.below(3000).to_i64() })
+            row.event.currency = pick(mut r, ["EUR", "USD"])
+            if chance(mut r, 60) { row.event.txn = "t${r.below(60)}" }
+        }
+        7 => prop(mut row, 5, .Str("f${r.below(5)}")),
+        9 => prop(mut row, 6, .Int(r.below(60_000).to_i64())),
+        _ => {}
+    }
+    if chance(mut r, 70) { prop(mut row, 1, .Str(pick(mut r, ["free", "pro", "team \"x\""]))) }
+    if chance(mut r, 50) { prop(mut row, 2, if chance(mut r, 60) { eighths(r.below(9000)) } else { .Int(r.below(500).to_i64()) }) }
+    if chance(mut r, 40) { prop(mut row, 3, .Int(r.below(12).to_i64() - 5)) }
+    if chance(mut r, 40) {
+        let v: core.Value = match r.below(5) { 0 => .Bool(true), 1 => .Int(7), 2 => .Num(2.5), 3 => .Json("{\"a\":[1]}"), _ => .Str("7") }
+        prop(mut row, 4, v)
+    }
+    if chance(mut r, 50) { prop(mut row, 7, .Str("/item/${r.below(3000)}")) }
+    if chance(mut r, 10) {
+        row.ids.props.push(core.PROP_OVERFLOW)
+        row.event.props.push(core.Prop { key: "rare", value: .Int(session.to_i64() % 3) })
+    }
+}
+
+/// The same events in segments, merged segments and unflushed tables, in random proportions.
+priv struct Stored { blobs: Blobs, segments: Vec<Segment>, fresh: Vec<Fresh> }
+
+priv fn store_world(w: World, seed: u64) -> Stored fails { core.Error } {
+    let r = std.rand.seeded(seed)
+    let out = Stored { blobs: Blobs.new(), segments: [], fresh: [] }
+    let writer = Writer.new(seed)
+    let next_id: u64 = 1
+    let mem = MemTable.new()
+    let everything: Vec<u32> = [d for d in 1..w.parts + 1]
+    for i in 0..w.rows.len() {
+        mem.add(w.rows[i])
+        if r.below(w.rows.len() / 12 + 2) != 0 { continue }
+        let full = std.mem.replace(mut mem, MemTable.new())
+        for e in full.freeze().encode(mut next_id, mut writer) {
+            out.blobs.put(e)
+            out.segments.push(e.segment.clone())
+        }
+        if chance(mut r, 30) { merge_some(mut out, mut r, mut next_id, mut writer)? }
+    }
+    // One table that is being flushed and one that still grows.
+    let older = MemTable.new()
+    let newer = MemTable.new()
+    for run in 0..mem.rows() { if run % 2 == 0 { copy_row(mem, run, mut older) } else { copy_row(mem, run, mut newer) } }
+    out.fresh.push(older.freeze())
+    out.fresh.push(newer.snapshot(everything))
+    out
+}
+
+/// Joins the first two segments that share a dataset and month.
+priv fn merge_some(mut s: Stored, mut r: std.rand.Rng, mut next_id: u64, mut writer: Writer) fails { core.Error } {
+    let a = r.below(s.segments.len())
+    let same = [i for i in 0..s.segments.len() if s.segments[i].dataset == s.segments[a].dataset && s.segments[i].month == s.segments[a].month]
+    if same.len() < 2 { return }
+    let parts = [s.segments[i].clone() for i in same]
+    let made: Option<Encoded> = provide { Shelf.Memory(s.blobs) } { merge(parts, Erase {}, next_id, mut writer)? }
+    let .Some(one) = made else { return }
+    next_id += 1
+    for p in parts { s.blobs.drop_segment(p) }
+    s.segments.retain { x => !parts.any({ p => p.id == x.id }) }
+    s.blobs.put(one)
+    s.segments.push(one.segment.clone())
+}

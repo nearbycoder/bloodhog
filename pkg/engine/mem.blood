@@ -1,0 +1,342 @@
+/// Events that are not in a segment yet. The store keeps the same events in its durable log.
+namespace engine
+
+/// When a MemTable wants to be written out. It still takes four times as much while the flush runs.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub rows: u64 = 50_000
+    pub bytes: u64 = 33_554_432
+}
+
+/// One stored value. `bits` is the integer, the float, or where the text begins.
+@derive(Copy)
+priv struct Held { column: u16, tag: Tag, len: u32, bits: u64 }
+
+/// Append-only. Take a `snapshot` for a query and `freeze` it for a flush.
+pub struct MemTable {
+    limits: Limits
+    dataset: Vec<u32>
+    ts: Vec<i64>
+    size: Vec<u32>
+    held: Vec<Held>
+    /// Values of row `i` end here and begin where those of the row before end.
+    ends: Vec<u64>
+    text: std.bytes.Bytes
+    bytes: u64
+}
+
+pub fn MemTable.new(limits: Limits = Limits {}) -> MemTable {
+    MemTable { limits, dataset: [], ts: [], size: [], held: [], ends: [], text: std.bytes.Bytes.new(), bytes: 0 }
+}
+
+pub fn MemTable.rows(m: MemTable) -> u64 { m.ts.len() }
+
+/// About what the events would take as JSON without the names of their properties: the text, and four
+/// bytes for each value. `core.Event.size` says more, because it counts memory.
+pub fn MemTable.bytes(m: MemTable) -> u64 { m.bytes }
+
+/// Time to flush.
+pub fn MemTable.is_full(m: MemTable) -> bool { m.rows() >= m.limits.rows || m.bytes >= m.limits.bytes }
+
+/// Whether `rows` more events of `bytes` together (`core.Event.size`) still fit. Ask before the commit, because an
+/// accepted event has to go in.
+pub fn MemTable.has_room(m: MemTable, rows: u64, bytes: u64) -> bool {
+    m.rows() + rows <= std.num.min(m.limits.rows * 4, MAX_MEM_ROWS) && m.bytes + bytes <= std.num.min(m.limits.bytes * 4, MAX_MEM_BYTES)
+}
+
+/// Row numbers take 20 bits of a sort key.
+priv const MAX_MEM_ROWS: u64 = 1_048_576
+/// Dictionary offsets take 32 bits.
+priv const MAX_MEM_BYTES: u64 = 2_147_483_648
+
+priv fn hold(mut m: MemTable, column: u32, tag: Tag, bits: u64, len: u64) {
+    m.held.push(Held { column: column.to_u16(), tag, len: len.to_u32(), bits })
+}
+
+priv fn hold_id(mut m: MemTable, column: u32, id: u64) { if id != 0 { hold(mut m, column, .Int, id, 0) } }
+
+priv fn hold_text(mut m: MemTable, column: u32, s: str) {
+    if s.is_empty() { return }
+    hold(mut m, column, .Text, m.text.len(), s.len())
+    m.text.push_str(s)
+}
+
+priv fn hold_value(mut m: MemTable, column: u32, v: core.Value) {
+    match v {
+        .Null => {}
+        .Int(n) => hold(mut m, column, .Int, n.to_u64(), 0),
+        .Num(x) => if is_whole(x) { hold(mut m, column, .Int, x.to_i64().to_u64(), 0) } else { hold(mut m, column, .Real, x.to_bits(), 0) },
+        .Bool(_) | .Str(_) | .Json(_) => {
+            let from = m.text.len()
+            v.push_json(mut m.text)
+            hold(mut m, column, .Text, from, m.text.len() - from)
+        }
+    }
+}
+
+/// Takes one event. An event without an actor (`id_kind` none) loses its `aid` here, so that no
+/// report can count it as somebody.
+pub fn MemTable.add(mut m: MemTable, row: core.Row) requires row.ids.props.len() == row.event.props.len() {
+    let text = m.text.len()
+    let held = m.held.len()
+    hold_event(mut m, row, row.event)
+    if row.event.entry is .Some(x) { hold_entry(mut m, x) }
+    hold_props(mut m, row)
+    m.ends.push(m.held.len())
+    let size = m.text.len() - text + (m.held.len() - held) * 4
+    m.size.push(size.to_u32())
+    m.bytes += size
+}
+
+priv fn hold_event(mut m: MemTable, row: core.Row, e: core.Event) {
+    m.dataset.push(row.dataset)
+    m.ts.push(e.ts)
+    hold_id(mut m, C_NAME, row.ids.name.to_u64())
+    if !(e.id_kind is .None) { hold_id(mut m, C_AID, row.ids.aid.to_u64()) }
+    hold_id(mut m, C_DEVICE, row.ids.device.to_u64())
+    hold_id(mut m, C_SESSION, row.ids.session)
+    for i in 0..5 { hold_id(mut m, C_GROUP + i.to_u32(), row.ids.groups[i].to_u64()) }
+    hold_id(mut m, C_ID_KIND, e.id_kind.code().to_u64())
+    hold_id(mut m, C_SOURCE, e.source.code().to_u64())
+    hold_id(mut m, C_TRUSTED, if e.trusted { 1 } else { 0 })
+    hold_id(mut m, C_TRAFFIC, e.traffic.code().to_u64())
+    hold_id(mut m, C_PRIVACY, e.privacy.bits().to_u64())
+    hold(mut m, C_RECEIVED, .Int, e.received_at.to_u64().wrapping_sub(e.ts.to_u64()), 0)
+    if e.client_ts is .Some(t) { hold(mut m, C_CLIENT, .Int, t.to_u64().wrapping_sub(e.ts.to_u64()), 0) }
+    if e.amount is .Some(a) { hold(mut m, C_AMOUNT, .Int, a.to_u64(), 0) }
+    hold_text(mut m, C_WINDOW, e.window)
+    hold_text(mut m, C_VIEW, e.view)
+    hold_text(mut m, C_HOST, e.host)
+    hold_text(mut m, C_PATH, e.path)
+    hold_text(mut m, C_SCREEN, e.screen)
+    hold_text(mut m, C_COUNTRY, e.country)
+    hold_text(mut m, C_REGION, e.r#region)
+    hold_text(mut m, C_BROWSER, e.browser)
+    hold_text(mut m, C_OS, e.os)
+    hold_text(mut m, C_DEVICE_TYPE, e.device_type)
+    hold_text(mut m, C_RELEASE, e.release)
+    hold_text(mut m, C_CURRENCY, e.currency)
+    hold_text(mut m, C_TXN, e.txn)
+}
+
+priv fn hold_entry(mut m: MemTable, x: core.Entry) {
+    hold_id(mut m, C_ENTRY, 1)
+    hold_text(mut m, C_REFERRER, x.referrer)
+    hold_text(mut m, C_UTM_SOURCE, x.utm_source)
+    hold_text(mut m, C_UTM_MEDIUM, x.utm_medium)
+    hold_text(mut m, C_UTM_CAMPAIGN, x.utm_campaign)
+    hold_text(mut m, C_UTM_TERM, x.utm_term)
+    hold_text(mut m, C_UTM_CONTENT, x.utm_content)
+    hold_text(mut m, C_CLICK, x.click)
+    hold_text(mut m, C_LANDING, x.landing)
+    hold_text(mut m, C_CHANNEL, x.channel)
+}
+
+/// Properties without a column of their own.
+priv fn is_extra(id: u32) -> bool { id == core.PROP_OVERFLOW || C_PROPS + id >= COLUMN_LIMIT }
+
+priv fn hold_props(mut m: MemTable, row: core.Row) {
+    let extra: u64 = 0
+    for i in 0..row.ids.props.len() {
+        if is_extra(row.ids.props[i]) { extra += 1 } else { hold_value(mut m, C_PROPS + row.ids.props[i], row.event.props[i].value) }
+    }
+    if extra == 0 { return }
+    let from = m.text.len()
+    m.text.push_byte('{')
+    for i in 0..row.ids.props.len() {
+        if !is_extra(row.ids.props[i]) { continue }
+        if m.text.len() > from + 1 { m.text.push_byte(',') }
+        std.json.push_str(mut m.text, row.event.props[i].key)
+        m.text.push_byte(':')
+        row.event.props[i].value.push_json(mut m.text)
+    }
+    m.text.push_byte('}')
+    hold(mut m, C_PROPS, .Text, from, m.text.len() - from)
+}
+
+/// Rows of one dataset and month, next to each other in `Fresh.order`.
+@derive(Copy, Eq, Show)
+pub struct Run { pub dataset: u32, pub month: i32, pub from: u64, pub to: u64 }
+
+/// A MemTable that no longer changes, sorted by dataset, month and time. Rows of the same
+/// millisecond stay in the order they came.
+pub struct Fresh {
+    mem: MemTable
+    order: Vec<u32>
+    pub runs: Vec<Run>
+}
+
+/// Months since year 0, in UTC.
+pub fn month_of(ts: i64) -> i32 {
+    let day = std.num.clamp(core.floor_div(ts, core.DAY_MS), std.time.CIVIL_MIN_DAY, std.time.CIVIL_MAX_DAY)
+    let date = std.time.civil_from_days(day)
+    let month: u8 = date.month
+    (date.year.to_i64() * 12 + month.to_i64() - 1).to_i32()
+}
+
+/// The rows of `datasets` only, as a copy. Short enough to run under the lock that guards the MemTable.
+pub fn MemTable.snapshot(m: MemTable, datasets: Vec<u32>) -> Fresh {
+    let some = Set.new<u32>()
+    for d in datasets { let _ = some.insert(d) }
+    let out = MemTable.new(m.limits)
+    let last: Option<(u32, bool)> = .None
+    for row in 0..m.rows() {
+        let d = m.dataset[row]
+        let take = if last is .Some(p) && p.0 == d { p.1 } else { some.contains(d) }
+        last = .Some((d, take))
+        if take { copy_row(m, row, mut out) }
+    }
+    out.freeze()
+}
+
+priv fn first_held(m: MemTable, row: u64) -> u64 { if row == 0 { 0 } else { m.ends[row - 1] } }
+
+priv fn copy_row(m: MemTable, row: u64, mut out: MemTable) {
+    out.dataset.push(m.dataset[row])
+    out.ts.push(m.ts[row])
+    out.size.push(m.size[row])
+    out.bytes += m.size[row].to_u64()
+    for i in first_held(m, row)..m.ends[row] {
+        let x = m.held[i]
+        if x.tag is .Text {
+            let at = out.text.len()
+            out.text.push_bytes(m.text.view_range(x.bits, x.bits + x.len.to_u64()))
+            out.held.push(Held { bits: at, ..x })
+        } else {
+            out.held.push(x)
+        }
+    }
+    out.ends.push(out.held.len())
+}
+
+/// Sorts once by dataset and month and then each such run by time, so no key has to hold all of them.
+pub fn MemTable.freeze(move m: MemTable) -> Fresh {
+    let groups = Map.new<(u32, i32), u32>()
+    let of: Vec<u32> = Vec.with_capacity<u32>(m.rows())
+    let last: Option<((u32, i32), u32)> = .None
+    let month_from: i64 = 0
+    let month_to: i64 = 0
+    let month: i32 = 0
+    for row in 0..m.rows() {
+        let ts = m.ts[row]
+        if ts < month_from || ts >= month_to {
+            month = month_of(ts)
+            let (from, to) = month_bounds(ts)
+            month_from = from
+            month_to = to
+        }
+        let key = (m.dataset[row], month)
+        let g = if last is .Some(p) && p.0 == key { p.1 } else {
+            let fresh = groups.len().to_u32()
+            let at = groups.ensure(key, fresh)
+            groups.values_view()[at]
+        }
+        last = .Some((key, g))
+        of.push(g)
+    }
+    let keys = groups.keys()
+    let ranked: Vec<u32> = [i.to_u32() for i in 0..keys.len()]
+    ranked.sort_by { a, b => order_of(keys[a.to_u64()], keys[b.to_u64()]) }
+    let rank: Vec<u64> = Vec.filled<u64>(keys.len(), 0)
+    for i in 0..ranked.len() { rank[ranked[i].to_u64()] = i }
+    let counts: Vec<u64> = Vec.filled<u64>(keys.len() + 1, 0)
+    for g in of { counts[rank[g.to_u64()] + 1] += 1 }
+    for i in 1..counts.len() { counts[i] += counts[i - 1] }
+    let runs = [Run { dataset: keys[ranked[i].to_u64()].0, month: keys[ranked[i].to_u64()].1, from: counts[i], to: counts[i + 1] } for i in 0..ranked.len()]
+    let order: Vec<u32> = Vec.filled<u32>(m.rows(), 0)
+    let next = counts.clone()
+    for row in 0..of.len() {
+        let r = rank[of[row].to_u64()]
+        order[next[r]] = row.to_u32()
+        next[r] += 1
+    }
+    for r in runs { sort_run(m.ts, mut order, r) }
+    Fresh { mem: move m, order: move order, runs }
+}
+
+priv fn order_of(a: (u32, i32), b: (u32, i32)) -> Ordering { if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+
+/// The month that holds `ts`, `[from, to)`.
+priv fn month_bounds(ts: i64) -> (i64, i64) {
+    let day = std.num.clamp(core.floor_div(ts, core.DAY_MS), std.time.CIVIL_MIN_DAY + 366, std.time.CIVIL_MAX_DAY - 366)
+    let date = std.time.civil_from_days(day)
+    let first = std.time.Date { day: 1, ..date }
+    (std.time.days_from_civil(first) * core.DAY_MS, std.time.days_from_civil(std.time.add_months(first, 1)) * core.DAY_MS)
+}
+
+priv fn sort_run(ts: Vec<i64>, mut order: Vec<u32>, run: Run) {
+    let rows = order.slice(run.from, run.to)
+    if sort_rows(ts, mut rows) { for i in 0..rows.len() { order[run.from + i] = rows[i] } }
+}
+
+/// Sorts row numbers by time and then by number. False when they were in order already.
+priv fn sort_rows(ts: Vec<i64>, mut rows: Vec<u32>) -> bool {
+    let sorted = true
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    let last = std.i64.MIN
+    for r in rows {
+        let t = ts[r.to_u64()]
+        if t < last { sorted = false }
+        last = t
+        lo = std.num.min(lo, t)
+        hi = std.num.max(hi, t)
+    }
+    if sorted { return false }
+    // A month takes 32 bits. Only times outside the calendar can be further apart.
+    if hi.to_u64().wrapping_sub(lo.to_u64()) >= 1 << 44 {
+        rows.sort_by { a, b => if ts[a.to_u64()] != ts[b.to_u64()] { ts[a.to_u64()].cmp(ts[b.to_u64()]) } else { a.cmp(b) } }
+        return true
+    }
+    let keys: Vec<u64> = Vec.with_capacity<u64>(rows.len())
+    for r in rows { keys.push((ts[r.to_u64()] - lo).to_u64() << 20 | r.to_u64()) }
+    keys.sort()
+    for i in 0..keys.len() { rows[i] = (keys[i] & 0xf_ffff).to_u32() }
+    true
+}
+
+pub fn Fresh.rows(f: Fresh) -> u64 { f.order.len() }
+
+pub fn Fresh.is_empty(f: Fresh) -> bool { f.order.is_empty() }
+
+priv fn fresh_ts(f: Fresh, at: u64) -> i64 { f.mem.ts[f.order[at].to_u64()] }
+
+/// Fills `lanes[i]` with column `columns[i]` for the rows `[from, to)` of the order.
+priv fn read_fresh(f: Fresh, from: u64, to: u64, columns: Vec<u32>, mut builders: Vec<Builder>, mut lanes: Vec<Lane>) {
+    let slot: Vec<u32> = Vec.filled<u32>(COLUMN_LIMIT.to_u64(), 0)
+    for i in 0..columns.len() { slot[columns[i].to_u64()] = i.to_u32() + 1 }
+    for i in from..to {
+        let row = f.order[i].to_u64()
+        for k in first_held(f.mem, row)..f.mem.ends[row] {
+            let x = f.mem.held[k]
+            let s = slot[x.column.to_u64()].to_u64()
+            if s == 0 { continue }
+            match x.tag {
+                .Int => builders[s - 1].int(i - from, x.bits.to_i64()),
+                .Real => builders[s - 1].real(i - from, std.f64.from_bits(x.bits)),
+                .Text => builders[s - 1].text(i - from, f.mem.text.view_range(x.bits, x.bits + x.len.to_u64())),
+            }
+        }
+    }
+    for i in 0..columns.len() {
+        if columns[i] == C_TS {
+            lanes[i].reset(to - from)
+            lanes[i].shape = .Times
+            for k in from..to { lanes[i].wide.push(fresh_ts(f, k)) }
+            zero_codes(mut lanes[i].codes, to - from)
+        } else {
+            builders[i].finish(to - from, mut lanes[i])
+        }
+    }
+}
+
+/// Every column some row in `[from, to)` has a value for, in order.
+priv fn fresh_columns(f: Fresh, from: u64, to: u64) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled<bool>(COLUMN_LIMIT.to_u64(), false)
+    seen[C_TS.to_u64()] = true
+    for i in from..to {
+        let row = f.order[i].to_u64()
+        for k in first_held(f.mem, row)..f.mem.ends[row] { seen[f.mem.held[k].column.to_u64()] = true }
+    }
+    [c.to_u32() for c in 0..seen.len() if seen[c]]
+}

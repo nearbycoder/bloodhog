@@ -1,0 +1,88 @@
+/// Which columns a segment can have. The numbers are on disk: never change or reuse one.
+namespace engine
+
+pub const C_TS: u32 = 0
+pub const C_NAME: u32 = 1
+pub const C_AID: u32 = 2
+pub const C_DEVICE: u32 = 3
+pub const C_SESSION: u32 = 4
+/// The group in slot 0. Slot `i` is `C_GROUP + i`.
+pub const C_GROUP: u32 = 5
+pub const C_ID_KIND: u32 = 10
+pub const C_SOURCE: u32 = 11
+pub const C_TRUSTED: u32 = 12
+pub const C_TRAFFIC: u32 = 13
+pub const C_PRIVACY: u32 = 14
+/// `received_at - ts`
+pub const C_RECEIVED: u32 = 15
+/// `client_ts - ts`
+pub const C_CLIENT: u32 = 16
+pub const C_AMOUNT: u32 = 17
+pub const C_WINDOW: u32 = 20
+pub const C_VIEW: u32 = 21
+pub const C_HOST: u32 = 22
+pub const C_PATH: u32 = 23
+pub const C_SCREEN: u32 = 24
+pub const C_COUNTRY: u32 = 25
+pub const C_REGION: u32 = 26
+pub const C_BROWSER: u32 = 27
+pub const C_OS: u32 = 28
+pub const C_DEVICE_TYPE: u32 = 29
+pub const C_RELEASE: u32 = 30
+pub const C_CURRENCY: u32 = 31
+pub const C_TXN: u32 = 32
+/// 1 on events that carry the facts of `core.Entry`, also when all of those are empty.
+pub const C_ENTRY: u32 = 40
+pub const C_REFERRER: u32 = 41
+pub const C_UTM_SOURCE: u32 = 42
+pub const C_UTM_MEDIUM: u32 = 43
+pub const C_UTM_CAMPAIGN: u32 = 44
+pub const C_UTM_TERM: u32 = 45
+pub const C_UTM_CONTENT: u32 = 46
+pub const C_CLICK: u32 = 47
+pub const C_LANDING: u32 = 48
+pub const C_CHANNEL: u32 = 49
+/// Properties past the cap, together as one JSON object. Property `id` is `C_PROPS + id`.
+pub const C_PROPS: u32 = 64
+/// One more than the largest column a dataset can have, so it fits 11 bits.
+pub const COLUMN_LIMIT: u32 = 1_065
+
+/// Text of built-in columns is stored as it is. Properties are stored as JSON.
+pub fn is_property(column: u32) -> bool { column >= C_PROPS }
+
+/// The stored column of a field the event itself has. `.None` for site, event, user and visit facts.
+priv fn stored_column(c: core.Column) -> Option<u32> {
+    match c {
+        .Host => .Some(C_HOST),
+        .Page => .Some(C_PATH),
+        .Screen => .Some(C_SCREEN),
+        .Country => .Some(C_COUNTRY),
+        .Region => .Some(C_REGION),
+        .Browser => .Some(C_BROWSER),
+        .Os => .Some(C_OS),
+        .DeviceType => .Some(C_DEVICE_TYPE),
+        .Release => .Some(C_RELEASE),
+        .Source => .Some(C_SOURCE),
+        .Trusted => .Some(C_TRUSTED),
+        .Traffic => .Some(C_TRAFFIC),
+        .IdKind => .Some(C_ID_KIND),
+        .Currency => .Some(C_CURRENCY),
+        .Site | .Event | .User | .Channel | .Referrer | .Landing | .Exit | .UtmSource | .UtmMedium | .UtmCampaign | .UtmTerm | .UtmContent | .Click => .None,
+    }
+}
+
+/// The stored column of a fact in `core.Entry`.
+priv fn entry_column(c: core.Column) -> Option<u32> {
+    match c {
+        .Referrer => .Some(C_REFERRER),
+        .Landing => .Some(C_LANDING),
+        .Channel => .Some(C_CHANNEL),
+        .UtmSource => .Some(C_UTM_SOURCE),
+        .UtmMedium => .Some(C_UTM_MEDIUM),
+        .UtmCampaign => .Some(C_UTM_CAMPAIGN),
+        .UtmTerm => .Some(C_UTM_TERM),
+        .UtmContent => .Some(C_UTM_CONTENT),
+        .Click => .Some(C_CLICK),
+        _ => .None,
+    }
+}

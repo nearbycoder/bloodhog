@@ -1,0 +1,281 @@
+/// One column of one block of rows in memory, and how it is built from single values.
+namespace engine
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    /// No row has a value.
+    Empty
+    /// Sorted times, one for each row, in `wide`.
+    Times
+    /// Integers in `codes`: 0 is absent, else the value is `base + code - 1`.
+    Int
+    /// Integers further than 32 bits apart, in `wide`, with one bit for each present row in `there`.
+    Wide
+    /// Numbers in `reals`. NaN is absent.
+    Real
+    /// Text in `codes`: 0 is absent, else entry `code` of the dictionary.
+    Dict
+}
+
+pub struct Lane {
+    pub shape: Shape
+    pub rows: u64
+    pub base: i64
+    /// Always `rows` long, all 0 when the shape has no codes.
+    pub codes: Vec<u32>
+    /// No code is larger.
+    pub top: u64
+    pub wide: Vec<i64>
+    pub there: Vec<u64>
+    pub reals: Vec<f64>
+    dict: std.bytes.Bytes
+    off: Vec<u32>
+}
+
+pub fn Lane.new() -> Lane {
+    Lane { shape: .Empty, rows: 0, base: 0, codes: [], top: 0, wide: [], there: [], reals: [], dict: std.bytes.Bytes.new(), off: [0] }
+}
+
+/// Makes `lane` a column of `rows` rows without any value.
+pub fn Lane.reset(mut lane: Lane, rows: u64) {
+    lane.shape = .Empty
+    lane.rows = rows
+    lane.base = 0
+    lane.top = 0
+    lane.codes.clear()
+    lane.wide.clear()
+    lane.there.clear()
+    lane.reals.clear()
+    lane.dict.clear()
+    lane.off.truncate(1)
+}
+
+priv fn zero_codes(mut codes: Vec<u32>, rows: u64) {
+    codes.clear()
+    codes.reserve(rows)
+    for _ in 0..rows { codes.push(0) }
+}
+
+/// Entry `code` of the dictionary, from 1.
+pub fn Lane.text(lane: Lane, code: u64) -> [u8] { lane.dict.view_range(lane.off[code - 1].to_u64(), lane.off[code].to_u64()) }
+
+pub fn Lane.entries(lane: Lane) -> u64 { lane.off.len() - 1 }
+
+/// The integer in `row`, when there is one.
+@inline
+pub fn Lane.int(lane: Lane, row: u64) -> Option<i64> {
+    match lane.shape {
+        .Int => if lane.codes[row] == 0 { .None } else { .Some(lane.base + (lane.codes[row] - 1).to_i64()) },
+        .Wide => if lane.there[row >> 6] >> (row & 63) & 1 == 0 { .None } else { .Some(lane.wide[row]) },
+        .Times => .Some(lane.wide[row]),
+        .Empty | .Real | .Dict => .None,
+    }
+}
+
+/// The value in `row`. `json` tells the text of properties from plain text.
+pub fn Lane.value(lane: Lane, row: u64, json: bool) -> core.Value {
+    match lane.shape {
+        .Empty => .Null,
+        .Int | .Wide | .Times => match lane.int(row) { .Some(n) => .Int(n), .None => .Null },
+        .Real => real_value(lane.reals[row]),
+        .Dict => if lane.codes[row] == 0 { .Null } else { text_value(lane.text(lane.codes[row].to_u64()), json) },
+    }
+}
+
+/// Integers a float holds exactly are integers again, as they were before they shared a column with fractions.
+priv fn real_value(x: f64) -> core.Value {
+    if x.is_nan() { .Null } else if is_whole(x) { .Int(x.to_i64()) } else { .Num(x) }
+}
+
+priv const EXACT: f64 = 9_007_199_254_740_992.0
+
+priv fn is_whole(x: f64) -> bool { x > 0.0 - EXACT && x < EXACT && x.floor() == x }
+
+priv fn text_value(text: [u8], json: bool) -> core.Value {
+    let s = std.text.from_utf8_lossy(text)
+    if !json { return .Str(s) }
+    // Only valid JSON is ever stored, so text that is not JSON can only be a defect of this file.
+    core.Value.from_json(s) ?? .Json(s)
+}
+
+/// Distinct texts with a number for each, from 1.
+pub struct Words {
+    bytes: std.bytes.Bytes
+    off: Vec<u32>
+    slots: Vec<u32>
+    /// Visitors choose the texts, so the caller mixes in something they cannot know.
+    seed: u64
+}
+
+pub fn Words.new(seed: u64) -> Words { Words { bytes: std.bytes.Bytes.new(), off: [0], slots: Vec.filled<u32>(64, 0), seed } }
+
+pub fn Words.len(w: Words) -> u64 { w.off.len() - 1 }
+
+pub fn Words.at(w: Words, code: u64) -> [u8] { w.bytes.view_range(w.off[code - 1].to_u64(), w.off[code].to_u64()) }
+
+pub fn Words.text(w: Words, code: u64) -> str { std.text.from_utf8_lossy(w.at(code)) }
+
+pub fn Words.clear(mut w: Words) {
+    w.bytes.clear()
+    w.off.truncate(1)
+    if w.slots.len() > 4096 { w.slots = Vec.filled<u32>(64, 0) } else { for x in mut w.slots { x = 0 } }
+}
+
+/// Memory held, for budgets.
+pub fn Words.size(w: Words) -> u64 { w.bytes.cap() + w.off.cap() * 4 + w.slots.cap() * 4 }
+
+priv fn find_slot(w: Words, text: [u8]) -> u64 {
+    let mask = w.slots.len() - 1
+    let h = std.hash.xxh64(text, w.seed) & mask
+    while w.slots[h] != 0 && !std.slice.eq(w.at(w.slots[h].to_u64()), text) { h = (h + 1) & mask }
+    h
+}
+
+/// The code of `text`, or 0.
+pub fn Words.find(w: Words, text: [u8]) -> u32 { w.slots[find_slot(w, text)] }
+
+pub fn Words.add(mut w: Words, text: [u8]) -> u32 {
+    let h = find_slot(w, text)
+    if w.slots[h] != 0 { return w.slots[h] }
+    w.bytes.push_bytes(text)
+    w.off.push(w.bytes.len().to_u32())
+    let code = w.len().to_u32()
+    w.slots[h] = code
+    if w.len() * 2 > w.slots.len() { grow_words(mut w) }
+    code
+}
+
+priv fn grow_words(mut w: Words) {
+    let size = w.slots.len() * 4
+    let next = Vec.filled<u32>(size, 0)
+    for code in 1..w.len() + 1 {
+        let h = std.hash.xxh64(w.at(code), w.seed) & (size - 1)
+        while next[h] != 0 { h = (h + 1) & (size - 1) }
+        next[h] = code.to_u32()
+    }
+    w.slots = move next
+}
+
+@derive(Copy, Eq)
+priv enum Tag { Int, Real, Text }
+
+@derive(Copy)
+priv struct Item { row: u32, tag: Tag, bits: u64 }
+
+/// Collects the values of one column. Rows come in order; a later value for the same row replaces the earlier one.
+pub struct Builder {
+    items: Vec<Item>
+    words: Words
+    ints: bool
+    reals: bool
+    texts: bool
+}
+
+pub fn Builder.new(seed: u64) -> Builder { Builder { items: [], words: Words.new(seed), ints: false, reals: false, texts: false } }
+
+priv fn put_item(mut b: Builder, item: Item) {
+    let n = b.items.len()
+    if n > 0 && b.items[n - 1].row == item.row { b.items[n - 1] = item } else { b.items.push(item) }
+}
+
+@inline
+pub fn Builder.int(mut b: Builder, row: u64, x: i64) {
+    b.ints = true
+    put_item(mut b, Item { row: row.to_u32(), tag: .Int, bits: x.to_u64() })
+}
+
+pub fn Builder.real(mut b: Builder, row: u64, x: f64) {
+    if is_whole(x) { return b.int(row, x.to_i64()) }
+    b.reals = true
+    put_item(mut b, Item { row: row.to_u32(), tag: .Real, bits: x.to_bits() })
+}
+
+@inline
+pub fn Builder.text(mut b: Builder, row: u64, text: [u8]) {
+    let code = b.words.add(text)
+    b.code(row, code)
+}
+
+/// `code` is what `intern` gave for the text.
+@inline
+pub fn Builder.code(mut b: Builder, row: u64, code: u32) {
+    b.texts = true
+    put_item(mut b, Item { row: row.to_u32(), tag: .Text, bits: code.to_u64() })
+}
+
+pub fn Builder.intern(mut b: Builder, text: [u8]) -> u32 { b.words.add(text) }
+
+/// Writes a column of `rows` rows to `out` and starts over.
+pub fn Builder.finish(mut b: Builder, rows: u64, mut out: Lane) {
+    out.reset(rows)
+    if !b.items.is_empty() {
+        if b.texts || (b.reals && b.ints && !ints_fit_reals(b)) {
+            finish_text(mut b, mut out)
+        } else if b.reals {
+            finish_real(b, mut out)
+        } else {
+            finish_int(b, mut out)
+        }
+    }
+    if out.codes.len() == 0 { zero_codes(mut out.codes, rows) }
+    b.items.clear()
+    b.words.clear()
+    b.ints = false
+    b.reals = false
+    b.texts = false
+}
+
+priv fn ints_fit_reals(b: Builder) -> bool {
+    for x in b.items { if x.tag is .Int && !is_whole(x.bits.to_i64().to_f64()) { return false } }
+    true
+}
+
+priv fn finish_int(b: Builder, mut out: Lane) {
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for x in b.items {
+        lo = std.num.min(lo, x.bits.to_i64())
+        hi = std.num.max(hi, x.bits.to_i64())
+    }
+    let span = hi.to_u64().wrapping_sub(lo.to_u64())
+    if span < 0xffff_fffe {
+        out.shape = .Int
+        out.base = lo
+        out.top = span + 1
+        zero_codes(mut out.codes, out.rows)
+        for x in b.items { out.codes[x.row.to_u64()] = (x.bits.wrapping_sub(lo.to_u64()) + 1).to_u32() }
+        return
+    }
+    out.shape = .Wide
+    out.wide = Vec.filled<i64>(out.rows, 0)
+    out.there = Vec.filled<u64>((out.rows + 63) / 64, 0)
+    for x in b.items {
+        let row = x.row.to_u64()
+        out.wide[row] = x.bits.to_i64()
+        out.there[row >> 6] = out.there[row >> 6] | 1u64 << (row & 63)
+    }
+}
+
+priv fn finish_real(b: Builder, mut out: Lane) {
+    out.shape = .Real
+    out.reals = Vec.filled<f64>(out.rows, std.f64.NAN)
+    for x in b.items { out.reals[x.row.to_u64()] = if x.tag is .Real { std.f64.from_bits(x.bits) } else { x.bits.to_i64().to_f64() } }
+}
+
+/// Numbers that share a column with text become their JSON text.
+priv fn finish_text(mut b: Builder, mut out: Lane) {
+    out.shape = .Dict
+    zero_codes(mut out.codes, out.rows)
+    for i in 0..b.items.len() {
+        let x = b.items[i]
+        let code = match x.tag {
+            .Text => x.bits.to_u32(),
+            .Int => b.words.add("${x.bits.to_i64()}"),
+            .Real => b.words.add(core.Value.Num(std.f64.from_bits(x.bits)).to_json()),
+        }
+        out.codes[x.row.to_u64()] = code
+    }
+    out.top = b.words.len()
+    std.mem.swap(mut out.dict, mut b.words.bytes)
+    std.mem.swap(mut out.off, mut b.words.off)
+}
