@@ -67,30 +67,6 @@ priv fn split_reports(s: view store.Store, t: Turn, a: Asked, by: Vec<Option<cor
     out
 }
 
-/// A site as a list shows it.
-@derive(Eq, Show)
-pub struct SiteLine {
-    pub site: core.Site
-    /// Of production.
-    pub mode: core.IdMode
-    /// The newest event of production.
-    pub last: Option<i64>
-}
-
-/// Every site the caller may see, without the archived ones unless asked for.
-pub fn Desk.site_lines(_d: view Desk, s: view store.Store, who: core.Access, archived: bool) -> Vec<SiteLine> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    who.need(.ConfigRead)?
-    let all = s.catalog()
-    let out: Vec<SiteLine> = []
-    for x in all.sites {
-        if !who.sees(x) || (x.archived && !archived) { continue }
-        let set = dataset_of(all, x.slug, .Prod)?
-        out.push(SiteLine { site: x.clone(), mode: set.id_mode, last: s.health(set.id, 1)?.last_event })
-    }
-    out.sort_by { a, b => a.site.name.cmp(b.site.name) }
-    out
-}
-
 /// What came in for one environment of a site in the last 7 days.
 @derive(Eq, Show)
 pub struct Arrived {

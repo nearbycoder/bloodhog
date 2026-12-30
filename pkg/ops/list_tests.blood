@@ -1,0 +1,58 @@
+/// The list of sites with its states and filters, and who can be linked to whom.
+namespace ops
+
+test "the list says which sites send, stopped or never began, and narrows to them" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        // Without email, too: the list has to know it all the same.
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let shop = make(d, s, "shop", "apps", ["convert=sign_up"])?
+        let blog = make(d, s, "blog", "docs", [], .Views)?
+        let quiet = make(d, s, "quiet", "docs", [])?
+        for slug in ["new", "old"] { let _ = make(d, s, slug, "apps", [])? }
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { clear: ["tags"], domains: ["fresh.example"], keep_days: .Some(400), ..act(.Update, "new") })?
+        let _ = d.sites_write(s, admin(), act(.Archive, "old"))?
+        steadily(s, shop, 960, 8, 0, 24, NOON - 3 * HOUR)?
+        steadily(s, blog, 960, 8, 0, 24, NOON)?
+        put(s, quiet, [event(1, "$$pageview", "ann", NOON - 9 * DAY)])?
+        assert d.watch_sites(s, 0)? == 0
+        let all = d.site_lines(s, admin(), true)?
+        assert std.text.join(["${x.site.slug} ${std.text.show(x.state).replace("SiteState.", "")}" for x in all], ", ") == "blog Sending, new Waiting, old Archived, quiet Sending, shop Stopped"
+        assert all[0].mode is .Views && all[1].keep_days == 400 && all[1].last is .None && all[4].last == .Some(NOON - 3 * HOUR - 90_000)
+        let narrow = [(w.clone(), [x.site.slug.clone() for x in all if x.fits(SiteFilter { narrow: Narrow.parse(w) }, NOON)]) for w in ["", "sending", "stopped", "waiting", "archived", "quiet", "no-goal", "huh"]]
+        assert narrow == [("", ["blog", "new", "quiet", "shop"]), ("sending", ["blog", "quiet"]), ("stopped", ["shop"]), ("waiting", ["new"]), ("archived", ["old"]), ("quiet", ["quiet"]), ("no-goal", ["blog", "new", "quiet"]), ("huh", ["blog", "new", "quiet", "shop"])]
+        for (f, want) in [(SiteFilter { words: "FRESH ex" }, "new"), (SiteFilter { words: "docs qui" }, "quiet"), (SiteFilter { tag: "docs" }, "blog quiet"), (SiteFilter { tag: "doc" }, ""), (SiteFilter { tag: "-" }, "new"), (SiteFilter { mode: .Some(.Views) }, "blog")] {
+            assert std.text.join([x.site.slug.clone() for x in all if x.fits(f, NOON)], " ") == want
+        }
+        // An event ends the silence at once, not at the next look.
+        put(s, shop, [event(2, "$$pageview", "ann", NOON + 1_000)])?
+        assert d.site_lines(s, admin(), false)?.find({ x => x.site.slug == "shop" }) is .Some(x) && x.state is .Sending
+    }
+}
+
+test "a page sees who is linked, who can be, and why somebody cannot" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        for name in ["a", "b", "c", "d", "e"] { let _ = d.sites_write(s, admin(), core.SitesWriteArgs { controller: .Some(if name == "e" { "Acme" } else { "Ann" }), tags: if name == "c" { [] } else { ["mine"] }, ..act(.Create, name) })? }
+        let x = d.link_facts(s, admin(), "a")?
+        assert x.linked.is_empty() && x.can_change && [(o.0.slug.clone(), o.1.clone()) for o in x.others] == [("b", ""), ("c", ""), ("d", ""), ("e", "somebody else is responsible for its data")]
+        let _ = d.link_more(s, admin(), "a", "b")?
+        let _ = d.link_more(s, admin(), "b", "c")?
+        assert s.link_groups().len() == 1 && s.link_groups()[0].1 == ["a", "b", "c"]
+        let seen = d.link_facts(s, admin(), "d")?
+        assert [o.1.clone() for o in seen.others] == ["it is linked to other sites", "it is linked to other sites", "it is linked to other sites", "somebody else is responsible for its data"]
+        assert code_of(try d.link_more(s, admin(), "d", "a")) == "conflict" && code_of(try d.link_more(s, admin(), "d", "e")) == "forbidden"
+        // Whoever does not see all of a group is told how many are missing, and changes nothing.
+        let few = core.Access { sites: [.Tag("mine")], ..admin() }
+        let part = d.link_facts(s, few, "a")?
+        assert [x.slug.clone() for x in part.linked] == ["b"] && part.hidden == 1 && !part.can_change
+        assert code_of(try d.link_more(s, few, "a", "d")) == "forbidden"
+        let editor = core.Access { scopes: core.Role.Admin.scopes(), ..admin() }
+        assert !d.link_facts(s, editor, "a")?.can_change && code_of(try d.link_more(s, editor, "a", "d")) == "forbidden"
+        let _ = d.sites_write(s, admin(), act(.Unlink, "a"))?
+        assert s.link_groups()[0].1 == ["b", "c"]
+    }
+}

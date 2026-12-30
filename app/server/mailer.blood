@@ -53,6 +53,14 @@ priv fn send_next(app: view App) -> Option<i64> needs { Courier, std.sys.Fs, std
 @derive(Copy)
 priv struct Mailer { up_since: i64, hold: i64 = 0, weeks_at: i64 = 0, sites_at: i64 = 0 }
 
+/// Looks which sites have stopped. The list of sites shows it, also where nobody gets mails.
+priv fn site_round(app: view App, mut t: Mailer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if now_ms() < t.sites_at { return }
+    t.sites_at = now_ms() + SITES_EVERY_MS
+    // A server that takes no events must not blame the sites.
+    if app.pulse.now().ready { noted("alerts", try { let _ = app.desk.watch_sites(app.store, t.up_since)? }) } else { t.up_since = now_ms() }
+}
+
 /// One look at everything. A failure of one part does not keep the others.
 priv fn mail_round(app: view App, mut t: Mailer) needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     noted("new passwords", try app.desk.send_resets(app.store))
@@ -60,11 +68,7 @@ priv fn mail_round(app: view App, mut t: Mailer) needs { Courier, std.sys.Fs, st
         t.weeks_at = now_ms() + WEEKS_EVERY_MS
         noted("weekly summary", try { let _ = app.desk.send_weeks(app.store)? })
     }
-    if now_ms() >= t.sites_at {
-        t.sites_at = now_ms() + SITES_EVERY_MS
-        // A server that takes no events must not blame the sites.
-        if app.pulse.now().ready { noted("alerts", try { let _ = app.desk.watch_sites(app.store, t.up_since)? }) } else { t.up_since = now_ms() }
-    }
+    site_round(app, mut t)
     while now_ms() >= t.hold && !app.pulse.is_ending() {
         match try send_next(app) {
             .Ok(.None) => return,
@@ -83,11 +87,10 @@ priv fn noted(what: str, r: Result<(), core.Error>) needs { std.Log } { if r is 
 priv fn run_mailer(app: view App) needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let setup = app.desk.mail_setup()
     std.Log.info(setup.text())
-    if !setup.is_on() { return }
     let t = Mailer { up_since: now_ms() }
     // The first round of upkeep says whether the server is ready.
     t.sites_at = now_ms() + WEEKS_EVERY_MS
-    while rest(app, 1_000) { mail_round(app, mut t) }
+    while rest(app, 1_000) { if setup.is_on() { mail_round(app, mut t) } else { site_round(app, mut t) } }
 }
 
 /// Sends a mail at once, past the outbox, so that whoever set email up sees what the service says. One at a time.
