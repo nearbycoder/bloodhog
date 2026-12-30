@@ -386,7 +386,7 @@ priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<
         v.el("thead") { v =>
             v.el("tr") { v =>
                 column(mut v, s.tab)
-                column(mut v, p.crowd())
+                column(mut v, p.crowd(), "crowd")
                 if !goal.is_empty() {
                     column(mut v, "@$goal")
                     column(mut v, "Rate")
@@ -412,8 +412,8 @@ priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<
     }
 }
 
-priv fn column(mut v: web.View<web.Empty>, text: str) {
-    v.el("th") { v =>
+priv fn column(mut v: web.View<web.Empty>, text: str, class: str = "") {
+    v.el("th", class: class) { v =>
         v.attr("scope", "col")
         v.text(text)
     }
@@ -508,7 +508,7 @@ priv fn goal_table(mut v: web.View<web.Empty>, p: SitePage, crowd: f64, chosen: 
         v.el("thead") { v =>
             v.el("tr") { v =>
                 column(mut v, "Goal")
-                column(mut v, if crowd > 0.0 || p.blind() { p.crowd() } else { "People" })
+                column(mut v, if crowd > 0.0 || p.blind() { p.crowd() } else { "People" }, "crowd")
                 column(mut v, "Change")
                 if crowd > 0.0 { column(mut v, "Rate") }
             }

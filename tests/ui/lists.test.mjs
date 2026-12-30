@@ -61,6 +61,19 @@ test('where only some visitors are known, a list has the rows with the largest n
     for (const [what, number] of rows) assert.equal(number, count[what], what)
     assert.equal(more, `and ${seen - 10} more`, name)
   }
+  // What the numbers are is said in full, on every screen and in a wide font too.
+  for (const font of ['', 'Verdana, "DejaVu Sans", sans-serif']) {
+    for (const width of [1440, 1101, 1024, 768, 390, 320]) {
+      await page.look({ width })
+      const heads = await page.run(`(() => {
+        document.documentElement.style.fontFamily = ${JSON.stringify(font)}
+        return [...document.querySelectorAll('.list thead th')].filter(e => e.getClientRects().length && e.textContent === 'Visitors or views').map(e => [e.scrollWidth - e.clientWidth, e.scrollHeight - e.clientHeight])
+      })()`)
+      assert.equal(heads.length, 4, 'three lists and the goals')
+      for (const cut of heads) assert.ok(cut[0] <= 0 && cut[1] <= 0, `the title is cut by ${cut} px at ${width} in ${font || 'the font of the system'}`)
+    }
+  }
+  await page.look()
   const live = await page.run(`[...document.querySelectorAll('.live-panel .list')].at(-1).innerText`)
   assert.match(live, /\/huge\s+60/)
   const { rows } = await s.op('query', { kind: 'web', sites: ['partly'], by: 'referrer', from: '7d', limit: 1 })

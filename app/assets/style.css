@@ -205,7 +205,9 @@ thead th { color: var(--soft); font-size: 12px; font-weight: 500; }
 .list { font-size: 13.5px; margin-top: 2px; }
 .list th, .list td { padding: 4px 0; height: 29px; }
 .list td, .list thead th:not(:first-child) { text-align: right; width: 72px; padding-left: 6px; white-space: nowrap; }
-.list thead th:not(:first-child) { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
+.list thead th { vertical-align: bottom; } .list thead th:not(:first-child) { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
+/* What the numbers count is said in full: "Visitors or views" takes two lines. */
+.list thead th.crowd:nth-child(2) { white-space: normal; line-height: 1.25; }
 .list td:last-child:not(:nth-child(2)), .list thead th:last-child:not(:nth-child(2)) { width: 58px; }
 .list .of { width: 74px !important; }
 .goals td:nth-child(3), .goals thead th:nth-child(3) { width: 88px !important; }
