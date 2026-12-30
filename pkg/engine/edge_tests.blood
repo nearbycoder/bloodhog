@@ -161,11 +161,13 @@ test "a page load carries its source to the goal it reached" {
     }
     let stored = store_world(w, 9)?
     let c = Case { world: w, stored, now: START + core.DAY_MS }
-    let got = ask_engine(c, test_ask(c, core.Query { kind: .Web, events: ["play"], by: .Some("referrer"), from: "2026-10-01", tz: .Some("UTC") }, [0])?)?
-    let .Visits(v) = got.data else { assert false; return }
-    let news = v.rows.find_index({ x => x.key == core.Slice.Is("news.example") }) ?? 9
-    assert v.rows[news].now == core.Visit { views: 10, converted: 6, engaged_ms: 40_000 }
-    assert v.total.now == core.Visit { views: 30, converted: 8, engaged_ms: 120_000 }
+    for batch in [400_000u64, 7] {
+        let got = ask_engine(c, test_ask(c, core.Query { kind: .Web, events: ["play"], by: .Some("referrer"), from: "2026-10-01", tz: .Some("UTC") }, [0], false, batch)?)?
+        let .Visits(v) = got.data else { assert false; return }
+        let news = v.rows.find_index({ x => x.key == core.Slice.Is("news.example") }) ?? 9
+        assert v.rows[news].now == core.Visit { views: 10, converted: 6, engaged_ms: 40_000, loads: 10 }
+        assert v.total.now == core.Visit { views: 30, converted: 8, engaged_ms: 120_000, loads: 30 }
+    }
 }
 
 test "a thousand datasets are one line each" {
@@ -250,10 +252,10 @@ test "views of visitors whose address did not arrive are counted as views, with 
     let c = Case { world: w, stored: store_world(w, 3)?, now: START + core.DAY_MS }
     let got = ask_engine(c, test_ask(c, core.Query { by: .Some("referrer"), ..base.clone() })?)?
     let .Visits(v) = got.data else { assert false; return }
-    assert v.total.now == core.Visit { views: 12, converted: 3 }
+    assert v.total.now == core.Visit { views: 12, converted: 3, loads: 12 }
     let news = v.rows.find_index({ x => x.key == core.Slice.Is("news.example") }) ?? 9
     // Page loads 0 and 4 went on to play.
-    assert v.rows[news].now == core.Visit { views: 5, converted: 2 }
+    assert v.rows[news].now == core.Visit { views: 5, converted: 2, loads: 5 }
     assert got.about.notes.any({ n => n.contains("12 page loads of site-1") && n.contains("X-Forwarded-For") })
     let pages = ask_engine(c, test_ask(c, core.Query { by: .Some("page"), where: ["referrer=news.example"], ..base.clone() })?)?
     let .Visits(p) = pages.data else { assert false; return }
@@ -268,7 +270,7 @@ test "views of visitors whose address did not arrive are counted as views, with 
     assert u.series[0].total == core.Cell.Int(0) && users.about.notes.any({ n => n.contains("3 events match, but none says who did it") })
 }
 
-test "where some visitors are known, page loads without one add views but no conversions" {
+test "a goal counts each known visitor once and each page load without one, in every report" {
     let w = World { rows: [], parts: 1, days: 2 }
     for i in 0..4u64 {
         for name in [1u32, 10] {
@@ -284,5 +286,51 @@ test "where some visitors are known, page loads without one add views but no con
     let c = Case { world: w, stored: store_world(w, 3)?, now: START + core.DAY_MS }
     let got = ask_engine(c, test_ask(c, core.Query { kind: .Sessions, events: ["play"], from: "2026-10-01", tz: .Some("UTC") })?)?
     let .Visits(v) = got.data else { assert false; return }
-    assert v.total.now.views == 4 && v.total.now.visitors == 1 && v.total.now.sessions == 1 && v.total.now.converted == 1
+    assert v.total.now == core.Visit { views: 4, visitors: 1, sessions: 1, duration_ms: 9, converted: 4, loads: 3 }
+    let trend = core.Query { kind: .Trend, events: ["play"], from: "2026-10-01", tz: .Some("UTC"), interval: .Total }
+    let all = ask_engine(c, test_ask(c, core.Query { measure: "conversions", ..trend.clone() })?)?
+    let .Trend(n) = all.data else { assert false; return }
+    assert n.series[0].total == core.Cell.Int(4) && all.about.notes.is_empty()
+    // Users are people only, and the answer says what it leaves out.
+    let users = ask_engine(c, test_ask(c, trend)?)?
+    let .Trend(u) = users.data else { assert false; return }
+    assert u.series[0].total == core.Cell.Int(1) && users.about.notes.any({ x => x.contains("3 events match") && x.contains("measure conversions") || x.contains("Measure conversions") })
+}
+
+test "visits read in batches equal those read at once, also page loads" {
+    let c = new_case(77, 3_000, 2, 30)?
+    for q in [
+        core.Query { kind: .Web, events: ["play"], by: .Some("props.url"), from: "30d", compare: .Previous },
+        core.Query { kind: .Web, events: ["@buy"], by: .Some("referrer"), from: "30d" },
+        core.Query { kind: .Sessions, events: ["play"], from: "30d", where: ["props.plan=pro"], compare: .Previous },
+    ] {
+        let whole = ask_engine(c, test_ask(c, q, [1])?)?
+        for batch in [1u64, 40, 500] {
+            let parts = ask_engine(c, test_ask(c, q, [1], false, batch)?)?
+            assert parts == whole
+        }
+    }
+}
+
+test "page loads and visits are counted in little memory, however many there are" {
+    let w = World { rows: [], parts: 1, days: 40 }
+    let step = 40 * core.DAY_MS / 40_000
+    for i in 0..40_000u64 {
+        let row = loose_row(i.to_i64() * step, 1, "v$i", "/", if i % 4 == 0 { "news.example" } else { "" })
+        row.ids.aid = (i % 30 + 10).to_u32()
+        row.ids.session = i + 1
+        row.event.id_kind = .Device
+        w.rows.push(row)
+    }
+    let c = Case { world: w, stored: store_world(w, 3)?, now: START + 40 * core.DAY_MS }
+    let modes: Vec<Vec<u64>> = [[0], []]
+    for views in modes {
+        for by in ["", "referrer", "page"] {
+            let ask = test_ask(c, core.Query { kind: if by.is_empty() { .Sessions } else { .Web }, by: if by.is_empty() { .None } else { .Some(by.clone()) }, from: "2026-10-01", tz: .Some("UTC") }, views)?
+            // All at once they take seven.
+            ask.memory = ask.size() + 3 * 1_048_576
+            let .Visits(v) = ask_engine(c, ask)?.data else { assert false; return }
+            assert v.total.now.views == 40_000 && v.total.now.sessions + v.total.now.loads == 40_000
+        }
+    }
 }

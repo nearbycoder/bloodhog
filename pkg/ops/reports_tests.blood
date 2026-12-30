@@ -49,7 +49,12 @@ test "a site whose visitors came without an address is counted by its views, wit
         put(s, set, events)?
         let a = d.overview(s, admin(), core.OverviewArgs {})?
         assert cell(a, "shop", "views") == "4" && !a.cols.contains("visitors") && cell(a, "shop", "conversions") == "1" && cell(a, "shop", "rate") == "25%"
-        assert note(a, "4 page loads of shop came without the visitor's address")
+        assert note(a, "4 page loads of shop came without a visitor")
+        // Then one visitor is known. Nothing that was reached before is taken back.
+        put(s, set, [event(90, "$$pageview", "ann", NOON - 8_000)])?
+        let b = d.overview(s, admin(), core.OverviewArgs {})?
+        assert cell(b, "shop", "visitors") == "1" && cell(b, "shop", "views") == "5" && cell(b, "shop", "conversions") == "1" && cell(b, "shop", "rate") == "20%"
+        assert note(b, "views that led to it where the visitor is not known")
     }
 }
 

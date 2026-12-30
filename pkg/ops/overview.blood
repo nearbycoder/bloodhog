@@ -15,7 +15,7 @@ priv struct Line {
     /// Everybody who was active, also in an app that has no pages and no sessions.
     people: u64 = 0
     people_before: u64 = 0
-    /// How many of them did the goal, or how often where nobody is told apart.
+    /// How many of them did the goal, and how many page loads without a visitor led to it.
     converted: u64 = 0
     events: u64 = 0
     errors: u64 = 0
@@ -41,7 +41,7 @@ pub fn Desk.overview(d: view Desk, s: view store.Store, who: core.Access, a: cor
     if about.mixed_zones { notes.push("each site uses its own days") }
     if about.excluded.note() is .Some(n) { notes.push(n) }
     if lines.any({ l => l.has_goal }) {
-        let whose = if !lines.any({ l => l.blind }) { "visitors who did @$MAIN_GOAL" } else if lines.all({ l => l.blind }) { "views that led to @$MAIN_GOAL" } else { "visitors who did @$MAIN_GOAL, or views that led to it where only views are counted" }
+        let whose = if !lines.any({ l => l.blind || l.now.loads > 0 }) { "visitors who did @$MAIN_GOAL" } else if lines.all({ l => l.blind }) { "views that led to @$MAIN_GOAL" } else { "visitors who did @$MAIN_GOAL, and views that led to it where the visitor is not known" }
         notes.push("conversions are $whose, and rate is their share")
         if link_note(at.sites, [.Goal(MAIN_GOAL.clone())]) is .Some(n) { notes.push(n) }
         if lines.any({ l => !l.has_goal }) { notes.push("without conversions: sites that have no goal $MAIN_GOAL. Set it with sites_write update SITE --goals $MAIN_GOAL=EVENT") }
@@ -68,19 +68,17 @@ priv fn fill_lines(s: view store.Store, t: Turn, a: core.OverviewArgs, mut lines
             }
         }
     }
-    for blind in [false, true] {
-        let ids = [l.dataset for l in lines if l.blind == blind]
-        let measure = if blind { "events" } else { "users" }
-        if !blind && !ids.is_empty() {
-            let people = report(s, t, ids, core.Query { kind: .Trend, compare: .Previous, ..base.clone() }.check(now)?)?
-            for (i, n) in site_counts(people, lines) { lines[i].people = n }
-            for (i, n) in counts_before(people, lines) { lines[i].people_before = n }
-            for i in 0..lines.len() { if lines[i].people == 0 && lines[i].now.views > 0 { lines[i].blind = true } }
-        }
-        // Sites without the goal would refuse the question.
-        let asked = [l.dataset for l in lines if l.blind == blind && l.has_goal]
-        if asked.is_empty() { continue }
-        let done = report(s, t, asked, core.Query { kind: .Trend, measure, events: ["@$MAIN_GOAL"], ..base.clone() }.check(now)?)?
+    let ids = [l.dataset for l in lines if !l.blind]
+    if !ids.is_empty() {
+        let people = report(s, t, ids, core.Query { kind: .Trend, compare: .Previous, ..base.clone() }.check(now)?)?
+        for (i, n) in site_counts(people, lines) { lines[i].people = n }
+        for (i, n) in counts_before(people, lines) { lines[i].people_before = n }
+        for i in 0..lines.len() { if lines[i].people == 0 && lines[i].now.views > 0 { lines[i].blind = true } }
+    }
+    // Sites without the goal would refuse the question.
+    let asked = [l.dataset for l in lines if l.has_goal]
+    if !asked.is_empty() {
+        let done = report(s, t, asked, core.Query { kind: .Trend, measure: "conversions", events: ["@$MAIN_GOAL"], ..base.clone() }.check(now)?)?
         for (i, n) in site_counts(done, lines) { lines[i].converted = n }
     }
     let events = report(s, t, all, core.Query { kind: .Trend, measure: "events", compare: .Previous, ..base.clone() }.check(now)?)?
@@ -132,7 +130,7 @@ priv fn line_cells(l: Line, zone: core.Zone) -> Vec<core.Cell> {
         if l.blind { .Empty } else { core.Cell.count(l.now.sessions) },
         core.Cell.count(l.now.views),
         if l.has_goal { core.Cell.count(l.converted) } else { .Empty },
-        if l.has_goal { core.Cell.share(l.converted, crowd(l)) } else { .Empty },
+        if l.has_goal { core.Cell.share(l.converted, crowd(l) + if l.blind { 0 } else { l.now.loads }) } else { .Empty },
         cash,
         core.Cell.count(l.events),
         core.Cell.count(l.errors),

@@ -25,7 +25,7 @@ priv fn SitePage.blind(p: SitePage) -> bool { p.mode is .Views || is_nameless(p.
 priv fn SitePage.path(p: SitePage) -> str { "/sites/${p.site.slug}" }
 
 /// What the rows of a list count.
-priv fn SitePage.crowd(p: SitePage) -> str { if p.blind() { "Views" } else { "Visitors" } }
+priv fn SitePage.crowd(p: SitePage) -> str { if p.blind() { "Views" } else if is_mixed(p.mode, p.first) { "Visitors or views" } else { "Visitors" } }
 
 /// How visitors are told apart, in two or three words.
 pub fn mode_name(m: core.IdMode) -> str {
@@ -85,7 +85,7 @@ priv fn hidden_note(h: Hidden) -> Option<Note> {
     let some = if h.events * 20 >= h.of * 19 { "Visitors cannot be told apart" } else { "Some visitors cannot be told apart" }
     .Some(Note {
         text: "$some, because their address does not reach this server: ${charts.grouped(h.events)} events in the last 7 days came without one.",
-        fix: "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are. Until then these events count as views only.",
+        fix: "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are. Until then these events count as views, and each view that reached a goal counts for itself.",
     })
 }
 
@@ -390,7 +390,7 @@ priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<
         }
         v.el("tbody") { v =>
             for r in rows {
-                if r.count == 0 { continue }
+                if r.count == 0 && r.hits == 0 { continue }
                 v.el("tr") { v =>
                     v.el("th") { v =>
                         v.attr("scope", "row")
@@ -485,7 +485,7 @@ priv fn goals(mut v: web.View<web.Empty>, p: SitePage) {
             failed(mut v, e)
             if p.rest.get(.Goals) is .None { return }
         }
-        let crowd = if p.blind() { visit_figure(visits_of(p.first.get(.Visits)), "views").now ?? 0.0 } else { trend_figure(trend_of(p.first.get(.People)), false).now ?? 0.0 }
+        let crowd = (crowd_of(p.mode, p.first) ?? 0).to_f64()
         // Events of a backend have no source, so there is nothing to split them by.
         if is_quiet(p.first) {
             goal_table(mut v, p, crowd, chosen)
@@ -503,7 +503,7 @@ priv fn goal_table(mut v: web.View<web.Empty>, p: SitePage, crowd: f64, chosen: 
         v.el("thead") { v =>
             v.el("tr") { v =>
                 column(mut v, "Goal")
-                column(mut v, if p.blind() { "Times" } else if crowd > 0.0 { "Visitors" } else { "People" })
+                column(mut v, if crowd > 0.0 { p.crowd() } else { "People" })
                 column(mut v, "Change")
                 if crowd > 0.0 { column(mut v, "Rate") }
             }
@@ -532,13 +532,18 @@ priv fn goal_table(mut v: web.View<web.Empty>, p: SitePage, crowd: f64, chosen: 
 }
 
 priv fn goal_sources(mut v: web.View<web.Empty>, p: SitePage, goal: str) {
+    v.h3(class: "over-list") { v => v.text("Sources of @$goal") }
+    if p.rest.error(.Sources) is .Some(e) {
+        failed(mut v, e)
+        return
+    }
     let (rows, _) = rows_of(p.rest.get(.Sources), p.blind())
     rows = [r.clone() for r in rows if r.hits > 0]
     rows.sort_by { a, b => b.hits.cmp(a.hits) }
     rows.truncate(5)
-    v.h3(class: "over-list") { v => v.text("Sources of @$goal") }
     if rows.is_empty() {
-        nothing(mut v, "Nobody reached this goal in this range.")
+        let none = goal_figure(p.rest, "@$goal", false).now == .Some(0.0)
+        nothing(mut v, if none { "Nobody reached this goal in this range." } else { "Not known: nothing that reached this goal belongs to a visit or a page of this range." })
         return
     }
     let most = rows[0].hits

@@ -60,7 +60,7 @@ priv fn compared(p: Plan) -> bool { !(p.compare is .None) }
 priv fn trend_table(t: Trend, a: About, p: Plan) -> Table {
     let measure = p.measure.text()
     let several = t.series.any({ s => s.name != t.series[0].name })
-    let once = p.measure is .Users | .Sessions
+    let once = p.measure is .Users | .Sessions | .Conversions
     if p.by is .None && !(p.interval is .Total) {
         let out = table([key_name(p)])
         for s in t.series { out.cols.push(s.name.clone()) }
@@ -185,7 +185,7 @@ priv fn visit_cells(now: Visit, before: Option<Visit>, goal: bool, compare: bool
         // Without visits it is the time of each view.
         Cell.mean(now.engaged_ms.to_f64() / 1000.0, if now.sessions == 0 { now.views } else { now.sessions }),
     ]
-    if goal { add_cells(mut out, [Cell.count(now.converted), Cell.share(now.converted, now.visitors)]) }
+    if goal { add_cells(mut out, [Cell.count(now.converted), Cell.share(now.converted, now.visitors + now.loads)]) }
     if compare {
         let old: Cell = match before { .Some(b) => Cell.count(b.visitors), .None => .Empty }
         out.push(old.clone())
@@ -211,7 +211,10 @@ priv fn visits_table(v: Visits, a: About, p: Plan) -> Table {
         let now = Cell.count(t.visitors)
         out.notes.push("whole range: ${plural(t.visitors, "visitor")}${change_text(now, before, a.before_dates)}, ${plural(t.sessions, "session")}, ${plural(t.views, "view")}. Visitors are counted once, so not the sum of the rows")
     }
-    if v.goal is .Some(g) { out.notes.push("converted are visitors that did $g") }
+    if v.goal is .Some(g) {
+        let blind = v.total.now.loads
+        out.notes.push(if blind == 0 { "converted are visitors that did $g" } else { "converted are visitors that did $g, each once, and page loads without a visitor that led to it. rate is their share of all visitors and of the ${plural(blind, "page load")} without one" })
+    }
     push_capped(mut out, v.values, by_name(p))
     out
 }

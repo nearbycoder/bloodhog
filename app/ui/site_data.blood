@@ -64,8 +64,10 @@ pub fn metric_of(mode: core.IdMode, l: Look, first: Answers) -> str {
     if is_quiet(first) { "events" } else if blind { "views" } else { "people" }
 }
 
-/// Events, but no page view and nobody who could be counted: a backend, or a job.
+/// Events, but no page view and nobody who could be counted: a backend, or a job. An answer that failed says
+/// nothing about what a site is, so then the page keeps its shape and shows what went wrong.
 pub fn is_quiet(first: Answers) -> bool {
+    for at in [Ask.People, .Visits] { if first.error(at) is .Some(_) { return false } }
     let people = trend_figure(trend_of(first.get(.People)), false).now ?? 0.0
     let views = visit_figure(visits_of(first.get(.Visits)), "views").now ?? 0.0
     let all = trend_figure(trend_of(first.get(.All)), false).now ?? 0.0
@@ -75,7 +77,7 @@ pub fn is_quiet(first: Answers) -> bool {
 /// A site that counts visitors and has views, but could tell nobody apart. It is shown like one that
 /// counts views, and says why.
 pub fn is_nameless(mode: core.IdMode, first: Answers) -> bool {
-    if mode is .Views || first.get(.People) is .None { return false }
+    if mode is .Views || first.get(.People) is .None || first.get(.Visits) is .None { return false }
     let people = trend_figure(trend_of(first.get(.People)), false).now ?? 0.0
     let views = visit_figure(visits_of(first.get(.Visits)), "views").now ?? 0.0
     people == 0.0 && views > 0.0
@@ -110,8 +112,7 @@ pub fn more_questions(site: core.Site, mode: core.IdMode, l: Look, metric: str, 
     let base = base_query(site, l)
     let goal = goal_of(site, l)
     let goals: Vec<str> = if goal.is_empty() { [] } else { ["@$goal"] }
-    let actors = if blind { "events" } else { "users" }
-    let hits = core.Query { measure: actors.clone(), events: goals.clone(), ..base.clone() }
+    let hits = core.Query { measure: "conversions", events: goals.clone(), ..base.clone() }
     let out: Vec<(Ask, core.Query)> = [
         (.Revenue, core.Query { kind: .Revenue, compare, interval: .Total, ..base.clone() }),
         (.Events, core.Query { measure: "events", by: .Some("event"), ..base.clone() }),
@@ -120,7 +121,7 @@ pub fn more_questions(site: core.Site, mode: core.IdMode, l: Look, metric: str, 
         out.push((.Goal, core.Query { compare, ..hits.clone() }))
         for part in 0..(site.goals.len() + core.MAX_STEPS - 1) / core.MAX_STEPS {
             let names = ["@${site.goals[i].name}" for i in part * core.MAX_STEPS..std.num.min(site.goals.len(), (part + 1) * core.MAX_STEPS)]
-            out.push((.Goals, core.Query { measure: actors.clone(), events: names, compare, interval: .Total, ..base.clone() }))
+            out.push((.Goals, core.Query { measure: "conversions", events: names, compare, interval: .Total, ..base.clone() }))
         }
     }
     if l.compare {
@@ -220,14 +221,27 @@ priv fn buckets_of(r: core.Report) -> Vec<core.Bucket> {
     match r.data { .Trend(t) => t.buckets.clone(), .Visits(v) => v.buckets.clone(), _ => [] }
 }
 
+/// Whom a goal is counted among: every visitor, and every page load without one. `.None` when that is not known.
+priv fn crowd_of(mode: core.IdMode, first: Answers) -> Option<u64> {
+    let .Some(v) = visits_of(first.get(.Visits)) else { return .None }
+    if mode is .Views || is_nameless(mode, first) { return .Some(v.total.now.views) }
+    let .Some(people) = trend_figure(trend_of(first.get(.People)), false).now else { return .None }
+    .Some(people.to_u64() + v.total.now.loads)
+}
+
+/// Some visitors are known and others are not, because of their address or because their events came late.
+priv fn is_mixed(mode: core.IdMode, first: Answers) -> bool {
+    !(mode is .Views) && !is_nameless(mode, first) && visits_of(first.get(.Visits)) is .Some(v) && v.total.now.loads > 0
+}
+
 /// A row of a list: what it is, how much of it, and how many of those did the goal.
 @derive(Eq, Show)
 priv struct Row { key: core.Slice, count: u64, hits: u64 }
 
-/// Rows of a split of views or visitors, largest first, and how many values there are in all.
+/// Rows of a split of views, or of visitors and page loads without one, and how many values there are in all.
 priv fn rows_of(r: Option<core.Report>, blind: bool) -> (Vec<Row>, u64) {
     let .Some(v) = visits_of(r) else { return ([], 0) }
-    ([Row { key: x.key.clone(), count: if blind { x.now.views } else { x.now.visitors }, hits: x.now.converted } for x in v.rows], v.values)
+    ([Row { key: x.key.clone(), count: if blind { x.now.views } else { x.now.visitors + x.now.loads }, hits: x.now.converted } for x in v.rows], v.values)
 }
 
 /// Whether anything of a list is known, such as a country behind a proxy that names it.

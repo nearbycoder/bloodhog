@@ -31,6 +31,6 @@ pub fn run(ask: Ask) -> core.Report needs { Shelf } fails { core.Error } {
 priv fn daily_note(p: core.Plan, axis: Axis) -> Option<str> {
     if p.kind is .Retention | .Lifecycle && p.actor is .Person { return .Some("visitors without a lasting id are left out, because they cannot be recognised on another day") }
     let long = axis.frames.any({ f => f.range.to - f.range.from > 25 * core.HOUR_MS })
-    let counts_people = p.kind is .Sessions | .Web | .Overlap | .Funnel | .Errors || (p.kind is .Trend && p.measure is .Users)
+    let counts_people = p.kind is .Sessions | .Web | .Overlap | .Funnel | .Errors || (p.kind is .Trend && p.measure is .Users | .Conversions)
     if long && counts_people && p.actor is .Person { .Some("visitors without a lasting id count once for each day they come") } else { .None }
 }

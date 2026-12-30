@@ -1,0 +1,65 @@
+/// What the page of a site says when answers are missing, and when only some visitors are known.
+namespace ui
+
+priv fn report_of(move data: core.Data) -> core.Report {
+    core.Report { about: core.About { sites: ["a"], zone: "UTC", mixed_zones: false, range: core.Range { from: 0, to: 1 }, dates: "2026-12-01 to 2026-12-02", before_dates: .None }, data }
+}
+
+priv fn count_of(name: str, n: i64) -> core.Report { report_of(.Trend(core.Trend { buckets: [], series: [core.Series { name: name.clone(), key: .All, points: [], total: .Int(n) }] })) }
+
+priv fn visits_with(v: core.Visit, key: core.Slice) -> core.Report {
+    let row = core.VisitRow { key: key.clone(), now: v }
+    report_of(.Visits(core.Visits { buckets: [], rows: [row.clone()], total: row, values: 1 }))
+}
+
+priv fn page_of(mode: core.IdMode, first: Answers, rest: Answers) -> str fails { core.Error } {
+    let site = core.Site { slug: "a", name: "A", goals: [core.Goal.parse("convert=buy")?] }
+    let l = Look { compare: false }
+    let p = SitePage { site, mode, look: l, metric: metric_of(mode, l, first), first: first.clone(), rest: rest.clone(), live: "", others: [], elsewhere: [], fresh: false }
+    text_of(site_page(frame(), p))
+}
+
+priv fn too_much() -> core.Error { core.Error.new(.TooExpensive, "this query needs more than 256 MiB of memory", "ask for a shorter range") }
+
+test "an answer that failed is shown as that, and never makes a site look like another kind" {
+    for mode in [core.IdMode.Views, .Persistent] {
+        let first = Answers.new()
+        first.add(.Visits, .Err(too_much()))
+        first.add(.All, .Ok(count_of("all events", 2_000_000)))
+        first.add(.People, .Err(too_much()))
+        assert !is_quiet(first) && !is_nameless(mode, first) && crowd_of(mode, first) is .None
+        let html = page_of(mode, first, Answers.new())?
+        assert html.contains("needs more than 256 MiB") && html.contains(if mode is .Views { ">Views<" } else { ">Visitors<" })
+        for name in ["Where they come from", "What they look at", "What they use"] { assert html.contains(name) }
+    }
+    // A backend has neither views nor visitors, and that is known.
+    let backend = Answers.new()
+    backend.add(.Visits, .Ok(visits_with(core.Visit {}, .All)))
+    backend.add(.People, .Ok(count_of("all events", 0)))
+    backend.add(.All, .Ok(count_of("all events", 7)))
+    assert is_quiet(backend) && !page_of(.Persistent, backend, Answers.new())?.contains("Where they come from")
+}
+
+test "goals count page loads without a visitor beside the known visitors, and the page says so" {
+    let first = Answers.new()
+    let all = core.Visit { visitors: 1, views: 6, sessions: 1, loads: 5 }
+    first.add(.Visits, .Ok(visits_with(all, .All)))
+    first.add(.People, .Ok(count_of("all events", 1)))
+    first.add(.All, .Ok(count_of("all events", 9)))
+    let rest = Answers.new()
+    rest.add(.Goal, .Ok(count_of("@convert", 3)))
+    rest.add(.Goals, .Ok(count_of("@convert", 3)))
+    rest.add(.Sources, .Ok(visits_with(core.Visit { converted: 3, ..all }, .Is("news.example"))))
+    let html = page_of(.Cookieless, first, rest)?
+    for want in ["Visitors or views", "50.0%", "of 6"] { assert html.contains(want) }
+    assert !html.contains("Nobody reached")
+    // The number of the goal is known, where it came from is not.
+    let lost = Answers.new()
+    lost.add(.Goals, .Ok(count_of("@convert", 3)))
+    lost.add(.Sources, .Ok(visits_with(all, .Is("news.example"))))
+    assert !page_of(.Cookieless, first, lost)?.contains("Nobody reached")
+    let site = core.Site { slug: "a", name: "A", goals: [core.Goal.parse("convert=buy")?] }
+    for mode in [core.IdMode.Views, .Cookieless] {
+        for q in more_questions(site, mode, Look {}, "views", core.Zone.utc(), 1_791_201_600_000)? { if q.0 is .Goal | .Goals { assert q.1.measure == "conversions" } }
+    }
+}

@@ -80,7 +80,7 @@ pub struct Query {
     @cli.Command(delimiter: ",")
     pub sites: Vec<str> = []
     pub env: Env = .Prod
-    /// users, events, sessions, or sum, avg, min, max, p50, p75, p90, p95 or p99 of a number, such as sum:amount or p75:props.load_ms
+    /// users, events, sessions, conversions, or sum, avg, min, max, p50, p75, p90, p95 or p99 of a number, such as sum:amount or p75:props.load_ms
     pub measure: str = "users"
     /// Who is counted: person, session, device, or group:TYPE such as group:company
     pub actor: str = "person"
@@ -130,6 +130,8 @@ pub enum Stat {
 pub enum Measure {
     /// Distinct actors
     Users
+    /// Who reached a goal: each visitor once, and each page load without a visitor once.
+    Conversions
     Events
     Sessions
     Of { stat: Stat, target: Target }
@@ -152,11 +154,12 @@ pub fn Measure.parse(text: str) -> Measure fails { Error } {
     let t = text.trim()
     match t {
         "users" | "actors" => return .Users,
+        "conversions" => return .Conversions,
         "events" => return .Events,
         "sessions" => return .Sessions,
         _ => {}
     }
-    let help = "send users, events, sessions, or STAT:NUMBER such as sum:amount, avg:props.value or p75:props.load_ms"
+    let help = "send users, events, sessions, conversions, or STAT:NUMBER such as sum:amount, avg:props.value or p75:props.load_ms"
     let bad = Error.bad("cannot read the measure '${one_line(clip(t, 60))}'", help)
     let colon: Option<u64> = try t.find(":")
     let .Some(cut) = colon else { fail bad }
@@ -173,6 +176,7 @@ pub fn Measure.parse(text: str) -> Measure fails { Error } {
 pub fn Measure.text(m: Measure) -> str {
     match m {
         .Users => "users",
+        .Conversions => "conversions",
         .Events => "events",
         .Sessions => "sessions",
         .Of { stat, target } => {
@@ -324,10 +328,12 @@ pub fn Query.check(q: Query, now: i64) -> Plan fails { Error } {
         fail Error.bad("dev data is never part of an answer over several sites", "name one site, or use env prod or staging")
     }
     let measure = Measure.parse(q.measure)?
+    if measure is .Conversions && q.events.is_empty() { fail Error.bad("conversions are those who reached something, and no event is named", "name a goal or an event, such as events @signup") }
     if !(measure is .Users) && !(q.kind is .Trend) {
         fail Error.bad("$name has fixed columns and no measure", "leave measure out, or use kind trend with measure ${measure.text()}")
     }
     let actor = Actor.parse(q.actor)?
+    if measure is .Conversions && !(actor is .Person) { fail Error.bad("conversions always count people", "leave actor out, or measure users") }
     if !(actor is .Person) && q.kind is .Sessions | .Web | .Errors | .Overlap {
         fail Error.bad("$name always counts people", "leave actor out")
     }

@@ -63,14 +63,16 @@ priv fn web_visit(t: Truth, c: Case, i: u64, range: core.Range) -> Option<u64> {
     last
 }
 
-/// What the visits of one row add up to. `key` is empty text for a missing value and `.None` for all.
-priv fn true_sum(t: Truth, c: Case, rounds: Vec<Round>, key: Option<str>, period: Option<str>) -> core.Visit {
+/// What the visits of one row add up to. `key` is empty text for a missing value and `.None` for all, or for all but
+/// those of `listed`.
+priv fn true_sum(t: Truth, c: Case, rounds: Vec<Round>, key: Option<str>, period: Option<str>, listed: Option<Set<str>> = .None) -> core.Visit {
     let p = t.ask.plan
     let out = core.Visit {}
     let people = Set.new<str>()
     let goals = Set.new<str>()
     for x in rounds {
         if key is .Some(k) && !x.keys.contains(k) { continue }
+        if listed is .Some(l) && x.keys.all({ k => l.contains(k) }) { continue }
         if period is .Some(b) && b != x.period { continue }
         let v = t.visits[x.visit]
         out.sessions += 1
@@ -84,6 +86,7 @@ priv fn true_sum(t: Truth, c: Case, rounds: Vec<Round>, key: Option<str>, period
         for i in v.rows {
             if !row_passes(t, c, i, 0) { continue }
             if key is .Some(k) && p.by is .Some(f) && !is_visit_field(f) && true_value(t, c, i, f, 0).text() != k { continue }
+            if listed is .Some(l) && p.by is .Some(f) && is_listed(t, c, i, f, l) { continue }
             let e = c.world.rows[i].event
             if core.is_view(e.name) { out.views += 1 }
             if e.prop(core.P_ENGAGED_MS) is .Int(ms) { out.engaged_ms += ms.to_u64() }
@@ -92,16 +95,22 @@ priv fn true_sum(t: Truth, c: Case, rounds: Vec<Round>, key: Option<str>, period
     out
 }
 
-priv fn web_problem(c: Case, q: core.Query) -> str {
-    try { check_web(c, q)? } catch {
+/// An event without a value is in no row when its visit has one elsewhere, so it is not in the last row either.
+priv fn is_listed(t: Truth, c: Case, i: u64, f: core.Field, listed: Set<str>) -> bool {
+    let text = true_value(t, c, i, f, 0).text()
+    text.is_empty() || listed.contains(text)
+}
+
+priv fn web_problem(c: Case, q: core.Query, batch: u64) -> str {
+    try { check_web(c, q, batch)? } catch {
         Wrong { what } => return what.clone(),
         core.Error { message, fix, .. } => return "$q failed: $message. $fix",
     }
     ""
 }
 
-priv fn check_web(c: Case, q: core.Query) fails { core.Error, Wrong } {
-    let t = new_truth(c, test_ask(c, q)?)
+priv fn check_web(c: Case, q: core.Query, batch: u64) fails { core.Error, Wrong } {
+    let t = new_truth(c, test_ask(c, q, [], false, batch)?)
     let got = ask_engine(c, t.ask)?
     let .Visits(visits) = got.data else { fail Wrong { what: "not visits" } }
     let now = true_rounds(t, c, false)?
@@ -116,6 +125,7 @@ priv fn check_web(c: Case, q: core.Query) fails { core.Error, Wrong } {
     for row in visits.rows {
         let key: Option<str> = match row.key { .Is(x) => .Some(x.clone()), .Missing => .Some(""), _ => .None }
         let period: Option<str> = match row.key { .Period(i) => .Some(period_key(t.ask.plan, visits.buckets[i])), _ => .None }
+        if row.key is .Other { continue }
         let want = true_sum(t, c, now, key, period)
         if row.now != want { fail Wrong { what: "$q ${row.key}: got ${row.now}, want $want" } }
         if key is .Some(k) { let _ = listed.insert(k.clone()) }
@@ -124,6 +134,19 @@ priv fn check_web(c: Case, q: core.Query) fails { core.Error, Wrong } {
             if b != past { fail Wrong { what: "$q ${row.key} before: got $b, want $past" } }
         }
     }
+    let capped = false
+    for row in visits.rows {
+        if !(row.key is .Other) { continue }
+        capped = true
+        let want = true_sum(t, c, now, .None, .None, .Some(listed.clone()))
+        if row.now != want { fail Wrong { what: "$q others: got ${row.now}, want $want" } }
+        if row.before is .Some(b) {
+            let past = true_sum(t, c, old, .None, .None, .Some(listed.clone()))
+            if b != past { fail Wrong { what: "$q others before: got $b, want $past" } }
+        }
+    }
+    if capped != (visits.values > core.MAX_GROUPS) { fail Wrong { what: "$q: no row for the others" } }
+    if capped { return }
     for x in now { for k in x.keys { if !(q.by is .Some("site")) && !listed.contains(k) { fail Wrong { what: "$q: no row for '$k'" } } } }
 }
 
@@ -143,8 +166,17 @@ test "visits equal those read one by one, for any filter, split and goal" {
                 to,
                 compare: if chance(mut r, 30) { .Previous } else { .None },
                 traffic: if chance(mut r, 80) { .Normal } else { .All },
-            })
+                // All at once, or in batches of a few days.
+            }, if chance(mut r, 40) { 400_000 } else { 20 + r.below(200) })
             std.test.assert_eq_str("seed $seed", problem, "")
         }
     }
+}
+
+test "values past the cap share a row, where a visit with several of them counts once" {
+    let c = new_case(77, 4_000, 2, 30)?
+    let q = core.Query { kind: .Web, events: ["play"], by: .Some("props.url"), from: "30d", compare: .Previous }
+    let .Visits(v) = ask_engine(c, test_ask(c, q)?)?.data else { assert false; return }
+    assert v.values > core.MAX_GROUPS && v.rows[v.rows.len() - 1].key == core.Slice.Other
+    for batch in [400_000u64, 300] { std.test.assert_eq_str("batch $batch", web_problem(c, q, batch), "") }
 }

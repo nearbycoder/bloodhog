@@ -3,7 +3,7 @@ namespace engine
 /// Values of one series and bucket, as the truth has them.
 priv fn true_measure(m: core.Measure, xs: Vec<f64>, actors: Vec<str>) -> Option<f64> {
     match m {
-        .Users | .Sessions => {
+        .Users | .Sessions | .Conversions => {
             let seen = Set.new<str>()
             for a in actors { if !a.is_empty() { let _ = seen.insert(a.clone()) } }
             .Some(seen.len().to_f64())
@@ -57,7 +57,7 @@ priv fn true_points(t: Truth, c: Case, earlier: bool) -> Vec<Point> fails { core
         if people && t.ask.parts[i].dataset.id_mode is .Views { continue }
         let frame = frame_for(t, i)?
         let range = if earlier { frame.before ?? frame.range } else { frame.range }
-        for h in hits(t, c, i, range, people, p.measure is .Of { .. } || (p.measure is .Events && !p.events.is_empty()))? {
+        for h in hits(t, c, i, range, people, p.measure is .Of { .. } || (p.measure is .Events | .Conversions && !p.events.is_empty()))? {
             let e = c.world.rows[h.row].event
             let key = match p.by { .Some(f) => true_value(t, c, h.row, f, range.from).text(), .None => "" }
             let x: Option<f64> = match p.measure {
@@ -70,10 +70,18 @@ priv fn true_points(t: Truth, c: Case, earlier: bool) -> Vec<Point> fails { core
             let .Some(y) = x else { continue }
             let currency = if p.measure is .Of { stat: _, target: .Amount } { e.currency.clone() } else { "" }
             let bucket = if earlier { "" } else { period_key(p, frame.buckets[bucket_at(frame.buckets, h.ts)]) }
-            for s in h.steps { out.push(Point { step: s, key: key.clone(), currency: currency.clone(), bucket: bucket.clone(), x: y, actor: true_actor(t, c, h.row, actor) }) }
+            for s in h.steps { out.push(Point { step: s, key: key.clone(), currency: currency.clone(), bucket: bucket.clone(), x: y, actor: if p.measure is .Conversions { true_convert(t, c, h.row) } else { true_actor(t, c, h.row, actor) } }) }
         }
     }
     out
+}
+
+/// The person, or else the page load. In this world each event without a visit is a page load of its own.
+priv fn true_convert(t: Truth, c: Case, i: u64) -> str {
+    let x = c.world.rows[i]
+    let blind = t.ask.parts[(x.dataset - 1).to_u64()].dataset.id_mode is .Views
+    if !blind && aid_of(x) != 0 { return true_actor(t, c, i, .Person) }
+    if blind || (x.ids.session == 0 && x.event.source.opens_sessions()) { "load $i" } else { "" }
 }
 
 /// An empty `currency` or `bucket` takes all.
@@ -126,7 +134,7 @@ priv fn check_trend(c: Case, q: core.Query, views: Vec<u64>) fails { core.Error,
     }
     // Nothing is missing from the list.
     for x in points {
-        if (m is .Users | .Sessions) && x.actor.is_empty() { continue }
+        if (m is .Users | .Sessions | .Conversions) && x.actor.is_empty() { continue }
         if !(listed.contains("${x.step}|${x.key}|${x.currency}")) { fail Wrong { what: "$q: no series ${x.step}|${x.key}|${x.currency}" } }
     }
     for i in 1..trend.series.len() { if split { if !(!(size_of(trend.series[i - 1].total) < size_of(trend.series[i].total))) { fail Wrong { what: "$q: order" } } } }
@@ -156,11 +164,12 @@ test "a trend equals the plain count for any measure, filter, split and interval
             let split = chance(mut r, 55)
             let events: Vec<str> = match r.below(4) { 0 => [], 1 => ["purchase"], 2 => ["@mix"], _ => if split { ["@buy"] } else { ["@buy", "$$pageview", "@mix", "refund", "@mail"] } }
             let interval: core.Interval = if from == "24h" && chance(mut r, 50) { .Hour } else { match r.below(5) { 0 => .Day, 1 => .Week, 2 => .Month, 3 => .Total, _ => .Auto } }
+            let converts = !events.is_empty() && chance(mut r, 20)
             let problem = trend_problem(c, core.Query {
                 kind: .Trend,
                 events,
-                measure: pick(mut r, MEASURES),
-                actor: if chance(mut r, 60) { "person" } else { pick(mut r, ["session", "device", "group:company", "group:seat", "group:none"]) },
+                measure: if converts { "conversions" } else { pick(mut r, MEASURES) },
+                actor: if converts || chance(mut r, 60) { "person" } else { pick(mut r, ["session", "device", "group:company", "group:seat", "group:none"]) },
                 where: random_filters(mut r),
                 by: if split { .Some(pick(mut r, SPLITS)) } else { .None },
                 from,
@@ -169,7 +178,7 @@ test "a trend equals the plain count for any measure, filter, split and interval
                 tz: if chance(mut r, 30) { .Some("Australia/Sydney") } else { .None },
                 compare: if chance(mut r, 30) { if chance(mut r, 50) { .Previous } else { .Year } } else { .None },
                 traffic: if chance(mut r, 80) { .Normal } else { .All },
-            })
+            }, if converts && chance(mut r, 50) { [1] } else { [] })
             std.test.assert_eq_str("seed $seed", problem, "")
         }
     }

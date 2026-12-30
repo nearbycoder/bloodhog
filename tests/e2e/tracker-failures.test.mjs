@@ -210,13 +210,21 @@ test('a proxy that does not name the visitor: views, pages and sources are there
   const ask = (args, col) => server.op('query', { kind: 'web', sites: ['hidden'], ...args }).then(a => [Object.fromEntries(a.rows.map(r => [r[0], r[a.cols.indexOf(col)]])), a.notes.join('\n')])
   const [pages, notes] = await ask({ by: 'page' }, 'views')
   assert.deepEqual([pages['/'], pages['/play']], [2, 2])
-  assert.match(notes, /4 page loads of hidden came without the visitor's address.*X-Forwarded-For/)
+  assert.match(notes, /4 page loads of hidden came without a visitor.*X-Forwarded-For/)
   assert.deepEqual((await ask({ by: 'utm_source', events: ['@convert'] }, 'converted'))[0]['news.example'], 2)
-  const over = await server.op('overview', { sites: ['hidden'] })
-  assert.equal(over.rows[0][over.cols.indexOf('views')], 4)
+  const over = async col => { const a = await server.op('overview', { sites: ['hidden'] }); return a.rows[0][a.cols.indexOf(col)] }
+  assert.deepEqual([await over('views'), await over('conversions'), await over('rate')], [4, 2, 0.5])
   const said = server.log.split('\n').filter(l => l.includes('hidden counts visitors, but their address does not arrive'))
   assert.equal(said.length, 1, server.log)
   assert.match(said[0], /requests have no X-Forwarded-For/)
+
+  // Then the proxy is set up. One visitor who does not reach the goal takes nothing away from it.
+  web.address = '203.0.113.7'
+  const page = await (await web.person()).newPage()
+  await page.goto('http://hidden.example/')
+  await web.until(l => l.filter(e => e.event === '$pageview').length === 5)
+  assert.deepEqual([await over('visitors'), await over('views'), await over('conversions'), await over('rate')], [1, 5, 2, 0.4])
+  assert.deepEqual((await ask({ by: 'utm_source', events: ['@convert'] }, 'converted'))[0]['news.example'], 2)
 })
 
 test('a page with hostile surroundings', async () => {

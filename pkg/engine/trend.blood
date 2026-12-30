@@ -13,6 +13,12 @@ priv struct Tally {
     users: Uniq
     /// Users of each series over the whole range.
     whole: Uniq
+    /// The same two for page loads without a visitor, which only `conversions` counts.
+    loads: Uniq
+    whole_loads: Uniq
+    pages: Index
+    /// Page loads of the parts before this one.
+    base: u64
     counts: Vec<u64>
     sums: Vec<Sum>
     samples: Samples
@@ -67,7 +73,7 @@ priv fn fill_cash(mut n: Names, code: u64, currency: str) {
 
 priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool, mut names: Names, mut notes: Vec<str>) -> Tally needs { Shelf } fails { core.Error } {
     let p = ask.plan
-    let t = Tally { periods: if earlier { 1 } else { axis.buckets.len() }, users: Uniq.new(), whole: Uniq.new(), counts: [], sums: [], samples: Samples.new() }
+    let t = Tally { periods: if earlier { 1 } else { axis.buckets.len() }, users: Uniq.new(), whole: Uniq.new(), loads: Uniq.new(), whole_loads: Uniq.new(), pages: Index.new(), base: 0, counts: [], sums: [], samples: Samples.new() }
     let actor: core.Actor = if p.measure is .Sessions { .Session } else { p.actor.clone() }
     let crowd = new_crowd(actor)
     let silent = false
@@ -82,22 +88,31 @@ priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool
         s.active = p.measure is .Users | .Sessions
         if !earlier { s.tell = .Some(range) }
         add_steps(mut s, part, part.site.steps(p.events)?, facts)?
-        if p.measure is .Of { .. } || (s.named && p.measure is .Events) { find_twice(mut r, ask, part, mut s)? }
+        if p.measure is .Of { .. } || (s.named && p.measure is .Events | .Conversions) { find_twice(mut r, ask, part, mut s)? }
         add_filters(mut s, part, p.where, facts)?
         let by: Option<Look> = match p.by { .Some(f) => .Some(look_for(part, f, facts)?), .None => .None }
         let value: Look = if p.measure is .Of { stat: _, target: .Prop(key) } { look_for(part, .Prop(key.clone()), facts)? } else { .Same(.Null) }
         let periods = if earlier { single_ruler(range) } else { ruler(axis, i) }
         enter(mut crowd, part)
+        t.base += t.pages.len()
+        t.pages = Index.new()
         for piece in pieces(ask, part, range.from, range.to) {
             select(mut r, ask, part, visits, s, piece)?
             if r.pick.is_empty() { continue }
             read_when(mut r, ask, part, periods)?
             match p.measure {
-                .Users | .Sessions => {
-                    read_who(mut r, ask, part, mut crowd)?
+                .Users | .Sessions | .Conversions => {
+                    let blind = part.dataset.id_mode is .Views
+                    if blind { fill_codes(mut r.who, r.pick.len(), NOBODY) } else { read_who(mut r, ask, part, mut crowd)? }
                     split_by(mut r, ask, part, visits, by, mut names.words)?
-                    count_users(r, names.steps, mut t)?
-                    if s.named { for who in r.who { if who == NOBODY { nobody += 1 } } }
+                    count_users(r, r.who, names.steps, t.periods, mut t.users, mut t.whole)?
+                    let rest: u64 = 0
+                    for who in r.who { if who == NOBODY { rest += 1 } }
+                    if p.measure is .Conversions && rest > 0 {
+                        rest = read_loads(mut r, ask, part, mut t)?
+                        count_users(r, r.who, names.steps, t.periods, mut t.loads, mut t.whole_loads)?
+                    }
+                    if s.named { nobody += rest }
                 }
                 .Events => {
                     split_by(mut r, ask, part, visits, by, mut names.words)?
@@ -113,7 +128,11 @@ priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool
         if s.active && !s.named { silent = silent || !pieces(ask, part, range.from, range.to).is_empty() }
     }
     if !earlier && silent && t.whole.len() == 0 { notes.push("there are events, but none that makes somebody active: those of servers, passive ones and those of visitors whose address did not arrive do not. Name an event to count its users") }
-    if !earlier && nobody > 0 && t.whole.len() == 0 { notes.push("$nobody ${if nobody == 1 { "event matches" } else { "events match" }}, but none says who did it. Measure events counts them") }
+    if !earlier && nobody > 0 && p.actor is .Person && !(p.measure is .Sessions) {
+        let n = if nobody == 1 { "1 event matches" } else { "$nobody events match" }
+        let missing = if t.whole.len() + t.whole_loads.len() == 0 { "but none says who did it" } else { "but ${if nobody == 1 { "does" } else { "do" }} not say who did it, so ${if nobody == 1 { "it is" } else { "they are" }} not in here" }
+        notes.push("$n, $missing. Measure ${if p.measure is .Users { "conversions counts the page loads among them, and events" } else { "events" }} counts them all")
+    }
     t
 }
 
@@ -129,25 +148,42 @@ priv fn split_by(mut r: Reader, ask: Ask, part: Part, visits: Visits, by: Option
     match by { .Some(look) => split(mut r, ask, part, visits, look, mut words)?, .None => fill_codes(mut r.codes, r.pick.len(), 0) }
 }
 
-priv fn tally_size(t: Tally) -> u64 { t.users.size() + t.whole.size() + t.counts.len() * 8 + t.sums.len() * 48 + t.samples.size() }
+priv fn tally_size(t: Tally) -> u64 { t.users.size() + t.whole.size() + t.loads.size() + t.whole_loads.size() + t.pages.size() + t.counts.len() * 8 + t.sums.len() * 48 + t.samples.size() }
 
 priv const MAX_CELLS: u64 = 4_294_967_295
 
-priv fn count_users(r: Reader, steps: u64, mut t: Tally) fails { core.Error } {
-    let periods = t.periods
+/// Puts the page load of every selected row without a person into `r.who`, and `NOBODY` for all others. Answers how
+/// many had neither.
+priv fn read_loads(mut r: Reader, ask: Ask, part: Part, mut t: Tally) -> u64 needs { Shelf } fails { core.Error } {
+    let blind = part.dataset.id_mode is .Views
+    load_visit_columns(mut r, ask, part)?
+    let of = visit_lanes(r)
+    let rest: u64 = 0
     for i in 0..r.pick.len() {
-        let who = r.who[i]
+        if r.who[i] != NOBODY { r.who[i] = NOBODY; continue }
+        let row = r.pick[i].to_u64()
+        // On a site that counts visitors, an event with a visit or from a server is no page load of its own.
+        let id = if blind || id_at(r.lanes[of.session], row) == 0 { visit_id(part, r.lanes, of, row) } else { 0 }
+        if id == 0 { rest += 1 } else { r.who[i] = (t.base + t.pages.add(id)).to_u32() }
+    }
+    check_actors(t.base + t.pages.len())?
+    rest
+}
+
+priv fn count_users(r: Reader, whose: Vec<u32>, steps: u64, periods: u64, mut users: Uniq, mut whole: Uniq) fails { core.Error } {
+    for i in 0..r.pick.len() {
+        let who = whose[i]
         if who == NOBODY { continue }
         let first = r.codes[i].to_u64() * steps
         let mask = r.mask[i]
         while mask != 0 {
             let series = first + mask.trailing_zeros().to_u64()
             mask = mask & (mask - 1)
-            let _ = t.whole.add(series, who.to_u64())
+            let _ = whole.add(series, who.to_u64())
             if periods > 1 {
                 let cell = series * periods + r.when[i].to_u64()
                 if cell >= MAX_CELLS { fail too_big(r.memory) }
-                let _ = t.users.add(cell, who.to_u64())
+                let _ = users.add(cell, who.to_u64())
             }
         }
     }
@@ -345,9 +381,11 @@ priv fn cells_of(ask: Ask, names: Names, t: Tally, slots: Vec<u32>, places: u64,
     // Where a stored cell goes: `place * periods + period`.
     let size = places * periods
     match ask.plan.measure {
-        .Users | .Sessions => {
+        .Users | .Sessions | .Conversions => {
             let fine = by_period && t.periods > 1
-            [core.Cell.count(n) for n in place_users(if fine { t.users } else { t.whole }, slots, periods, size)]
+            let people = place_users(if fine { t.users } else { t.whole }, slots, periods, size)
+            let loads = place_users(if fine { t.loads } else { t.whole_loads }, slots, periods, size)
+            [core.Cell.count(people[i] + loads[i]) for i in 0..size]
         }
         .Events => {
             let out: Vec<u64> = Vec.filled<u64>(size, 0)

@@ -167,8 +167,10 @@ pub struct Visit {
     pub bounced: u64 = 0
     pub duration_ms: u64 = 0
     pub engaged_ms: u64 = 0
-    /// Visitors that did the goal, or 0 without one.
+    /// Visitors that did the goal, each once, and page loads without a visitor that led to it. 0 without a goal.
     pub converted: u64 = 0
+    /// Page loads with a view and without a visitor. A goal is counted among visitors and these.
+    pub loads: u64 = 0
 }
 
 @derive(Eq, Show)

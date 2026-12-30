@@ -108,6 +108,63 @@ priv fn page_id(lanes: Vec<Lane>, of: VisitLanes, row: u64) -> u64 {
     if code == 0 { std.rand.splitmix_mix(row_key(of.piece, row)) } else { std.hash.xxh64(lanes[of.view].text(code.to_u64()), 1) | 1 }
 }
 
+/// Visits that are read together: those that began in `[from, to)`. With `of` above 1 only those whose id falls into
+/// `share`, which is for page loads: visits of one person have to stay together.
+@derive(Copy)
+priv struct Batch {
+    from: i64
+    to: i64
+    /// Later visits are not asked who began them. The newest batch goes a day beyond the range.
+    until: i64
+    share: u64 = 0
+    of: u64 = 1
+}
+
+/// Splits the visits of a range so that no batch is about more than `Ask.batch` events, newest first. A batch has whole
+/// days, and its visits have events a day further out.
+priv fn batches(ask: Ask, part: Part, range: core.Range) -> Vec<Batch> fails { core.Error } {
+    let day = core.SESSION_MAX_MS
+    let blind = part.dataset.id_mode is .Views
+    let whole = Batch { from: range.from, to: range.to, until: range.to + day }
+    // Whether an event is such a goal depends on its visit, which can be in any batch.
+    if !blind { for step in part.site.steps(ask.plan.events)? { for m in step.any { if m.where.any({ f => f.field is .Column(c) && c.is_session() }) { return [whole] } } } }
+    let most = std.num.max(std.num.min(ask.batch, ask.memory / BATCH_BYTES), 1)
+    let all = pieces(ask, part, range.from - day, range.to + day)
+    let rows: u64 = 0
+    for p in all { rows += p.rows }
+    if rows <= most || range.to <= range.from { return [whole] }
+    let first = std.num.max(range.from, all.fold(range.to, { t, p => std.num.min(t, p.first) }) - day)
+    // Events of each day, counted from the end. Day 0 is the one after the range.
+    let days = ((range.to - first - 1) / day).to_u64() + 1
+    let events: Vec<u64> = Vec.filled<u64>(days + 2, 0)
+    for p in all {
+        let from = day_back(range.to + day, p.last, day, days)
+        let to = day_back(range.to + day, p.first, day, days)
+        for d in from..to + 1 { events[d] += p.rows / (to + 1 - from) + 1 }
+    }
+    let out: Vec<Batch> = []
+    let at: u64 = 1
+    while at <= days {
+        let sum = events[at - 1] + events[at] + events[at + 1]
+        let end = at
+        while end < days && sum + events[end + 2] <= most {
+            end += 1
+            sum += events[end + 1]
+        }
+        let to = range.to - (at - 1).to_i64() * day
+        let one = Batch { from: if end == days { range.from } else { range.to - end.to_i64() * day }, to, until: if at == 1 { range.to + day } else { to } }
+        let of = if blind { (sum + most - 1) / most } else { 1 }
+        for share in 0..of { out.push(Batch { share, of, ..one }) }
+        at = end + 1
+    }
+    out
+}
+
+/// About how many bytes one visit takes, with what a report needs of it.
+priv const BATCH_BYTES: u64 = 640
+
+priv fn day_back(end: i64, ts: i64, day: i64, days: u64) -> u64 { if ts >= end { 0 } else { std.num.min(((end - 1 - ts) / day).to_u64(), days + 1) } }
+
 /// The event's own visit, or else the last one its person began before it.
 priv fn visit_of(v: Visits, part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u64) -> Option<u64> fails { core.Error } {
     let id = visit_id(part, lanes, of, row)
@@ -115,9 +172,12 @@ priv fn visit_of(v: Visits, part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u
     if v.heads.is_empty() { return .None }
     let aid = id_at(lanes[of.aid], row)
     if aid == 0 { return .None }
-    let person = person_of(part, aid)?
+    v.last_of(person_of(part, aid)?, lanes[of.ts].wide[row])
+}
+
+/// The last visit of a person that began at `ts` or before.
+fn Visits.last_of(v: Visits, person: u64, ts: i64) -> Option<u64> {
     if person + 1 >= v.heads.len() { return .None }
-    let ts = lanes[of.ts].wide[row]
     let lo = v.heads[person].to_u64()
     let hi = v.heads[person + 1].to_u64()
     let first = lo
@@ -129,8 +189,8 @@ priv fn visit_of(v: Visits, part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u
 }
 
 /// Reads the visits that began in `[from, to)`. Their events may lie a day further out on both sides, the
-/// longest a visit can last. Visits that began earlier are there too but may be cut short.
-priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>, tell: Option<core.Range> = .None) -> Visits needs { Shelf } fails { core.Error } {
+/// longest a visit can last. Visits that began earlier or later are there too but may be cut short.
+priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>, tell: Option<core.Range> = .None, batch: Batch = Batch { from: 0, to: 0, until: std.i64.MAX }) -> Visits needs { Shelf } fails { core.Error } {
     let v = new_visits(facts, ask.seed)
     let s = plain_scan(part, from - core.SESSION_MAX_MS, to + core.SESSION_MAX_MS, ask.plan.traffic)
     s.tell = tell
@@ -148,7 +208,7 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
         let kept: u64 = 0
         for i in 0..r.pick.len() {
             let id = visit_id(part, r.lanes, of, r.pick[i].to_u64())
-            if id == 0 { continue }
+            if id == 0 || (batch.of > 1 && (std.rand.splitmix_mix(id) >> 32) % batch.of != batch.share) { continue }
             r.pick[kept] = r.pick[i]
             kept += 1
             let at = v.index.add(id)
@@ -170,7 +230,7 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
         if !(v.facts[i].column is .Landing) { continue }
         for k in 0..v.stays.len() { if v.facts[i].codes[k] == 0 { v.facts[i].codes[k] = v.first_view.codes[k] } }
     }
-    if !views { order_visits(mut v, part.people.len(), from) }
+    if !views { order_visits(mut v, part.people.len(), from, batch.until) }
     v
 }
 
@@ -287,17 +347,17 @@ priv fn place_codes(mut r: Reader, ask: Ask, part: Part, mut words: Words) -> Ve
     paths
 }
 
-priv fn has_person(x: Stay, people: u64, from: i64) -> bool { x.start != NEVER && x.start >= from && x.person.to_u64() < people }
+priv fn has_person(x: Stay, people: u64, from: i64, until: i64) -> bool { x.start != NEVER && x.start >= from && x.start < until && x.person.to_u64() < people }
 
-/// Lists the visits that began from `from` on by person. Those that began earlier may be cut short.
-priv fn order_visits(mut v: Visits, people: u64, from: i64) {
+/// Lists the visits that began in `[from, until)` by person. The others may be cut short.
+priv fn order_visits(mut v: Visits, people: u64, from: i64, until: i64) {
     v.heads = Vec.filled<u32>(people + 1, 0)
-    for x in v.stays { if has_person(x, people, from) { v.heads[x.person.to_u64() + 1] += 1 } }
+    for x in v.stays { if has_person(x, people, from, until) { v.heads[x.person.to_u64() + 1] += 1 } }
     for i in 1..v.heads.len() { v.heads[i] += v.heads[i - 1] }
     v.order = Vec.filled<u32>(v.heads[people].to_u64(), 0)
     let next = v.heads.clone()
     for i in 0..v.stays.len() {
-        if !has_person(v.stays[i], people, from) { continue }
+        if !has_person(v.stays[i], people, from, until) { continue }
         let p = v.stays[i].person.to_u64()
         v.order[next[p].to_u64()] = i.to_u32()
         next[p] += 1
