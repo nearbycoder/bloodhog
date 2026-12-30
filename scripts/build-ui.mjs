@@ -36,7 +36,7 @@ if (process.argv.includes('--check')) {
   process.exit(1)
 }
 
-const WIDTH = 240
+const WIDTH = 480
 
 function write(all) {
   const names = createHash('sha256')
