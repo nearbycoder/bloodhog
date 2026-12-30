@@ -1,8 +1,6 @@
 /// `overview`: one row for each site, put together from several reports.
 namespace ops
 
-/// The goal every site can map its most wanted event to.
-pub const MAIN_GOAL: str = "convert"
 
 priv struct Line {
     slug: str
@@ -32,7 +30,7 @@ pub fn Desk.overview(d: view Desk, s: view store.Store, who: core.Access, a: cor
     let lines: Vec<Line> = []
     for i in 0..at.sites.len() {
         let x = at.sites[i].clone()
-        lines.push(Line { slug: x.slug, dataset: at.datasets[i].id, blind: at.datasets[i].id_mode is .Views, has_goal: x.goals.any({ g => g.name == MAIN_GOAL }) })
+        lines.push(Line { slug: x.slug, dataset: at.datasets[i].id, blind: at.datasets[i].id_mode is .Views, has_goal: x.goals.any({ g => g.name == core.MAIN_GOAL }) })
     }
     let notes = at.notes.clone()
     let about = admitted<core.About, core.Error>(d) { t => fill_lines(s, t, a, mut lines, mut notes)? }?
@@ -41,10 +39,10 @@ pub fn Desk.overview(d: view Desk, s: view store.Store, who: core.Access, a: cor
     if about.mixed_zones { notes.push("each site uses its own days") }
     if about.excluded.note() is .Some(n) { notes.push(n) }
     if lines.any({ l => l.has_goal }) {
-        let whose = if !lines.any({ l => l.blind || l.now.loads > 0 }) { "visitors who did @$MAIN_GOAL" } else if lines.all({ l => l.blind }) { "views that led to @$MAIN_GOAL" } else { "visitors who did @$MAIN_GOAL, and views that led to it where the visitor is not known" }
+        let whose = if !lines.any({ l => l.blind || l.now.loads > 0 }) { "visitors who did @${core.MAIN_GOAL}" } else if lines.all({ l => l.blind }) { "views that led to @${core.MAIN_GOAL}" } else { "visitors who did @${core.MAIN_GOAL}, and views that led to it where the visitor is not known" }
         notes.push("conversions are $whose, and rate is their share")
-        if link_note(at.sites, [.Goal(MAIN_GOAL.clone())]) is .Some(n) { notes.push(n) }
-        if lines.any({ l => !l.has_goal }) { notes.push("without conversions: sites that have no goal $MAIN_GOAL. Set it with sites_write update SITE --goals $MAIN_GOAL=EVENT") }
+        if link_note(at.sites, [.Goal(core.MAIN_GOAL.clone())]) is .Some(n) { notes.push(n) }
+        if lines.any({ l => !l.has_goal }) { notes.push("without conversions: sites that have no goal ${core.MAIN_GOAL}. Set it with sites_write update SITE --goals ${core.MAIN_GOAL}=EVENT") }
     }
     let sites = core.plural(lines.len(), "site")
     let env = if p.env is .Prod { "" } else { ", ${core.wire_name(p.env)}" }
@@ -78,7 +76,7 @@ priv fn fill_lines(s: view store.Store, t: Turn, a: core.OverviewArgs, mut lines
     // Sites without the goal would refuse the question.
     let asked = [l.dataset for l in lines if l.has_goal]
     if !asked.is_empty() {
-        let done = report(s, t, asked, core.Query { kind: .Trend, measure: "conversions", events: ["@$MAIN_GOAL"], ..base.clone() }.check(now)?)?
+        let done = report(s, t, asked, core.Query { kind: .Trend, measure: "conversions", events: ["@${core.MAIN_GOAL}"], ..base.clone() }.check(now)?)?
         for (i, n) in site_counts(done, lines) { lines[i].converted = n }
     }
     let events = report(s, t, all, core.Query { kind: .Trend, measure: "events", compare: .Previous, ..base.clone() }.check(now)?)?

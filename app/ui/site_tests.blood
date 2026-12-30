@@ -15,7 +15,7 @@ priv fn visits_with(v: core.Visit, key: core.Slice) -> core.Report {
 priv fn page_of(mode: core.IdMode, first: Answers, rest: Answers) -> str fails { core.Error } {
     let site = core.Site { slug: "a", name: "A", goals: [core.Goal.parse("convert=buy")?] }
     let l = Look { compare: false }
-    let p = SitePage { site, mode, look: l, metric: metric_of(mode, l, first), first: first.clone(), rest: rest.clone(), live: "", others: [], elsewhere: [], fresh: false }
+    let p = SitePage { site, mode, look: l, metric: metric_of(mode, l, first), first: first.clone(), rest: rest.clone(), live: "", elsewhere: [], fresh: false }
     text_of(site_page(frame(), p))
 }
 

@@ -1,0 +1,127 @@
+/// Where the navigation and the field for a site lead from the page they are on.
+namespace ui
+
+/// Pages whose chart holds picked sites. From any other page a site is put on the last of them.
+priv const PICK_PAGES: [str; 2] = ["/", "/compare"]
+
+pub fn Frame.path(f: Frame) -> str { if f.at.is_empty() { "/" } else { f.at.split("?")[0].clone() } }
+
+pub fn Frame.lens(f: Frame) -> Lens {
+    let parts = f.at.split("?")
+    Lens.read(web.Form.from_urlencoded(if parts.len() > 1 { parts[1] } else { "" }))
+}
+
+priv fn has_picks(path: str) -> bool { path == PICK_PAGES[0] || path == PICK_PAGES[1] }
+
+/// Another page over the same time, and with the same sites where both pages have some. The page itself starts afresh.
+pub fn Frame.link_to(f: Frame, path: str) -> str {
+    let here = f.path()
+    if here == path { return path.clone() }
+    let l = f.lens()
+    if has_picks(here) { return Lens { sort: "", q: "", view: "", picks: if f.picks is .Some(_) { f.picks.clone() } else { l.picks.clone() }, ..l.clone() }.href(path) }
+    if here.starts_with("/sites/") { l.look().href(path) } else { path.clone() }
+}
+
+/// The field in the frame.
+pub fn Frame.find(f: Frame) -> FindProps {
+    let l = f.lens()
+    let out = FindProps { at: f.at.clone(), tail: l.look().href("") }
+    let .Some(picks) = f.picks else { return out }
+    let path = if has_picks(f.path()) { f.path() } else { "/compare" }
+    let base = if has_picks(f.path()) { l } else { Lens { from: l.from.clone(), to: l.to.clone() } }
+    out.picks = picks.text()
+    out.picked = [FindPick { slug: p.slug.clone(), slot: p.slot.to_u8(), off: base.with(picks.drop(p.slug)).href(path) } for p in picks.list]
+    out.put = if picks.is_full() { "" } else { base.with(picks.add(charts.PLACE)).href(path) }
+    out
+}
+
+/// A field that adds a site to the chart of the page, for the page that compares them.
+priv fn add_box(mut v: web.View<web.Empty>, f: Frame, label: str = "Add a site to compare") {
+    let src = f.module()
+    v.island(find_part().with(FindProps { name: "add", adds: true, label: label.clone(), ..f.find() }), src: src, class: "add-box")
+}
+
+/// Where `/go` leads for site `slug`: to the site, or with `put` to the page at `at` with the site on its chart. `s` are
+/// the sites that page showed.
+pub fn go_to(at: str, s: str, slug: str, put: bool) -> str {
+    let f = Frame { assets: "", at: safe_next(at), picks: Picks.read(s) }
+    if !put { return "/sites/$slug${f.find().tail}" }
+    let path = if has_picks(f.path()) { f.path() } else { "/compare" }
+    let l = f.lens()
+    let base = if has_picks(f.path()) { l } else { Lens { from: l.from.clone(), to: l.to.clone() } }
+    base.with((f.picks ?? (l.picks ?? Picks {})).add(slug)).href(path)
+}
+
+/// Sites that fit what somebody typed: the one with this id or name, else all that contain it. The same search that the
+/// list of sites uses.
+pub fn sites_for(all: Vec<core.Site>, q: str) -> Vec<core.Site> {
+    let text = std.text.ascii_lower_str(q.trim())
+    let exact = [x.clone() for x in all if x.slug == text || std.text.ascii_lower_str(x.name) == text]
+    if exact.len() == 1 { return exact }
+    let shelf = Shelf { q: text }
+    [x.clone() for x in all if shelf.takes(x)]
+}
+
+pub struct Choose {
+    pub q: str
+    pub sites: Vec<core.Site>
+    /// As in `go_to`.
+    pub at: str
+    pub s: str
+    pub put: bool
+}
+
+/// More than one site fits, or none.
+pub fn choose_page(f: Frame, c: Choose) -> Vec<u8> {
+    page(f, "Find a site") { v =>
+        heading(mut v, "Find a site", if c.sites.is_empty() { "" } else { "${core.plural(c.sites.len(), "site")} with ${c.q}" }) { _ => }
+        ask(mut v, "/go", "ask row") { v =>
+            input(mut v, "q", "Name, id, domain or tag", c.q, kind: "search", focus: true)
+            for (name, value) in [("at", c.at.clone()), ("s", c.s.clone()), ("put", if c.put { "1" } else { "" })] { if !value.is_empty() { hidden(mut v, name, value) } }
+            v.submit("Find", class: "button")
+        }
+        if c.sites.is_empty() {
+            nothing(mut v, "No site matches.", "The search looks at names, ids, domains and tags.")
+            return
+        }
+        v.ul(class: "choices") { v =>
+            for x in c.sites {
+                v.li { v =>
+                    v.link(go_to(c.at, c.s, x.slug, c.put)) { v => v.text(x.name) }
+                    say(mut v, "span", "soft", std.text.join([d.text() for d in x.domains], ", "))
+                }
+            }
+        }
+    }
+}
+
+/// Names for the list of the field: slug, name, and domains with tags, one site in each line.
+pub fn find_names(all: Vec<core.Site>) -> str {
+    let out = ""
+    for x in all {
+        let words = [d.text() for d in x.domains]
+        for t in x.tags { words.push(t.clone()) }
+        out.push("${x.slug}\t${one_line(x.name)}\t${one_line(std.text.join(words, " "))}\n")
+    }
+    out
+}
+
+priv fn one_line(s: str) -> str { s.replace("\t", " ").replace("\n", " ").replace("\r", " ") }
+
+/// Numbers for the same list, over the last 28 days. A site without visitors shows its views.
+pub fn find_numbers(move b: core.Board) -> str {
+    let s = Scene.new(move b, Lens {}, "/", [])
+    let out = ""
+    for i in 0..s.board.sites.len() {
+        let x = s.board.sites[i]
+        let m = if x.counts_views { core.Metric.Views } else { core.Metric.Visitors }
+        let n = x.of_range(m) ?? 0.0
+        if n == 0.0 { continue }
+        let d = s.delta(i, m)
+        let points = x.points(m)
+        // Without the day that is not over: there is no room to draw it as such.
+        points.truncate(s.board.last_full() + 1)
+        out.push("${x.site.slug}\t${n.to_u64()}\t${charts.Unit.Count.full(n)}${if x.counts_views { " views" } else { "" }}\t${d.text}\t${d.way}\t${values_text(points)}\n")
+    }
+    out
+}

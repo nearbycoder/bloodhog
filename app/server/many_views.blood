@@ -1,0 +1,42 @@
+/// The pages about many sites, and the field that leads to one of them.
+namespace server
+
+/// The sites of a page, with their numbers. `l` can hold a range that makes no sense, or a tag no site has.
+priv fn board_for(app: view App, who: core.Access, l: ui.Lens) -> core.Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    // Several sites are never compared in development.
+    app.boards.read(app.desk, app.store, who, ops.BoardArgs { sites: if l.tag.is_empty() { [] } else { ["tag:${l.tag}"] }, from: l.from.clone(), to: l.to.clone() })?
+}
+
+priv fn compare_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let l = ui.Lens.read(query_of(req))
+    let b = board_for(app, user.access(), ui.Lens { tag: "", ..l.clone() })?
+    let order = b.ranked(ui.metric_named(l.metric))
+    let top = [b.sites[order[i]].site.slug.clone() for i in 0..std.num.min(5, order.len()) if b.sites[order[i]].total.views > 0]
+    let s = ui.Scene.new(move b, l, "/compare", top)
+    let f = ui.Frame { picks: .Some(s.picks.clone()), ..frame(req, user.email, "compare") }
+    html(req, 200, ui.compare_page(f, s))
+}
+
+priv fn all_sites(app: view App, who: core.Access) -> Vec<core.Site> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    [x.site.clone() for x in app.desk.site_lines(app.store, who, false)?]
+}
+
+/// Where the field for a site leads: to the site when only one fits, else to a page that asks which.
+priv fn go_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let f = query_of(req)
+    let c = ui.Choose { q: (f.get("q") ?? "").trim(), sites: [], at: ui.safe_next(f.get("at") ?? "/"), s: f.get("s") ?? "", put: f.get("put") == .Some("1") }
+    let all = all_sites(app, user.access())?
+    let to = f.get("to") ?? ""
+    if all.any({ x => x.slug == to }) { return see(ui.go_to(c.at, c.s, to, c.put)) }
+    c.sites = ui.sites_for(all, c.q)
+    if c.sites.len() == 1 { return see(ui.go_to(c.at, c.s, c.sites[0].slug, c.put)) }
+    // The page of all sites has them all.
+    if c.q.is_empty() && !c.put { return see("/") }
+    html(req, 200, ui.choose_page(frame(req, user.email, "sites"), c))
+}
+
+/// The list of the field. The names come first, because they are there at once, and the numbers after them.
+priv fn find_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let text = if query_of(req).get("numbers") is .Some(_) { ui.find_numbers(board_for(app, user.access(), ui.Lens {})?) } else { ui.find_names(all_sites(app, user.access())?) }
+    html(req, 200, std.bytes.of_str(text))
+}

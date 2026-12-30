@@ -1,0 +1,374 @@
+/// "Go to a site": a search field on every page that lists sites while somebody types. Without a script it is a form.
+///
+/// The same part adds sites on the page that compares them. There Enter puts a site on the chart.
+namespace ui
+
+/// A site that is on the chart.
+@derive(Eq, Show, Default, web.Wire)
+pub struct FindPick {
+    pub slug: str = ""
+    pub slot: u8 = 0
+    /// The address of the page without it.
+    pub off: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct FindProps {
+    /// Tells two fields of a page apart, and is the start of their ids.
+    pub name: str = "go"
+    /// Adds to the chart instead of going to the site.
+    pub adds: bool = false
+    pub label: str = "Go to a site"
+    /// The address of the page, which `/go` reads.
+    pub at: str = ""
+    /// `s` of the page as it is shown, or empty on a page without picks.
+    pub picks: str = ""
+    pub picked: Vec<FindPick> = []
+    /// The address of the page with one more site, with `charts.PLACE` for its slug. Empty when no more fit.
+    pub put: str = ""
+    /// What comes behind `/sites/SLUG`, such as `?from=7d`.
+    pub tail: str = ""
+}
+
+/// One site of `/ui/find`.
+@derive(Eq, Show, Default, web.Wire)
+priv struct FindSite {
+    slug: str = ""
+    name: str = ""
+    /// Its domains and tags.
+    words: str = ""
+    value: str = ""
+    size: f64 = 0.0
+    delta: str = ""
+    way: i32 = 0
+    line: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct FindState {
+    p: FindProps
+    text: str = ""
+    open: bool = false
+    sites: Vec<FindSite> = []
+    /// 0 nothing asked, 1 asked, 2 names are here, 3 no answer
+    got: u8 = 0
+    /// The row that Enter takes.
+    at: u64 = 0
+}
+
+@derive(Eq, Show)
+priv enum FindMsg {
+    Open
+    Close
+    Typed(str)
+    Move(i64)
+    Over(u64)
+    Names(str)
+    Numbers(str)
+    Lost
+}
+
+pub fn find_part() -> web.Part<FindState, FindMsg, FindProps> { web.Part.from("find", find_init, find_draw, find_on) }
+
+priv fn find_init(move p: FindProps) -> FindState { FindState { p: move p } }
+
+/// Rows at once. More would need scrolling, and a letter more is quicker.
+priv const FOUND_ROWS: u64 = 8
+
+priv fn find_on(mut s: FindState, move m: FindMsg, mut c: web.Cmds<FindMsg>) {
+    match move m {
+        .Open => find_open(mut s, mut c),
+        .Close => {
+            s.open = false
+            s.text = ""
+            s.at = 0
+        }
+        .Typed(text) => {
+            s.text = text
+            s.at = 0
+            find_open(mut s, mut c)
+        }
+        .Move(by) => {
+            let n = std.num.min(find_sites(s.sites, s.text).len(), FOUND_ROWS)
+            if n > 0 { s.at = ((s.at + n).to_i64() + by).to_u64() % n }
+            // Tab can have left the field for the box of the row that was chosen.
+            c.focus(c.child_id("q"))
+        }
+        .Over(i) => { if s.at == i { c.skip_draw() } else { s.at = i } }
+        .Names(text) => {
+            s.sites = read_names(text)
+            s.got = 2
+            c.fetch("numbers", "/ui/find?numbers=1")
+        }
+        .Numbers(text) => {
+            let chosen = find_sites(s.sites, s.text)
+            let slug = if s.at < chosen.len() { chosen[s.at].site.slug.clone() } else { "" }
+            add_numbers(mut s.sites, text)
+            // The order can change now. The row that was chosen stays chosen.
+            s.at = if s.at == 0 { 0 } else { find_sites(s.sites, s.text).find_index({ f => f.site.slug == slug }) ?? 0 }
+        }
+        .Lost => { if s.got == 1 { s.got = 3 } else { c.skip_draw() } }
+    }
+}
+
+priv fn find_open(mut s: FindState, mut c: web.Cmds<FindMsg>) {
+    if !s.open { c.focus(c.child_id("q")) }
+    s.open = true
+    if s.got == 0 || s.got == 3 {
+        s.got = 1
+        c.fetch("names", "/ui/find")
+    }
+}
+
+/// Lines of slug, name, and domains with tags.
+priv fn read_names(text: str) -> Vec<FindSite> {
+    let out: Vec<FindSite> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() >= 3 { out.push(FindSite { slug: f[0].clone(), name: f[1].clone(), words: f[2].clone() }) }
+    }
+    out
+}
+
+/// Lines of slug, number, the number in words, its change, 1, 0 or -1 for the way it went, and the values of a line.
+priv fn add_numbers(mut sites: Vec<FindSite>, text: str) {
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 6 { continue }
+        let .Some(i) = sites.find_index({ x => x.slug == f[0] }) else { continue }
+        sites[i].size = std.num.parse_f64(f[1]) ?? 0.0
+        sites[i].value = f[2].clone()
+        sites[i].delta = f[3].clone()
+        sites[i].way = match f[4] { "1" => 1, "-1" => -1, _ => 0 }
+        sites[i].line = f[5].clone()
+    }
+}
+
+// ── Which sites match ────────────────────────────────────────────────────────────────────────────────
+
+/// A site that matches, with the letters of its name that did.
+@derive(Eq, Show)
+priv struct Found { site: FindSite, score: i64, hit: Vec<bool> }
+
+/// Sites that match what was typed, the best first. Letters can be left out: `cmp` finds Campfire. Without any the
+/// largest sites come first.
+priv fn find_sites(sites: Vec<FindSite>, text: str) -> Vec<Found> {
+    let q = std.text.ascii_lower_str(text.trim())
+    let out: Vec<Found> = []
+    for x in sites {
+        if q.is_empty() {
+            out.push(Found { site: x.clone(), score: 0, hit: [] })
+            continue
+        }
+        let name = std.text.ascii_lower_str(x.name)
+        if name_score(name, q) is .Some((score, hit)) {
+            out.push(Found { site: x.clone(), score, hit })
+        } else if x.slug.contains(q) || std.text.ascii_lower_str(x.words).contains(q) {
+            out.push(Found { site: x.clone(), score: 100, hit: [] })
+        }
+    }
+    out.sort_by { a, b =>
+        if a.score != b.score { return b.score.cmp(a.score) }
+        if a.site.size != b.site.size { return if a.site.size > b.site.size { .Less } else { .Greater } }
+        a.site.name.cmp(b.site.name)
+    }
+    out
+}
+
+priv fn starts_word(name: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let b = name.byte(i - 1)
+    b == ' ' || b == '-' || b == '.' || b == '_' || b == '/'
+}
+
+/// How well `q` fits, and which bytes of `name` it took. Both are in small letters.
+priv fn name_score(name: str, q: str) -> Option<(i64, Vec<bool>)> {
+    let hit: Vec<bool> = [false for _ in 0..name.len()]
+    // As it was typed, best at the start of a word.
+    let best: Option<u64> = .None
+    let i: u64 = 0
+    while i + q.len() <= name.len() {
+        if same_at(name, i, q) {
+            if best is .None { best = .Some(i) }
+            if starts_word(name, i) { best = .Some(i); break }
+        }
+        i += 1
+    }
+    if best is .Some(at) {
+        for k in at..at + q.len() { hit[k] = true }
+        let bonus: i64 = if at == 0 { 2_000 } else if starts_word(name, at) { 1_500 } else { 1_000 }
+        return .Some((bonus, hit))
+    }
+    // Else its letters in this order, the shortest way that ends where the first one does.
+    let k: u64 = 0
+    let end: u64 = 0
+    for n in 0..name.len() {
+        if name.byte(n) == q.byte(k) { k += 1 }
+        if k == q.len() { end = n; break }
+    }
+    if k < q.len() { return .None }
+    let n = end + 1
+    while k > 0 {
+        n -= 1
+        if name.byte(n) == q.byte(k - 1) {
+            hit[n] = true
+            k -= 1
+        }
+    }
+    let gaps = end + 1 - n - q.len()
+    // Letters far apart are a match by chance.
+    if gaps > q.len() * 4 { return .None }
+    .Some((900 - gaps.to_i64() * 20 + (if starts_word(name, n) { 60 } else { 0 }), hit))
+}
+
+priv fn same_at(name: str, i: u64, q: str) -> bool {
+    for k in 0..q.len() { if name.byte(i + k) != q.byte(k) { return false } }
+    true
+}
+
+/// The name in pieces: whether the piece was typed, and its text. A letter of several bytes is never cut.
+priv fn name_pieces(name: str, hit: Vec<bool>) -> Vec<(bool, str)> {
+    if hit.len() != name.len() { return [(false, name.clone())] }
+    let out: Vec<(bool, str)> = []
+    let start: u64 = 0
+    let on = false
+    for i in 0..name.len() {
+        let inside = name.byte(i) >= 0x80 && name.byte(i) < 0xC0
+        if i > 0 && !inside && hit[i] != on {
+            out.push((on, name[start..i].clone()))
+            start = i
+        }
+        if !inside { on = hit[i] }
+    }
+    out.push((on, name[start..].clone()))
+    out
+}
+
+// ── The field and its list ───────────────────────────────────────────────────────────────────────────
+
+/// A looking glass.
+priv const LENS: str = "<svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" aria-hidden=\"true\"><path d=\"M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10ZM10.6 10.6L14 14\"/></svg>"
+
+priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
+    let p = s.p
+    let found = if s.open { find_sites(s.sites, s.text) } else { [] }
+    let rows = std.num.min(found.len(), FOUND_ROWS)
+    if !p.adds { page_keys(mut v) }
+    if s.open { list_keys(mut v) }
+    if s.open { v.div(class: "jump-back") { v => v.on_click(.Close) } }
+    let kind = if p.adds { "adds" } else { "goes" }
+    let class = if s.open { "jump shown $kind" } else { "jump $kind" }
+    v.el("form", class: class, role: "search") { v =>
+        v.attr("method", "get")
+        v.attr("action", "/go")
+        markup(mut v, "lens", LENS)
+        let list = "${p.name}-list"
+        v.el("input", key: "q", label: p.label) { v =>
+            v.attr("type", "search")
+            v.attr("name", "q")
+            v.attr("placeholder", p.label)
+            v.attr("autocomplete", "off")
+            v.attr("spellcheck", "false")
+            v.attr("role", "combobox")
+            v.attr("aria-expanded", if s.open { "true" } else { "false" })
+            v.attr("aria-controls", list)
+            if rows > 0 { v.attr("aria-activedescendant", "$list-${s.at}") }
+            v.value(s.text)
+            v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Typed(e.value.clone())) } }
+            v.on(web.FOCUS_IN) { _ => .Some(.Open) }
+            v.on_click(.Open)
+            // Tab goes on to the box of the chosen row when there is one.
+            v.on(web.KEY_DOWN) { k => if k.key == "Tab" && (k.shift || rows == 0 || p.picks.is_empty()) { .Some(.Close) } else { .None } }
+        }
+        if !p.adds { v.el("kbd") { v => v.text("/") } }
+        let to = if s.at < rows { found[s.at].site.slug.clone() } else { "" }
+        for (name, value) in [("at", p.at.clone()), ("s", p.picks.clone()), ("to", to), ("put", if p.adds { "1" } else { "" })] {
+            if value.is_empty() { continue }
+            v.el("input", key: name) { v =>
+                v.attr("type", "hidden")
+                v.attr("name", name)
+                v.attr("value", value)
+            }
+        }
+        if s.open { find_list(mut v, s, found, rows) }
+    }
+    v.on_fetch("names") { move r => match move r { .Ok(reply) => .Names(reply.text()), .Err(_) => .Lost } }
+    v.on_fetch("numbers") { move r => match move r { .Ok(reply) => .Numbers(reply.text()), .Err(_) => .Lost } }
+}
+
+/// The keys that work on the whole page. Some keyboards need Shift for a `/`.
+priv fn page_keys(mut v: web.View<FindMsg>) {
+    v.on_shortcut("slash", "/") { move _ => .Open }
+    v.on_shortcut("slash2", "/", web.ShortcutOptions { shift: true }) { move _ => .Open }
+    v.on_shortcut("cmd", "k", web.ShortcutOptions { meta: true, ignore_inputs: false }) { move _ => .Open }
+    v.on_shortcut("ctrl", "k", web.ShortcutOptions { ctrl: true, ignore_inputs: false }) { move _ => .Open }
+}
+
+priv fn list_keys(mut v: web.View<FindMsg>) {
+    v.on_shortcut("down", "ArrowDown", web.ShortcutOptions { ignore_inputs: false, repeat: true }) { move _ => .Move(1) }
+    v.on_shortcut("up", "ArrowUp", web.ShortcutOptions { ignore_inputs: false, repeat: true }) { move _ => .Move(-1) }
+    v.on_shortcut("esc", "Escape", web.ShortcutOptions { ignore_inputs: false }) { move _ => .Close }
+}
+
+priv fn find_list(mut v: web.View<FindMsg>, s: FindState, found: Vec<Found>, rows: u64) {
+    let p = s.p
+    let list = "${p.name}-list"
+    v.div(class: "jump-in") { v =>
+        v.ul(id: list, role: "listbox", label: "Sites") { v =>
+            for i in 0..rows { find_row(mut v, s, found[i], i) }
+        }
+        v.p(class: "jump-say", role: "status") { v =>
+            let more = found.len() - rows
+            v.text(match s.got {
+                1 => "Loading the sites",
+                3 => "No answer from the server. Press Enter to search without the list.",
+                _ => if s.sites.is_empty() { "There are no sites yet." } else if rows == 0 { "No site matches. The search looks at names, ids, domains and tags." } else if more > 0 { "$more more. Type to find them." } else { "" },
+            })
+        }
+        v.p(class: "jump-keys") { v =>
+            v.el("kbd") { v => v.text("Enter") }
+            v.text(if p.adds { " adds it " } else { " opens it " })
+            if !p.adds && !p.picks.is_empty() {
+                v.el("kbd") { v => v.text("Tab") }
+                v.el("kbd") { v => v.text("Enter") }
+                v.text(" puts it on the chart ")
+            }
+            v.el("kbd") { v => v.text("Esc") }
+            v.text(" closes")
+        }
+    }
+}
+
+priv fn find_row(mut v: web.View<FindMsg>, s: FindState, f: Found, i: u64) {
+    let p = s.p
+    let x = f.site
+    let on = p.picked.find({ k => k.slug == x.slug })
+    let put = if on is .Some(k) { k.off.clone() } else if p.put.is_empty() { "" } else { p.put.replace(charts.PLACE, x.slug) }
+    let id = "${p.name}-list-$i"
+    v.li(id: id, role: "option", class: if i == s.at { "at" } else { "" }) { v =>
+        v.attr("aria-selected", if i == s.at { "true" } else { "false" })
+        v.on(web.POINTER_MOVE) { _ => .Some(.Over(i)) }
+        if !p.picks.is_empty() {
+            let box = match on { .Some(k) => "box on c${k.slot}", .None => if put.is_empty() { "box full" } else { "box" } }
+            let label = if on is .Some(_) { "Take ${x.name} off the chart" } else { "Put ${x.name} on the chart" }
+            v.el(if put.is_empty() { "span" } else { "a" }, key: "box", class: box, label: label) { v =>
+                v.attr("tabindex", if i == s.at { "0" } else { "-1" })
+                if !put.is_empty() { v.attr("href", put) }
+                v.on(web.KEY_DOWN) { k => if k.key == "Tab" && !k.shift { .Some(.Close) } else { .None } }
+            }
+        }
+        let to = if p.adds && !put.is_empty() { put.clone() } else { "/sites/${x.slug}${p.tail}" }
+        v.el("a", key: "go", class: "to") { v =>
+            v.attr("tabindex", "-1")
+            v.attr("href", to)
+            v.span(class: "n") { v =>
+                for (hit, text) in name_pieces(x.name, f.hit) { if hit { v.el("u") { v => v.text(text) } } else { v.text(text) } }
+            }
+            markup(mut v, "spark", if x.line.is_empty() { "" } else { charts.mini([charts.Mini { slot: match on { .Some(k) => k.slot.to_u64(), .None => charts.INK }, values: read_values(x.line) }], false) })
+            say_in(mut v, "v", x.value)
+            say_in(mut v, if x.way > 0 { "chg up" } else if x.way < 0 { "chg down" } else { "chg" }, x.delta)
+        }
+    }
+}
+
+priv fn say_in(mut v: web.View<FindMsg>, class: str, text: str) { v.span(class: class) { v => v.text(text) } }

@@ -6,7 +6,7 @@ priv const KEEP_MS: i64 = 10_000
 priv const SLOW_MS: i64 = 60
 priv const KEPT_BOARDS: u64 = 4
 
-priv struct KeptBoard { key: str, at: i64, board: Board }
+priv struct KeptBoard { key: str, at: i64, board: core.Board }
 
 /// Close it with `Boards.close`.
 pub struct Boards {
@@ -23,7 +23,7 @@ pub fn Boards.close(move b: Boards) {
 
 /// The same as `Desk.sites_board`. An answer that took more than 60 ms is given again for 10 s, to everybody who may see
 /// the same sites, so a small server is always up to date and a large one is quick.
-pub fn Boards.read(b: view Boards, d: view Desk, s: view store.Store, who: core.Access, a: BoardArgs) -> Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Boards.read(b: view Boards, d: view Desk, s: view store.Store, who: core.Access, a: BoardArgs) -> core.Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let begun = now_ms()
     let (at, plan) = board_question(s, who, a)?
     let key = board_key(at, plan)

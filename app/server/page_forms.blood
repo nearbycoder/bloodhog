@@ -24,7 +24,7 @@ priv fn login_form(app: view App, req: http.Request) -> http.Response needs { st
         .Ok(l) => enter(app, l, next),
         .Err(e) => {
             if !(e.code is .Unauthorized | .BadArgument) { fail e.clone() }
-            html(req, e.code.status(), ui.login_page(frame("", ""), ui.Gate { email: field(f, "email"), next, note: .Some(ui.Note.of(e)) }))
+            html(req, e.code.status(), ui.login_page(frame(req, "", ""), ui.Gate { email: field(f, "email"), next, note: .Some(ui.Note.of(e)) }))
         }
     }
 }
@@ -35,7 +35,7 @@ priv fn setup_form(app: view App, req: http.Request) -> http.Response needs { st
         .Ok(l) => enter(app, l, "/new?first=1"),
         .Err(e) => {
             if e.code.status() >= 500 { fail e.clone() }
-            html(req, e.code.status(), ui.setup_page(frame("", ""), ui.Gate { token: field(f, "token"), email: field(f, "email"), name: field(f, "name"), note: .Some(ui.Note.of(e)) }))
+            html(req, e.code.status(), ui.setup_page(frame(req, "", ""), ui.Gate { token: field(f, "token"), email: field(f, "email"), name: field(f, "name"), note: .Some(ui.Note.of(e)) }))
         }
     }
 }
@@ -52,7 +52,7 @@ priv fn new_form(app: view App, req: http.Request, user: store.User) -> http.Res
             n.note = .Some(ui.Note.of(e))
             // An id that is taken or cannot be made from the name has to be typed.
             if n.slug.is_empty() && e.code is .Conflict { n.slug = a.site.clone() }
-            html(req, e.code.status(), ui.new_site_page(frame(user.email, "sites"), n))
+            html(req, e.code.status(), ui.new_site_page(frame(req, user.email, "sites"), n))
         }
     }
 }

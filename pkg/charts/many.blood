@@ -32,8 +32,8 @@ pub struct Track {
 pub struct Ghost {
     pub name: str
     pub values: Vec<Option<f64>>
-    /// The address of the page with it on the chart.
-    pub on: str = ""
+    /// Goes into `Many.put`. Empty for a site that cannot be put on the chart.
+    pub slug: str = ""
     pub mark: Option<u64> = .None
 }
 
@@ -50,6 +50,8 @@ pub struct Many {
     pub ticks: Vec<str>
     pub tracks: Vec<Track>
     pub crowd: Vec<Ghost> = []
+    /// The address of the page with one more site on the chart, with `PLACE` where its slug goes. Empty when no more fit.
+    pub put: str = ""
     pub unit: Unit = .Count
     /// The last point is a period that is not over.
     pub open: bool = false
@@ -59,6 +61,15 @@ pub struct Many {
     pub since: Option<u64> = .None
     /// Values are changes since the start: 0.5 is half as many again, and they can be below 0.
     pub growth: bool = false
+}
+
+/// Stands for a slug in `Many.put`, so that the address is sent once and not for each grey site.
+pub const PLACE: str = "slug-goes-here"
+
+/// The address of the page with grey line `i` on the chart, or empty.
+pub fn Many.put_href(p: Many, i: u64) -> str {
+    if p.put.is_empty() || i >= p.crowd.len() || p.crowd[i].slug.is_empty() { return "" }
+    p.put.replace(PLACE, p.crowd[i].slug)
 }
 
 /// Counts below this do not fill a plot: one visitor must not look like six hundred.
@@ -122,7 +133,7 @@ priv fn value_at(values: Vec<Option<f64>>, i: u64) -> Option<f64> { if i < value
 
 /// A value as tooltips and names show it.
 pub fn Many.text(p: Many, x: f64) -> str {
-    if !p.growth { return if p.unit is .Count && x < 100.0 && x != x.floor() { trimmed(x, 1) } else { p.unit.full(x) } }
+    if !p.growth { return if p.unit is .Count && x < 10.0 && x != x.floor() { trimmed(x, 1) } else { p.unit.full(x) } }
     let n = (x * 100.0).round()
     if n > 0.0 { "+${trimmed(n, 0)}%" } else { "${trimmed(n, 0)}%" }
 }
@@ -279,7 +290,7 @@ priv fn push_names(mut out: str, p: Many, a: Axis) {
         let (from, to) = ("", "")
         put_num(mut from, list[i].1 * 100.0, 2)
         put_num(mut to, places[i] * 100.0, 1)
-        out.push("<line x1=\"$x%\" y1=\"$from%\" x2=\"100%\" y2=\"$to%\"/><circle class=\"c$slot\" r=\"3.5\" cx=\"$x%\" cy=\"$from%\"/>")
+        out.push("<line x1=\"$x%\" y1=\"$from%\" x2=\"102%\" y2=\"$to%\"/><circle class=\"c$slot\" r=\"3.5\" cx=\"$x%\" cy=\"$from%\"/>")
     }
     out.push("</svg><ul class=\"names\">")
     for i in 0..list.len() {
@@ -353,8 +364,8 @@ pub fn apart(at: Vec<f64>, gap: f64) -> Vec<f64> {
 
 // ── What is picked with the pointer ──────────────────────────────────────────────────────────────────
 
-/// The line and the dots at point `at`, with one more dot for grey line `near`.
-pub fn Many.cursor(p: Many, at: u64, near: Option<u64> = .None) -> str {
+/// The line and the dots at point `at`, with one more dot when `near` is a grey line.
+pub fn Many.cursor(p: Many, at: u64, near: Option<Nearest> = .None) -> str {
     let n = p.labels.len()
     if at >= n { return "" }
     let a = axis_of(p)
@@ -362,7 +373,7 @@ pub fn Many.cursor(p: Many, at: u64, near: Option<u64> = .None) -> str {
     put_num(mut x, x_of(at, n), 2)
     let out = "<svg class=\"cu\" aria-hidden=\"true\"><line x1=\"$x%\" x2=\"$x%\" y1=\"0\" y2=\"100%\"/>"
     for t in p.tracks { push_dot(mut out, "c${t.slot}", x, a, value_at(t.values, at)) }
-    if near is .Some(g) && g < p.crowd.len() { push_dot(mut out, "c$INK", x, a, value_at(p.crowd[g].values, at)) }
+    if near is .Some(.Ghost(g)) && g < p.crowd.len() { push_dot(mut out, "c$INK", x, a, value_at(p.crowd[g].values, at)) }
     out.push("</svg>")
     out
 }
@@ -374,18 +385,22 @@ priv fn push_dot(mut out: str, class: str, x: str, a: Axis, v: Option<f64>) {
     out.push("%\"/>")
 }
 
-/// Names and values at point `at`, the largest first.
-pub fn Many.tip(p: Many, at: u64, near: Option<u64> = .None) -> str {
+/// Names and values at point `at`, the largest first. The line that is pointed at stands out.
+pub fn Many.tip(p: Many, at: u64, near: Option<Nearest> = .None) -> str {
     if at >= p.labels.len() { return "" }
     let out = "<b>"
     esc(mut out, p.labels[at])
     if p.open && at + 1 == p.labels.len() { out.push(" <i>so far</i>") }
     out.push("</b>")
-    if near is .Some(g) && g < p.crowd.len() {
-        push_tip(mut out, "c$INK", p.crowd[g].name, p.said(value_at(p.crowd[g].values, at)))
-        if !p.crowd[g].on.is_empty() { out.push("<i>Click to put it on the chart</i>") }
+    if p.is_left_out(at) {
+        out.push("<i>$LEFT_OUT</i>")
+        return out
     }
-    for i in p.order_at(at) { push_tip(mut out, "c${p.tracks[i].slot}", p.tracks[i].name, p.said(value_at(p.tracks[i].values, at))) }
+    if near is .Some(.Ghost(g)) && g < p.crowd.len() {
+        push_tip(mut out, "c$INK hot", p.crowd[g].name, p.said(value_at(p.crowd[g].values, at)))
+        if !p.put_href(g).is_empty() { out.push("<i>Click to put it on the chart</i>") }
+    }
+    for i in p.order_at(at) { push_tip(mut out, "c${p.tracks[i].slot}${if near is .Some(.Track(t)) && t == i { " hot" } else { "" }}", p.tracks[i].name, p.said(value_at(p.tracks[i].values, at))) }
     out
 }
 
@@ -406,9 +421,17 @@ priv fn Many.order_at(p: Many, at: u64) -> Vec<u64> {
     out
 }
 
+priv const LEFT_OUT: str = "Not over yet, so it is in no average"
+
+/// The last period where the lines are averages and end before it.
+priv fn Many.is_left_out(p: Many, at: u64) -> bool {
+    p.open && at + 1 == p.labels.len() && at > 0 && p.tracks.all({ t => value_at(t.values, at) is .None }) && p.tracks.any({ t => value_at(t.values, at - 1) is .Some(_) })
+}
+
 /// `tip` as one sentence, for a screen reader.
 pub fn Many.spoken(p: Many, at: u64) -> str {
     if at >= p.labels.len() { return "" }
+    if p.is_left_out(at) { return "${p.labels[at]}: $LEFT_OUT" }
     let out = p.labels[at].clone()
     for i in p.order_at(at) { out.push(": ${p.said(value_at(p.tracks[i].values, at))} ${p.tracks[i].name}") }
     out
@@ -436,6 +459,7 @@ pub fn Many.nearest(p: Many, at: u64, y: f64, reach: f64) -> Option<Nearest> {
     out
 }
 
+/// A line that is pointed at, by its place in `Many.tracks` or `Many.crowd`.
 @derive(Copy, Eq, Show)
 pub enum Nearest { Track(u64), Ghost(u64) }
 

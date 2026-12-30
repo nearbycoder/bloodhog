@@ -1,0 +1,95 @@
+/// Pieces of the pages about many sites. Each works without a script.
+namespace ui
+
+/// How a plot of many sites is shown.
+priv struct ManyOptions {
+    /// Its lines move to their places on the next page. For one plot of a page.
+    main: bool = false
+    /// Below it a row of days for each line, from `Scene.day_strips`.
+    strips: Option<charts.Many> = .None
+}
+
+/// A plot of many sites with everything that belongs to it: the names below it on a phone, and its numbers as a table.
+/// `none` is said when there is nothing to draw.
+priv fn many_chart(mut v: web.View<web.Empty>, f: Frame, m: charts.Many, none: str, o: ManyOptions = ManyOptions {}) {
+    if m.is_empty() {
+        nothing(mut v, none)
+        return
+    }
+    let src = f.module()
+    v.island(many_part().with(ManyProps.of(m, o.main)), src: src)
+    if o.strips is .Some(days) { markup(mut v, "rows-of-days", days.strips()) }
+    markup(mut v, if o.strips is .Some(_) { "below striped" } else { "below" }, m.legend())
+    v.el("details", class: "twin") { v =>
+        v.el("summary") { v => v.text("Show as a table") }
+        let first = if m.labels[0].starts_with("Week of") { "Week" } else if m.labels[0].contains(":") { "Hour" } else { "Day" }
+        markup(mut v, "scroll", m.table(first))
+    }
+}
+
+/// A box that puts site `i` on the chart or takes it off. In the site's colour when it is on.
+priv fn pick_box(mut v: web.View<web.Empty>, s: Scene, i: u64) {
+    let name = s.board.sites[i].site.name
+    let to = s.toggle(i)
+    if to.is_empty() {
+        let why = "$MAX_PICKS sites are on the chart. Take one off first."
+        v.span(class: "box full", title: why) { _ => }
+        return
+    }
+    let (class, label) = match s.slot(i) { .Some(n) => ("box on c$n", "Take $name off the chart"), .None => ("box", "Put $name on the chart") }
+    v.link(to, class: class, label: label) { _ => }
+}
+
+/// How a number moved, with a colour and an arrow, and in words for who sees neither.
+priv fn delta(mut v: web.View<web.Empty>, d: Delta) {
+    if d.text.is_empty() { return }
+    v.span(class: if d.way > 0 { "chg up" } else if d.way < 0 { "chg down" } else { "chg" }) { v =>
+        if d.way != 0 && d.text != "new" { say(mut v, "span", "sr", if d.way > 0 { "up " } else { "down " }) }
+        v.text(d.text)
+    }
+}
+
+/// The numbers over all sites. Each is a link that makes the page show it.
+priv fn metric_tabs(mut v: web.View<web.Empty>, s: Scene) {
+    v.nav(class: "metrics", label: "What the page shows") { v =>
+        for m in [core.Metric.Visitors, core.Metric.Views, core.Metric.Conversions, core.Metric.Rate] {
+            let .Some(n) = s.board.of_range(m) else { continue }
+            v.link(s.show(m), class: if m == s.metric { "on" } else { "" }) { v =>
+                if m == s.metric { v.attr("aria-current", "true") }
+                say(mut v, "span", "name", if m is .Visitors { "Visitors, counted per site" } else { s.label(m) })
+                say(mut v, "strong", "", metric_unit(m).full(n))
+                delta(mut v, s.delta_of_all(m))
+            }
+        }
+    }
+}
+
+/// Answers to one question side by side. A line runs below them until the next page is there.
+priv fn segments(mut v: web.View<web.Empty>, f: Frame, label: str, choices: Vec<Choice>) {
+    let src = f.module()
+    v.island(busy_part().with(BusyProps { label: label.clone(), choices: choices.clone() }), src: src)
+}
+
+/// Whether lines are days or averages. Empty where there are too few days for an average.
+pub fn Scene.smoothing(s: Scene) -> Vec<Choice> {
+    if !s.board.has_weeks() { return [] }
+    [
+        Choice { text: "Each day", href: Lens { smooth: .Some(false), ..s.lens.clone() }.href(s.path), on: !s.weeks },
+        Choice { text: "7-day average", href: Lens { smooth: .Some(true), ..s.lens.clone() }.href(s.path), on: s.weeks },
+    ]
+}
+
+/// The picked sites with their colours. The name leads to the site and the cross takes it off the chart.
+priv fn pick_chips(mut v: web.View<web.Empty>, s: Scene) {
+    v.ul(class: "picks") { v =>
+        for i in s.picked() {
+            let x = s.board.sites[i].site
+            let class = "pick c${s.slot(i) ?? 1} ${s.mark(i)}"
+            v.li(class: class) { v =>
+                v.link(s.lens.site_href(x.slug), class: "n") { v => v.text(x.name) }
+                let label = "Take ${x.name} off the chart"
+                v.link(s.with(s.picks.drop(x.slug)), class: "off", label: label) { v => markup(mut v, "cross-in", charts.CROSS) }
+            }
+        }
+    }
+}

@@ -11,8 +11,6 @@ pub struct SitePage {
     pub rest: Answers
     /// The inside of the live panel.
     pub live: str
-    /// Every site the reader may see, to go to another one.
-    pub others: Vec<(str, str)>
     /// Environments besides the shown one that got events lately, with how many.
     pub elsewhere: Vec<(core.Env, u64)>
     pub hidden: Hidden = Hidden {}
@@ -38,7 +36,7 @@ pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
             v.div { v =>
                 v.div(class: "title") { v =>
                     v.h1 { v => v.text(p.site.name) }
-                    switcher(mut v, p)
+                    go(mut v, Lens { from: p.look.from.clone(), to: p.look.to.clone(), picks: .Some(Picks.of([p.site.slug.clone()])) }.href("/compare"), "Compare with other sites", "small")
                 }
                 v.p(class: "sub") { v =>
                     v.text(std.text.join([d.text() for d in p.site.domains], ", "))
@@ -88,29 +86,6 @@ priv fn hidden_note(h: Hidden) -> Option<Note> {
         fix: "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are. Until then these events count as views, and each view that reached a goal counts for itself.",
     })
 }
-
-priv fn switcher(mut v: web.View<web.Empty>, p: SitePage) {
-    if p.others.len() < 2 { return }
-    v.el("details", class: "pop") { v =>
-        // Opening one closes the others.
-        v.attr("name", "pop")
-        v.el("summary", label: "Go to another site") { v => v.text("Switch site") }
-        v.ul(class: "pop-in") { v =>
-            for i in 0..p.others.len() {
-                let here = p.others[i].0 == p.site.slug
-                v.li { v =>
-                    v.link(p.look.over(p.look.from, p.look.to).plain().href("/sites/${p.others[i].0}"), class: if here { "on" } else { "" }) { v =>
-                        if here { v.attr("aria-current", "page") }
-                        v.text(p.others[i].1)
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Range and comparison without what only fits one site.
-priv fn Look.plain(l: Look) -> Look { Look { from: l.from.clone(), to: l.to.clone(), compare: l.compare } }
 
 /// The one row of filters above everything they change.
 priv fn controls(mut v: web.View<web.Empty>, f: Frame, l: Look, path: str, elsewhere: Vec<(core.Env, u64)>) {

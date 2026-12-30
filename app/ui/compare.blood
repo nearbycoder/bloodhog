@@ -1,0 +1,40 @@
+/// Some sites side by side. For now this is where the shared pieces can be seen at work.
+namespace ui
+
+pub fn compare_page(f: Frame, s: Scene) -> Vec<u8> {
+    page(f, "Compare") { v =>
+        heading(mut v, "Compare", read_days(s.board.dates)) { _ => }
+        v.div(class: "controls") { v =>
+            segments(mut v, f, "Range", s.lens.ranges(s.path))
+            let how = s.smoothing()
+            if !how.is_empty() { segments(mut v, f, "One point for", how) }
+        }
+        v.div(class: "controls") { v =>
+            add_box(mut v, f)
+            pick_chips(mut v, s)
+        }
+        v.section(class: "panel wide", label: s.about()) { v =>
+            metric_tabs(mut v, s)
+            v.h2 { v => v.text(s.about()) }
+            many_chart(mut v, f, s.site_lines(.Tall), "None of these sites had any in this time.", ManyOptions { main: true, strips: .Some(s.day_strips()) })
+        }
+        v.section(class: "panel wide rest", label: "Every site") { v =>
+            v.h2 { v => v.text("All sites together") }
+            many_chart(mut v, f, s.all_lines(.Low), "No visitors in this time.")
+            v.h2 { v => v.text("Every site") }
+            many_chart(mut v, f, s.site_lines(.Mid, true), "No visitors in this time.")
+            v.ul(class: "rows") { v =>
+                for i in s.board.ranked(s.metric) {
+                    if (s.board.sites[i].of_range(s.metric) ?? 0.0) == 0.0 { continue }
+                    v.li(class: s.mark(i)) { v =>
+                        pick_box(mut v, s, i)
+                        v.link(s.lens.site_href(s.board.sites[i].site.slug), class: "n") { v => v.text(s.board.sites[i].site.name) }
+                        markup(mut v, "spark", s.mini(i, true))
+                        say(mut v, "b", "", s.value(i, s.metric))
+                        delta(mut v, s.delta(i, s.metric))
+                    }
+                }
+            }
+        }
+    }
+}

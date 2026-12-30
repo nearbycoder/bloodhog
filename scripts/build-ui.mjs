@@ -25,7 +25,7 @@ const files = [
 ]
 const code = (dir) => readdirSync(join(root, dir)).filter((f) => f.endsWith('.blood') && !f.endsWith('_tests.blood')).sort().map((f) => `${dir}/${f}`)
 // The module holds the parts and what they call, not the pages.
-const sources = [...files.map((f) => f[2]), 'app/ui/parts.blood', 'app/ui/links.blood', 'app/ui/package.blood', ...code('app/wasm'), ...code('pkg/charts')]
+const sources = [...files.map((f) => f[2]), 'app/assets/many.css', 'app/ui/parts.blood', 'app/ui/many.blood', 'app/ui/find.blood', 'app/ui/links.blood', 'app/ui/package.blood', ...code('app/wasm'), ...code('pkg/charts')]
 const inputs = createHash('sha256')
 for (const path of sources) inputs.update(`${path}\0`).update(read(path)).update('\0')
 const mark = inputs.digest('hex').slice(0, 24)
@@ -87,8 +87,13 @@ if (WebAssembly.Module.imports(wasm).length) throw new Error('the module asks fo
 // Comments and line breaks of the style sheet are for its authors.
 const small = (css) => css.toString().replace(/\/\*[\s\S]*?\*\//g, '').replace(/\s*\n\s*/g, '')
 // A page without inline styles needs a class for each place of the box beside a point of a chart.
-const places = Array.from({ length: 51 }, (_, i) => `.x${i}{--at:${i / 50}}`).join('')
-const all = files.map(([name, kind, path]) => [name, kind, name === 'style.css' ? Buffer.from(small(read(path)) + places) : read(path)])
+const times = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('')
+const places = times(51, (i) => `.x${i}{--at:${i / 50}}`) + times(201, (i) => `.y${i}{top:${i / 2}%}`)
+// Whatever stands for a site on a page about many has the class q and its mark, and its lines have g and the mark. No
+// selector says "the same number", so each mark has a rule. 200 is MARKS of pkg/charts/many.blood.
+const lit = ':is(:hover,:focus-within,.on)'
+const marks = times(200, (i) => `body:has(.q${i}${lit}) .g${i}{--lit:1}`)
+const all = files.map(([name, kind, path]) => [name, kind, name === 'style.css' ? Buffer.from(small(read(path)) + small(read('app/assets/many.css')) + places + marks) : read(path)])
 all.push(['ui.wasm', 'application/wasm', module])
 
 console.log(`${write(all)} lines, module ${module.length} bytes, ${gzipSync(module, { level: 9 }).length} packed`)

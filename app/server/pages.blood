@@ -22,14 +22,16 @@ priv const R_ACCOUNT_FORM: u32 = 414
 priv const R_PEOPLE: u32 = 415
 priv const R_PEOPLE_FORM: u32 = 416
 priv const R_COMPARE: u32 = 417
+priv const R_GO: u32 = 418
 /// Parts of a page, asked for by its script.
 priv const R_PIECE: u32 = 430
 priv const R_LIVE: u32 = 430
 priv const R_WAIT: u32 = 431
 priv const R_ROWS: u32 = 432
+priv const R_FIND: u32 = 433
 priv const R_ASSET: u32 = 440
 
-priv const PAGE_PATHS: [(http.Method, str, u32); 22] = [
+priv const PAGE_PATHS: [(http.Method, str, u32); 24] = [
     (.Get, "/", R_HOME),
     (.Get, "/login", R_LOGIN_PAGE),
     (.Post, "/login", R_LOGIN_FORM),
@@ -43,6 +45,7 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 22] = [
     (.Get, "/sites/{site}/settings", R_SITE_SETTINGS),
     (.Post, "/sites/{site}/settings", R_SITE_FORM),
     (.Get, "/compare", R_COMPARE),
+    (.Get, "/go", R_GO),
     (.Get, "/reports", R_REPORTS),
     (.Get, "/settings", R_ACCOUNT),
     (.Post, "/settings", R_ACCOUNT_FORM),
@@ -51,6 +54,7 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 22] = [
     (.Get, "/ui/live/{site}", R_LIVE),
     (.Get, "/ui/wait/{site}", R_WAIT),
     (.Get, "/ui/sites", R_ROWS),
+    (.Get, "/ui/find", R_FIND),
     (.Get, "/assets/{hash}/{name}", R_ASSET),
 ]
 
@@ -82,13 +86,16 @@ priv fn html(req: http.Request, status: u16, move body: Vec<u8>, secret: bool = 
 
 priv fn see(to: str) -> http.Response { http.Response.empty(303).with_header("Location", to).with_header("Cache-Control", "no-store") }
 
-priv fn frame(who: str, here: str) -> ui.Frame { ui.Frame { assets: assets.base(), who: who.clone(), here: here.clone() } }
+/// `at` lets the navigation keep the range, and a form that failed is no place to come back to.
+priv fn frame(req: http.Request, who: str, here: str) -> ui.Frame {
+    ui.Frame { assets: assets.base(), who: who.clone(), here: here.clone(), at: if req.method() is .Get { asked_for(req) } else { text_of(req.path()) } }
+}
 
 /// Whether a browser asks for a page, and not a program for data.
 priv fn wants_page(req: http.Request) -> bool { req.method() is .Get && (req.header("Accept") ?? "").contains("text/html") }
 
 priv fn lost_page(_app: view App, req: http.Request) -> http.Response {
-    html(req, 404, ui.trouble_page(frame("", ""), core.Error.new(.NotFound, "there is no page at this address", "it may have moved, or the address has a typing mistake")))
+    html(req, 404, ui.trouble_page(frame(req, "", ""), core.Error.new(.NotFound, "there is no page at this address", "it may have moved, or the address has a typing mistake")))
 }
 
 /// What is refused before a worker is taken.
@@ -96,7 +103,7 @@ priv fn page_head(app: view App, meta: http.RequestMeta, req: http.Request) -> O
     if meta.route_id != R_LOGIN_FORM && meta.route_id != R_SETUP_FORM { return .None }
     let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
     let .Some(secs) = Limits.wait_for_ip(.SignIn, ip, std.sys.Clock.now()) else { return .None }
-    .Some(html(req, 429, ui.trouble_page(frame("", ""), core.Error.new(.Busy, "too many tries to sign in", "wait ${core.plural(secs, "second")}, then go back and try again"))).with_header("Retry-After", "$secs"))
+    .Some(html(req, 429, ui.trouble_page(frame(req, "", ""), core.Error.new(.Busy, "too many tries to sign in", "wait ${core.plural(secs, "second")}, then go back and try again"))).with_header("Retry-After", "$secs"))
 }
 
 priv fn query_of(req: http.Request) -> web.Form { web.Form.from_urlencoded(text_of(req.query())) }
@@ -143,7 +150,7 @@ priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) ->
         core.Error { code, message, fix } => {
             let e = core.Error { code, message, fix }
             if e.code is .Internal | .Corrupt | .DiskFull { std.Log.error("${text_of(req.path())}: ${e.message}. ${e.fix}") }
-            if piece { html(req, e.code.status(), []) } else { html(req, e.code.status(), ui.trouble_page(frame(name_of(app, req), ""), e)) }
+            if piece { html(req, e.code.status(), []) } else { html(req, e.code.status(), ui.trouble_page(frame(req, name_of(app, req), ""), e)) }
         }
     }
 }
@@ -182,6 +189,8 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
         R_SITE_SETTINGS => site_settings_view(app, req, user, said(req), "", .None, 200)?,
         R_SITE_FORM => site_form(app, req, user)?,
         R_COMPARE => compare_view(app, req, user)?,
+        R_GO => go_view(app, req, user)?,
+        R_FIND => find_view(app, req, user)?,
         R_REPORTS => report_view(app, req, user)?,
         R_ACCOUNT => tokens_view(app, req, user, said(req), "", "", 200)?,
         R_ACCOUNT_FORM => tokens_form(app, req, user)?,

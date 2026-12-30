@@ -1,5 +1,5 @@
 /// Lines that are calmer than the numbers of each day, and lines that start at the same height.
-namespace ops
+namespace core
 
 /// Days in an average. Every weekday is in it once, so weekends make no waves.
 priv const WEEK: u64 = 7

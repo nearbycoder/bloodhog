@@ -1,0 +1,215 @@
+/// The plot of many sites, alive: a day is picked with the pointer or the arrow keys, and a grey line that is pointed at
+/// comes out and can be put on the chart with a click.
+namespace ui
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct ManyLine {
+    pub name: str = ""
+    /// 0 for a grey one's place among the others, else as `charts.Track.slot`.
+    pub slot: u8 = 0
+    /// Numbers with a space between them, and `-` where there is none.
+    pub values: str = ""
+    pub href: str = ""
+    pub off: str = ""
+    /// The slug of a grey one.
+    pub slug: str = ""
+    /// One more than its mark, or 0.
+    pub mark: u32 = 0
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct ManyProps {
+    pub labels: Vec<str> = []
+    pub ticks: Vec<str> = []
+    pub tracks: Vec<ManyLine> = []
+    pub crowd: Vec<ManyLine> = []
+    pub put: str = ""
+    /// As in `PlotProps`.
+    pub unit: u8 = 0
+    pub open: bool = false
+    pub title: str = ""
+    /// 0 low, 1 mid, 2 tall
+    pub size: u8 = 1
+    /// One more than its place, or 0.
+    pub since: u32 = 0
+    pub growth: bool = false
+    /// The lines move to their places on the next page. Only one plot of a page can do that.
+    pub main: bool = false
+}
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct ManyState {
+    p: ManyProps
+    /// The values of `p.tracks` and then `p.crowd`, read once.
+    values: Vec<Vec<Option<f64>>> = []
+    at: Option<u64> = .None
+    /// How far down the pointer is, in steps of the height.
+    band: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum ManyMsg {
+    Pick(u64)
+    Band(u64)
+    Step(i64)
+    Drop
+}
+
+/// 0.1235 and 12: no line is drawn finer than that.
+priv fn values_text(list: Vec<Option<f64>>) -> str {
+    let out = ""
+    for v in list {
+        if !out.is_empty() { out.push(" ") }
+        let .Some(x) = v else { out.push("-"); continue }
+        if !x.is_finite() { out.push("-"); continue }
+        let text = "${(x * 10_000.0).round() / 10_000.0}"
+        out.push(if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text })
+    }
+    out
+}
+
+priv fn read_values(text: str) -> Vec<Option<f64>> {
+    if text.is_empty() { return [] }
+    let out: Vec<Option<f64>> = []
+    for part in text.split(" ") { out.push(try std.num.parse_f64(part)) }
+    out
+}
+
+priv fn mark_number(m: Option<u64>) -> u32 { match m { .Some(n) => (n + 1).to_u32(), .None => 0 } }
+
+pub fn ManyProps.of(m: charts.Many, main: bool = false) -> ManyProps {
+    ManyProps {
+        labels: m.labels.clone(),
+        ticks: m.ticks.clone(),
+        tracks: [ManyLine { name: t.name.clone(), slot: t.slot.to_u8(), values: values_text(t.values), href: t.href.clone(), off: t.off.clone(), mark: mark_number(t.mark) } for t in m.tracks],
+        crowd: [ManyLine { name: g.name.clone(), values: values_text(g.values), slug: g.slug.clone(), mark: mark_number(g.mark) } for g in m.crowd],
+        put: m.put.clone(),
+        unit: match m.unit { .Count => 0, .Share => 1, .Seconds => 2, .Plain => 3 },
+        open: m.open,
+        title: m.title.clone(),
+        size: match m.size { .Low => 0, .Mid => 1, .Tall => 2 },
+        since: mark_number(m.since),
+        growth: m.growth,
+        main,
+    }
+}
+
+priv fn number_of(mark: u32) -> Option<u64> { if mark == 0 { .None } else { .Some(mark.to_u64() - 1) } }
+
+priv fn ManyState.many(s: ManyState) -> charts.Many {
+    let p = s.p
+    let n = p.tracks.len()
+    charts.Many {
+        labels: p.labels.clone(),
+        ticks: p.ticks.clone(),
+        tracks: [charts.Track { name: p.tracks[i].name.clone(), slot: p.tracks[i].slot.to_u64(), values: s.values[i].clone(), href: p.tracks[i].href.clone(), off: p.tracks[i].off.clone(), mark: number_of(p.tracks[i].mark) } for i in 0..n],
+        crowd: [charts.Ghost { name: p.crowd[i].name.clone(), values: s.values[n + i].clone(), slug: p.crowd[i].slug.clone(), mark: number_of(p.crowd[i].mark) } for i in 0..p.crowd.len()],
+        put: p.put.clone(),
+        unit: match p.unit { 0 => .Count, 1 => .Share, 2 => .Seconds, _ => .Plain },
+        open: p.open,
+        title: p.title.clone(),
+        size: match p.size { 0 => .Low, 1 => .Mid, _ => .Tall },
+        since: number_of(p.since),
+        growth: p.growth,
+    }
+}
+
+pub fn many_part() -> web.Part<ManyState, ManyMsg, ManyProps> { web.Part.from("many", many_init, many_draw, many_on) }
+
+priv fn many_init(move p: ManyProps) -> ManyState {
+    let values: Vec<Vec<Option<f64>>> = [read_values(l.values) for l in p.tracks]
+    for l in p.crowd { values.push(read_values(l.values)) }
+    ManyState { p: move p, values }
+}
+
+priv fn many_on(mut s: ManyState, move m: ManyMsg, mut c: web.Cmds<ManyMsg>) {
+    let n = s.p.labels.len()
+    if n == 0 { return }
+    let (at, band) = (s.at, s.band)
+    match m {
+        .Pick(i) => s.at = .Some(std.num.min(i, n - 1)),
+        .Band(i) => s.band = .Some(i),
+        .Drop => {
+            s.at = .None
+            s.band = .None
+        }
+        .Step(by) => {
+            let to = match s.at { .Some(i) => i.to_i64() + by, .None => n.to_i64() - 1 }
+            s.at = .Some(if to < 0 { 0 } else { std.num.min(to.to_u64(), n - 1) })
+            s.band = .None
+        }
+    }
+    if s.at == at && s.band == band { c.skip_draw() }
+}
+
+/// Steps of the height that the pointer can be in, each 8 pixels high on a wide screen.
+priv fn bands_of(p: charts.Many) -> u64 { (p.size.px() / 8.0).ceil().to_u64() }
+
+/// The line at step `band` of the height, when one is within 12 pixels.
+priv fn line_at(p: charts.Many, at: u64, band: u64) -> Option<charts.Nearest> { p.nearest(at, (band.to_f64() + 0.5) / bands_of(p).to_f64(), 12.0 / p.size.px()) }
+
+priv fn many_key(k: web.KeyEv) -> Option<ManyMsg> {
+    match plot_key(k) {
+        .Some(.Step(by)) => .Some(.Step(by)),
+        .Some(.Drop) => .Some(.Drop),
+        _ => .None,
+    }
+}
+
+priv fn many_draw(s: ManyState, mut v: web.View<ManyMsg>) {
+    let p = s.many()
+    let n = p.labels.len()
+    let size = match p.size { .Low => "low", .Mid => "mid", .Tall => "tall" }
+    let class = if s.p.main { "chart many main $size" } else { "chart many $size" }
+    v.div(class: class) { v =>
+        if !v.core.is_route() { v.memo(1, 1) { v => markup(mut v, "plot", p.draw()) } }
+        let label = "Values of ${p.title}"
+        v.div(class: "over", role: "slider", tab: .Yes, label: label) { v =>
+            let at = s.at ?? p.last_full()
+            v.attr("aria-valuemin", "0")
+            v.attr("aria-valuemax", "${n.saturating_sub(1)}")
+            v.attr("aria-valuenow", "$at")
+            v.attr("aria-valuetext", p.spoken(at))
+            v.on(web.KEY_DOWN) { k => many_key(k) }
+            v.on(web.FOCUS_OUT) { _ => .Some(.Drop) }
+            for i in 0..n {
+                let here = s.at == .Some(i) && !p.crowd.is_empty()
+                v.div(class: if here { "hit at" } else { "hit" }) { v =>
+                    if here { many_bands(mut v, p, i) } else {
+                        v.on(web.POINTER_MOVE) { _ => .Some(.Pick(i)) }
+                        v.on(web.POINTER_DOWN) { _ => .Some(.Pick(i)) }
+                    }
+                }
+            }
+        }
+        if s.at is .Some(at) && !v.core.is_route() {
+            let near = match s.band { .Some(b) => line_at(p, at, b), .None => Option<charts.Nearest>.None }
+            let mark = match near { .Some(.Ghost(g)) => p.crowd[g].mark, .Some(.Track(t)) => p.tracks[t].mark, .None => Option<u64>.None }
+            let x = (charts.x_of(at, n) / 2.0 + 0.5).to_u64()
+            markup(mut v, "cursor", p.cursor(at, near))
+            markup(mut v, if x > 25 { "tip left x$x" } else { "tip x$x" }, p.tip(at, near))
+            // The style sheet looks for this and brings the line out.
+            if mark is .Some(_) {
+                let lit = "${charts.mark_class(mark)} on"
+                v.span(class: lit) { _ => }
+            }
+        }
+    }
+}
+
+/// One place for each step of the height, so that the part knows how far down the pointer is. Over a grey line it is a
+/// link that puts the line on the chart. The same links are in the lists of the page, so keys pass over these.
+priv fn many_bands(mut v: web.View<ManyMsg>, p: charts.Many, at: u64) {
+    for b in 0..bands_of(p) {
+        let to = match line_at(p, at, b) { .Some(.Ghost(g)) => p.put_href(g), _ => "" }
+        let key = "b$b"
+        v.el(if to.is_empty() { "div" } else { "a" }, key: key) { v =>
+            if !to.is_empty() {
+                v.attr("href", to)
+                v.attr("tabindex", "-1")
+                v.attr("aria-hidden", "true")
+            }
+            v.on(web.POINTER_MOVE) { _ => .Some(.Band(b)) }
+        }
+    }
+}

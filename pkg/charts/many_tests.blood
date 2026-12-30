@@ -9,7 +9,8 @@ priv fn board() -> Many {
         labels: ["Mon", "Tue", "Wed", "Thu"],
         ticks: ["1", "2", "3", "4"],
         tracks: [track("shop", 1, [100.0, 80.0, 90.0, 20.0]), track("blog", 4, [40.0, 60.0, 88.0, 10.0])],
-        crowd: [Ghost { name: "docs", values: some([5.0, 9.0, 30.0, 1.0]), on: "/?s=docs", mark: .Some(7) }],
+        crowd: [Ghost { name: "docs", values: some([5.0, 9.0, 30.0, 1.0]), slug: "docs", mark: .Some(7) }],
+        put: "/?s=shop.1~$PLACE.2&q=a",
         open: true,
         title: "Visitors a day",
     }
@@ -88,15 +89,19 @@ test "the nearest line is found, and a coloured one before a grey one" {
     let top = axis_of(p).top
     assert p.nearest(2, 1.0 - 90.0 / top, 0.05) is .Some(.Track(0)) && p.nearest(2, 1.0 - 30.0 / top, 0.05) is .Some(.Ghost(0))
     assert p.nearest(2, 1.0 - 60.0 / top, 0.05) is .None
-    assert p.tip(2, .Some(0)).contains("docs") && p.tip(2, .Some(0)).contains("Click to put it on the chart") && !p.tip(2).contains("docs")
+    assert p.tip(2, .Some(.Ghost(0))).contains("docs") && p.tip(2, .Some(.Ghost(0))).contains("Click to put it on the chart") && !p.tip(2).contains("docs")
     assert p.tip(1).split("blog")[0].contains("shop") && p.tip(3).contains("so far")
+    assert p.put_href(0) == "/?s=shop.1~docs.2&q=a" && !Many { put: "", ..board() }.tip(2, .Some(.Ghost(0))).contains("Click")
+    assert p.tip(1, .Some(.Track(1))).contains("key c4 hot") && !p.tip(1, .Some(.Track(1))).contains("key c1 hot")
+    let calm = Many { tracks: [Track { name: "shop", slot: 1, values: [.Some(1.0), .Some(2.0), .Some(3.0), .None] }], ..board() }
+    assert calm.tip(3).contains("in no average") && calm.spoken(3).contains("in no average") && !calm.tip(2).contains("average")
     assert p.spoken(1) == "Tue: 80 shop: 60 blog"
 }
 
 test "text from outside stays text on the plot of many" {
     let evil = "\"><script>alert('1')</script>&"
     let p = Many { labels: [evil.clone(), "b"], ticks: [evil.clone(), "b"], tracks: [Track { name: evil.clone(), slot: 1, values: some([1.0, 2.0]), href: evil.clone(), off: evil.clone() }], crowd: [Ghost { name: evil.clone(), values: some([3.0, 4.0]), mark: .Some(1) }], since: .Some(1), title: evil.clone() }
-    for html in [p.draw(), p.tip(0, .Some(0)), p.legend(), p.table(evil), p.strips()] {
+    for html in [p.draw(), p.tip(0, .Some(.Ghost(0))), p.legend(), p.table(evil), p.strips()] {
         assert !html.contains("<script") && !html.contains("alert('") && html.contains("&lt;script&gt;")
     }
 }
