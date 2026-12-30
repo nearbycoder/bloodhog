@@ -1,0 +1,116 @@
+namespace store
+
+priv fn props_of(p: Profile) -> str { line(["${x.key}=${x.value.to_json()}" for x in p.props]) }
+priv fn ids_text(p: Profile) -> str {
+    let out = [i.text.clone() for i in p.ids]
+    out.sort()
+    line(out)
+}
+
+priv fn says(n: u64, who: str, key: str, value: str, ts: i64) -> core.Event {
+    let e = event(n, "$$set", who, ts)
+    e.change = .Some(core.Change { set: [prop(key, .Str(value.clone()))] })
+    e
+}
+
+/// Ann has two browsers and became one person with the second one by a login.
+priv fn joined(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let stranger = says(1, "dev-2", "city", "Rome", NOON - 90)
+    stranger.id_kind = .Device
+    send(s, [stranger, says(2, "ann", "plan", "free", NOON - 80), identify(3, "ann", "dev-1", NOON - 70)])?
+    send(s, [identify(4, "ann", "dev-2", NOON - 60)])?
+    send(s, [says(5, "ann", "plan", "pro", NOON - 50)])?
+}
+
+test "a person is found by any of their ids, with properties, history and visits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        joined(s)?
+        send(s, [event(6, "click", "bob", NOON - 40), event(7, "click", "ann", NOON - 45)])?
+        let p = s.person(1, "dev-2")?
+        assert p == s.person(1, "ann")? && p == s.person_at(1, p.number)?
+        assert ids_text(p) == "ann, dev-1, dev-2"
+        assert props_of(p) == "plan=\"pro\", city=\"Rome\""
+        assert p.joined.len() == 1 && line(p.joined[0].ids) == "dev-2"
+        assert (try s.person(1, "nobody")) is .Err(e) && e.code == .NotFound
+        assert (try s.person(2, "ann")) is .Err(e) && e.code == .NotFound
+        let log = s.person_changes(1, p.number, 10)?
+        assert log[0] == PropChange { key: "plan", old: .Some("\"free\""), new: .Some("\"pro\""), at: NOON - 50 }
+        assert line([c.key.clone() for c in log]) == "plan, plan, city"
+        let aids: Vec<u32> = [ask(s, "SELECT id FROM actor WHERE text='bob'")?.to_u32(), 999]
+        assert s.id_texts(1, aids)? == ["bob", ""]
+        let all = s.visits(1, NOON - core.DAY_MS, NOON, .None, 10)?
+        assert [v.start for v in all] == [NOON - 40, NOON - 45]
+        assert s.visits(1, NOON - core.DAY_MS, NOON, .Some([aids[0]]), 10)?.len() == 1
+        assert s.visits(1, NOON - core.DAY_MS, NOON - 40, .None, 9)?.len() == 1 && s.visits(1, NOON - core.DAY_MS, NOON, .None, 1)?[0].start == NOON - 40
+    }
+}
+
+test "an undone merge gives both people back and is not repeated by the next login" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        joined(s)?
+        let id = s.person(1, "ann")?.joined[0].id
+        s.unmerge("eve", 1, id)?
+        let ann = s.person(1, "ann")?
+        let other = s.person(1, "dev-2")?
+        assert ids_text(ann) == "ann, dev-1" && props_of(ann) == "plan=\"pro\"" && ann.joined.is_empty()
+        assert ids_text(other) == "dev-2" && props_of(other) == "city=\"Rome\""
+        check_people(s)?
+        send(s, [identify(10, "ann", "dev-2", NOON)])?
+        assert s.person(1, "dev-2")?.number == other.number
+        assert ask(s, "SELECT n FROM health WHERE what='link refused: an operator took it back'")? == 1
+        assert (try s.unmerge("eve", 1, id)) is .Err(e) && e.code == .NotFound
+        assert s.audit(0, 1)?[0].action == "person.unmerge"
+        let _ = with_writer<(), core.Error>(s) { mut w => reload(s, mut w)? }?
+        check_people(s)?
+    }
+}
+
+test "one id can be taken out of a person, also the one the person is named after" {
+    for out in ["ann", "dev-1", "dev-2"] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let s = open_test()?
+            defer Store.close(move s)
+            joined(s)?
+            s.split_id("eve", 1, out)?
+            let alone = s.person(1, out)?
+            assert ids_text(alone) == out && alone.props.is_empty()
+            let rest = [x.clone() for x in ["ann", "dev-1", "dev-2"] if x != out]
+            let left = s.person(1, rest[0])?
+            assert ids_text(left) == line([x.clone() for x in rest]) && props_of(left) == "plan=\"pro\", city=\"Rome\""
+            assert s.person_changes(1, left.number, 10)?.len() + s.person_changes(1, alone.number, 10)?.len() == 3
+            check_people(s)?
+            // Later events go to the right person.
+            send(s, [says(20, rest[0], "city", "Oslo", NOON)])?
+            assert s.person(1, out)?.props.is_empty() && props_of(s.person(1, rest[1])?).contains("Oslo")
+            assert (try s.split_id("eve", 1, out)) is .Err(e) && e.code == .Conflict
+        }
+    }
+}
+
+test "the dictionaries tell names, kinds of values and what was refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let a = event(1, "click", "ann", NOON - 5)
+        a.props = [prop("n", .Int(1)), prop("where", .Str("top"))]
+        let b = event(2, "click", "ann", NOON)
+        b.props = [prop("n", .Num(1.5))]
+        send(s, [a, b, event(3, "view", "ann", NOON)])?
+        let _ = s.ingest(Batch { dataset: 1, events: [event(1, "click", "ann", NOON - 5), event(4, "", "ann", NOON)] })?
+        s.count(1, "wrong key", 7)
+        send(s, [event(5, "view", "ann", NOON)])?
+        send(s, [event(6, "view", "ann", NOON)])?
+        assert s.names(1)?[0] == NameInfo { name: "view", events: 3, first: NOON, last: NOON }
+        assert s.names(1)?[1] == NameInfo { name: "click", events: 2, first: NOON - 5, last: NOON }
+        let props = s.props(1)?
+        assert props.len() == 2 && props[0].name == "n" && props[0].kinds == [ValueKind.Int, .Number] && props[1].kinds == [ValueKind.Text]
+        let h = s.health(1, 7)?
+        assert h.last_event == .Some(NOON)
+        assert line(["${t.what} ${t.n}" for t in h.tallies]) == "dropped: no event name 1, duplicate 1, stored 5, wrong key 7"
+        assert s.health(2, 7)? == Health { last_event: .None, tallies: [] }
+    }
+}

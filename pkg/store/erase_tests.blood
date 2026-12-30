@@ -21,7 +21,9 @@ priv fn crowd(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
         e.change = .Some(core.Change { set: [prop("mail", .Str(who))] })
         events.push(e)
     }
-    events.push(anon(400, "view", "victim-device", NOON - 900))
+    let device = anon(400, "view", "victim-device", NOON - 900)
+    device.change = .Some(core.Change { set: [prop("note", .Str("victim's own words"))] })
+    events.push(device)
     send(s, events)?
     send(s, [identify(401, "victim@example.com", "victim-device", NOON)])?
 }

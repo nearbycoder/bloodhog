@@ -9,7 +9,7 @@ namespace store
 /// How large the database may be to be rewritten as a whole after a deletion.
 priv const VACUUM_BYTES: u64 = 536_870_912
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Erased {
     /// Raw ids the person had.
     pub ids: u64
@@ -98,6 +98,8 @@ priv fn erase_rows(mut c: Conn, dataset: u32, keys: Vec<Vec<u8>>, at: i64) -> Ve
         let person = read_actor(mut c, row)?.person
         delete_actor(mut c, row, k)?
         delete_lonely(mut c, dataset, person)?
+        // What is kept under the number the person had before a merge.
+        delete_lonely(mut c, dataset, low_id(row))?
         ids.push(low_id(row))
     }
     for r in conn_rows(mut c, "SELECT id, ids FROM merge WHERE dataset=?", [int(dataset.to_i64())])? {

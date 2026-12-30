@@ -1,0 +1,155 @@
+/// Everything the engine needs to know besides the events: names, people, properties, link groups.
+namespace store
+
+/// The person property that makes people of two sites of a link group the same person.
+pub const LINK_PROP: str = "link_id"
+
+/// Turns a checked plan into the engine's question about `datasets`, in that order. Takes the events in
+/// memory out of `snap`, so call it once for each snapshot; `provide { StoredShelf(snap) }` has the rest.
+pub fn Store.ask(s: view Store, mut snap: Snapshot, datasets: Vec<u32>, plan: core.Plan, memory: u64 = 268_435_456) -> engine.Ask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let seed = std.bytes.load_u64_le(random_bytes(8)?, 0)
+    let fresh = std.mem.replace<Vec<engine.Fresh>>(mut snap.fresh, [])
+    let members = std.SecureMap.new<str, u32>() catch { _ => fail core.Error.new(.Internal, "the system gives no random numbers", "check the host") }
+    let link = if plan.kind is .Overlap { link_of(s, datasets)? } else { "" }
+    let parts: Vec<engine.Part> = []
+    for d in datasets {
+        let (site, dataset, zone) = s.held.with { mut h => place_of(h, d) } ?? { fail core.Error.new(.NotFound, "no dataset $d", "sites lists the sites") }
+        let people: Vec<People> = [p.clone() for p in snap.people if p.dataset == d]
+        if people.is_empty() { fail core.Error.new(.Internal, "the snapshot lacks dataset $d", "report this") }
+        let segments = [g.clone() for g in snap.segments if g.dataset == d]
+        let r = snap.conn.with { mut c => try read_part(mut c, dataset, site, plan.zone ?? zone, people[0], segments, plan) }
+        let part = r?
+        if !link.is_empty() {
+            let m = snap.conn.with { mut c => try read_members(mut c, d, part.people.len(), mut members) }
+            part.members = m?
+        }
+        parts.push(part)
+    }
+    engine.Ask { now: now_ms(), plan: plan.clone(), parts, fresh, link, memory, seed }
+}
+
+priv fn place_of(h: Shelves, dataset: u32) -> Option<(core.Site, core.Dataset, core.Zone)> {
+    let .Some(d) = h.catalog.datasets.find({ x => x.id == dataset }) else { return .None }
+    let .Some(at) = h.catalog.sites.find_index({ x => x.slug == d.site }) else { return .None }
+    .Some((h.catalog.sites[at].clone(), d.clone(), h.zones[at].clone()))
+}
+
+/// The link group all of these datasets are in.
+priv fn link_of(s: view Store, datasets: Vec<u32>) -> str fails { core.Error } {
+    let names = s.held.with { mut h => [link_name(h, d) for d in datasets] }
+    let first = if names.is_empty() { "" } else { names[0].clone() }
+    if first.is_empty() || names.any({ n => n != first }) { fail core.Error.bad("these sites are not in one link group", "people are joined across sites only where an owner has linked them. For traffic from one site to another use kind web by referrer") }
+    first
+}
+
+priv fn link_name(h: Shelves, dataset: u32) -> str {
+    match h.catalog.datasets.find({ x => x.id == dataset }) { .Some(d) => h.links.lookup(d.site) ?? "", .None => "" }
+}
+
+priv fn read_part(mut c: Conn, dataset: core.Dataset, site: core.Site, zone: core.Zone, crowd: People, segments: Vec<engine.Segment>, plan: core.Plan) -> engine.Part needs { std.sys.Fs } fails { core.Error } {
+    let people = [if p == 0 { engine.HIDDEN } else { p } for p in crowd.person]
+    // An event of id 0 has no person; the engine never asks for it.
+    let trimmed = conn_int(mut c, "SELECT trimmed FROM dataset WHERE id=?", [int(dataset.id.to_i64())])?
+    let old = [i.to_u32() for i in 0..crowd.first.len() if crowd.first[i] < trimmed]
+    let names = texts_of(mut c, "SELECT text FROM name WHERE id>=? AND id<? ORDER BY id", dataset.id)?
+    let keys = texts_of(mut c, "SELECT text FROM prop WHERE id>=? AND id<? ORDER BY id", dataset.id)?
+    let groups: Vec<str> = []
+    for r in conn_rows(mut c, "SELECT name FROM group_type WHERE site=(SELECT site FROM dataset WHERE id=?) ORDER BY slot", [int(dataset.id.to_i64())])? { groups.push(as_text(r[0])) }
+    let outside: Vec<engine.Outside> = []
+    let wanted = engine.outside_fields(plan, site)?
+    for field in wanted { outside.push(read_outside(mut c, dataset.id, field, groups, crowd.person.len())?) }
+    engine.Part { dataset: dataset.clone(), site: site.clone(), zone: zone.clone(), segments: segments.clone(), names, keys, groups, people, old, outside }
+}
+
+/// The texts by id. Nothing has id 0.
+priv fn texts_of(mut c: Conn, sql: str, dataset: u32) -> Vec<str> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<str> = [""]
+    conn_each<core.Error>(mut c, sql, range_of(dataset)) { st =>
+        out.push(as_text(cell(st, 0)?))
+        true
+    }?
+    out
+}
+
+/// Values and the place of each of them, plus 1.
+priv struct Values { list: Vec<core.Value>, at: Map<str, u32> }
+
+priv fn code_of(mut v: Values, value: core.Value) -> u32 {
+    let key = value.to_json()
+    if v.at.lookup(key) is .Some(code) { return code }
+    v.list.push(value.clone())
+    let code = v.list.len().to_u32()
+    v.at.insert(key, code)
+    code
+}
+
+priv fn put_code(mut codes: Vec<u32>, id: u32, code: u32) {
+    while codes.len() <= id.to_u64() { codes.push(0) }
+    codes[id.to_u64()] = code
+}
+
+/// The value of `field` for each id. `len` is one more than the highest id there can be.
+priv fn read_outside(mut c: Conn, dataset: u32, field: core.Field, groups: Vec<str>, len: u64) -> engine.Outside needs { std.sys.Fs } fails { core.Error } {
+    let codes: Vec<u32> = Vec.filled<u32>(len, 0)
+    let v = Values { list: [], at: Map.new() }
+    match field {
+        .Person(name) => conn_each<core.Error>(mut c, "SELECT id, props FROM person WHERE id>=? AND id<?", range_of(dataset)) { st =>
+            if trait_in(as_bytes(cell(st, 1)?), name)? is .Some(value) { put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, value)) }
+            true
+        }?,
+        .Group(kind) => {
+            let slot = groups.find_index({ g => g == kind }) ?? core.GROUP_SLOTS
+            conn_each<core.Error>(mut c, "SELECT id, key FROM grp WHERE id>=? AND id<? AND slot=?", slot_range(dataset, slot)) { st =>
+                put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, .Str(as_text(cell(st, 1)?))))
+                true
+            }?
+        }
+        .GroupProp { kind, name } => {
+            let slot = groups.find_index({ g => g == kind }) ?? core.GROUP_SLOTS
+            conn_each<core.Error>(mut c, "SELECT id, props FROM grp WHERE id>=? AND id<? AND slot=?", slot_range(dataset, slot)) { st =>
+                if trait_in(as_bytes(cell(st, 1)?), name)? is .Some(value) { put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, value)) }
+                true
+            }?
+        }
+        // Raw ids are all different, so no table of the ones seen.
+        .Column(_) => conn_each<core.Error>(mut c, "SELECT id, text FROM actor WHERE id>=? AND id<?", range_of(dataset)) { st =>
+            v.list.push(.Str(as_text(cell(st, 1)?)))
+            put_code(mut codes, low_id(as_int(cell(st, 0)?)), v.list.len().to_u32())
+            true
+        }?,
+        .Prop(_) => {},
+    }
+    engine.Outside { field: field.clone(), codes, values: v.list }
+}
+
+priv fn slot_range(dataset: u32, slot: u64) -> Vec<bsqlite.OwnedVal> { [int(first_row(dataset, 0)), int(first_row(dataset + 1, 0)), uint(slot)] }
+
+priv fn trait_in(move data: Vec<u8>, name: str) -> Option<core.Value> fails { core.Error } {
+    for t in read_traits(move data)? { if t.key == name { return .Some(t.value.clone()) } }
+    .None
+}
+
+/// What each person is called in the link group. The same `link_id` in another dataset gets the same number.
+priv fn read_members(mut c: Conn, dataset: u32, len: u64, mut members: std.SecureMap<str, u32>) -> Vec<u32> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<u32> = Vec.filled<u32>(len, 0)
+    conn_each<core.Error>(mut c, "SELECT id, props FROM person WHERE id>=? AND id<?", range_of(dataset)) { st =>
+        let id = match trait_in(as_bytes(cell(st, 1)?), LINK_PROP)? {
+            .Some(.Str(x)) => x.clone(),
+            .Some(.Int(n)) => "$n",
+            _ => "",
+        }
+        if can_link(id) {
+            let code = match members.get_cloned_str(id) {
+                .Some(n) => n,
+                .None => {
+                    let n = members.len().to_u32() + 1
+                    members.insert(id.clone(), n)
+                    n
+                },
+            }
+            put_code(mut out, low_id(as_int(cell(st, 0)?)), code)
+        }
+        true
+    }?
+    out
+}

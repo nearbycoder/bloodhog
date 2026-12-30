@@ -83,7 +83,7 @@ pub fn Store.maintain(s: view Store) -> Upkeep needs { std.sys.Fs, std.sys.Clock
 
 priv fn note(mut out: Upkeep, r: Result<(), core.Error>) { if r is .Err(e) { out.errors.push(e.clone()) } }
 
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Status {
     /// Ingest is refused because the disk is full.
     pub full: bool

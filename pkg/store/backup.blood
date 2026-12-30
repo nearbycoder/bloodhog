@@ -5,7 +5,7 @@
 namespace store
 
 /// What a database file holds, as counted by reading all of it.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Contents {
     pub bytes: u64
     pub segments: u64

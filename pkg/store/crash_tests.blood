@@ -3,6 +3,7 @@ namespace store
 
 priv const TINY: engine.Limits = engine.Limits { rows: 40, bytes: 1_048_576 }
 
+@derive(Copy)
 priv struct Told { sent: u64, stored: u64 }
 
 /// Sends batches of ten, with upkeep in between, until something fails. Answers how many batches were

@@ -1,0 +1,106 @@
+/// From stored events to the engine's answer.
+namespace store
+
+/// The totals of a trend by name and group.
+priv fn totals(s: view Store, datasets: Vec<u32>, q: core.Query) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let r = report(s, datasets, q)?
+    let .Trend(t) = r.data else { return "no trend" }
+    let out: Vec<str> = []
+    for x in t.series {
+        let key = match x.key { .Is(k) => k.clone(), .Missing => "-", _ => "all" }
+        out.push("$key ${match x.total { .Int(n) => "$n", _ => "?" }}")
+    }
+    out.sort()
+    line(out)
+}
+
+priv fn report(s: view Store, datasets: Vec<u32>, q: core.Query) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let plan = q.check(now_ms())?
+    let snap = s.snapshot(datasets, 60_000)?
+    let asked = try s.ask(mut snap, datasets, plan)
+    let r: Result<core.Report, core.Error> = match asked {
+        .Ok(ask) => provide { StoredShelf(snap) } { try engine.run(ask) },
+        .Err(e) => .Err(e.clone()),
+    }
+    s.release(move snap)
+    r?
+}
+
+priv fn trend(by: str) -> core.Query { core.Query { kind: .Trend, from: "7d", by: .Some(by.clone()) } }
+
+priv fn persistent(s: view Store, slug: str) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    s.create_site("ann", slug, edit_of(core.SitesWriteArgs { action: .Create, site: slug.clone(), id_mode: .Some(.Persistent) })?)?[0].info.key.dataset
+}
+
+test "the engine counts people, not ids, and knows their properties and groups" {
+    for flushed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let s = open_test()?
+            defer Store.close(move s)
+            let d = persistent(s, "shop")?
+            let other = persistent(s, "blog")?
+            let pro = event(5, "$$identify", "ann", NOON)
+            pro.change = .Some(core.Change { link: "dev-1", set: [prop("plan", .Str("pro"))] })
+            let team = event(6, "click", "bob", NOON - 5)
+            team.groups = [core.GroupKey { kind: "team", key: "red" }]
+            let grouped = event(7, "$$groupidentify", "bob", NOON)
+            grouped.change = .Some(core.Change { group: .Some(core.GroupKey { kind: "team", key: "red" }), set: [prop("size", .Int(9))] })
+            let events: Vec<core.Event> = [anon(1, "click", "dev-1", NOON - 9), event(2, "click", "ann", NOON - 8), event(3, "click", "bob", NOON - 7), event(4, "click", "eve", NOON - 6), pro, team, grouped]
+            assert s.ingest(Batch { dataset: d, events })?.stored == 7
+            assert s.ingest(Batch { dataset: other, events: [event(8, "click", "ann", NOON - 1)] })?.stored == 1
+            if flushed { let _ = s.flush(true)? }
+            assert totals(s, [d, other], trend("site"))? == "blog 1, shop 3"
+            assert totals(s, [d], trend("person.plan"))? == "- 2, pro 1"
+            assert totals(s, [d], trend("user"))? == "ann 1, bob 1, dev-1 1, eve 1"
+            assert totals(s, [d], trend("group.team"))? == "- 3, red 1"
+            assert totals(s, [d], trend("group.team.size"))? == "- 3, 9 1"
+            // The person is gone from every answer as soon as the call returns.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let _ = s.erase_person(d, "dev-1")?
+            assert totals(s, [d], trend("site"))? == "shop 2"
+        }
+    }
+}
+
+test "a deleted person stays out of answers while their events wait to be removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let d = persistent(s, "shop")?
+        assert s.ingest(Batch { dataset: d, events: [event(1, "click", "bob", NOON), event(2, "click", "ann", NOON)] })?.stored == 2
+        let _ = s.flush(true)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let keys = with_writer<Vec<Vec<u8>>, core.Error>(s) { mut w => keys_of_person(mut w, d, "ann")? }?
+        begin_erase(s, d, keys, now_ms())?
+        assert totals(s, [d], trend("site"))? == "shop 1"
+        // The same after a restart, when only the file tells which ids there were.
+        with_writer<(), core.Error>(s) { mut w => reload(s, mut w)? }?
+        assert totals(s, [d], trend("site"))? == "shop 1"
+        assert s.maintain().errors.is_empty()
+        assert visible(s, d)? == 1
+    }
+}
+
+test "people are shared only inside a link group, and only by link_id" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let (a, b) = (persistent(s, "app-a")?, persistent(s, "app-b")?)
+        for d in [a, b] {
+            let events: Vec<core.Event> = []
+            for n in 0u64..40 {
+                // The same distinct ids on both sites, but the same account only for the first 15.
+                let e = event(d.to_u64() * 100 + n, "click", "$n", NOON - 1)
+                let account = if n < 15 { "account-$n" } else if n < 30 { "account-$n-of-$d" } else { "" }
+                if !account.is_empty() { e.change = .Some(core.Change { set: [prop(LINK_PROP, .Str(account))] }) }
+                events.push(e)
+            }
+            assert s.ingest(Batch { dataset: d, events })?.stored == 40
+        }
+        let q = core.Query { kind: .Overlap, from: "7d", sites: ["app-a", "app-b"] }
+        assert (try report(s, [a, b], q)) is .Err(e) && e.code == .BadArgument
+        s.set_link_group("ann", "apps", ["app-a", "app-b"])?
+        let r = report(s, [a, b], q)?
+        assert r.data is .Overlap(o) && o.sites.len() == 2 && o.pairs.len() == 1 && o.pairs[0].actors == 15
+    }
+}

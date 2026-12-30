@@ -120,13 +120,9 @@ priv fn ids_of(mut c: Conn, dataset: u32, person: u32) -> Vec<u32> needs { std.s
 priv fn is_user(mut c: Conn, mut b: Book, mut f: Folk, person: u32) -> bool needs { std.sys.Fs } fails { core.Error } {
     if b.users.lookup(person) is .Some(known) { return known }
     save_actors(mut c, mut b, mut f)?
-    let found: bool = false
-    for id in ids_of(mut c, b.dataset, person)? {
-        if conn_int(mut c, "SELECT kind FROM actor WHERE id=?", [int(first_row(b.dataset, id))])? == core.IdKind.code(.User).to_i64() {
-            found = true
-            break
-        }
-    }
+    let found = for id in ids_of(mut c, b.dataset, person)? {
+        if conn_int(mut c, "SELECT kind FROM actor WHERE id=?", [int(first_row(b.dataset, id))])? == core.IdKind.code(.User).to_i64() { break true }
+    } else { false }
     b.users.insert(person, found)
     found
 }

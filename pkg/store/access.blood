@@ -90,21 +90,25 @@ priv fn hash_password(password: str) -> str needs { std.sys.Random } fails { cor
 
 /// Reads the cost from the hash, so older ones stay good when the constants change.
 priv fn is_password(password: str, phc: str) -> bool {
+    // Whatever cannot be read as a hash of ours is no password of anybody.
     if password.len() > MAX_PASSWORD { return false }
+    let fits: Option<bool> = try fits_hash(password, phc)
+    fits ?? false
+}
+
+priv fn fits_hash(password: str, phc: str) -> bool fails { std.Malformed, std.Overflow, std.crypto.Argon2Error } {
     let parts = phc.split("$$")
     if parts.len() != 6 || parts[1] != "argon2id" || parts[2] != "v=19" { return false }
     let cost = parts[3].split(",")
     if cost.len() != 3 { return false }
-    try {
-        let m = cost_of(cost[0], "m=")?
-        let t = cost_of(cost[1], "t=")?
-        let p = cost_of(cost[2], "p=")?
-        if m > 262_144 || t > 16 || p > 16 { return false }
-        let salt = std.enc.base64_decode_vec(parts[4], .StandardNoPad)?
-        let want = std.enc.base64_decode_vec(parts[5], .StandardNoPad)?
-        let got = std.crypto.argon2id(password, salt, m.to_u32(), t.to_u32(), p.to_u32(), want.len())?
-        std.crypto.ct_eq(got, want)
-    } catch { _ => false }
+    let m = cost_of(cost[0], "m=")?
+    let t = cost_of(cost[1], "t=")?
+    let p = cost_of(cost[2], "p=")?
+    if m > 262_144 || t > 16 || p > 16 { return false }
+    let salt = std.enc.base64_decode_vec(parts[4], .StandardNoPad)?
+    let want = std.enc.base64_decode_vec(parts[5], .StandardNoPad)?
+    let got = std.crypto.argon2id(password, salt, m.to_u32(), t.to_u32(), p.to_u32(), want.len())?
+    std.crypto.ct_eq(got, want)
 }
 
 priv fn cost_of(part: str, name: str) -> u64 fails { std.Malformed, std.Overflow } {

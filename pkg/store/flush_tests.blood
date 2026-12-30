@@ -10,7 +10,7 @@ priv fn all_rows(s: view Store) -> Vec<(i64, i64)> needs { std.sys.Fs, std.sys.C
     r?
 }
 
-priv fn rows_in(snap: view Snapshot) -> Vec<(i64, i64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn rows_in(snap: view Snapshot) -> Vec<(i64, i64)> needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let out: Vec<(i64, i64)> = []
     let codec = engine.Codec.new()
     let blob = std.bytes.Bytes.new()

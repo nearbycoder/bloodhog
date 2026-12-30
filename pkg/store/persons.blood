@@ -81,7 +81,16 @@ pub fn Store.id_texts(s: view Store, dataset: u32, aids: Vec<u32>) -> Vec<str> n
 
 /// How the properties of a person changed, newest first.
 pub fn Store.person_changes(s: view Store, dataset: u32, number: u32, limit: u64) -> Vec<PropChange> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "SELECT key, old, new, ts FROM prop_change WHERE dataset=? AND kind=? AND owner=? ORDER BY ts DESC, id DESC LIMIT ?", [int(dataset.to_i64()), int(OWNER_PERSON), int(number.to_i64()), uint(limit)])? }?
+    let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c =>
+        // Changes from before a merge are kept under the number the person had then.
+        let owners = ids_of(mut c, dataset, number)?
+        if !owners.contains(number) { owners.push(number) }
+        let all: Vec<Vec<bsqlite.OwnedVal>> = []
+        for o in owners { for r in conn_rows(mut c, "SELECT key, old, new, ts, id FROM prop_change WHERE dataset=? AND kind=? AND owner=? ORDER BY ts DESC, id DESC LIMIT ?", [int(dataset.to_i64()), int(OWNER_PERSON), int(o.to_i64()), uint(limit)])? { all.push(r.clone()) } }
+        all
+    }?
+    rows.sort_by { a, b => if as_int(a[3]) != as_int(b[3]) { as_int(b[3]).cmp(as_int(a[3])) } else { as_int(b[4]).cmp(as_int(a[4])) } }
+    rows.truncate(limit)
     [PropChange { key: as_text(r[0]), old: slug_of(r[1]), new: slug_of(r[2]), at: as_int(r[3]) } for r in rows]
 }
 

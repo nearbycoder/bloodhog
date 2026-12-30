@@ -33,7 +33,7 @@ test "bad events are dropped by reason and the rest of the batch is stored" {
         assert r.stored == 1
         assert r.dropped[0] == Drop { at: 0, why: "no event name" }
         assert [d.at for d in r.dropped] == [0, 2, 3, 4, 5]
-        assert ask(s, "SELECT count(*) FROM health WHERE dataset=1 AND n=1")? == 5
+        assert ask(s, "SELECT count(*) FROM health WHERE dataset=1 AND n=1 AND what LIKE 'dropped%'")? == 5
         assert s.ingest(Batch { dataset: 9, events: [event(9, "ok", "ann", NOON)] })? == Receipt { dropped: [Drop { at: 0, why: "no such dataset" }] }
     }
 }
