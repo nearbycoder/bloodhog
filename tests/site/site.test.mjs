@@ -3,15 +3,14 @@
 //   SITE_URL=http://127.0.0.1:8080 node --test ...             asks one that runs, such as a container
 import test, { after } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
+import { BIN, DIR, start } from './server.mjs'
 
-const DIR = path.resolve(import.meta.dirname, '../../site')
-const BIN = process.env.BLOODHOG_SITE_BIN
 const TYPES = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', svg: 'image/svg+xml', txt: 'text/plain; charset=utf-8', xml: 'application/xml; charset=utf-8', png: 'image/png', woff2: 'font/woff2' }
 const SAFETY = {
   'content-security-policy': "default-src 'none'; script-src 'self' https://app.bloodhog.com; connect-src https://app.bloodhog.com; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
@@ -22,21 +21,6 @@ const SAFETY = {
 
 const files = fs.readdirSync(DIR, { recursive: true, withFileTypes: true }).filter(f => f.isFile())
   .map(f => path.relative(DIR, path.join(f.parentPath, f.name))).filter(f => !/(^|\/)\.|^make\//.test(f) && f !== '404.html').sort()
-
-const freePort = () => new Promise(r => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => r(port)) }) })
-
-/** Starts the program and waits until it listens. */
-async function start(dir = DIR) {
-  const port = await freePort()
-  const child = spawn(BIN, ['serve'], { env: { PATH: process.env.PATH, BLOODHOG_SITE_DIR: dir, BLOODHOG_SITE_PORT: String(port) } })
-  const ended = new Promise(r => child.on('exit', (code, signal) => r(code ?? signal)))
-  let said = ''
-  await Promise.race([
-    new Promise(r => child.stderr.on('data', d => { said += d; if (/serving \d+ files/.test(said)) r() })),
-    ended.then(code => { throw new Error(`it ended with ${code}: ${said}`) }),
-  ])
-  return { port, child, ended, url: `http://127.0.0.1:${port}` }
-}
 
 const main = process.env.SITE_URL ? { url: process.env.SITE_URL.replace(/\/$/, '') } : await start()
 after(() => main.child?.kill('SIGKILL'))

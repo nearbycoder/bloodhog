@@ -2,7 +2,7 @@
 // or between which two they are; the same place always gives the same picture.
 import { Liquid, STRIDE } from './liquid.js'
 import { Hog } from './hog.js'
-import { Still, World, Letters, REC, clamp, ease, hash, mix, wave } from './forms.js'
+import { Still, World, Letters, REC, clamp, dye, ease, hash, mix, wave } from './forms.js'
 import { Hero, Lines, Night, Drip } from './scenes.js'
 import { series, days, growth, lands } from './sample.js'
 
@@ -196,6 +196,14 @@ function live() {
     country(cc)
   })
   $('.world .stage').addEventListener('pointerleave', () => country(null))
+
+  // ---- Light and dark ----
+  addEventListener('mode', () => {
+    dye()
+    forms.forEach(f => f.dye?.())
+    // A picture that stands still is drawn once more.
+    stirred = performance.now()
+  })
 
   // ---- One picture ----
   const tones = $$('[data-tone]').filter(e => e !== top), shed = $$('.shed li'), inside = $('.inside')
