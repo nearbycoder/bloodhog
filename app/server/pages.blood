@@ -17,8 +17,7 @@ priv const R_INSTALL: u32 = 409
 priv const R_SITE_SETTINGS: u32 = 410
 priv const R_SITE_FORM: u32 = 411
 priv const R_REPORTS: u32 = 412
-priv const R_ACCOUNT: u32 = 413
-priv const R_ACCOUNT_FORM: u32 = 414
+priv const R_SITES: u32 = 413
 priv const R_PEOPLE: u32 = 415
 priv const R_PEOPLE_FORM: u32 = 416
 priv const R_COMPARE: u32 = 417
@@ -29,19 +28,25 @@ priv const R_CHOOSE_PAGE: u32 = 421
 priv const R_CHOOSE_FORM: u32 = 422
 priv const R_STOP_PAGE: u32 = 423
 priv const R_STOP_FORM: u32 = 424
-priv const R_YOU: u32 = 425
-priv const R_YOU_FORM: u32 = 426
-priv const R_MAILBOX: u32 = 427
-priv const R_MAILBOX_FORM: u32 = 428
-/// Parts of a page, asked for by its script.
-priv const R_PIECE: u32 = 430
-priv const R_LIVE: u32 = 430
-priv const R_WAIT: u32 = 431
-priv const R_ROWS: u32 = 432
-priv const R_FIND: u32 = 433
-priv const R_ASSET: u32 = 440
+priv const R_ACCOUNT: u32 = 425
+priv const R_ACCOUNT_FORM: u32 = 426
+priv const R_SERVER_PAGE: u32 = 427
+priv const R_SERVER_PAGE_FORM: u32 = 428
+priv const R_EMAIL: u32 = 429
+priv const R_SEEK: u32 = 430
+priv const R_MANY: u32 = 431
+priv const R_MANY_FORM: u32 = 432
+priv const R_PASSWORD_PAGE: u32 = 433
+priv const R_PASSWORD_FORM: u32 = 434
+/// Parts of a page, asked for by its script. Every number from here on is one.
+priv const R_PIECE: u32 = 450
+priv const R_LIVE: u32 = 450
+priv const R_WAIT: u32 = 451
+priv const R_ROWS: u32 = 452
+priv const R_FIND: u32 = 453
+priv const R_ASSET: u32 = 460
 
-priv const PAGE_PATHS: [(http.Method, str, u32); 34] = [
+priv const PAGE_PATHS: [(http.Method, str, u32); 39] = [
     (.Get, "/", R_HOME),
     (.Get, "/login", R_LOGIN_PAGE),
     (.Post, "/login", R_LOGIN_FORM),
@@ -57,14 +62,20 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 34] = [
     (.Get, "/compare", R_COMPARE),
     (.Get, "/go", R_GO),
     (.Get, "/reports", R_REPORTS),
-    (.Get, "/settings", R_ACCOUNT),
-    (.Post, "/settings", R_ACCOUNT_FORM),
+    (.Get, "/settings", R_SITES),
+    (.Get, "/settings/find", R_SEEK),
+    (.Get, "/settings/sites/change", R_MANY),
+    (.Post, "/settings/sites/change", R_MANY_FORM),
     (.Get, "/settings/people", R_PEOPLE),
     (.Post, "/settings/people", R_PEOPLE_FORM),
-    (.Get, "/settings/account", R_YOU),
-    (.Post, "/settings/account", R_YOU_FORM),
-    (.Get, "/settings/email", R_MAILBOX),
-    (.Post, "/settings/email", R_MAILBOX_FORM),
+    (.Get, "/settings/account", R_ACCOUNT),
+    (.Post, "/settings/account", R_ACCOUNT_FORM),
+    // An address of its own, because only this form counts as a try to sign in.
+    (.Get, "/settings/account/password", R_PASSWORD_PAGE),
+    (.Post, "/settings/account/password", R_PASSWORD_FORM),
+    (.Get, "/settings/server", R_SERVER_PAGE),
+    (.Post, "/settings/server", R_SERVER_PAGE_FORM),
+    (.Get, "/settings/email", R_EMAIL),
     (.Get, "/forgot", R_FORGOT_PAGE),
     (.Post, "/forgot", R_FORGOT_FORM),
     (.Get, "/password", R_CHOOSE_PAGE),
@@ -92,10 +103,15 @@ priv const PAGE_RULES: str = "default-src 'none'; style-src 'self'; script-src '
 priv struct Elsewhere { to: str }
 
 /// A secret on the page keeps it out of compression, whose size could tell it apart.
-priv fn html(req: http.Request, status: u16, move body: Vec<u8>, secret: bool = false) -> http.Response {
+priv fn html(req: http.Request, status: u16, move body: Vec<u8>, secret: bool = false) -> http.Response { sent_as(req, "text/html; charset=utf-8", status, move body, secret) }
+
+/// Text for a script of ours. Names of sites are in it as they were typed, so no browser may take it for a page.
+priv fn plain(req: http.Request, text: str) -> http.Response { sent_as(req, "text/plain; charset=utf-8", 200, std.bytes.of_str(text), false) }
+
+priv fn sent_as(req: http.Request, kind: str, status: u16, move body: Vec<u8>, secret: bool) -> http.Response {
     let packed = !secret && body.len() > 1_024 && accepts_gzip(req.header("Accept-Encoding") ?? "")
     let base = if packed { http.Response.bytes(status, std.compress.gzip.compress_level(body, 4)).with_header("Content-Encoding", "gzip") } else { http.Response.bytes(status, move body) }
-    base.with_content_type("text/html; charset=utf-8")
+    base.with_content_type(kind)
         .with_header("Content-Security-Policy", PAGE_RULES)
         .with_header("Referrer-Policy", "same-origin")
         .with_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -124,7 +140,7 @@ priv fn lost_page(_app: view App, req: http.Request) -> http.Response {
 /// What is refused before a worker is taken.
 priv fn page_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
     let (bucket, what): (Bucket, str) = match meta.route_id {
-        R_LOGIN_FORM | R_SETUP_FORM | R_CHOOSE_FORM | R_YOU_FORM => (.SignIn, "too many tries to sign in"),
+        R_LOGIN_FORM | R_SETUP_FORM | R_CHOOSE_FORM | R_PASSWORD_FORM => (.SignIn, "too many tries to sign in"),
         R_FORGOT_FORM => (.Forgot, "too many requests for a new password"),
         _ => return .None,
     }
@@ -177,16 +193,24 @@ priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) ->
         core.Error { code, message, fix } => {
             let e = core.Error { code, message, fix }
             if e.code is .Internal | .Corrupt | .DiskFull { std.Log.error("${text_of(req.path())}: ${e.message}. ${e.fix}") }
-            if piece { html(req, e.code.status(), []) } else { html(req, e.code.status(), ui.trouble_page(frame(req, name_of(app, req), ""), e)) }
+            if piece { html(req, e.code.status(), []) } else { html(req, e.code.status(), trouble(app, req, e)) }
         }
     }
 }
 
-/// The address of who is signed in, for a page that only says what went wrong.
-priv fn name_of(app: view App, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let t = cookie_token(req, app.cfg.secure_cookies) ?? return ""
-    let user: Option<store.User> = app.store.signed_in(t) ?? .None
-    match user { .Some(u) => u.email.clone(), .None => "" }
+/// Who is signed in, if anybody is.
+priv fn user_of(app: view App, req: http.Request) -> Option<store.User> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let t = cookie_token(req, app.cfg.secure_cookies) ?? return .None
+    app.store.signed_in(t) ?? .None
+}
+
+/// A page that only says what went wrong. Among the settings it keeps their navigation.
+priv fn trouble(app: view App, req: http.Request, e: core.Error) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(u) = user_of(app, req) else { return ui.trouble_page(frame(req, "", ""), e) }
+    let f = frame(req, u.email, "")
+    if !ui.on_settings(f.path()) { return ui.trouble_page(f, e) }
+    let rail: Option<ui.Rail> = try rail_of(app, u, "trouble")
+    match rail { .Some(r) => ui.trouble_page(frame(req, u.email, "settings"), e, .Some(r)), .None => ui.trouble_page(f, e) }
 }
 
 priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
@@ -214,55 +238,102 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
     match route {
         R_HOME => home_view(app, req, user)?,
         R_ROWS => rows_view(app, req, user)?,
-        R_NEW_PAGE => new_view(req, user)?,
+        R_NEW_PAGE => new_view(app, req, user, ui.NewSite { first: query_of(req).get("first") is .Some(_) }, 200)?,
         R_NEW_FORM => new_form(app, req, user)?,
         R_SITE => site_view(app, req, user)?,
         R_LIVE => live_view(app, req, user)?,
-        R_INSTALL => install_view(app, req, user)?,
+        R_INSTALL => see(install_place(req)),
         R_WAIT => wait_view(app, req, user)?,
-        R_SITE_SETTINGS => site_settings_view(app, req, user, said(req), "", .None, 200)?,
+        R_SITE_SETTINGS => site_settings_view(app, req, user, SiteSay { at: at_of(req), note: said_aside(req) }, 200)?,
         R_SITE_FORM => site_form(app, req, user)?,
         R_COMPARE => compare_view(app, req, user)?,
         R_GO => go_view(app, req, user)?,
         R_FIND => find_view(app, req, user)?,
         R_REPORTS => report_view(app, req, user)?,
-        R_ACCOUNT => tokens_view(app, req, user, said(req), "", "", 200)?,
-        R_ACCOUNT_FORM => tokens_form(app, req, user)?,
-        R_PEOPLE => people_view(app, req, user, said(req), 200)?,
+        R_SITES => sites_view(app, req, user)?,
+        R_SEEK => seek_view(app, req, user)?,
+        // The sites that were ticked came with a form, so there is nothing here without one.
+        R_MANY => see("/settings"),
+        R_MANY_FORM => many_form(app, req, user)?,
+        R_ACCOUNT => account_view(app, req, user, at_of(req), said_aside(req), "", "", 200)?,
+        R_ACCOUNT_FORM => account_form(app, req, user)?,
+        R_PASSWORD_PAGE => see("/settings/account?open=password#password"),
+        R_PASSWORD_FORM => password_form(app, req, user)?,
+        R_PEOPLE => people_view(app, req, user, at_of(req), said_aside(req), 200)?,
         R_PEOPLE_FORM => people_form(app, req, user)?,
-        R_YOU => you_view(app, req, user, said(req), 200)?,
-        R_YOU_FORM => you_form(app, req, user)?,
-        R_MAILBOX => mailbox_view(app, req, user, .None, "", 200)?,
-        R_MAILBOX_FORM => mailbox_form(app, req, user)?,
+        R_SERVER_PAGE => server_view(app, req, user, at_of(req), "", .None, 200)?,
+        R_SERVER_PAGE_FORM => server_form(app, req, user)?,
+        R_EMAIL => see("/settings/server#email"),
         _ => fail core.Error.new(.NotFound, "there is no page at this address", "go to all sites"),
     }
 }
 
-/// What a form did, told on the page after it. The address holds only a word of this list.
-priv const DONE: [(str, str); 16] = [
-    ("saved", "Saved."),
-    ("goal", "The goal is saved. Reports count it for all events, also earlier ones. For a new link, open pages have to load again, and a browser may use the old script for up to 10 minutes."),
-    ("goal-off", "The goal is removed. Its events are still there."),
-    ("archived", "The site is archived and takes no more events."),
-    ("restored", "The site takes events again."),
+/// What a form did, told on the page after it: in the row that was changed when the address names one, else on top. The
+/// address holds only a word of this list.
+priv const DONE: [(str, str); 38] = [
+    ("saved", "Saved"),
+    ("mode", "Saved. Open pages follow within 10 minutes"),
+    ("goal", "Saved. Earlier events count too"),
+    ("goal-link", "Saved. Open pages count it within 10 minutes"),
+    ("preset", "The missing goals are added"),
+    ("archived", "Done."),
+    ("restored", "It takes events again"),
     ("deleted", "The site and all its data are deleted."),
     ("revoked", "The token is revoked and stops working now."),
-    ("added", "They can sign in now."),
-    ("invited", "They get an email with a link to choose a password. It works once, for 7 days."),
+    ("added", "Added. They can sign in now"),
+    ("invited", "The invitation is on its way"),
     ("asked", "If somebody with this address has an account, an email with a link is on its way. The link works once, for one hour."),
     ("password", "Your password is saved. Sign in with it."),
-    ("changed", "Your password is changed, and every other session is signed out."),
-    ("person", "Saved. It applies from their next click."),
-    ("key", "The new key works. Put it into your site; the old one is still accepted until then."),
-    ("site", "The site is added."),
+    ("changed", "Changed. Every other session is signed out"),
+    ("person", "Saved. It applies from their next click"),
+    ("their-password", "The new password works. Tell it to them"),
+    ("key", "The new key works. Put it into your site"),
+    ("key-made", "The key works"),
     ("out", "You are signed out."),
+    ("mails-on", "Saved. You get them from now on"),
+    ("mails-off", "Saved. You get none of these any more"),
+    ("zone", "Saved for both mails"),
+    ("linked", "Linked. The same link_id is one person now"),
+    ("unlinked", "Taken out. Its people count by themselves again"),
+    ("blocked", "Blocked. Events with it are refused"),
+    ("ended", "That browser is signed out."),
+    ("ended-others", "Every other browser is signed out."),
+    ("withdrawn", "The invitation is withdrawn, and its link does not work any more."),
+    ("copied", "Made and checked just now"),
+    ("many-tags", "The tags of N are changed."),
+    ("many-mode", "How visitors are told apart is changed for N."),
+    ("many-keep", "When old events are deleted is changed for N."),
+    ("many-tz", "The time zone of N is changed."),
+    ("many-week", "The start of the week is changed for N."),
+    ("many-currency", "The currency of N is changed."),
+    ("many-preset", "The missing goals are added to N."),
+    ("many-archived", "Archived: N. The filter “Archived” shows them."),
+    ("many-restored", "Events are taken again for N."),
 ]
 
-priv fn said(req: http.Request) -> Option<ui.Note> {
-    let word = query_of(req).get("ok") ?? return .None
-    for i in 0..DONE.len() { if DONE[i].0 == word { return .Some(ui.Note { good: true, text: DONE[i].1.clone() }) } }
-    .None
+priv fn done_text(req: http.Request) -> str {
+    let word = query_of(req).get("ok") ?? return ""
+    let count = std.num.parse_u32(query_of(req).get("n") ?? "") ?? 0
+    for i in 0..DONE.len() { if DONE[i].0 == word { return if word.starts_with("many") { counted_text(DONE[i].1, count) } else { DONE[i].1.clone() } } }
+    ""
 }
+
+/// `The tags of N` as `The tags of 12 sites`.
+priv fn counted_text(text: str, n: u32) -> str { text.replace("N ", "${core.plural(n.to_u64(), "site")} ").replace("N.", "${core.plural(n.to_u64(), "site")}.") }
+
+priv fn said(req: http.Request) -> Option<ui.Note> {
+    let text = done_text(req)
+    if text.is_empty() { .None } else { .Some(ui.Note { good: true, text }) }
+}
+
+/// The same, unless a row says it.
+priv fn said_aside(req: http.Request) -> Option<ui.Note> { if query_of(req).get("row") is .Some(_) { .None } else { said(req) } }
+
+/// Which row the address opens, and which one was just saved.
+priv fn at_of(req: http.Request) -> ui.At { ui.At.read(query_of(req), done_text(req)) }
+
+/// Back to a page after a change, to the row that was changed.
+priv fn back_to(path: str, word: str, row: str) -> http.Response { see("$path?ok=$word&row=$row#$row") }
 
 /// A style sheet, a script, the icon or the module. Its address names its content, so it never changes.
 priv fn asset(req: http.Request) -> http.Response {

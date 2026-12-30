@@ -68,7 +68,7 @@ pub fn live_html(l: Live) -> str {
                 if l.grant {
                     v.p(class: "hint") { v =>
                         v.text("Single events can show who somebody is, so nobody sees them until it is granted by name. ")
-                        go(mut v, "/settings/people", "Grant persons:read", "")
+                        go(mut v, "/settings/people?open=me", "Grant persons:read", "")
                     }
                 }
             }

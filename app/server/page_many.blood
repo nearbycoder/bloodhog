@@ -1,0 +1,96 @@
+/// One change for many sites. The list of sites sends the ticks, a preview says what would happen, and only the token
+/// of that preview changes anything. Ids go along in the forms, because hundreds of them do not fit into an address.
+namespace server
+
+priv fn many_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    if !who.scopes.has(.ConfigWrite) { fail core.Error.new(.Forbidden, "you may look at these sites, but not change them", "an owner can give you the role editor") }
+    let f = form_of(req)
+    let sift = ui.Sift.read(f)
+    let what = if ui.is_many_change(field(f, "what")) { field(f, "what") } else { "tags" }
+    let lines = app.desk.site_lines(app.store, who, true)?
+    let named = if f.get("sites") is .Some(list) { words(list) } else { f.all("pick") }
+    if f.get("every") is .Some(_) { for slug in slugs_that_fit(lines, sift) { named.push(slug.clone()) } }
+    let picked = [x.clone() for x in lines if named.contains(x.site.slug)]
+    let slugs = [x.site.slug.clone() for x in picked]
+    let act = field(f, "do")
+    if act == "back" { return sites_list(app, req, user, sift, slugs, what, .None, 200)? }
+    if picked.is_empty() { return sites_list(app, req, user, sift, [], what, .Some(ui.Note { text: "No site was ticked.", fix: "Tick the sites to change, or all of this list." }), 400)? }
+    let page = ui.ManyPage { what: what.clone(), sift, sites: [as_it_is(x) for x in picked], at: ui.At { open: "many", kept: true, typed: move f, ..ui.At.new() }, presets: ops.preset_names(), tags: tags_of(app, who) }
+    // To archive needs no value, so it goes on to the preview by itself.
+    if act == "pick" && what != "archive" && what != "restore" { return many_view(app, req, user, page, 200)? }
+    match try { many_change(app, user, slugs, mut page, act == "apply")? } {
+        .Ok(.Some(done)) => see(done),
+        .Ok(.None) => many_view(app, req, user, page, if page.note is .Some(_) { 409 } else { 200 })?,
+        .Err(e) => {
+            if e.code.status() >= 500 || e.code is .Forbidden { fail e.clone() }
+            page.at.note = .Some(ui.Note.of(e))
+            page.at.field = match what { "tags" => if field(page.at.typed, "add").is_empty() && !field(page.at.typed, "take").is_empty() { "take" } else { "add" }, "week" => "week_start", "mode" => "", _ => what.clone() }
+            many_view(app, req, user, page, e.code.status())?
+        }
+    }
+}
+
+priv fn many_view(app: view App, req: http.Request, user: store.User, page: ui.ManyPage, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    html(req, status, ui.many_page(frame(req, user.email, "settings"), rail_of(app, user, "sites")?, page), !page.token.is_empty())
+}
+
+priv fn as_it_is(x: ops.SiteLine) -> ui.SiteBoth { ui.SiteBoth { site: x.site.clone(), after: x.site.clone(), mode: x.mode, mode_after: x.mode, keep: x.keep_days, keep_after: x.keep_days } }
+
+/// Fills the preview into the page. Or changes the sites and answers where to go on.
+priv fn many_change(app: view App, user: store.User, slugs: Vec<str>, mut page: ui.ManyPage, go: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    let a = many_args(page.what, slugs, page.at.typed)?
+    if go {
+        match try { app.desk.change_sites(app.store, who, core.SitesWriteArgs { confirm: .Some(field(page.at.typed, "confirm")), ..a.clone() })? } {
+            .Ok(c) => { if c.done { return .Some("/settings?ok=${match page.what { "archive" => "many-archived", "restore" => "many-restored", what => "many-$what" }}&n=${c.moved()}") } }
+            .Err(e) => { if e.code is .NeedsConfirm { page.note = .Some(too_late()) } else { fail e.clone() } }
+        }
+    }
+    let c = app.desk.change_sites(app.store, who, a)?
+    page.seen = true
+    page.token = c.token.clone()
+    page.sites = []
+    for m in c.sites {
+        if m.before > page.before { page.before = m.before }
+        page.sites.push(ui.SiteBoth {
+            site: m.site.clone(),
+            after: m.after.clone(),
+            mode: m.set.id_mode,
+            mode_after: m.set_after.id_mode,
+            keep: m.set.keep_days,
+            keep_after: m.set_after.keep_days,
+            moves: m.moves(),
+            deletes: m.deletes,
+            refused: match m.refused { .Some(e) => "${ui.sentence(e.message)} ${ui.sentence(e.fix)}", .None => "" },
+        })
+    }
+    page.sites.sort_by { x, y => std.text.ascii_lower_str(x.site.name).cmp(std.text.ascii_lower_str(y.site.name)) }
+    .None
+}
+
+/// The same arguments for the preview and for the change, or the token would not fit.
+priv fn many_args(what: str, slugs: Vec<str>, f: web.Form) -> core.SitesWriteArgs fails { core.Error } {
+    // One id alone would be changed at once. Named twice it counts as a list, which is always asked about.
+    let site = if slugs.len() == 1 { "${slugs[0]},${slugs[0]}" } else { std.text.join(slugs, ",") }
+    let a = core.SitesWriteArgs { action: .Update, site }
+    match what {
+        "tags" => {
+            a.add_tags = words(field(f, "add"))
+            a.drop_tags = words(field(f, "take"))
+            if a.add_tags.is_empty() && a.drop_tags.is_empty() { fail core.Error.bad("there is nothing to change", "type a tag to add or to take away") }
+        }
+        "mode" => {
+            if field(f, "id_mode").is_empty() { fail core.Error.bad("no way was chosen", "choose one of the four") }
+            a.id_mode = .Some(ui.mode_of(field(f, "id_mode")))
+        }
+        "keep" => set_keep(mut a, f)?,
+        "tz" => a.tz = .Some(field(f, "tz")),
+        "week" => a.week_start = .Some(week_start_of(f)),
+        "currency" => a.currency = .Some(std.text.ascii_upper_str(field(f, "currency"))),
+        "preset" => a.preset = .Some(field(f, "preset")),
+        "archive" => a.action = .Archive,
+        _ => a.action = .Restore,
+    }
+    a
+}

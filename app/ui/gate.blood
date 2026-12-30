@@ -71,8 +71,9 @@ pub fn safe_next(s: str) -> str {
     if ok { s.clone() } else { "/" }
 }
 
-/// Something went wrong and there is no page to show it on.
-pub fn trouble_page(f: Frame, e: core.Error) -> Vec<u8> {
+/// Something went wrong and there is no page to show it on. Among the settings their navigation stays.
+pub fn trouble_page(f: Frame, wrong: core.Error, rail: Option<Rail> = .None) -> Vec<u8> {
+    let e = for_people(wrong)
     let title = match e.code {
         .NotFound => "Not found",
         .Forbidden => "Not allowed",
@@ -80,12 +81,23 @@ pub fn trouble_page(f: Frame, e: core.Error) -> Vec<u8> {
         .BadArgument | .TooExpensive | .TooLarge => "That did not work",
         _ => "Something went wrong",
     }
+    // The advice is for programs, which hold a token.
+    let advice = sentence(if e.code is .NotFound && e.fix.contains("token") { "it may be deleted, or nobody gave you access to it" } else { e.fix })
+    if rail is .Some(r) {
+        return settings_page(f, r, title) { v =>
+            top(mut v, title, false, { _ => }) { _ => }
+            v.div(class: "slab pad stack trouble") { v =>
+                v.p { v => v.el("strong") { v => v.text(sentence(e.message)) } }
+                v.p { v => v.text(advice) }
+                v.div(class: "btns") { v => go(mut v, "/settings", "Back to settings") }
+            }
+        }
+    }
     page(f, title) { v =>
         v.div(class: "none big") { v =>
             v.h1 { v => v.text(title) }
             v.p { v => v.text(sentence(e.message)) }
-            // The advice is for programs, which hold a token.
-            v.p(class: "sub") { v => v.text(sentence(if e.code is .NotFound && e.fix.contains("token") { "it may be deleted, or nobody gave you access to it" } else { e.fix })) }
+            v.p(class: "sub") { v => v.text(advice) }
             go(mut v, "/", if f.who.is_empty() { "Go to the first page" } else { "All sites" })
         }
     }

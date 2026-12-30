@@ -1,0 +1,96 @@
+/// The list of all sites with what each is set to and how it does, and what the list can be narrowed to.
+namespace ops
+
+@derive(Copy, Eq, Show)
+pub enum SiteState {
+    Sending
+    /// It was never this quiet at this time in the last week. The rule is in `silence.blood`, and its only one.
+    Stopped
+    /// No event yet.
+    Waiting
+    Archived
+}
+
+/// A site as a list shows it.
+@derive(Eq, Show)
+pub struct SiteLine {
+    pub site: core.Site
+    /// This and what follows is of production.
+    pub mode: core.IdMode
+    /// The last sign of life, see `store.Health.sign`.
+    pub last: Option<i64>
+    pub keep_days: u32 = 0
+    pub state: SiteState = .Sending
+}
+
+/// Every site the caller may see, by name, without the archived ones unless asked for. Two reads, however many sites.
+pub fn Desk.site_lines(_d: view Desk, s: view store.Store, who: core.Access, archived: bool) -> Vec<SiteLine> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    let all = s.catalog()
+    let last = s.last_signs()?
+    let quiet: Map<u32, i64> = Map.new()
+    for q in s.quiet()? { quiet.insert(q.dataset, q.told) }
+    let sets: Map<str, core.Dataset> = Map.new()
+    for x in all.datasets { if x.env is .Prod { sets.insert(x.site.clone(), x.clone()) } }
+    let out: Vec<SiteLine> = []
+    for x in all.sites {
+        if !who.sees(x) || (x.archived && !archived) { continue }
+        let .Some(set) = sets.lookup(x.slug) else { continue }
+        let at = last.lookup(set.id)
+        out.push(SiteLine { site: x.clone(), mode: set.id_mode, last: at, keep_days: set.keep_days, state: state_of(x.archived, at, quiet.lookup(set.id)) })
+    }
+    out.sort_by { a, b => if a.site.name != b.site.name { a.site.name.cmp(b.site.name) } else { a.site.slug.cmp(b.site.slug) } }
+    out
+}
+
+/// `told` is when the silence was noticed. An event from after that ends it, before the next look does.
+priv fn state_of(archived: bool, last: Option<i64>, told: Option<i64>) -> SiteState {
+    if archived { return .Archived }
+    let .Some(at) = last else { return .Waiting }
+    if told is .Some(t) && at <= t { .Stopped } else { .Sending }
+}
+
+/// What the list can be narrowed to besides `SiteState`.
+@derive(Copy, Eq, Show)
+pub enum Narrow {
+    Any
+    Is(SiteState)
+    /// Has sent events, but none in the last 7 days. A filter only: most small sites are like this and nothing is wrong.
+    Quiet
+    /// Has no goal `convert`, which is the one compared between sites.
+    NoGoal
+}
+
+/// Empty texts and `.None` leave everything in.
+@derive(Eq, Show)
+pub struct SiteFilter {
+    /// Part of the name, the id, a domain or a tag. Several words must all be there.
+    pub words: str = ""
+    /// A whole tag. `-` means sites without any.
+    pub tag: str = ""
+    pub mode: Option<core.IdMode> = .None
+    pub narrow: Narrow = .Any
+}
+
+/// The word of an address, such as `stopped`. Anything unknown means any.
+pub fn Narrow.parse(word: str) -> Narrow {
+    match word { "sending" => .Is(.Sending), "stopped" => .Is(.Stopped), "waiting" => .Is(.Waiting), "archived" => .Is(.Archived), "quiet" => .Quiet, "no-goal" => .NoGoal, _ => .Any }
+}
+
+pub fn Narrow.word(n: Narrow) -> str {
+    match n { .Any => "", .Is(.Sending) => "sending", .Is(.Stopped) => "stopped", .Is(.Waiting) => "waiting", .Is(.Archived) => "archived", .Quiet => "quiet", .NoGoal => "no-goal" }
+}
+
+/// Archived sites are only in the list that asks for them, so give `Desk.site_lines` with them and filter.
+pub fn SiteLine.fits(l: SiteLine, f: SiteFilter, now: i64) -> bool {
+    if l.site.archived != (f.narrow == Narrow.Is(.Archived)) { return false }
+    let state = match f.narrow {
+        .Any => true,
+        .Is(x) => l.state == x,
+        .Quiet => l.last is .Some(at) && at <= now - HEALTH_DAYS.to_i64() * core.DAY_MS,
+        .NoGoal => !has_main_goal(l.site),
+    }
+    let tag = f.tag.is_empty() || (if f.tag == "-" { l.site.tags.is_empty() } else { l.site.tags.contains(f.tag) })
+    let mode = match f.mode { .Some(m) => l.mode == m, .None => true }
+    state && tag && mode && f.words.split(" ").all({ w => w.is_empty() || finds(l.site, .Some(w.clone())) })
+}

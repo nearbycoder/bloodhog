@@ -1,0 +1,117 @@
+/// What can be found in the settings by typing, and the page that lists it without a script.
+namespace ui
+
+/// Address, name, and other words that somebody may type for it. A `*` is the id of a site.
+priv const OF_SITE: [(str, str, str); 18] = [
+    ("/sites/*/settings", "Settings", "general"),
+    ("/sites/*/settings?open=name#name", "Name", "title rename call"),
+    ("/sites/*/settings?open=domains#domains", "Domains", "url address host subdomain source referrer"),
+    ("/sites/*/settings?open=tags#tags", "Tags", "group label change"),
+    ("/sites/*/settings?open=dates#dates", "Time zone, week and currency", "timezone day dates clock monday sunday start money euro dollar"),
+    ("/sites/*/settings?open=mode#mode", "Telling visitors apart", "privacy cookie consent banner gdpr id ip persistent unique tracking storage"),
+    ("/sites/*/settings?open=keep#keep", "Delete old events", "keep days retention privacy how long"),
+    ("/sites/*/settings#linked", "Linked sites", "link link_id people group same person unlink"),
+    ("/sites/*/settings?open=env-staging#env-staging", "Staging", "test environment events"),
+    ("/sites/*/settings?open=env-dev#env-dev", "Development", "test environment events localhost"),
+    ("/sites/*/settings?open=controller#controller", "Responsible for the data", "controller company owner legal"),
+    ("/sites/*/settings#goals", "Goals", "convert conversion event link"),
+    ("/sites/*/settings?open=add-goal#add-goal", "Add a goal", "new convert conversion event link test try"),
+    ("/sites/*/settings#keys", "Keys", "public secret rotate replace revoke block old api"),
+    ("/sites/*/settings?open=tag#tag", "Script for your pages", "install snippet code website posthog"),
+    ("/sites/*/settings#install", "Install", "first event refused arrive curl backend posthog"),
+    ("/sites/*/settings?open=archive#archive", "Archive the site", "hide stop pause restore"),
+    ("/sites/*/settings?open=delete#delete", "Delete the site", "remove erase events data"),
+]
+
+priv const OF_YOU: [(str, str, str); 9] = [
+    ("/settings/account", "Your account", "profile me email role"),
+    ("/settings/account?open=name#name", "Your name", "rename call"),
+    ("/settings/account#sign-ins", "Where you are signed in", "sessions browsers devices logout sign out login"),
+    ("/settings/account?open=password#password", "Your password", "change login"),
+    ("/settings/account#tokens", "API tokens", "agent claude code mcp cli key script revoke"),
+    ("/settings/account?open=token#token", "Make a token", "new agent claude code mcp api cli"),
+    ("/settings/account?open=weekly#weekly", "Weekly summary", "mail email report digest"),
+    ("/settings/account?open=alerts#alerts", "Mail when a site stops", "alert email down silent"),
+    ("/settings?state=archived", "Archived sites", "restore back hidden"),
+]
+
+priv const OF_OWNERS: [(str, str, str); 10] = [
+    ("/settings/people", "People and roles", "users members team access remove delete user withdraw invitation"),
+    ("/settings/people?open=add#add", "Add or invite somebody", "new user member person invitation"),
+    ("/settings/server", "Server", "state health"),
+    ("/settings/server#disk", "Disk and database", "space size full free"),
+    ("/settings/server?open=backups#backups", "Backups", "copy copies restore export make now"),
+    ("/settings/server#address", "Address of this server", "url domain origin"),
+    ("/settings/server#version", "Version", "update release running since uptime"),
+    ("/settings/server#email", "Email", "nightmail mail smtp sender off on"),
+    ("/settings/server?open=test#test", "Send a test email", "mail nightmail try"),
+    ("/settings/server?open=mails#mails", "Mails of 30 days", "email sent failed log"),
+]
+
+/// Only what somebody with these scopes finds there.
+pub fn settings_for(may: core.Scopes) -> Vec<FindSetting> {
+    let out: Vec<FindSetting> = []
+    for i in 0..OF_SITE.len() {
+        let id = setting_word(OF_SITE[i].0)
+        let needs: core.Scope = match id { "archive" | "delete" => core.Scope.SitesWrite, "name" | "domains" | "tags" | "dates" | "mode" | "keep" | "controller" | "add-goal" | "env-staging" | "env-dev" => .ConfigWrite, _ => .ConfigRead }
+        if may.has(needs) { out.push(as_setting(OF_SITE[i])) }
+    }
+    for i in 0..OF_YOU.len() { out.push(as_setting(OF_YOU[i])) }
+    if may.has(.SitesWrite) { out.push(FindSetting { to: "/new", name: "Add a site", words: "new create" }) }
+    if may.has(.ConfigWrite) { out.push(FindSetting { to: "/settings?what=tags#list", name: "Change many sites at once", words: "bulk several all tags" }) }
+    if may.has(.MembersWrite) { for i in 0..OF_OWNERS.len() { out.push(as_setting(OF_OWNERS[i])) } }
+    out
+}
+
+priv fn as_setting(x: (str, str, str)) -> FindSetting { FindSetting { to: x.0.clone(), name: x.1.clone(), words: x.2.clone() } }
+
+/// The name of what `/settings?to=WORD` asks a site for, or nothing.
+priv fn setting_named(word: str) -> str {
+    for i in 0..OF_SITE.len() { if !word.is_empty() && setting_word(OF_SITE[i].0) == word { return OF_SITE[i].1.clone() } }
+    ""
+}
+
+/// Where that is for one site.
+priv fn setting_at(word: str, slug: str) -> str {
+    for i in 0..OF_SITE.len() { if setting_word(OF_SITE[i].0) == word { return OF_SITE[i].0.replace(EACH, slug) } }
+    "/sites/$slug/settings"
+}
+
+/// For the list of the field, one in each line.
+pub fn setting_lines(all: Vec<FindSetting>) -> str {
+    let out = ""
+    for x in all { out.push("${x.to}\t${x.name}\t${x.words}\n") }
+    out
+}
+
+/// The same search as a page.
+pub fn seek_page(f: Frame, r: Rail, q: str, sites: Vec<core.Site>, settings: Vec<FindSetting>) -> Vec<u8> {
+    settings_page(f, r, "Find a setting") { v =>
+        top(mut v, "Find a setting", false, { v => v.text("Type a word, or the name of a site and a word, such as “shop goals”.") }) { _ => }
+        ask(mut v, "/settings/find", "ask row") { v =>
+            input(mut v, "q", "A setting or a site", q, kind: "search", focus: q.is_empty())
+            v.submit("Find", class: "button")
+        }
+        if q.is_empty() { return }
+        let names = read_names(find_names(sites))
+        let found = find_settings(names, settings, q, "")
+        let own = find_sites(names, q)
+        if found.is_empty() && own.is_empty() {
+            nothing(mut v, "Nothing is called “$q”.", "Try the name of a site, or a word such as privacy, key or backup.")
+            return
+        }
+        v.ul(class: "slab hits") { v =>
+            for x in found { hit_line(mut v, x.to, x.site.name, if x.to.contains("?to=") { "Choose a site" } else { "" }) }
+            for x in own { hit_line(mut v, "/sites/${x.site.slug}/settings", x.site.name, "All settings of this site") }
+        }
+    }
+}
+
+priv fn hit_line(mut v: web.View<web.Empty>, to: str, name: str, more: str) {
+    v.li { v =>
+        v.link(to) { v =>
+            v.text(name)
+            if !more.is_empty() { say(mut v, "span", "soft", more) }
+        }
+    }
+}

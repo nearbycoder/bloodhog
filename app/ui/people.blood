@@ -1,0 +1,184 @@
+/// People: who may sign in, and what each may see and do. For owners.
+namespace ui
+
+/// An invitation that nobody has used yet.
+@derive(Eq, Show)
+pub struct Invited {
+    /// Until when its link works. Nothing when it ran out.
+    pub until: Option<i64>
+    /// `waiting`, `sent` or `given up`, or empty when nobody knows any more.
+    pub mail: str = ""
+    /// Why the mail was not sent.
+    pub why: str = ""
+    /// When the mail was written.
+    pub asked: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct PersonLine {
+    pub email: str
+    pub name: str = ""
+    pub role: str
+    /// `*`, or ids and `tag:NAME`.
+    pub sites: str
+    pub sees_persons: bool = false
+    pub off: bool = false
+    pub me: bool = false
+    pub invited: Option<Invited> = .None
+}
+
+pub struct People {
+    pub list: Vec<PersonLine>
+    /// Whether invitations can be sent.
+    pub mail_on: bool = false
+    pub scope_hints: Vec<(str, str)> = []
+    pub at: At
+    pub note: Option<Note> = .None
+    pub zone: str = "UTC"
+}
+
+priv const PEOPLE: str = "/settings/people"
+
+/// Key, name and what it may do.
+priv const ROLES: [(str, str, str); 4] = [
+    ("viewer", "Viewer", "Reads reports and settings."),
+    ("editor", "Editor", "Also changes goals and settings."),
+    ("admin", "Admin", "Also adds and deletes sites, and replaces keys."),
+    ("owner", "Owner", "Also manages people and this server."),
+]
+
+priv fn role_said(key: str) -> (str, str) {
+    for i in 0..ROLES.len() { if ROLES[i].0 == key { return (ROLES[i].1.clone(), ROLES[i].2.clone()) } }
+    (key.clone(), "")
+}
+
+/// The id of somebody's row. Signs that an id should not have are written as `_` and two digits, each in its own way: two
+/// people never share a row.
+pub fn person_id(email: str) -> str {
+    let out = url_part(email).replace("_", "%5F").replace(".", "%2E").replace("~", "%7E").replace("-", "%2D")
+    "person-${out.replace("%", "_")}"
+}
+
+pub fn people_page(f: Frame, r: Rail, p: People) -> Vec<u8> {
+    settings_page(f, r, "People") { v =>
+        let waiting = [x.me for x in p.list if x.invited is .Some(_)].len()
+        top(mut v, "People", false, { v => if waiting > 0 { v.text("$waiting invited") } }) { _ => }
+        told(mut v, p.note)
+        v.div(class: "slab") { v =>
+            let next = if p.mail_on { "They get a mail with a link" } else { "Email is off, so you pass a first password on yourself" }
+            let help = if p.mail_on { "They get a mail with a link and choose their own password. It works once, for 7 days." } else { "Tell them the address of this server and the password yourself. The server page says how to turn email on." }
+            row(mut v, p.at, Opt { id: "add", name: if p.mail_on { "Invite somebody" } else { "Add somebody" }, help, verb: "Open", class: "plus", full: true }, { v => say(mut v, "span", "soft", next) }) { v => new_person(mut v, p) }
+            v.div(class: "colh") { v =>
+                v.attr("aria-hidden", "true")
+                v.span { v => v.text("Person") }
+                v.span { v => for text in ["Role", "Sites", "State"] { v.span { v => v.text(text) } } }
+                v.span { _ => }
+            }
+            for x in p.list { person(mut v, p, x) }
+        }
+        reach_words(mut v, p.scope_hints)
+    }
+}
+
+priv fn role_choice(mut v: web.View<web.Empty>, p: People, id: str, now: str) {
+    let chosen = p.at.value(id, "role", now)
+    v.el("fieldset", class: "picks-one") { v =>
+        v.el("legend", class: "lab") { v => v.text("Role") }
+        for i in 0..ROLES.len() { tick(mut v, "$id-${ROLES[i].0}", "radio", "role", ROLES[i].0, chosen == ROLES[i].0, ROLES[i].1, ROLES[i].2) }
+    }
+}
+
+priv fn new_person(mut v: web.View<web.Empty>, p: People) {
+    row_form(mut v, p.at, "add", PEOPLE, "add") { v =>
+        entry(mut v, p.at, "add", "email", "Email address", "", Entry { kind: "email", needed: true })
+        role_choice(mut v, p, "add", "viewer")
+        reach(mut v, p.at, "add", "*", p.scope_hints)
+        if p.mail_on {
+            folded(mut v, "Set a first password instead", p.at.failed("add") && p.at.field == "password") { v =>
+                entry(mut v, p.at, "add", "password", "First password", "", Entry { kind: "password", fill: "new-password", size: "m", help: "At least 10 characters. No mail is sent then, so tell them yourself." })
+            }
+        } else {
+            entry(mut v, p.at, "add", "password", "First password", "", Entry { kind: "password", fill: "new-password", size: "m", needed: true, help: "At least 10 characters." })
+        }
+        v.div(class: "btns") { v => v.submit(if p.mail_on { "Send the invitation" } else { "Add them" }, class: "button") }
+    }
+}
+
+/// Dot and words for the state of somebody.
+priv fn person_state(x: PersonLine, zone: str) -> (str, str) {
+    if x.off { return ("off", "Cannot sign in") }
+    let .Some(i) = x.invited else { return ("good", if x.me { "You" } else { "Can sign in" }) }
+    if i.mail == "given up" { return ("look", "Invitation not sent") }
+    match i.until { .Some(at) => ("off", "Invited until ${day_text(at, zone)}"), .None => ("look", "Invitation ran out") }
+}
+
+priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
+    let id = person_id(x.email)
+    let (role, _) = role_said(x.role)
+    row(mut v, p.at, Opt { id: id.clone(), name: if x.name.is_empty() { x.email.clone() } else { x.name.clone() }, under: if x.name.is_empty() { "" } else { x.email.clone() }, verb: "Open", class: "cols", full: true }, { v =>
+        v.span { v =>
+            v.text(role)
+            if x.sees_persons { more_said(mut v, "sees single events") }
+        }
+        say(mut v, "span", "", sites_said(x.sites))
+        v.span { v =>
+            let (kind, text) = person_state(x, p.zone)
+            dot(mut v, kind)
+            v.text(text)
+        }
+    }) { v =>
+        if x.invited is .Some(i) { invited(mut v, p, x, i) }
+        row_form(mut v, p.at, id, PEOPLE, "save") { v =>
+            hidden(mut v, "email", x.email)
+            role_choice(mut v, p, id, x.role)
+            reach(mut v, p.at, id, x.sites, p.scope_hints)
+            tick(mut v, "$id-persons", "checkbox", "persons", "yes", p.at.ticked(id, "persons", "yes", x.sees_persons), "May see single events and who sent them", "No role includes this, not even owner.", "persons:read")
+            if !x.me { tick(mut v, "$id-off", "checkbox", "off", "yes", p.at.ticked(id, "off", "yes", x.off), "Cannot sign in any more", "Signs them out everywhere, and their tokens stop.") }
+            v.div(class: "btns") { v => v.submit("Save", class: "button") }
+        }
+        // Your own is changed where the present one is asked for.
+        if !x.me {
+            folded(mut v, "Set a new password for them", p.at.failed("$id-password")) { v =>
+                row_form(mut v, p.at, "$id-password", "$PEOPLE#$id", "password") { v =>
+                    hidden(mut v, "email", x.email)
+                    line(mut v, "Set it") { v => entry(mut v, p.at, "$id-password", "password", "New password", "", Entry { kind: "password", fill: "new-password", size: "m", needed: true }) }
+                    aside(mut v, "At least 10 characters. They are signed out everywhere. Tell them the new one yourself.")
+                }
+            }
+        }
+    }
+}
+
+/// Where the invitation stands, and what can be done about it.
+priv fn invited(mut v: web.View<web.Empty>, p: People, x: PersonLine, i: Invited) {
+    let id = person_id(x.email)
+    v.div(class: "quest") { v =>
+        let until = match i.until { .Some(at) => "Its link works once, until ${moment_text(at, p.zone)}.", .None => "" }
+        if i.mail == "given up" {
+            v.p { v => v.el("strong") { v => v.text("The invitation could not be sent.") } }
+            if !i.why.is_empty() { v.p { v => v.text(sentence(i.why)) } }
+        } else if i.until is .None {
+            v.p { v => v.el("strong") { v => v.text("The invitation ran out before they chose a password.") } }
+            if i.asked > 0 { v.p { v => v.text("It was written on ${day_text(i.asked, p.zone)}.") } }
+        } else if i.mail == "waiting" {
+            v.p { v => v.el("strong") { v => v.text("The invitation is about to go out.") } }
+            v.p { v => v.text(if i.why.is_empty() { until } else { "The last try failed: ${lower_first(sentence(i.why))}" }) }
+        } else {
+            v.p { v => v.el("strong") { v => v.text(if i.mail == "sent" { "The mail service has taken the invitation." } else { "They have not chosen a password yet." }) } }
+            v.p { v => v.text(if i.mail == "sent" { "Whether it arrived, only the service knows. $until" } else { until }) }
+        }
+        v.div(class: "btns") { v =>
+            if p.mail_on && !x.off {
+                act(mut v, "$PEOPLE#$id", "again", "") { v =>
+                    hidden(mut v, "email", x.email)
+                    v.submit("Send a new invitation", class: "button quiet low")
+                }
+            }
+            act(mut v, "$PEOPLE#$id", "withdraw", "") { v =>
+                hidden(mut v, "email", x.email)
+                let label = "Withdraw the invitation of ${x.email}"
+                v.submit("Withdraw it", class: "textual bad", label: label)
+            }
+        }
+    }
+}

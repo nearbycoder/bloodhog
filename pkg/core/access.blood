@@ -178,9 +178,12 @@ pub struct Chosen {
     pub partial: bool
 }
 
+/// How a refusal begins that names a scope. Pages say it in words of their own.
+pub const LACKS: str = "this token lacks the scope"
+
 pub fn Access.need(a: Access, scope: Scope) fails { Error } {
     if a.scopes.has(scope) { return }
-    fail Error.new(.Forbidden, "this token lacks the scope ${scope.name()}", "ask an owner for a token with ${scope.name()}. It has: ${if a.scopes.bits == 0 { "nothing" } else { a.scopes.text() }}")
+    fail Error.new(.Forbidden, "$LACKS ${scope.name()}", "ask an owner for a token with ${scope.name()}. It has: ${if a.scopes.bits == 0 { "nothing" } else { a.scopes.text() }}")
 }
 
 pub fn Access.sees(a: Access, s: Site) -> bool {

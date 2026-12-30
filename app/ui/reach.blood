@@ -1,0 +1,45 @@
+/// Which sites a person or a token may see: all of them, or the ones that are ticked.
+namespace ui
+
+/// With more sites and tags than this, ids are typed.
+priv const TICKED: u64 = 30
+
+/// `now` is `*`, or ids and `tag:NAME` with spaces between them. `known` holds the same words and what each is called.
+priv fn reach(mut v: web.View<web.Empty>, at: At, id: str, now: str, known: Vec<(str, str)>) {
+    let set = [x.clone() for x in now.split(" ") if !x.is_empty() && x != "*"]
+    let chosen = at.value(id, "reach", if set.is_empty() { "all" } else { "some" })
+    let wrong = at.failed(id) && at.field == "sites"
+    let long = known.len() > TICKED
+    let error = "e-$id"
+    v.el("fieldset", class: "picks-one") { v =>
+        if wrong && !long {
+            // The script puts the keyboard here. No single box is to blame.
+            v.attr("role", "radiogroup")
+            v.attr("aria-invalid", "true")
+            v.attr("aria-describedby", error)
+            v.attr("tabindex", "-1")
+        }
+        v.el("legend", class: "lab") { v => v.text("Sites") }
+        tick(mut v, "$id-all", "radio", "reach", "all", chosen == "all", "All sites", "Also those that are added later.")
+        tick(mut v, "$id-some", "radio", "reach", "some", chosen == "some", "Only these")
+        if long {
+            v.div(class: "if-some") { v => entry(mut v, at, id, "sites", "Ids or tags", std.text.join(set, ", "), Entry { more: "separated by commas, a tag as tag:NAME", list: "scopes" }) }
+            return
+        }
+        v.div(class: "tick-list if-some", role: "group", label: "Sites") { v =>
+            for i in 0..known.len() {
+                let (word, name) = known[i]
+                let is_tag = word.starts_with("tag:")
+                tick(mut v, "$id-site-$i", "checkbox", "site", word, at.ticked(id, "site", word, set.contains(word)), if is_tag { "Every site with the tag $name" } else { name.clone() }, if is_tag || name == word { "" } else { word.clone() })
+            }
+            // Given once, and gone since.
+            let gone = [x.clone() for x in set if !known.any({ k => k.0 == x })]
+            for i in 0..gone.len() { tick(mut v, "$id-gone-$i", "checkbox", "site", gone[i], at.ticked(id, "site", gone[i], true), gone[i], "no such site now, or it is archived") }
+            if known.is_empty() && gone.is_empty() { aside(mut v, "There is no site yet.") }
+        }
+        if wrong { if at.note is .Some(n) { problem(mut v, n, error) } }
+    }
+}
+
+/// Words for the field where ids are typed.
+priv fn reach_words(mut v: web.View<web.Empty>, known: Vec<(str, str)>) { if known.len() > TICKED { suggestions(mut v, "scopes", [k.0.clone() for k in known]) } }

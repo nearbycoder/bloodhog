@@ -1,0 +1,306 @@
+/// One change for many sites: the new value on top, what it does to each site below, and the button that does it.
+namespace ui
+
+priv const MANY: str = "/settings/sites/change"
+
+/// Word of the form, name in the list, and title of the page.
+priv const CHANGES: [(str, str, str); 9] = [
+    ("tags", "Change tags", "Tags"),
+    ("mode", "Change how visitors are told apart", "Telling visitors apart"),
+    ("keep", "Change when old events are deleted", "When old events are deleted"),
+    ("tz", "Change the time zone", "Time zone"),
+    ("week", "Change the start of the week", "Start of the week"),
+    ("currency", "Change the currency", "Currency"),
+    ("preset", "Add the usual goals", "The usual goals"),
+    ("archive", "Archive them", "Archive"),
+    ("restore", "Take events again", "Take events again"),
+]
+
+priv fn many_choices(archived: bool, may_archive: bool) -> Vec<(str, str)> {
+    [(CHANGES[i].0.clone(), CHANGES[i].1.clone()) for i in 0..CHANGES.len() if (CHANGES[i].0 == "restore") == archived && (may_archive || i < CHANGES.len() - 2)]
+}
+
+pub fn is_many_change(what: str) -> bool {
+    for i in 0..CHANGES.len() { if CHANGES[i].0 == what { return true } }
+    false
+}
+
+priv fn many_title(what: str) -> str {
+    for i in 0..CHANGES.len() { if CHANGES[i].0 == what { return CHANGES[i].2.clone() } }
+    ""
+}
+
+/// The change for many sites that belongs to a setting of one, such as `tz` to `dates`.
+priv fn many_word(setting: str) -> str { match setting { "tags" | "mode" | "keep" | "archive" => setting.clone(), "dates" => "tz", "goals" => "preset", _ => "" } }
+
+/// A site before the change and after it.
+@derive(Eq, Show)
+pub struct SiteBoth {
+    pub site: core.Site
+    pub after: core.Site
+    pub mode: core.IdMode
+    pub mode_after: core.IdMode
+    pub keep: u32
+    pub keep_after: u32
+    pub moves: bool = false
+    /// Events that go because of it.
+    pub deletes: u64 = 0
+    /// Why this one may not be changed.
+    pub refused: str = ""
+}
+
+pub struct ManyPage {
+    pub what: str
+    /// The list to go back to.
+    pub sift: Sift
+    pub sites: Vec<SiteBoth>
+    /// The preview is there. Without a token nothing would change.
+    pub seen: bool = false
+    pub token: str = ""
+    /// Events from before this day go.
+    pub before: i64 = 0
+    /// Holds what was typed, in the row `many`.
+    pub at: At
+    pub note: Option<Note> = .None
+    pub presets: Vec<str> = []
+    pub tags: Vec<str> = []
+}
+
+pub fn many_page(f: Frame, r: Rail, p: ManyPage) -> Vec<u8> {
+    let count = core.plural(p.sites.len(), "site")
+    let title = "${many_title(p.what)}, $count"
+    settings_page(f, r, title) { v =>
+        top(mut v, title, true, { _ => }) { _ => }
+        told(mut v, p.note)
+        v.div(class: "slab change") { v =>
+            // Nothing has to be typed to archive a site, so its preview is there at once.
+            if has_fields(p.what) {
+                act(mut v, "$MANY#preview", "", "pad stack asks") { v =>
+                    keep_picks(mut v, p)
+                    if p.at.failed("many") && p.at.field.is_empty() { if p.at.note is .Some(n) { problem(mut v, n, "e-many") } }
+                    many_fields(mut v, p)
+                    v.div(class: "btns") { v =>
+                        press(mut v, if p.seen { "Look again" } else { "See what changes" }, if p.seen { "button quiet" } else { "button" }, "do", "look")
+                        to_list(mut v)
+                    }
+                }
+            }
+            if p.seen { many_question(mut v, p) }
+            many_table(mut v, p)
+        }
+        suggestions(mut v, "zones", core.zone_names())
+        suggestions(mut v, "known-tags", p.tags)
+    }
+}
+
+/// Goes back with the ticks. The fragment brings the list into view.
+priv fn to_list(mut v: web.View<web.Empty>) {
+    v.el("button", class: "textual") { v =>
+        v.attr("type", "submit")
+        v.attr("name", "do")
+        v.attr("value", "back")
+        v.attr("formaction", "$MANY#list")
+        v.attr("formnovalidate", "")
+        v.text("Back to the list")
+    }
+}
+
+priv fn has_fields(what: str) -> bool { what != "archive" && what != "restore" }
+
+/// The sites and the filters of the list go along in every form.
+priv fn keep_picks(mut v: web.View<web.Empty>, p: ManyPage) {
+    hidden(mut v, "what", p.what)
+    hidden(mut v, "sites", std.text.join([x.site.slug.clone() for x in p.sites], ","))
+    for (name, value) in p.sift.fields() { hidden(mut v, name, value) }
+}
+
+priv fn many_fields(mut v: web.View<web.Empty>, p: ManyPage) {
+    let at = p.at
+    match p.what {
+        "tags" => {
+            v.div(class: "fl") { v =>
+                entry(mut v, at, "many", "add", "Add these tags", "", Entry { list: "known-tags", place: "spring-sale" })
+                entry(mut v, at, "many", "take", "Take these away", "", Entry { list: "known-tags" })
+            }
+            aside(mut v, "Several are separated by commas. Other tags stay.")
+        }
+        "mode" => {
+            let typed = at.value("many", "id_mode", "")
+            visitor_choice(mut v, if typed.is_empty() { shared_mode(p.sites) } else { .Some(mode_of(typed)) }, .None)
+            aside(mut v, "For new events: stored ones stay as they are. Open pages follow within 10 minutes.")
+        }
+        "keep" => {
+            entry(mut v, at, "many", "keep", "Delete events after this many days", "", Entry { kind: "number", more: "empty is never", place: "never", size: "m" })
+            aside(mut v, "Whole months are deleted for good, once their last day is this old.")
+        }
+        "tz" => entry(mut v, at, "many", "tz", "Time zone", "", Entry { list: "zones", needed: true, place: "Europe/London", size: "m", help: "Days, weeks and months follow it, also those of the past." }),
+        "week" => entry(mut v, at, "many", "week_start", "Weeks start on", "monday", Entry { size: "m", pick: [("monday", "Monday"), ("sunday", "Sunday"), ("saturday", "Saturday")] }),
+        "currency" => entry(mut v, at, "many", "currency", "Currency", "", Entry { size: "s", needed: true, place: "EUR", help: "Used when an event has an amount and names no currency." }),
+        "preset" => entry(mut v, at, "many", "preset", "Kind of site", "", Entry { pick: [(x.clone(), preset_text(x)) for x in p.presets], help: "Each site gets the goals it lacks. Goals it has stay as they are." }),
+        _ => {},
+    }
+}
+
+/// How all of them count now, if they agree.
+priv fn shared_mode(all: Vec<SiteBoth>) -> Option<core.IdMode> { if !all.is_empty() && all.all({ x => x.mode == all[0].mode }) { .Some(all[0].mode) } else { .None } }
+
+priv fn many_question(mut v: web.View<web.Empty>, p: ManyPage) {
+    let n = [x.moves for x in p.sites if x.moves].len()
+    let gone: u64 = 0
+    for x in p.sites { gone += x.deletes }
+    v.div(class: "pad", id: "preview") { v =>
+        act(mut v, "$MANY#preview", "", "") { v =>
+            keep_picks(mut v, p)
+            for name in ["add", "take", "id_mode", "keep", "tz", "week_start", "currency", "preset"] { if p.at.typed.get(name) is .Some(x) { hidden(mut v, name, x) } }
+            if n == 0 {
+                v.div(class: "quest") { v =>
+                    v.p { v => answer_here(mut v); v.el("strong") { v => v.text(if p.sites.any({ x => !x.refused.is_empty() }) { "None of these sites can be changed like this." } else { "All of these sites have this already. Nothing changes." }) } }
+                    if !has_fields(p.what) { v.div(class: "btns") { v => to_list(mut v) } }
+                }
+                return
+            }
+            let title = "$n ${if n == 1 { "site changes" } else { "sites change" }}${others_said(p)}"
+            quest(mut v, gone > 0, title, many_points(p, gone), true) { v =>
+                hidden(mut v, "confirm", p.token)
+                v.div(class: "btns") { v =>
+                    let class = if gone > 0 { "button strong go-on" } else { "button go-on" }
+                    press(mut v, many_verb(p, n, gone), class, "do", "apply")
+                    if !has_fields(p.what) { to_list(mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn many_verb(p: ManyPage, n: u64, gone: u64) -> str {
+    let sites = core.plural(n, "site")
+    match p.what { "archive" => "Archive $sites", "restore" => "Take events of $sites again", _ => if gone > 0 { "Change $sites and delete" } else { "Change $sites" } }
+}
+
+/// `, 2 have this already, 1 cannot be changed.`
+priv fn others_said(p: ManyPage) -> str {
+    let same = [x.moves for x in p.sites if !x.moves && x.refused.is_empty()].len()
+    let refused = [x.moves for x in p.sites if !x.refused.is_empty()].len()
+    "${if same == 0 { "" } else { ", $same ${if same == 1 { "has" } else { "have" }} this already" }}${if refused == 0 { "" } else { ", $refused cannot be changed" }}."
+}
+
+/// What somebody should know before the button.
+priv fn many_points(p: ManyPage, gone: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if gone > 0 { out.push(events_go(gone, p.before)) }
+    match p.what {
+        "mode" => {
+            out.push("Numbers of visitors from before and after do not compare well.")
+            match mode_of(p.at.value("many", "id_mode", "")) {
+                .Consent => out.push("Each of these sites has to ask its visitors and pass the answer on. Until then it works like one day."),
+                .Persistent => out.push("From now on these sites keep an id in the browser of every visitor. In many countries you have to ask first."),
+                _ => {},
+            }
+        }
+        "keep" => if gone == 0 && !(p.at.typed.get("keep") ?? "").is_empty() { out.push("No event is that old today. From now on every month goes once its last day is.") },
+        "archive" => {
+            out.push("They take no events from now on. What visitors do in the meantime is not counted later.")
+            out.push("Their data stays, and each can be brought back: the filter “Archived” shows them.")
+            return out
+        }
+        "restore" => {
+            out.push("They take events from now on, and are in the lists again.")
+            return out
+        }
+        _ => {},
+    }
+    out.push("There is no button that takes this back. The table below says what each site has now.")
+    out
+}
+
+/// What a shorter keep time takes, for one site and for many.
+pub fn events_go(n: u64, before: i64) -> str { "${charts.grouped(n)} ${core.noun(n, "event")} from before ${day_text(before, "UTC")} ${if n == 1 { "is" } else { "are" }} deleted for good, soon after midnight UTC." }
+
+priv fn many_table(mut v: web.View<web.Empty>, p: ManyPage) {
+    let moved = [x.clone() for x in p.sites if x.moves || !p.seen]
+    let refused = [x.clone() for x in p.sites if !x.refused.is_empty()]
+    let gone = p.sites.any({ x => x.deletes > 0 })
+    if !moved.is_empty() || !refused.is_empty() {
+        v.el("table", class: "listed both") { v =>
+            v.el("thead") { v => v.el("tr") { v =>
+                column(mut v, "Site", "")
+                column(mut v, "Now", "")
+                if p.seen { column(mut v, "After", "") }
+                if gone { column(mut v, "Events that go", "end") }
+            } }
+            v.el("tbody") { v =>
+                for x in moved { both_row(mut v, p, x, gone) }
+                for x in refused { both_row(mut v, p, x, gone) }
+            }
+        }
+    }
+    let same = [x.site.name.clone() for x in p.sites if p.seen && !x.moves && x.refused.is_empty()]
+    if !same.is_empty() && same.len() < p.sites.len() { v.p(class: "rest-of left") { v => v.text(stay_said(same)) } }
+}
+
+/// `Shop, Blog and 3 others have this already and stay as they are.`
+priv fn stay_said(names: Vec<str>) -> str {
+    let shown = std.num.min(names.len(), if names.len() <= 6 { 6 } else { 5 })
+    let rest = names.len() - shown
+    let list = std.text.join([names[i].clone() for i in 0..shown], ", ")
+    "$list${if rest == 0 { "" } else { " and $rest others" }} ${if names.len() == 1 { "has this already and stays as it is" } else { "have this already and stay as they are" }}."
+}
+
+priv fn both_row(mut v: web.View<web.Empty>, p: ManyPage, x: SiteBoth, gone: bool) {
+    v.el("tr") { v =>
+        v.el("th", class: "nm") { v =>
+            v.attr("scope", "row")
+            say(mut v, "span", "n", x.site.name)
+        }
+        v.el("td", class: "was") { v => now_cell(mut v, p.what, x) }
+        if p.seen { v.el("td", class: "will") { v => if x.refused.is_empty() { after_cell(mut v, p.what, x) } else { say(mut v, "span", "warn", x.refused) } } }
+        if gone { v.el("td", class: "end") { v => if x.deletes > 0 { v.text(charts.grouped(x.deletes)) } else { say(mut v, "span", "soft", "None") } } }
+    }
+}
+
+priv fn now_cell(mut v: web.View<web.Empty>, what: str, x: SiteBoth) {
+    match what {
+        "tags" => tag_list(mut v, x.site.tags),
+        "preset" => goal_names(mut v, x.site.goals, .None),
+        "archive" => v.text(if x.site.archived { "Archived" } else { "Takes events" }),
+        "restore" => v.text(if x.site.archived { "Archived" } else { "Takes events" }),
+        _ => v.text(value_of(what, x.site, x.mode, x.keep)),
+    }
+}
+
+priv fn after_cell(mut v: web.View<web.Empty>, what: str, x: SiteBoth) {
+    match what {
+        "tags" => {
+            for t in x.site.tags { say(mut v, "span", if x.after.tags.contains(t) { "tg" } else { "tg out" }, t) }
+            for t in x.after.tags { if !x.site.tags.contains(t) { say(mut v, "span", "tg new", "+ $t") } }
+        }
+        "preset" => goal_names(mut v, x.after.goals, .Some([g.name.clone() for g in x.site.goals])),
+        "archive" => v.text("Archived"),
+        "restore" => v.text("Takes events"),
+        _ => v.text(value_of(what, x.after, x.mode_after, x.keep_after)),
+    }
+}
+
+priv fn value_of(what: str, x: core.Site, mode: core.IdMode, keep: u32) -> str {
+    match what { "mode" => way_name(mode), "keep" => kept_text(keep), "tz" => x.zone.clone(), "week" => sentence(core.wire_name(x.week_start)).replace(".", ""), "currency" => x.currency.clone(), _ => "" }
+}
+
+/// Those that are not among `had` are new. Without `had` nothing is.
+priv fn goal_names(mut v: web.View<web.Empty>, all: Vec<core.Goal>, had: Option<Vec<str>>) {
+    if all.is_empty() { say(mut v, "span", "soft", "None") }
+    for g in all {
+        let fresh = match had { .Some(old) => !old.contains(g.name), .None => false }
+        say(mut v, "span", if fresh { "tg new" } else { "tg" }, if fresh { "+ ${g.name}" } else { g.name.clone() })
+    }
+}
+
+test "sites that stay as they are are named, or counted when they are many" {
+    assert stay_said(["Shop"]) == "Shop has this already and stays as it is."
+    assert stay_said(["a", "b", "c", "d", "e", "f", "g"]) == "a, b, c, d, e and 2 others have this already and stay as they are."
+}
+
+test "the changes offered fit the list and the rights" {
+    assert [x.0.clone() for x in many_choices(true, true)] == ["restore"] && many_choices(true, false).is_empty()
+    assert [x.0.clone() for x in many_choices(false, false)] == ["tags", "mode", "keep", "tz", "week", "currency", "preset"]
+    assert many_word("dates") == "tz" && many_word("name") == ""
+}

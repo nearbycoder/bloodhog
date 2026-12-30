@@ -36,11 +36,7 @@ priv fn mail(common: Common, a: MailCmdArgs) -> u8
         .Status => as_user(common, a.email, "/api/v1/mail", .None, [])?,
         .Test => {
             let .Some(to) = a.to else { fail CliError { code: 1, why: core.Error.bad("which address?", "write bloodhog mail test ADDRESS --as ${a.email}") } }
-            let w = std.json.Writer.new()
-            w.begin_object()
-            w.field_str("to", to)
-            w.end_object()
-            as_user(common, a.email, "/api/v1/mail/test", .Some(w.finish()), [])?
+            as_user(common, a.email, "/api/v1/mail/test", .Some(one_field("to", to)), [])?
         }
         .Mine => {
             let body: Option<str> = if changes { .Some(std.json.encode(ops.MailArgs { weekly: is_on(a.weekly), alerts: is_on(a.alerts), tz: a.tz.clone() })) } else { .None }

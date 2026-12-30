@@ -26,13 +26,12 @@ priv struct Suspect { site: core.Site, dataset: u32, last: i64, from: i64, to: i
 
 /// Looks at every site once, and puts one mail for each reader into the outbox when something changed. `up_since` is
 /// when this server started to take events: before that it cannot know. A site whose report fails is looked at again
-/// next time, and does not keep the others.
+/// next time, and does not keep the others. Without email it only remembers who is silent, for the list of sites.
 ///
 /// An event counts from when it happened, but at most from when it arrived (`store.Health.heard`): a clock that runs
 /// ahead neither hides a silence nor ends one early, and an old event that comes late does not end one either.
 pub fn Desk.watch_sites(d: view Desk, s: view store.Store, up_since: i64) -> Round needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let out = Round {}
-    if !d.mail.is_on() { return out }
     let now = now_ms()
     let all = s.catalog()
     let known = s.quiet()?
@@ -63,7 +62,8 @@ pub fn Desk.watch_sites(d: view Desk, s: view store.Store, up_since: i64) -> Rou
     let stopped = steady(d, s, suspects, mut out.failed)?
     if stopped.is_empty() && over.is_empty() { return out }
     let mails: Vec<(u32, store.NewMail)> = []
-    for (user, c) in s.mail_readers()? {
+    let readers = if d.mail.is_on() { s.mail_readers()? } else { [] }
+    for (user, c) in readers {
         let who = user.access()
         if !c.alerts || !who.scopes.has(.QueryRead) { continue }
         let zone = core.Zone.named(c.zone) ?? core.Zone.utc()

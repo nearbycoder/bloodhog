@@ -107,7 +107,7 @@ priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, a: core.Answer, row: u
         for c in cols { number_cell(mut v, SITE_COLUMNS[c].0, cell_of(a, row, SITE_COLUMNS[c].0)) }
         v.el("td", class: "soft c-last") { v => match x.last {
             .Some(at) => v.text(ago(at, p.now)),
-            .None => v.link("/sites/${x.site.slug}/install") { v => v.text("never, install it") },
+            .None => v.link("/sites/${x.site.slug}/settings?open=tag#install") { v => v.text("never, install it") },
         } }
     }
 }

@@ -27,7 +27,13 @@ pub struct Note {
     pub fix: str = ""
 }
 
-pub fn Note.of(e: core.Error) -> Note { Note { text: sentence(e.message), fix: sentence(e.fix) } }
+pub fn Note.of(e: core.Error) -> Note {
+    let x = for_people(e)
+    Note { text: sentence(x.message), fix: sentence(x.fix) }
+}
+
+/// Somebody who is signed in has a role, and no token.
+pub fn for_people(e: core.Error) -> core.Error { if e.code is .Forbidden && e.message.starts_with(core.LACKS) { core.Error.new(.Forbidden, "your role does not allow this", "an owner can change it under People") } else { e.clone() } }
 
 /// With a capital letter and a full stop, because errors are written for a line of a log.
 pub fn sentence(s: str) -> str {

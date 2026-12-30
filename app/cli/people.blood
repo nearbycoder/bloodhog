@@ -142,13 +142,13 @@ priv fn as_user(common: Common, email: str, path: str, body: Option<str>, passwo
 }
 
 @derive(Copy, Eq, cli.Value)
-pub enum MemberAction { List, Set }
+pub enum MemberAction { List, Set, Withdraw }
 
 @derive(cli.Command)
 pub struct MembersArgs {
-    @cli.Command(positional: true, help: "list or set")
+    @cli.Command(positional: true, help: "list, set, or withdraw an invitation")
     action: MemberAction
-    @cli.Command(positional: true, help: "set: email address of the user to add or change")
+    @cli.Command(positional: true, help: "Email address of the user")
     member: Option<str>
     @cli.Command(long: "as", help: "Your email address. The password is read from a prompt or stdin")
     email: str
@@ -176,7 +176,62 @@ priv fn members(common: Common, a: MembersArgs) -> u8
 {
     if a.action is .List { return as_user(common, a.email, "/api/v1/members", .None, [])? }
     let .Some(member) = a.member else { fail CliError { code: 1, why: core.Error.bad("which user?", "write members set EMAIL") } }
+    if a.action is .Withdraw { return as_user(common, a.email, "/api/v1/members/withdraw", .Some(one_field("email", member)), [])? }
     let typed = read_secrets(if a.password { ["Your password", "Password of $member"] } else { ["Your password"] })?
     let args = ops.MemberArgs { email: member.clone(), password: if a.password { .Some(typed[1].clone()) } else { .None }, name: a.name.clone(), role: a.role, grant: list_or_none(a.grant), sites: list_or_none(a.sites), disabled: if a.disabled { .Some(true) } else if a.enabled { .Some(false) } else { .None }, invite: a.invite }
     as_user(common, a.email, "/api/v1/members", .Some(std.json.encode(args)), [typed[0].clone()])?
+}
+
+/// A JSON object with one text.
+priv fn one_field(name: str, value: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str(name, value)
+    w.end_object()
+    w.finish()
+}
+
+@derive(Copy, Eq, cli.Value)
+pub enum AccountAction { SignIns, End, Name }
+
+@derive(cli.Command)
+pub struct AccountArgs {
+    @cli.Command(positional: true, help: "sign-ins: where you are signed in. end: end one of them. name: what you are called")
+    action: AccountAction
+    @cli.Command(positional: true, help: "end: the id of the sign-in. name: your name")
+    value: Option<str>
+    @cli.Command(long: "as", help: "Your email address. The password is read from a prompt or stdin")
+    email: str
+    @cli.Command(help: "end: all sign-ins, in every browser")
+    all: bool
+}
+
+priv fn account(common: Common, a: AccountArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    if a.all && a.action != .End { fail CliError { code: 1, why: core.Error.bad("--all belongs to 'account end'", "write account end --all") } }
+    if a.action is .End && a.all == a.value.is_some() { fail CliError { code: 1, why: core.Error.bad("which sign-in?", "write account end ID, or account end --all. account sign-ins shows the ids") } }
+    match a.action {
+        .SignIns => as_user(common, a.email, "/api/v1/sign-ins", .None, [])?,
+        // The one this command makes ends with it.
+        .End => as_user(common, a.email, "/api/v1/sign-ins/end", .Some(std.json.encode(ops.SignInArgs { id: a.value.clone(), others: a.all })), [])?,
+        .Name => {
+            let .Some(name) = a.value else { fail CliError { code: 1, why: core.Error.bad("which name?", "write account name 'Ann Example'") } }
+            as_user(common, a.email, "/api/v1/me", .Some(one_field("name", name)), [])?
+        }
+    }
+}
+
+@derive(cli.Command)
+pub struct StatusArgs {
+    @cli.Command(long: "as", help: "Your email address. The password is read from a prompt or stdin")
+    email: str
+}
+
+priv fn status(common: Common, a: StatusArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    fails { CliError, std.sys.IoError }
+{
+    as_user(common, a.email, "/api/v1/server", .None, [])?
 }

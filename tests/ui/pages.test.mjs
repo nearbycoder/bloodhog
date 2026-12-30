@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { OWNER, PASSWORD, SETUP, Server, wait } from '../e2e/lib/server.mjs'
 import { Browser } from './browser.mjs'
-import { PAGES, signIn, STICKS_OUT, UNCLEAR } from './pages.mjs'
+import { openRow, PAGES, signIn, STICKS_OUT, UNCLEAR } from './pages.mjs'
 import { COUNTRY, seed } from './seed.mjs'
 
 let b, s, keys, page
@@ -48,14 +48,15 @@ test('from the setup token to the first event of a new site', async () => {
     // A name that gives no id is refused with a way out.
     await p.fill('input[name=name]', '—')
     await p.after(() => p.click('main form .button'))
-    assert.ok(await p.text('.note.bad'))
+    assert.match(await p.text('.tell.bad'), /Choose the id yourself/)
+    assert.equal(await p.run(`document.querySelector('input[name=slug]').checkVisibility()`), true)
     p.problems.length = 0
     await p.run(`document.querySelector('input[name=name]').value = ''`)
     await p.fill('input[name=name]', 'My <b>app</b>')
     await p.fill('input[name=domain]', 'app.example')
     await p.click('input[value=cookieless]')
     await p.after(() => p.click('main form .button'))
-    assert.match(await p.text('h1'), /^My <b>app<\/b> is ready/)
+    assert.match(await p.text('h1'), /^My <b>app<\/b>$/)
     const [tag, plain, snippet] = await p.run(`[...document.querySelectorAll('.copy pre')].map(e => e.textContent.trim())`)
     const key = /bhp_[\w-]+/.exec(tag)[0]
     assert.equal(tag, `<script referrerpolicy="no-referrer">(async u=>{try{await fetch(u,{referrerPolicy:"no-referrer"});await import(u)}catch{}})("${fresh.url}/t.js?k=${key}")</script>`)
@@ -281,7 +282,7 @@ test('without the script the numbers, the filters and the forms still work', asy
   const found = (await get('/?q=kite')).split('id="sites"')[1].split('class="dock')[0]
   assert.match(found, />Kite</)
   assert.doesNotMatch(found, />Fieldnotes</)
-  assert.match(await get('/sites/new-idea/install'), /<noscript>.*Check again/)
+  assert.match(await get('/sites/new-idea/settings?open=tag&first=1'), /<noscript>.*Check again/)
   await signInWithoutScript(p)
   p.close()
 })
@@ -337,30 +338,37 @@ test('a menu opens, takes a choice by keyboard and by mouse, and stays within th
 })
 
 test('a token is shown once with the command for Claude Code, and it works', async () => {
-  await page.go(`${s.url}/settings`)
-  await page.fill('input[name=name]', 'Claude Code')
-  await page.after(() => page.click('main form.form .button'))
-  const text = await page.text('.note.good')
+  await page.go(`${s.url}/settings/account`)
+  await openRow(page, 'token')
+  await page.fill('#token input[name=name]', 'Claude Code')
+  await page.after(() => page.click('#token .button'))
+  const text = await page.text('.once')
   const token = /bh_[\w-]+/.exec(text)[0]
   assert.ok(text.includes(`claude mcp add --transport http bloodhog ${s.url}/mcp --header "Authorization: Bearer ${token}"`), text)
   const ask = () => s.post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' })
   assert.equal((await ask()).status, 200)
-  await page.go(`${s.url}/settings`)
+  await page.go(`${s.url}/settings/account`)
   assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(token))
   await page.after(() => page.run(`document.querySelector('[aria-label="Revoke Claude Code"]').click()`))
-  assert.match(await page.text('.note.good'), /revoked/)
+  assert.match(await page.text('main'), /The token is revoked/)
   assert.equal((await ask()).status, 401)
   clean(page)
 })
 
-test('deleting a site asks once more and names what goes', async () => {
+test('deleting a site asks once more, names what goes and wants its id', async () => {
   await s.site('short-lived')
-  await page.go(`${s.url}/sites/short-lived/settings`)
-  await page.after(() => page.run(`[...document.querySelectorAll('button')].find(b => b.innerText.startsWith('Delete')).click()`))
-  assert.match(await page.text('main'), /delete short-lived/i)
+  await page.go(`${s.url}/sites/short-lived/settings?open=delete`)
+  await page.after(() => page.click('#delete .button'))
+  assert.match(await page.text('#delete .quest'), /Delete short-lived\?/i)
+  await page.fill('#delete input[name=id]', 'another')
+  await page.after(() => page.click('#delete .quest .button'))
+  assert.match(await page.text('#delete .err'), /That is not the id/)
+  assert.equal(await page.run('document.activeElement.name'), 'id')
   assert.equal((await page.run(`fetch('/sites/short-lived').then(r => r.status)`)), 200, 'nothing is gone yet')
-  await page.after(() => page.run(`[...document.querySelectorAll('button')].find(b => b.innerText === 'Delete it for good').click()`))
-  assert.match(await page.text('.note.good'), /deleted/)
+  await page.run(`document.querySelector('#delete input[name=id]').value = ''`)
+  await page.fill('#delete input[name=id]', 'short-lived')
+  await page.after(() => page.click('#delete .quest .button'))
+  assert.match(await page.text('main'), /The site and all its data are deleted/)
   assert.equal(await page.run(`fetch('/sites/short-lived').then(r => r.status)`), 404)
   page.problems.length = 0
 })

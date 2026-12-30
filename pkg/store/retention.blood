@@ -24,9 +24,28 @@ priv fn trim_daily(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
         let _ = conn_run(mut w.conn, "DELETE FROM mail WHERE state<>0 AND ended<?", [int(now_ms() - MAIL_DAYS * core.DAY_MS)])?
         conn_rows(mut w.conn, "SELECT id, keep_days FROM dataset WHERE keep_days>0", [])?
     }?
-    for r in rows { trim_dataset(s, as_u32(r[0]), month_start(now_ms() - as_int(r[1]) * core.DAY_MS))? }
+    let old = [(as_u32(r[0]), keep_cutoff(as_u32(r[1]), now_ms())) for r in rows]
+    // Only segments can be thrown away. On a small server the old events of weeks can still be in memory.
+    let waiting = old.any({ x => s.live.with({ mut l => older_in_memory(l, x.0, x.1) }) > 0 })
+    if waiting { let _ = flush_with(s, mut j, true)? }
+    for (dataset, cutoff) in old { trim_dataset(s, dataset, cutoff)? }
     j.trimmed = today
 }
+
+/// Everything before this is deleted when events are kept `days` days: whole UTC months only.
+pub fn keep_cutoff(days: u32, now: i64) -> i64 { month_start(now - days.to_i64() * core.DAY_MS) }
+
+/// How many events of a dataset happened before `cutoff`, which has to be the start of a UTC month.
+pub fn Store.events_before(s: view Store, dataset: u32, cutoff: i64) -> u64 {
+    let month = engine.month_of(cutoff)
+    s.live.with { mut l =>
+        let n = older_in_memory(l, dataset, cutoff)
+        for g in l.segments { if g.dataset == dataset && g.month < month { n += g.rows } }
+        n
+    }
+}
+
+priv fn older_in_memory(l: Live, dataset: u32, cutoff: i64) -> u64 { l.mem.older(dataset, cutoff) + match l.old { .Some(m) => m.older(dataset, cutoff), .None => 0 } }
 
 /// The first moment of the UTC month `ts` is in.
 priv fn month_start(ts: i64) -> i64 {

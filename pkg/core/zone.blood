@@ -27,7 +27,7 @@ pub fn Zone.named(name: str) -> Zone fails { Error } {
         let (names, rule) = split_line(line)
         if names.contains(name) { return parse_rule(name, rule) }
     }
-    fail Error.bad("no time zone '${one_line(clip(name, 64))}'", hint(name, zone_names(), "send an IANA name such as Europe/London"))
+    fail Error.bad("no time zone '${one_line(clip(name, 64))}'", hint(name, zone_names(), "use an IANA name such as Europe/London"))
 }
 
 /// Every accepted name, links included.

@@ -134,7 +134,7 @@ curl https://stats.example.com/v1/events \
 
 ## Connect an agent
 
-Make a token under **Settings** in the web pages, which then show the finished command for Claude Code, or on the command line. Without other options it can read reports and settings and add notes, and it cannot see single people:
+Make a token under **Settings, Your account** in the web pages, which then show the finished command for Claude Code, or on the command line. Without other options it can read reports and settings and add notes, and it cannot see single people:
 
 ```sh
 docker compose exec bloodhog bloodhog tokens create my-agent --as you@example.com
@@ -190,7 +190,7 @@ Mails go through [Nightmail](https://nightmail.dev), an email API. **It is an ou
    BLOODHOG_MAIL_FROM=bloodhog <hello@example.com>
    ```
 
-5. Send a test under **Settings, Email**, or on the command line. It shows what Nightmail answered, and what to do about it:
+5. Send a test under **Settings, Server**, or on the command line. It shows what Nightmail answered, and what to do about it:
 
    ```sh
    docker compose exec bloodhog bloodhog mail test you@example.com --as you@example.com

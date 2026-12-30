@@ -1,0 +1,452 @@
+/// Settings of one site: every setting is a row, and a change is made in the row itself.
+namespace ui
+
+/// A key as the page shows it. A secret one is only known by its first letters.
+@derive(Eq, Show)
+pub struct KeyLine {
+    pub id: u32
+    pub env: core.Env
+    pub kind: core.KeyKind
+    pub state: core.KeyState
+    pub text: str
+    pub made: i64 = 0
+}
+
+/// The token that allows what is about to happen, and what that is.
+@derive(Eq, Show)
+pub struct Confirm {
+    /// The row that asks.
+    pub row: str
+    pub points: Vec<str>
+    pub token: str
+}
+
+/// The sites whose people count as one with those of this site, by id and name.
+@derive(Eq, Show)
+pub struct Links {
+    pub linked: Vec<(str, str)> = []
+    /// Linked too, but not for the reader to see.
+    pub hidden: u64 = 0
+    pub may: bool = false
+    /// Those that could join, and how many cannot.
+    pub free: Vec<(str, str)> = []
+    pub barred: u64 = 0
+}
+
+pub struct SiteRows {
+    pub site: core.Site
+    pub sets: Vec<core.Dataset>
+    pub keys: Vec<KeyLine>
+    /// Events of the last 7 days that came with an old key.
+    pub old_keys: Vec<(core.Env, u64)> = []
+    pub presets: Vec<str> = []
+    pub links: Links
+    /// Tags of all sites and events of this one, to choose from while typing.
+    pub tags: Vec<str> = []
+    pub events: Vec<str> = []
+    /// How often each goal was reached in 28 days. Those that could not be counted in time are missing.
+    pub counts: Vec<(str, u64)> = []
+    /// What the goal in the open row would count.
+    pub tried: Option<GoalTried> = .None
+    pub may_edit: bool
+    pub may_keys: bool
+    pub may_delete: bool
+    pub at: At
+    pub note: Option<Note> = .None
+    /// The rule of a goal that was just removed, such as `docs=/docs/*`.
+    pub removed: str = ""
+    /// A key that was just made and is shown this once, and whose it is.
+    pub secret: str = ""
+    pub ask: Option<Confirm> = .None
+    pub origin: str = ""
+    /// The module of the live parts.
+    pub module: str = ""
+    pub arrival: Arrival
+    pub stopped: bool = false
+    /// Right after it was added: how to install it comes first.
+    pub first: bool = false
+}
+
+pub fn SiteRows.set_of(s: SiteRows, env: core.Env) -> Option<core.Dataset> {
+    match s.sets.find({ d => d.env == env }) { .Some(d) => .Some(d.clone()), .None => .None }
+}
+
+pub fn SiteRows.mode(s: SiteRows, env: core.Env) -> core.IdMode { match s.set_of(env) { .Some(d) => d.id_mode, .None => .Consent } }
+
+pub fn SiteRows.keep(s: SiteRows, env: core.Env = .Prod) -> u32 { match s.set_of(env) { .Some(d) => d.keep_days, .None => 0 } }
+
+pub fn SiteRows.last(s: SiteRows) -> Option<i64> { match s.arrival.seen.find({ x => x.0 is .Prod }) { .Some(x) => .Some(x.1), .None => .None } }
+
+pub fn SiteRows.to(s: SiteRows) -> str { "/sites/${s.site.slug}/settings" }
+
+/// The question of this row, if it is the one that asks.
+pub fn SiteRows.asks(s: SiteRows, row: str) -> Option<Confirm> {
+    match s.ask { .Some(c) => if c.row == row { .Some(c.clone()) } else { .None }, .None => .None }
+}
+
+/// What the navigation says about this site.
+pub fn SiteRows.rail(s: SiteRows) -> RailSite {
+    RailSite { slug: s.site.slug.clone(), name: s.site.name.clone(), visitors: way_short(s.mode(.Prod)), goals: s.site.goals.len(), last: match s.last() { .Some(at) => ago(at, s.arrival.now), .None => "no event" }, may_delete: s.may_delete }
+}
+
+pub fn site_rows_page(f: Frame, r: Rail, s: SiteRows) -> Vec<u8> {
+    settings_page(f, r, "Settings of ${s.site.name}") { v =>
+        top(mut v, s.site.name, true, { v => site_facts_line(mut v, s) }) { v => go(mut v, "/sites/${s.site.slug}", "Numbers", "button quiet") }
+        told(mut v, s.note)
+        if !s.may_edit {
+            v.div(class: "tell") { v =>
+                v.p { v =>
+                    v.el("strong") { v => v.text("You can look, but not change.") }
+                    v.text(" An owner can give you the role editor.")
+                }
+            }
+        }
+        if s.first { install(mut v, s) }
+        general(mut v, s)
+        visitors(mut v, s)
+        goal_rows(mut v, s)
+        key_rows(mut v, s)
+        if !s.first { install(mut v, s) }
+        end_rows(mut v, s)
+        suggestions(mut v, "zones", core.zone_names())
+        suggestions(mut v, "known-tags", s.tags)
+        suggestions(mut v, "known-events", s.events)
+    }
+}
+
+/// Its address, and the newest event or what is wrong with it.
+priv fn site_facts_line(mut v: web.View<web.Empty>, s: SiteRows) {
+    if !s.site.domains.is_empty() { v.span { v => domains(mut v, [s.site.domains[0].clone()]) } }
+    v.span(class: "state") { v =>
+        if s.site.archived {
+            dot(mut v, "off")
+            v.text("Archived, takes no events")
+            return
+        }
+        let .Some(at) = s.last() else {
+            dot(mut v, "off")
+            v.text("No event yet")
+            return
+        }
+        dot(mut v, if s.stopped { "look" } else { "good" })
+        if s.stopped { say(mut v, "span", "warn", "Stopped, the last event came ${ago(at, s.arrival.now)}") } else { v.text("Last event ${ago(at, s.arrival.now)}") }
+    }
+    let refused: u64 = 0
+    for (_, n) in s.arrival.refused { refused += n }
+    let trouble = if hidden_note(s.arrival.hidden) is .Some(_) { "Visitors’ addresses do not arrive" } else if refused > 0 { "${charts.grouped(refused)} ${core.noun(refused, "event")} refused in 7 days" } else { "" }
+    if !trouble.is_empty() { v.link("#install", class: "warn") { v => v.text(trouble) } }
+}
+
+/// One row, one field, one button.
+priv fn one(mut v: web.View<web.Empty>, s: SiteRows, r: Opt, label: str, set: str, o: Entry, value: (mut web.View<web.Empty>) -> ()) {
+    row_if(mut v, s.may_edit, s.at, r, value) { v =>
+        row_form(mut v, s.at, r.id, s.to(), r.id) { v => line(mut v, "Save") { v => entry(mut v, s.at, r.id, r.id, label, set, o) } }
+    }
+}
+
+priv fn or_none(mut v: web.View<web.Empty>, text: str, none: str = "None") { if text.is_empty() { say(mut v, "span", "soft", none) } else { v.text(text) } }
+
+priv fn tag_list(mut v: web.View<web.Empty>, tags: Vec<str>) {
+    if tags.is_empty() { say(mut v, "span", "soft", "None") }
+    for t in tags { say(mut v, "span", "tg", t) }
+}
+
+priv fn general(mut v: web.View<web.Empty>, s: SiteRows) {
+    let domains = std.text.join([d.text() for d in s.site.domains], ", ")
+    sec(mut v, "general", "General", "") { v =>
+        one(mut v, s, Opt { id: "name", name: "Name", help: "Shown in lists and charts." }, "Name", s.site.name, Entry { quiet: true, needed: true }) { v => v.text(s.site.name) }
+        one(mut v, s, Opt { id: "domains", name: "Domains", help: "Links between these are not counted as a source. Without https://, separated by commas. *.example.com takes every subdomain, and empty clears the list." }, "Domains", domains, Entry { quiet: true, place: "example.com" }) { v => or_none(mut v, domains) }
+        one(mut v, s, Opt { id: "tags", name: "Tags", help: "To find and compare sites that belong together. Separated by commas." }, "Tags", std.text.join(s.site.tags, ", "), Entry { quiet: true, list: "known-tags" }) { v => tag_list(mut v, s.site.tags) }
+        let days = [("monday", "Monday"), ("sunday", "Sunday"), ("saturday", "Saturday")]
+        let start = core.wire_name(s.site.week_start)
+        row_if(mut v, s.may_edit, s.at, Opt { id: "dates", name: "Dates and money", help: "Days, weeks and months follow the time zone. The currency is used when an event has an amount and names none." }, { v => v.text("${s.site.zone}, weeks from ${sentence(start).replace(".", "")}, ${s.site.currency}") }) { v =>
+            row_form(mut v, s.at, "dates", s.to(), "dates") { v =>
+                line(mut v, "Save") { v =>
+                    entry(mut v, s.at, "dates", "tz", "Time zone", s.site.zone, Entry { size: "m", list: "zones", needed: true, place: "Europe/London" })
+                    entry(mut v, s.at, "dates", "week_start", "Weeks start on", start, Entry { size: "s", pick: [(d.0.clone(), d.1.clone()) for d in days] })
+                    entry(mut v, s.at, "dates", "currency", "Currency", s.site.currency, Entry { size: "xs", needed: true, place: "EUR" })
+                }
+            }
+        }
+        fixed(mut v, "id", "Id") { v =>
+            say(mut v, "code", "whole", s.site.slug)
+            more_said(mut v, "Used in addresses and by agents. It cannot change.")
+        }
+    }
+}
+
+priv fn visitors(mut v: web.View<web.Empty>, s: SiteRows) {
+    let mode = s.mode(.Prod)
+    sec(mut v, "visitors", "Visitors and privacy", "") { v =>
+        row_if(mut v, s.may_edit, s.at, Opt { id: "mode", name: "Telling visitors apart", help: "What each way means for your numbers, for the browser and for a consent banner.", full: true }, { v =>
+            v.text(way_name(mode))
+            more_said(mut v, way_stores(mode))
+        }) { v =>
+            row_form(mut v, s.at, "mode", s.to(), "mode") { v =>
+                visitor_choice(mut v, .Some(mode_of(s.at.value("mode", "id_mode", core.wire_name(mode)))), .Some(mode))
+                v.div(class: "btns") { v =>
+                    v.submit("Save", class: "button")
+                    aside(mut v, "Counts for new events only.")
+                }
+                folded(mut v, "What else to know", false) { v =>
+                    aside(mut v, "Events that are stored stay as they are, and open pages follow within 10 minutes.")
+                    aside(mut v, "The law of your visitors’ country decides about a banner, not bloodhog.")
+                }
+            }
+        }
+        keep_row(mut v, s)
+        link_row(mut v, s)
+        one(mut v, s, Opt { id: "controller", name: "Responsible for the data", help: "The company or the person who decides about it. Only sites with the same one can be linked. Empty clears it." }, "Responsible for the data", s.site.controller, Entry { quiet: true }) { v => or_none(mut v, s.site.controller, "Not named") }
+        for env in [core.Env.Staging, .Dev] { env_row(mut v, s, env) }
+    }
+}
+
+priv fn kept_text(days: u32) -> str { if days == 0 { "Never" } else { "After ${core.plural(days.to_u64(), "day")}" } }
+
+/// A shorter time that takes events away asks first, with their number.
+priv fn keep_row(mut v: web.View<web.Empty>, s: SiteRows) {
+    let keep = s.keep()
+    row_if(mut v, s.may_edit, s.at, Opt { id: "keep", name: "Delete old events", help: "Whole months are deleted for good, once their last day is this old." }, { v => v.text(kept_text(keep)) }) { v =>
+        row_form(mut v, s.at, "keep", s.to(), "keep") { v =>
+            if s.asks("keep") is .Some(c) { keep_question(mut v, s, "keep", c); return }
+            line(mut v, "Save") { v => keep_entry(mut v, s, "keep", keep) }
+        }
+    }
+}
+
+priv fn keep_entry(mut v: web.View<web.Empty>, s: SiteRows, row: str, keep: u32) { entry(mut v, s.at, row, "keep", if row == "keep" { "After this many days" } else { "Delete events after this many days" }, if keep == 0 { "" } else { "$keep" }, Entry { kind: "number", more: "empty is never", place: "never", size: if row == "keep" { "m" } else { "" } }) }
+
+priv fn keep_question(mut v: web.View<web.Empty>, s: SiteRows, row: str, c: Confirm) {
+    let days = s.at.typed.get("keep") ?? ""
+    quest(mut v, true, "Delete events older than $days days?", c.points, true) { v =>
+        for name in ["keep", "id_mode"] { if s.at.typed.get(name) is .Some(x) { hidden(mut v, name, x) } }
+        hidden(mut v, "confirm", c.token)
+        v.div(class: "btns") { v =>
+            v.submit("Delete them and save", class: "button strong")
+            cancel(mut v, s.to(), row)
+        }
+    }
+}
+
+/// Test events of one environment: both of its settings in one form.
+priv fn env_row(mut v: web.View<web.Empty>, s: SiteRows, env: core.Env) {
+    let id = "env-${core.wire_name(env)}"
+    let (mode, keep) = (s.mode(env), s.keep(env))
+    let kept = if keep == 0 { "Events are kept" } else { "Events are deleted after ${core.plural(keep.to_u64(), "day")}" }
+    row_if(mut v, s.may_edit, s.at, Opt { id: id.clone(), name: env_name(env), help: "Test events with keys of their own. They never mix with the numbers of your visitors." }, { v =>
+        v.text(way_name(mode))
+        more_said(mut v, kept)
+    }) { v =>
+        row_form(mut v, s.at, id, s.to(), "env") { v =>
+            hidden(mut v, "env", core.wire_name(env))
+            if s.asks(id) is .Some(c) { keep_question(mut v, s, id, c); return }
+            line(mut v, "Save") { v =>
+                entry(mut v, s.at, id, "id_mode", "Telling visitors apart", core.wire_name(mode), Entry { pick: [(core.wire_name(w.mode), w.name.clone()) for w in ways()] })
+                keep_entry(mut v, s, id, keep)
+            }
+        }
+    }
+}
+
+priv const LINKED_HELP: str = "Somebody who uses two of your sites counts twice. Linked, they are one person in reports about both."
+
+priv fn link_row(mut v: web.View<web.Empty>, s: SiteRows) {
+    let k = s.links
+    row_if(mut v, k.may, s.at, Opt { id: "linked", name: "Linked sites", help: LINKED_HELP }, { v =>
+        if k.linked.is_empty() && k.hidden == 0 { or_none(mut v, "", "None") }
+        for i in 0..k.linked.len() {
+            if i > 0 { v.text(", ") }
+            // Inside a row that opens, a link would be a second thing to click on.
+            if k.may { v.text(k.linked[i].1) } else { v.link("/sites/${k.linked[i].0}/settings") { v => v.text(k.linked[i].1) } }
+        }
+        if k.hidden > 0 { more_said(mut v, "${if k.linked.is_empty() { "" } else { "and " }}${core.plural(k.hidden, "site")} you do not see") }
+    }) { v =>
+        v.div(class: "beside") { v =>
+            v.div(class: "stack") { v =>
+                if !k.linked.is_empty() { linked_list(mut v, s) }
+                row_form(mut v, s.at, "linked", s.to(), "link") { v =>
+                    line(mut v, "Link it") { v => entry(mut v, s.at, "linked", "with", "Link another site", "", Entry { list: "free-sites", needed: true, place: "Name or id", help: if k.barred == 0 { "" } else { "${core.plural(k.barred, "site")} cannot join: linked elsewhere already, or somebody else is responsible for the data." } }) }
+                }
+                v.el("datalist", id: "free-sites") { v => for (slug, name) in k.free { v.el("option") { v => v.attr("value", slug); v.text(name) } } }
+            }
+            v.div(class: "why") { v =>
+                drawing(mut v, LINKED_DRAWN, "linked-drawn")
+                v.p(class: "hlp") { v =>
+                    v.text("Two people are one only where both sites send the same ")
+                    say(mut v, "code", "", "link_id")
+                    v.text(" for them, such as the number of their account. Never by address or device.")
+                }
+            }
+        }
+    }
+}
+
+priv fn linked_list(mut v: web.View<web.Empty>, s: SiteRows) {
+    v.ul(class: "linked") { v =>
+        for (slug, name) in s.links.linked {
+            v.li { v =>
+                v.link("/sites/$slug/settings") { v => v.text(name) }
+                act(mut v, "${s.to()}#linked", "unlink", "") { v =>
+                    hidden(mut v, "row", "linked")
+                    hidden(mut v, "which", slug)
+                    let label = "Take $name out"
+                    v.submit("Take out", class: "textual", label: label)
+                }
+            }
+        }
+    }
+}
+
+/// The same account on two sites, and one person for both.
+priv const LINKED_DRAWN: str = "<svg viewBox=\"0 0 270 74\" role=\"img\" aria-label=\"link_id 4711 on one site and link_id 4711 on another are one person\"><path class=\"tie\" d=\"M98 17C140 17 140 37 172 37M98 57C140 57 140 37 172 37\"/><circle class=\"o0\" cx=\"88\" cy=\"17\" r=\"9\"/><circle class=\"o0\" cx=\"88\" cy=\"57\" r=\"9\"/><circle class=\"o1\" cx=\"182\" cy=\"37\" r=\"10\"/><text x=\"182\" y=\"41\">1</text><g class=\"tag-of\"><text x=\"72\" y=\"21\">Shop, 4711</text><text x=\"72\" y=\"61\">Docs, 4711</text></g><text class=\"one-of\" x=\"200\" y=\"41\">one person</text></svg>"
+
+priv fn lower_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let (first, rest): (str, str) = (s[0..1].clone(), s[1..].clone())
+    "${std.text.ascii_lower_str(first)}$rest"
+}
+
+priv fn goal_rows(mut v: web.View<web.Empty>, s: SiteRows) {
+    let to = s.to()
+    sec(mut v, "goals", "Goals", "Events and links with a name that every report knows.") { v =>
+        if (try core.Goal.parse(s.removed)) is .Ok(g) && !s.site.goals.any({ x => x.name == g.name }) && s.may_edit { put_back(mut v, to, g) }
+        if s.site.goals.is_empty() {
+            v.div(class: "pad") { v =>
+                v.p { v => v.el("strong") { v => v.text("No goals yet.") } }
+                say(mut v, "p", "soft", "Name the event or the link that matters, and every report can count it.")
+            }
+        } else if !s.site.goals.any({ g => g.name == core.MAIN_GOAL }) {
+            v.p(class: "pad warn") { v => v.text("Without a goal named ${core.MAIN_GOAL}, this site has no rate beside other sites.") }
+        }
+        for g in s.site.goals { goal_row(mut v, s, g) }
+        if !s.may_edit { return }
+        row(mut v, s.at, Opt { id: "add-goal", name: "Add a goal", help: "Give an event, or a link that somebody follows, a name.", verb: "Open", class: "plus" }, { _ => }) { v => goal_form(mut v, s, "add-goal", .None) }
+        row(mut v, s.at, Opt { id: "preset", name: "Add the usual goals", help: "Adds what is missing. Goals you have stay as they are.", verb: "Open", class: "plus" }, { v => say(mut v, "span", "soft", "Of a shop, a game, an app and more") }) { v =>
+            row_form(mut v, s.at, "preset", to, "preset") { v => line(mut v, "Add") { v => entry(mut v, s.at, "preset", "preset", "Kind of site", "", Entry { quiet: true, pick: [(p.clone(), preset_text(p)) for p in s.presets] }) } }
+        }
+    }
+}
+
+priv fn put_back(mut v: web.View<web.Empty>, to: str, g: core.Goal) {
+    act(mut v, "$to#add-goal", "goal", "pad back") { v =>
+        hidden(mut v, "row", "add-goal")
+        hidden(mut v, "goal", g.name)
+        hidden(mut v, "event", goal_rule(g))
+        v.p { v =>
+            saved_text(mut v, "The goal ${g.name} is removed.")
+            more_said(mut v, "What was counted for it is still stored.")
+        }
+        v.submit("Put it back", class: "button quiet low")
+    }
+}
+
+priv fn goal_row(mut v: web.View<web.Empty>, s: SiteRows, g: core.Goal) {
+    let main = g.name == core.MAIN_GOAL
+    let id = "goal-${g.name}"
+    let name = "@${g.name}"
+    let help = if main { "The goal that is compared between sites." } else { "Reports know it by this name." }
+    // Left out when the counts did not come in time.
+    let count = match s.counts.find({ c => c.0 == g.name }) { .Some(c) => if c.1 == 0 { "None in 28 days" } else { "${charts.grouped(c.1)} in 28 days" }, .None => "" }
+    row_if(mut v, s.may_edit, s.at, Opt { id: id.clone(), name, help, side: count, class: "goal" }, { v =>
+        goal_said(mut v, g)
+        if main { more_said(mut v, "Compared between sites") }
+    }) { v =>
+        goal_form(mut v, s, id, .Some(g.clone()))
+        act(mut v, "${s.to()}#$id", "goal-off", "btns") { v =>
+            hidden(mut v, "row", id)
+            hidden(mut v, "goal", g.name)
+            let label = "Remove the goal ${g.name}"
+            v.submit("Remove this goal", class: "textual bad", label: label)
+            aside(mut v, "Its events stay.")
+        }
+    }
+}
+
+/// Save keeps the goal, Test only says what it would count.
+priv fn goal_form(mut v: web.View<web.Empty>, s: SiteRows, id: str, g: Option<core.Goal>) {
+    let (name, rule) = match g { .Some(x) => (x.name.clone(), goal_rule(x)), .None => ("", "") }
+    row_form(mut v, s.at, id, s.to(), "goal") { v =>
+        if !name.is_empty() { hidden(mut v, "old", name) }
+        v.div(class: "fl") { v =>
+            entry(mut v, s.at, id, "goal", "Name", name, Entry { size: "s", place: "signup", needed: true })
+            entry(mut v, s.at, id, "event", "Event or link", rule, Entry { place: "sign_up", list: "known-events", needed: true })
+            // Enter means the first button.
+            v.submit("Save", class: "button")
+            press(mut v, "Test", "button quiet", "test", "rule", true)
+        }
+        if s.at.open == id { if s.tried is .Some(t) { goal_tried(mut v, id, t, s.arrival.now) } }
+        folded(mut v, "What you can write", s.at.failed(id) && s.at.field == "event" && !s.at.value(id, "event", "").is_empty()) { v =>
+            v.el("dl", class: "how") { v =>
+                for (code, text) in [("sign_up", "an event your app sends"), ("/play", "a click on a link to this page"), ("/docs/*", "a link to any page below it"), ("store.example/app/7", "a link to another site"), ("buy|donate", "one or the other"), ("paid{props.plan=pro}", "only when the property plan is pro"), ("paid{country=DE}", GOAL_FIELDS)] {
+                    v.div { v =>
+                        v.el("dt") { v => v.code { v => v.text(code) } }
+                        say(mut v, "dd", "", text)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn end_rows(mut v: web.View<web.Empty>, s: SiteRows) {
+    if !s.may_delete { return }
+    let to = s.to()
+    sec(mut v, "end", "Archive or delete", "") { v =>
+        if s.site.archived {
+            v.div(class: "opt fix act", id: "archive") { v =>
+                say(mut v, "span", "l", "Archived")
+                v.span(class: "v") { v =>
+                    if s.at.done == "archive" { saved_text(mut v, s.at.said) }
+                    v.text("It takes no events and is left out of the lists. Its data is still here.")
+                }
+                act(mut v, "$to#archive", "restore", "do") { v => v.submit("Take events again", class: "button quiet low") }
+            }
+        } else {
+            row(mut v, s.at, Opt { id: "archive", name: "Archive", help: "It takes no events and leaves the lists. The data stays, and you can bring it back.", verb: "Open" }, { v => v.text("Stop counting, keep the data") }) { v =>
+                row_form(mut v, s.at, "archive", to, "archive") { v =>
+                    aside(mut v, "Pages that still have the script go on working. What they send is refused, and not counted later.")
+                    v.div(class: "btns") { v => v.submit("Archive it", class: "button quiet") }
+                }
+            }
+        }
+        row(mut v, s.at, Opt { id: "delete", name: "Delete the site", help: "Everything goes. There is no way back.", verb: "Open", class: "red" }, { v => v.text("Remove it and all its data for good") }) { v => delete_form(mut v, s) }
+    }
+}
+
+priv fn delete_form(mut v: web.View<web.Empty>, s: SiteRows) {
+    row_form(mut v, s.at, "delete", s.to(), "delete") { v =>
+        let .Some(c) = s.asks("delete") else {
+            aside(mut v, "The next step says how many events go. To hide the site and keep its data, archive it.")
+            v.div(class: "btns") { v => v.submit("Delete…", class: "button quiet strong") }
+            return
+        }
+        let points: Vec<str> = [what_goes(s.arrival.seen)]
+        for x in c.points { points.push(x.clone()) }
+        quest(mut v, true, "Delete ${s.site.name}?", points, true) { v =>
+            hidden(mut v, "confirm", c.token)
+            let label = "Type ${s.site.slug} to go on"
+            v.div(class: "fl") { v =>
+                entry(mut v, s.at, "delete", "id", label, "", Entry { size: "m", needed: true })
+                v.submit("Delete it for good", class: "button strong")
+            }
+            cancel(mut v, s.to(), "delete")
+        }
+    }
+}
+
+/// How much a deletion takes, with the part of each environment where there is more than one.
+priv fn what_goes(seen: Vec<(core.Env, i64, u64)>) -> str {
+    let rest = "all its people, goals, flags and keys go for good."
+    if seen.is_empty() { return "It has no events. ${sentence(rest)}" }
+    let total: u64 = 0
+    for x in seen { total += x.2 }
+    let parts = [ "${charts.grouped(x.2)} in ${env_name(x.0)}" for x in seen ]
+    let split = if parts.len() > 1 { " (${std.text.join(parts, ", ")})" } else { "" }
+    "${charts.grouped(total)} ${core.noun(total, "event")}$split and $rest"
+}
+
+test "what a deletion takes is said in one sentence" {
+    assert what_goes([]) == "It has no events. All its people, goals, flags and keys go for good."
+    assert what_goes([(.Prod, 5, 1_607)]) == "1,607 events and all its people, goals, flags and keys go for good."
+    assert what_goes([(.Prod, 5, 1_607), (.Dev, 5, 3)]) == "1,610 events (1,607 in Production, 3 in Development) and all its people, goals, flags and keys go for good."
+}

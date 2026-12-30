@@ -24,7 +24,8 @@ test "the field for a site leads to it, asks when several fit, and knows only wh
         assert where_to(res[6]) == "/sites/blog-two" && where_to(res[7]) == "/" && where_to(res[8]).starts_with("/login?next=")
         let lists = play(app, [page_get("/ui/find", k.cookie), page_get("/ui/find", bob), page_get("/ui/find"), page_get("/ui/find?numbers=1", bob)])?
         assert statuses(lists) == [200, 200, 401, 200]
-        assert body_of(lists[0]).count("\n") == 3 && body_of(lists[1]) == "blog\t<i>blog</i>\t\n" && body_of(lists[3]) == ""
+        // Sites come first. After them are settings, which begin with a slash.
+        assert body_of(lists[0]).split("\n/")[0].count("\n") == 2 && body_of(lists[1]).starts_with("blog\t<i>blog</i>\t\n/sites/*/settings\t") && body_of(lists[3]) == ""
     }
 }
 

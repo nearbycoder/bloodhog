@@ -38,6 +38,13 @@ pub fn MemTable.new(limits: Limits = Limits {}) -> MemTable {
 
 pub fn MemTable.rows(m: MemTable) -> u64 { m.ts.len() }
 
+/// How many events of a dataset happened before `ts`.
+pub fn MemTable.older(m: MemTable, dataset: u32, ts: i64) -> u64 {
+    let n: u64 = 0
+    for i in 0..m.ts.len() { if m.dataset[i] == dataset && m.ts[i] < ts { n += 1 } }
+    n
+}
+
 /// About what the events would take as JSON without the names of their properties: the text, and four
 /// bytes for each value. `core.Event.size` says more, because it counts memory.
 pub fn MemTable.bytes(m: MemTable) -> u64 { m.bytes }

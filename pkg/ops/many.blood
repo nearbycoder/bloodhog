@@ -1,0 +1,227 @@
+/// Changing the settings of one site or of many in one step. What `sites_write` answers as text and what the page
+/// "Change many sites" draws come from here.
+namespace ops
+
+/// One site of a change, before and after.
+@derive(Eq, Show)
+pub struct SiteMove {
+    pub site: core.Site
+    /// The same as `site` when nothing changes or it may not be changed.
+    pub after: core.Site
+    /// Of the environment the change is for.
+    pub set: core.Dataset
+    pub set_after: core.Dataset
+    /// Setting, what it is, what it becomes. Empty when the site has all of it already.
+    pub changes: Vec<(str, str, str)> = []
+    /// Events of before `before` that are deleted because of this.
+    pub deletes: u64 = 0
+    pub before: i64 = 0
+    /// Why this site may not be changed. The others still are.
+    pub refused: Option<core.Error> = .None
+}
+
+@derive(Eq, Show)
+pub struct SitesChange {
+    pub action: core.SiteAction
+    pub env: core.Env
+    /// It has happened. Otherwise this is a preview.
+    pub done: bool
+    /// Do it with the same arguments and this as `confirm`. Empty when it is done, or when there is nothing to do.
+    pub token: str
+    /// By site id.
+    pub sites: Vec<SiteMove>
+    /// Whether more sites match, which the token may not see.
+    pub partial: bool
+}
+
+pub fn SiteMove.moves(m: SiteMove) -> bool { !m.changes.is_empty() }
+/// How many sites change.
+pub fn SitesChange.moved(c: SitesChange) -> u64 {
+    let n: u64 = 0
+    for m in c.sites { if m.moves() { n += 1 } }
+    n
+}
+/// How many have all of it already and stay as they are.
+pub fn SitesChange.same(c: SitesChange) -> u64 {
+    let n: u64 = 0
+    for m in c.sites { if !m.moves() && m.refused is .None { n += 1 } }
+    n
+}
+/// How many events it deletes.
+pub fn SitesChange.deletes(c: SitesChange) -> u64 {
+    let n: u64 = 0
+    for m in c.sites { n += m.deletes }
+    n
+}
+
+/// What the call would do or did to one site, with what the store needs for it.
+priv struct Step { m: SiteMove, edit: core.SiteEdit }
+
+/// Update, archive or restore. Several sites, and one whose shorter keep time deletes events, are changed only with the
+/// token of a preview. Each site is checked for itself: one that may not be changed does not keep the others.
+pub fn Desk.change_sites(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs) -> SitesChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    settled<SitesChange>(s) { seen => try change_sites_at(d, s, who, a, seen) }?
+}
+
+priv const TRIES: u64 = 50
+
+/// Works a change out from the settings as they are, and once more when somebody else changed them before it was written:
+/// new tags and link groups are made from the old ones, and a confirm token holds for certain values. `body` gives the
+/// number it gets to whatever it writes with.
+priv fn settled<R>(s: view store.Store, body: (u64) -> Result<R, core.Error> from { body }) -> R fails { core.Error } {
+    for _ in 0..TRIES {
+        let seen = s.version()
+        match body(seen) {
+            .Ok(r) => return r,
+            .Err(e) => if !(e.code is .Conflict) || s.version() == seen { fail e },
+        }
+    }
+    fail core.Error.new(.Busy, "others are changing the settings all the time", "try again in a moment")
+}
+
+priv fn change_sites_at(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs, seen: u64) -> SitesChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(a.scope())?
+    let edit = a.check()?
+    if !(a.action is .Update | .Archive | .Restore) { fail core.Error.bad("${core.wire_name(a.action)} is no change of settings", "use sites_write") }
+    let all = s.catalog()
+    let chosen = chosen_sites(who, a, all.sites)?
+    let steps = [step_of(s, who, a, edit.clone(), all, i)? for i in chosen.at]
+    keep_controllers(s, all, mut steps)
+    let out = SitesChange { action: a.action, env: a.env, done: false, token: "", sites: [x.m.clone() for x in steps], partial: chosen.partial }
+    if !a.is_many() && out.sites[0].refused is .Some(e) { fail e.clone() }
+    if if a.is_many() { true } else { out.deletes() > 0 } {
+        if out.moved() == 0 { return out }
+        let what = call_text(who, a, std.text.join([things_of(m) for m in out.sites if m.moves()], "\n"))
+        let .Some(token) = a.confirm else {
+            out.token = confirm_token(d, what)
+            return out
+        }
+        check_confirm(d, token, what)?
+        steps.retain { x => x.m.moves() }
+    }
+    if a.action is .Update {
+        s.update_sites(who.who, a.env, [(x.m.site.slug.clone(), x.edit.clone()) for x in steps], .Some(seen))?
+    } else {
+        s.archive_sites(who.who, [x.m.site.slug.clone() for x in steps], a.action is .Archive, .Some(seen))?
+    }
+    out.done = true
+    out
+}
+
+/// `*` and a tag leave archived sites out, except to bring them back.
+priv fn chosen_sites(who: core.Access, a: core.SitesWriteArgs, sites: Vec<core.Site>) -> core.Chosen fails { core.Error } {
+    if !a.is_many() { return core.Chosen { at: [who.one(a.site, sites)?], partial: false } }
+    let list = sites.clone()
+    if a.action is .Restore { for x in mut list { x.archived = !x.archived } }
+    let out = who.choose(a.refs()?, list)?
+    if out.at.is_empty() { fail core.Error.new(.NotFound, "there is no site to change", "sites lists those this token can see") }
+    out
+}
+
+priv fn step_of(s: view store.Store, who: core.Access, a: core.SitesWriteArgs, move edit: core.SiteEdit, all: store.Catalog, at: u64) -> Step needs { std.sys.Clock } fails { core.Error } {
+    let site = all.sites[at].clone()
+    let set = dataset_of(all, site.slug, a.env)?
+    if !(a.action is .Update) {
+        let after = core.Site { archived: a.action is .Archive, ..site.clone() }
+        return Step { m: SiteMove { changes: changes_of(site, after, set, set), site, after, set_after: set.clone(), set }, edit }
+    }
+    if a.tags_after(site.tags) is .Some(tags) && (!a.add_tags.is_empty() || !a.drop_tags.is_empty()) { edit.tags = .Some(tags) }
+    let own = edit.goals.len()
+    add_preset(mut edit, [g.name.clone() for g in site.goals])?
+    if a.is_many() {
+        // One that has these goals already does not change its kind either, and one without a goal has nothing to drop.
+        if edit.goals.len() == own { edit.preset = .None }
+        edit.drop_goals.retain { g => site.goals.any({ x => x.name == g }) }
+    }
+    let m = SiteMove { after: site.edited(edit), set_after: set.edited(edit), site, set }
+    let seen = try stays_visible(who, m.site, edit)
+    if seen is .Err(e) { return refuse(Step { m: m, edit }, e) }
+    m.changes = changes_of(m.site, m.after, m.set, m.set_after)
+    let (was, now) = (m.set.keep_days, m.set_after.keep_days)
+    if now > 0 && (was == 0 || now < was) {
+        let cutoff = store.keep_cutoff(now, now_ms())
+        m.deletes = s.events_before(m.set.id, cutoff)
+        if m.deletes > 0 { m.before = cutoff }
+    }
+    Step { m: m, edit }
+}
+
+priv fn refuse(x: Step, why: core.Error) -> Step {
+    let m = SiteMove { site: x.m.site.clone(), after: x.m.site.clone(), set: x.m.set.clone(), set_after: x.m.set.clone(), refused: .Some(why.clone()) }
+    Step { m: m, edit: x.edit.clone() }
+}
+
+/// Sites that share people keep one controller. Where a change would break that, none of the group is changed.
+priv fn keep_controllers(s: view store.Store, all: store.Catalog, mut steps: Vec<Step>) {
+    for (_, slugs) in s.link_groups() {
+        let names: Vec<str> = []
+        for x in all.sites {
+            if !slugs.contains(x.slug) { continue }
+            let name = match steps.find({ y => y.m.site.slug == x.slug }) { .Some(y) => y.m.after.controller.clone(), .None => x.controller.clone() }
+            if !names.contains(name) { names.push(name) }
+        }
+        if names.len() < 2 { continue }
+        for i in 0..steps.len() { if slugs.contains(steps[i].m.site.slug) && steps[i].m.moves() { steps[i] = refuse(steps[i], store.other_controller()) } }
+    }
+}
+
+priv fn changes_of(x: core.Site, y: core.Site, a: core.Dataset, b: core.Dataset) -> Vec<(str, str, str)> {
+    let all: Vec<(str, str, str)> = [
+        ("name", x.name.clone(), y.name.clone()),
+        ("domains", std.text.join([z.text() for z in x.domains], " "), std.text.join([z.text() for z in y.domains], " ")),
+        ("tags", std.text.join(x.tags, " "), std.text.join(y.tags, " ")),
+        ("tz", x.zone.clone(), y.zone.clone()),
+        ("currency", x.currency.clone(), y.currency.clone()),
+        ("week_start", core.wire_name(x.week_start), core.wire_name(y.week_start)),
+        ("controller", x.controller.clone(), y.controller.clone()),
+        ("preset", x.preset.clone(), y.preset.clone()),
+        ("archived", yes_no(x.archived), yes_no(y.archived)),
+        ("id_mode", core.wire_name(a.id_mode), core.wire_name(b.id_mode)),
+        ("keep_days", "${a.keep_days}", "${b.keep_days}"),
+    ]
+    for g in x.goals { all.push(("goal @${g.name}", rule_of(g), rule_in(y, g.name))) }
+    for g in y.goals { if !x.goals.any({ h => h.name == g.name }) { all.push(("goal @${g.name}", "", rule_of(g))) } }
+    [c.clone() for c in all if c.1 != c.2]
+}
+
+priv fn rule_of(g: core.Goal) -> str { g.text()[g.name.len() + 1..].clone() }
+priv fn rule_in(x: core.Site, name: str) -> str { match x.goals.find({ g => g.name == name }) { .Some(g) => rule_of(g), .None => "" } }
+
+/// What a token stands for: these changes, from these values. The number of deleted events is not in it, because a late
+/// event would spoil the token.
+priv fn things_of(m: SiteMove) -> str { "${m.site.slug} ${m.set.id} ${std.text.show(m.changes)} ${m.before}" }
+
+/// The number of events and when they go, for a preview or after it.
+pub fn SitesChange.delete_text(c: SitesChange) -> str {
+    let n = c.deletes()
+    let .Some(m) = c.sites.find({ x => x.deletes > 0 }) else { return "" }
+    "$n ${core.noun(n, "event")} in ${core.wire_name(c.env)} from before ${std.time.format_date(core.Zone.utc().date(m.before))} ${if n == 1 { "is" } else { "are" }} deleted soon after 00:00 UTC, for good. Only whole months go. A backup made before still has them"
+}
+
+/// The answer of `sites_write`.
+priv fn many_answer(c: SitesChange) -> core.Answer {
+    let done = c.done
+    let count = core.plural(c.moved(), "site")
+    let verb = core.wire_name(c.action)
+    let notes: Vec<str> = []
+    if !c.token.is_empty() { notes.push(confirm_note(c.token)) }
+    if c.deletes() > 0 { notes.push(c.delete_text()) }
+    let same = c.same()
+    if same > 0 { notes.push("${core.plural(same, "site")} ${if same == 1 { "has" } else { "have" }} this already") }
+    let why: Vec<(str, Vec<str>)> = []
+    for m in c.sites { if m.refused is .Some(e) { put_slug<str>(mut why, "${e.message}. ${e.fix}", m.site.slug) } }
+    for (text, slugs) in why { notes.push("not changed: ${std.text.join(slugs, " ")}. $text") }
+    if c.partial { notes.push("these are the sites this token can see, and not all that match") }
+    // Sites with the same change share a line, so that an answer about a hundred of them stays short.
+    let groups: Vec<((str, str, str), Vec<str>)> = []
+    for m in c.sites { for x in m.changes { put_slug<(str, str, str)>(mut groups, x, m.site.slug) } }
+    let rows: Vec<Vec<core.Cell>> = []
+    for (x, slugs) in groups { rows.push([.Text(x.0.clone()), text_cell(x.1), text_cell(x.2), .Text(std.text.join(slugs, " "))]) }
+    let head = if c.moved() == 0 { "nothing changes" } else if done { "$verb of $count is done" } else { "preview: $verb $count" }
+    core.Answer { head, notes, cols: ["setting", "now", "after", "sites"], rows, whole: true }
+}
+
+/// Adds a site to those with the same `key`.
+priv fn put_slug<K: std.Eq + std.Clone>(mut all: Vec<(K, Vec<str>)>, key: K, slug: str) {
+    match all.find_index({ g => g.0 == key }) { .Some(i) => all[i].1.push(slug.clone()), .None => all.push((key.clone(), [slug.clone()])) }
+}

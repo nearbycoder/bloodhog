@@ -81,6 +81,8 @@ priv fn go_view(app: view App, req: http.Request, user: store.User) -> http.Resp
     let c = ui.Choose { q: (f.get("q") ?? "").trim(), sites: [], at: ui.safe_next(f.get("at") ?? "/"), s: f.get("s") ?? "", put: f.get("put") == .Some("1") }
     let all = all_sites(app, user.access())?
     let to = f.get("to") ?? ""
+    // A setting that was chosen in the list.
+    if f.get("open") is .Some(open) { return see(ui.safe_next(open)) }
     c.sites = [x.clone() for x in all if x.slug == to]
     if c.sites.is_empty() { c.sites = ui.sites_for(all, c.q) }
     // On a full chart one more site changes nothing, so the page says why.
@@ -93,7 +95,7 @@ priv fn go_view(app: view App, req: http.Request, user: store.User) -> http.Resp
 /// The list of the field. The names come first, because they are there at once, and the numbers after them.
 priv fn find_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let who = user.access()
-    if query_of(req).get("numbers") is .None { return html(req, 200, std.bytes.of_str(ui.find_names(all_sites(app, who)?))) }
+    if query_of(req).get("numbers") is .None { return plain(req, "${ui.find_names(all_sites(app, who)?)}${ui.setting_lines(ui.settings_for(who.scopes))}") }
     let (b, _) = board_for(app, who, ui.Lens {}, app.desk.site_lines(app.store, who, false)?)?
-    html(req, 200, std.bytes.of_str(ui.find_numbers(move b)))
+    plain(req, ui.find_numbers(move b))
 }

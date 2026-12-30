@@ -27,7 +27,7 @@ pub enum Cmd {
     Schema(core.SchemaArgs)
     @cli.Command(help: "List sites, or show one")
     Sites(core.SitesArgs)
-    @cli.Command(help: "Create, change or delete a site, or replace its key")
+    @cli.Command(help: "Create, change or delete sites, replace or block a key, or test goals")
     SitesWrite(core.SitesWriteArgs)
     @cli.Command(help: "Call any operation with JSON arguments")
     Call {
@@ -42,12 +42,16 @@ pub enum Cmd {
     Capture(CaptureArgs)
     @cli.Command(help: "List, create or revoke API tokens")
     Tokens(TokensArgs)
-    @cli.Command(help: "List, add or change users")
+    @cli.Command(help: "List, add or change users, or take an invitation back")
     Members(MembersArgs)
     @cli.Command(help: "See the mails of the server, send a test, or choose the mails you get")
     Mail(MailCmdArgs)
     @cli.Command(help: "Change your own password")
     Password(PasswordArgs)
+    @cli.Command(help: "See where you are signed in and end it, or change your name")
+    Account(AccountArgs)
+    @cli.Command(help: "How the server is: disk, copies, email, sites that stopped")
+    Status(StatusArgs)
     @cli.Command(help: "Copy the database, or check a copy")
     Backup(BackupArgs)
     @cli.Command(help: "Exit with 0 when the server on this machine answers")
@@ -90,6 +94,8 @@ priv fn dispatch(app: App) -> u8
         .Members(a) => return members(common, a)?,
         .Mail(a) => return mail(common, a)?,
         .Password(a) => return password(common, a)?,
+        .Account(a) => return account(common, a)?,
+        .Status(a) => return status(common, a)?,
         .Backup(a) => return backup(common, a)?,
         _ => {},
     }

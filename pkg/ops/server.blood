@@ -1,0 +1,86 @@
+/// How the server is, for who runs it: its copies, its disk, its email. The program tells what only it knows.
+namespace ops
+
+/// A copy of the database in the folder of the copies.
+@derive(Eq, Show)
+pub struct Saved { pub file: str, pub bytes: u64, pub at: Option<i64> }
+
+/// What the running program knows about itself.
+@derive(Eq, Show)
+pub struct Running {
+    pub version: str
+    /// When it was started.
+    pub since: i64
+    /// `BLOODHOG_URL`, or empty.
+    pub origin: str = ""
+    /// Whether events can be stored, and why not.
+    pub ready: bool
+    pub why: str = ""
+    pub database_bytes: u64 = 0
+    /// Free on the disk of the data. `.None` when nobody can tell.
+    pub free: Option<u64> = .None
+    /// Where the copies are, newest first.
+    pub folder: str = ""
+    pub copies: Vec<Saved> = []
+    /// How many are kept. 0 turns the daily copy off.
+    pub keep: u64 = 0
+    /// One is being made now.
+    pub copying: bool = false
+    /// When the last try failed and why. `.None` once one has worked again.
+    pub failed: Option<(i64, core.Error)> = .None
+}
+
+@derive(Eq, Show)
+pub struct ServerFacts {
+    pub run: Running
+    /// The newest event of any site.
+    pub last_event: Option<i64>
+    /// Sites that are not archived, how many of them have stopped, and how many never sent an event.
+    pub sites: u64
+    pub stopped: u64
+    pub waiting: u64
+    pub mail: MailSetup
+    /// The newest mails of the last 30 days.
+    pub mails: Vec<store.MailLine>
+}
+
+/// For who may manage users. That is the right owners have.
+pub fn Desk.server_facts(d: view Desk, s: view store.Store, user: store.User, run: Running, mails: u64 = 20) -> ServerFacts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    who.need(.MembersWrite)?
+    // The server as a whole, also when this owner looks after some sites only.
+    let lines = d.site_lines(s, core.Access { who: who.who, scopes: core.Scopes.of([.ConfigRead]), sites: [.All] }, false)?
+    let out = ServerFacts { run: run.clone(), last_event: .None, sites: lines.len(), stopped: 0, waiting: 0, mail: d.mail.clone(), mails: s.mails(mails)? }
+    for l in lines {
+        if l.state is .Stopped { out.stopped += 1 }
+        if l.state is .Waiting { out.waiting += 1 }
+        if l.last is .Some(at) && at > (out.last_event ?? std.i64.MIN) { out.last_event = .Some(at) }
+    }
+    out
+}
+
+/// The same as text, for the command line.
+pub fn ServerFacts.answer(f: ServerFacts) -> core.Answer {
+    let rows: Vec<Vec<core.Cell>> = []
+    add(mut rows, "version", f.run.version)
+    add(mut rows, "running since", moment(f.run.since))
+    add(mut rows, "address", if f.run.origin.is_empty() { "not set. BLOODHOG_URL sets it" } else { f.run.origin.clone() })
+    add(mut rows, "takes events", if f.run.ready { "yes" } else { "no: ${f.run.why}" })
+    add(mut rows, "last event", match f.last_event { .Some(at) => moment(at), .None => "none yet" })
+    add(mut rows, "sites", "${f.sites}, ${f.stopped} stopped, ${f.waiting} without an event yet")
+    add(mut rows, "database", size_text(f.run.database_bytes))
+    add(mut rows, "free on the disk", match f.run.free { .Some(n) => size_text(n), .None => "not known" })
+    add(mut rows, "copies", if f.run.keep == 0 { "none are made by themselves: BLOODHOG_BACKUP_KEEP is 0" } else { "one a day, ${f.run.keep} are kept in ${f.run.folder}" })
+    for c in f.run.copies { add(mut rows, "copy", "${c.file}, ${size_text(c.bytes)}") }
+    if f.run.failed is .Some(x) { add(mut rows, "last copy failed", "${moment(x.0)}: ${x.1.message}. ${x.1.fix}") }
+    add(mut rows, "email", f.mail.text())
+    core.Answer { head: "this server, times in UTC", cols: ["what", "value"], rows, whole: true }
+}
+
+priv fn moment(at: i64) -> str { core.clock_text(core.Zone.utc(), at) }
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes < 1_048_576 { return "${bytes / 1_024} KiB" }
+    let tenths = bytes / 1_024 * 10 / 1_024
+    if tenths < 10_240 { "${tenths / 10}.${tenths % 10} MiB" } else { "${tenths / 10_240}.${tenths % 10_240 * 10 / 10_240} GiB" }
+}

@@ -58,6 +58,38 @@ pub fn Store.invite_again(s: view Store, who: str, id: u32, secret: str, mail: N
     } }?
 }
 
+/// An invitation nobody has used yet.
+@derive(Eq, Show)
+pub struct Invited {
+    pub user: u32
+    /// Until when its link works. `.None` when it ran out.
+    pub until: Option<i64>
+    /// The mail with the link. `.None` when it is older than the list of mails.
+    pub mail: Option<MailLine>
+}
+
+/// Everybody who was invited and has chosen no password.
+pub fn Store.invited(s: view Store) -> Vec<Invited> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    read<Vec<Invited>, core.Error>(s) { mut c =>
+        let out: Vec<Invited> = []
+        for r in conn_rows(mut c, "SELECT id, (SELECT max(expires) FROM link WHERE link.user=user.id AND kind=?) FROM user WHERE password='' ORDER BY id", [int(link_code(.Invitation))])? {
+            let until: Option<i64> = match as_opt_int(r[1]) { .Some(at) if at > now => .Some(at), _ => .None }
+            let mail = conn_first(mut c, "$MAIL_COLUMNS WHERE user=? AND kind=? ORDER BY id DESC LIMIT 1", [int(as_int(r[0])), int(mail_code(.Invitation))])?
+            out.push(Invited { user: as_u32(r[0]), until, mail: match mail { .Some(m) => .Some(mail_line(m)), .None => .None } })
+        }
+        out
+    }?
+}
+
+/// Takes an invitation back: the user goes, with the link. Somebody who chose a password meanwhile stays.
+pub fn Store.withdraw(s: view Store, who: str, id: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change<()>(s, log_of(who, "user.withdraw", "user $id"), false) { mut c, mut _ => try {
+        if !user_row(mut c, id)?.invited { fail core.Error.new(.Conflict, "they have a password already", "to keep them out, say that they cannot sign in any more") }
+        remove_user(s, mut c, id)?
+    } }?
+}
+
 /// Notes that somebody asked for a new password. It takes the same steps for every address, so neither the answer nor
 /// its time tells who has an account: that is looked up later, by the task that sends mails.
 pub fn Store.ask_reset(s: view Store, email: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

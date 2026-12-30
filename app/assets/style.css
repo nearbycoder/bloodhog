@@ -38,7 +38,7 @@ h2 { font-size: 13px; font-weight: 620; }
 h3 { font-size: 12px; font-weight: 600; color: var(--soft); margin: 14px 0 4px; }
 a { color: inherit; text-decoration-color: var(--past); text-underline-offset: 3px; text-decoration-thickness: 1px; }
 a:hover { text-decoration-color: var(--thread); }
-.out { text-decoration-line: none; } .out:hover, .out:focus-visible { color: var(--ink); text-decoration-line: underline; } .out::after { content: "\2197" / ""; margin-left: 3px; font-size: .85em; color: var(--soft); }
+a.out { text-decoration-line: none; } a.out:hover, a.out:focus-visible { color: var(--ink); text-decoration-line: underline; } a.out::after { content: "\2197" / ""; margin-left: 3px; font-size: .85em; color: var(--soft); }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 3px; }
 code, pre { font-family: var(--mono); font-size: 12.5px; }
 ul, ol { padding: 0; list-style: none; }

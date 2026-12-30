@@ -67,7 +67,7 @@ test "a site that counts views is shown with them, and one without either by nam
     api.last = .Some(2)
     let html = home_of("", [shop("a", 40, 20, 1), views.clone(), api.clone(), shop("new", 0, 0, 0)])
     assert html.contains("<b>70<small> views</small></b>")
-    assert html.contains("1 site with events but no page views") && html.contains("1 site that never sent anything") && html.contains("href=\"/sites/new/install\"")
+    assert html.contains("1 site with events but no page views") && html.contains("1 site that never sent anything") && html.contains("href=\"/sites/new/settings?open=tag#install\"")
     // Where nobody counts visitors, the page is about views.
     assert metric_for(scene("", [views.clone()]).board, "") == "views" && metric_for(scene("", [views.clone()]).board, "visitors") == "views" && metric_for(scene("", [views, api]).board, "rate") == "rate"
 }

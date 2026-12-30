@@ -1,0 +1,41 @@
+/// What the settings say about the server, invitations and sites that stay as they are, in every state.
+namespace ui
+
+priv const DAY: i64 = 86_400_000
+priv const NOW: i64 = 100 * DAY
+
+priv fn server_in(free: Option<u64>, database: u64, age_days: i64, keep: u64) -> ServerState {
+    let copies: Vec<CopyLine> = if age_days < 0 { [] } else { [CopyLine { at: NOW - age_days * DAY, file: "a.db", bytes: 5_000_000 }] }
+    ServerState { ready: true, newest: .Some(NOW - 60_000), free, database, copies, keep, mails: core.Answer { head: "", cols: [], rows: [] }, now: NOW }
+}
+
+test "the server has a colour only when somebody should look" {
+    let fine = server_in(.Some(50_000_000_000), 2_000_000_000, 0, 2)
+    assert !fine.needs_look() && fine.disk().dot == "good" && fine.backups().dot == "good" && fine.email().dot == "off"
+    // Less than the database needs once more, or less than a gigabyte.
+    assert server_in(.Some(1_900_000_000), 2_000_000_000, 0, 2).disk().dot == "look" && server_in(.Some(900_000_000), 1_000, 0, 2).needs_look()
+    assert server_in(.None, 2_000_000_000, 0, 2).disk() == Fact { dot: "off", text: "2.0 GB", more: "The database. What is free is not known" }
+    assert server_in(.None, 1, 3, 2).backups().dot == "look" && server_in(.None, 1, 3, 2).backups().text == "None since 3 days"
+    assert server_in(.None, 1, -1, 0).backups().text == "Turned off" && server_in(.None, 1, -1, 2).backups().text == "None yet"
+    let full = ServerState { ready: false, why: "the disk is full", ..server_in(.None, 1, 0, 2) }
+    assert full.events() == Fact { dot: "bad", text: "Not stored", more: "The disk is full." } && full.needs_look()
+    assert ServerState { copying: true, ..server_in(.None, 1, 0, 2) }.backups().text == "Being made now"
+}
+
+priv fn state_of(until: Option<i64>, mail: str) -> str { person_state(PersonLine { email: "eve@example.com", role: "viewer", sites: "*", invited: .Some(Invited { until, mail: mail.clone() }) }, "UTC").1 }
+
+test "an invitation says where it stands, and never that a mail arrived" {
+    assert state_of(.Some(0), "sent") == "Invited until 1 Jan 1970" && state_of(.None, "sent") == "Invitation ran out" && state_of(.Some(0), "given up") == "Invitation not sent"
+    assert person_state(PersonLine { email: "eve@example.com", role: "viewer", sites: "*", off: true }, "UTC").1 == "Cannot sign in"
+    let line = PersonLine { email: "eve@example.com", role: "viewer", sites: "*", invited: .Some(Invited { until: .None, mail: "given up", why: "the address does not exist" }) }
+    let page = text_of(people_page(frame(), Rail { here: "sites", sites: 2 }, People { list: [line], mail_on: true, at: At.new() }))
+    assert page.contains("The invitation could not be sent.") && page.contains("The address does not exist.") && page.contains("value=\"withdraw\"")
+}
+
+test "a site that may not be changed is named with the reason, and does not count" {
+    let shop = core.Site { slug: "shop", name: "Shop" }
+    let one = SiteBoth { site: shop.clone(), after: shop.clone(), mode: .Consent, mode_after: .Consent, keep: 0, keep_after: 0, refused: "Without its tags you could not see it." }
+    let p = ManyPage { what: "tags", sift: Sift {}, sites: [one.clone(), SiteBoth { moves: true, refused: "", ..one }], seen: true, token: "t", at: At.new() }
+    let page = text_of(many_page(frame(), Rail { here: "sites", sites: 2 }, p))
+    assert page.contains("1 site changes, 1 cannot be changed.") && page.contains("Without its tags you could not see it.")
+}

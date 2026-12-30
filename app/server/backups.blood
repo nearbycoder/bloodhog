@@ -51,7 +51,7 @@ priv fn run_backups(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
             continue
         } }
         if !have.is_empty() && have[have.len() - 1] > backup_name(now_ms() - core.DAY_MS) { continue }
-        match try make_backup(app.store, app.cfg, app.room.last()) {
+        match try copy_once(app) {
             .Ok(a) => std.Log.info(a.head),
             .Err(e) => {
                 std.Log.error("backup: ${e.message}. ${e.fix}")
@@ -59,6 +59,44 @@ priv fn run_backups(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Ra
             }
         }
     }
+}
+
+/// One copy at a time. The page of the server shows why the last one failed.
+priv fn copy_once(app: view App) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !app.pulse.start_copy() { fail core.Error.new(.Conflict, "a copy is being made already", "wait until it is there") }
+    let made = try make_backup(app.store, app.cfg, app.room.last())
+    app.pulse.end_copy(match made { .Err(e) => .Some(e.clone()), .Ok(_) => .None })
+    made?
+}
+
+/// The copy that somebody asks for.
+priv fn copy_now(app: view App, who: core.Access) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.Export)?
+    let answer = copy_once(app)?
+    app.store.log(who.who, "backup", "database", answer.head)?
+    answer
+}
+
+/// What the page of the server and `bloodhog status` show.
+priv fn server_facts(app: view App, user: store.User) -> ops.ServerFacts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let h = app.pulse.now()
+    let dir = app.cfg.backup_dir()
+    let copies: Vec<ops.Saved> = []
+    for name in backups_in(dir) ?? [] { copies.push(ops.Saved { file: name.clone(), bytes: match try std.sys.Fs.stat("$dir/$name") { .Ok(st) => st.len, .Err(_) => 0 }, at: copy_time(name) }) }
+    copies.reverse()
+    let run = ops.Running { version: VERSION, since: app.since, origin: app.cfg.origin.clone(), ready: h.ready, why: h.why, database_bytes: h.db_bytes, free: app.room.last(), folder: dir, copies, keep: app.cfg.backups, copying: app.pulse.is_copying(), failed: app.pulse.failed_copy() }
+    app.desk.server_facts(app.store, user, run)?
+}
+
+/// Reads the time back out of a name that `backup_name` made.
+priv fn copy_time(name: str) -> Option<i64> {
+    if name.len() != backup_name(0).len() || name.byte(17) != '-' { return .None }
+    let digits: Option<u64> = try std.num.parse_u64(name[9..17])
+    let clock: Option<u64> = try std.num.parse_u64(name[18..24])
+    let (.Some(d), .Some(t)) = (digits, clock) else { return .None }
+    let (.Some(month), .Some(day)) = (std.time.Month.check((d / 100 % 100).to_u8()), std.time.Day.check((d % 100).to_u8())) else { return .None }
+    let date = std.time.Date { year: (d / 10_000).to_i32(), month, day }
+    .Some(std.time.days_from_civil(date) * core.DAY_MS + (t / 10_000 * 3_600 + t / 100 % 100 * 60 + t % 100).to_i64() * 1_000)
 }
 
 /// Sorts by time.

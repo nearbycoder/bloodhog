@@ -1,0 +1,273 @@
+/// The settings that ask first, that try something, or that change many sites: what the pages say before and after.
+namespace server
+
+priv const SHOP: str = "/sites/shop/settings"
+priv const CHANGE: str = "/settings/sites/change"
+
+priv fn add_site(app: view App, slug: str, tags: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: slug.clone(), id_mode: .Some(.Persistent), tags: tags.clone() })?
+}
+
+priv fn tags_now(app: view App, slug: str) -> str { match app.store.catalog().sites.find({ x => x.slug == slug }) { .Some(x) => std.text.join(x.tags, " "), .None => "gone" } }
+
+priv fn set_now(app: view App, env: core.Env) -> core.Dataset fails { core.Error } { (app.store.catalog().datasets.find({ d => d.site == "shop" && d.env == env }) ?? { fail core.Error.new(.Internal, "no such set", "") }).clone() }
+
+priv fn old_event(key: str) -> str { "{\"api_key\":\"$key\",\"historical_migration\":true,\"batch\":[{\"event\":\"opened\",\"uuid\":\"01a2c44b-0000-7000-8000-000000000001\",\"distinct_id\":\"u1\",\"timestamp\":\"2026-03-05T11:59:00Z\"}]}" }
+
+test "a question that is too old asks again and deletes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = play(app, [post("/batch/", old_event(k.secret))])?
+        let ask = play(app, [page_post(SHOP, "do=keep&row=keep&keep=30", k.cookie)])?
+        let token = ui.url_part(value_in(body_of(ask[0]), "confirm"))
+        std.sys.Clock.Test.advance(std.time.millis(11 * 60_000))
+        let late = play(app, [page_post(SHOP, "do=keep&row=keep&keep=30&confirm=$token", k.cookie), page_post(SHOP, "do=keep&row=keep&keep=60&confirm=$token", k.cookie)])?
+        assert statuses(late) == [409, 409] && set_now(app, .Prod)?.keep_days == 0
+        assert body_of(late[0]).contains("The question was too old") && body_of(late[0]).contains("1 event from before")
+        let fresh = ui.url_part(value_in(body_of(late[0]), "confirm"))
+        assert fresh != token
+        assert where_to(play(app, [page_post(SHOP, "do=keep&row=keep&keep=30&confirm=$fresh", k.cookie)])?[0]) == "$SHOP?ok=saved&row=keep#keep"
+        assert set_now(app, .Prod)?.keep_days == 30
+    }
+}
+
+test "staging and development are set in rows of their own" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [
+            page_post(SHOP, "do=env&row=env-staging&env=staging&id_mode=cookieless&keep=14", k.cookie),
+            page_post(SHOP, "do=env&row=env-prod&env=prod&id_mode=anonymous&keep=1", k.cookie),
+            page_get(SHOP, k.cookie),
+        ])?
+        assert statuses(res) == [303, 400, 200] && where_to(res[0]) == "$SHOP?ok=saved&row=env-staging#env-staging"
+        assert set_now(app, .Staging)?.keep_days == 14 && set_now(app, .Staging)?.id_mode is .Cookieless
+        assert set_now(app, .Prod)?.keep_days == 0 && set_now(app, .Prod)?.id_mode is .Persistent
+        assert body_of(res[2]).contains("Events are deleted after 14 days")
+    }
+}
+
+test "sites are linked by name or id, and taken out again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        add_site(app, "docs", [])?
+        add_site(app, "blog", [])?
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { site: "docs", name: .Some("The Docs"), ..core.SitesWriteArgs { action: .Update, site: "docs" } })?
+        let res = play(app, [
+            page_post(SHOP, "do=link&row=linked&with=the+docs", k.cookie),
+            page_post(SHOP, "do=link&row=linked&with=blog", k.cookie),
+            page_post(SHOP, "do=link&row=linked&with=nothing-here", k.cookie),
+            page_get("/sites/docs/settings", k.cookie),
+            page_post(SHOP, "do=unlink&row=linked&which=blog", k.cookie),
+            page_get(SHOP, k.cookie),
+        ])?
+        assert where_to(res[0]) == "$SHOP?ok=linked&row=linked#linked" && where_to(res[1]) == where_to(res[0]) && where_to(res[4]) == "$SHOP?ok=unlinked&row=linked#linked"
+        assert res[2].status >= 400 && body_of(res[2]).count("aria-invalid=\"true\"") == 1 && body_of(res[2]).contains("value=\"nothing-here\"")
+        assert body_of(res[3]).contains("name=\"which\" value=\"blog\"") && body_of(res[3]).contains("name=\"which\" value=\"shop\"")
+        assert body_of(res[5]).contains("name=\"which\" value=\"docs\"") && !body_of(res[5]).contains("name=\"which\" value=\"blog\"")
+    }
+}
+
+test "an old key is blocked after a question, and only an old one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = app.store.rotate_key("ann@example.com", "shop", .Prod, .Public)?
+        let old = app.store.keys("shop")?.find({ x => x.shown == k.public }) ?? return assert false
+        let ask = play(app, [page_post(SHOP, "do=block&id=${old.key.id}", k.cookie)])?
+        assert ask[0].status == 200 && ask[0].header("Content-Encoding") is .None
+        assert statuses(play(app, [post("/batch/", old_event(k.public).replace("\"historical_migration\":true,", ""))])?) == [200]
+        let token = ui.url_part(value_in(body_of(ask[0]), "confirm"))
+        let done = play(app, [page_post(SHOP, "do=block&id=${old.key.id}&confirm=$token", k.cookie)])?
+        assert done[0].status == 303 && where_to(done[0]).contains("ok=blocked")
+        let after = play(app, [post("/batch/", old_event(k.public)), page_get(SHOP, k.cookie)])?
+        assert after[0].status == 401 && body_of(after[1]).contains("Blocked")
+        let live = app.store.keys("shop")?.find({ x => x.env is .Prod && x.key.kind is .Public && x.key.state is .Active }) ?? return assert false
+        assert play(app, [page_post(SHOP, "do=block&id=${live.key.id}", k.cookie)])?[0].status >= 400
+    }
+}
+
+test "a goal is tried without a name and without being saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let now = "{\"api_key\":\"${k.secret}\",\"batch\":[{\"event\":\"sign_up\",\"distinct_id\":\"u1\"},{\"event\":\"sign_up\",\"distinct_id\":\"u2\"}]}"
+        assert statuses(play(app, [post("/batch/", now)])?) == [200]
+        let try_it = "do=goal&row=add-goal&goal=&test=rule&event="
+        let res = play(app, [
+            page_post(SHOP, "${try_it}sign_up", k.cookie),
+            page_post(SHOP, "${try_it}signup", k.cookie),
+            page_post(SHOP, "do=goal&row=add-goal&goal=&test=link&event=%2Fdocs%2F*&link=https%3A%2F%2Fshop.example%2Fdocs%2Fa", k.cookie),
+            page_post(SHOP, "do=goal&row=add-goal&goal=&test=link&event=%2Fdocs%2F*&link=https%3A%2F%2Fshop.example%2Fblog", k.cookie),
+            page_post(SHOP, "$try_it", k.cookie),
+        ])?
+        assert statuses(res) == [200, 200, 200, 200, 400]
+        assert body_of(res[0]).contains("Counts 2 events of the last 28 days") && body_of(res[0]).contains("value=\"sign_up\"")
+        assert body_of(res[1]).contains("No event is called “signup” so far.") && body_of(res[1]).contains("Did you mean this one?") && body_of(res[1]).contains(">Use sign_up<")
+        assert body_of(res[2]).contains("Yes, a click on it counts") && body_of(res[2]).contains("a page of the same domain") && !body_of(res[3]).contains("Yes, a click on it counts")
+        assert goals_of(app) == ["signup=joined"]
+    }
+}
+
+test "many sites change after a preview, and only with its token" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        add_site(app, "docs", ["text"])?
+        add_site(app, "blog", ["text", "spring"])?
+        add_site(app, "wiki", ["text"])?
+        let first = play(app, [page_post(CHANGE, "do=pick&what=tags&pick=docs&pick=blog", k.cookie), page_post(CHANGE, "do=pick&what=tags&every=1&tag=text", k.cookie), page_post(CHANGE, "do=pick&what=tags", k.cookie), page_get(CHANGE, k.cookie)])?
+        assert statuses(first) == [200, 200, 400, 303] && where_to(first[3]) == "/settings"
+        assert value_in(body_of(first[0]), "sites") == "blog,docs" && value_in(body_of(first[1]), "sites") == "blog,docs,wiki"
+        assert body_of(first[2]).contains("No site was ticked.")
+        // The preview changes nothing.
+        let form = "what=tags&sites=blog%2Cdocs&add=spring&take="
+        let look = play(app, [page_post(CHANGE, "do=look&$form", k.cookie).header("Accept-Encoding", "gzip")])?
+        let page = body_of(look[0])
+        assert look[0].status == 200 && look[0].header("Content-Encoding") is .None
+        assert page.contains("1 site changes, 1 has this already.") && page.contains("Blog has this already") || page.contains("blog has this already")
+        assert tags_now(app, "docs") == "text"
+        let token = ui.url_part(value_in(page, "confirm"))
+        // Another value, or more sites, is another change.
+        let wrong = play(app, [page_post(CHANGE, "do=apply&what=tags&sites=blog%2Cdocs&add=summer&take=&confirm=$token", k.cookie), page_post(CHANGE, "do=apply&what=tags&sites=blog%2Cdocs%2Cwiki&add=spring&take=&confirm=$token", k.cookie), page_post(CHANGE, "do=apply&$form", k.cookie)])?
+        assert wrong.all({ r => r.status == 409 && body_of(r).contains("Nothing was done.") }) && tags_now(app, "docs") == "text" && tags_now(app, "wiki") == "text"
+        let done = play(app, [page_post(CHANGE, "do=apply&$form&confirm=$token", k.cookie), page_get("/settings?ok=many-tags&n=1", k.cookie)])?
+        assert where_to(done[0]) == "/settings?ok=many-tags&n=1" && tags_now(app, "docs") == "text spring" && body_of(done[1]).contains("1 site")
+    }
+}
+
+test "one ticked site is asked about too, a wrong value stays in its field, and the way back keeps the ticks" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        add_site(app, "docs", ["text"])?
+        let res = play(app, [
+            page_post(CHANGE, "do=look&what=tz&sites=docs&tz=Asia%2FTokyo", k.cookie),
+            page_post(CHANGE, "do=look&what=tz&sites=docs&tz=Mars%2FBase", k.cookie),
+            page_post(CHANGE, "do=back&what=tz&sites=docs&tag=text", k.cookie),
+            page_post(CHANGE, "do=pick&what=archive&pick=docs", k.cookie),
+        ])?
+        assert statuses(res) == [200, 400, 200, 200]
+        let one = app.store.catalog().sites.find({ x => x.slug == "docs" }) ?? return assert false
+        assert one.zone != "Asia/Tokyo" && !one.archived && body_of(res[0]).contains("1 site changes.")
+        assert body_of(res[1]).contains("value=\"Mars/Base\"") && body_of(res[1]).count("aria-invalid=\"true\"") == 1 && body_of(res[1]).contains("Europe/London")
+        let list = body_of(res[2])
+        assert list.contains("value=\"docs\" checked") && list.contains("1 picked") && list.contains("value=\"tz\" selected") && !list.contains("value=\"shop\"")
+        // To archive needs no value, so its preview comes at once.
+        let token = ui.url_part(value_in(body_of(res[3]), "confirm"))
+        let gone = play(app, [page_post(CHANGE, "do=apply&what=archive&sites=docs&confirm=$token", k.cookie)])?
+        assert where_to(gone[0]) == "/settings?ok=many-archived&n=1"
+        let back = play(app, [page_post(CHANGE, "do=pick&what=restore&state=archived&every=1", k.cookie)])?
+        let again = ui.url_part(value_in(body_of(back[0]), "confirm"))
+        assert where_to(play(app, [page_post(CHANGE, "do=apply&what=restore&sites=docs&state=archived&confirm=$again", k.cookie)])?[0]) == "/settings?ok=many-restored&n=1"
+        assert !app.store.catalog().sites.any({ x => x.archived })
+    }
+}
+
+test "many sites are changed only by who may, and only those they see" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        add_site(app, "docs", ["text"])?
+        let me = app.store.users()?[0].clone()
+        let _ = ops.set_member(app.store, me, ops.MemberArgs { email: "bob@example.com", password: .Some("another password") })?
+        let _ = ops.set_member(app.store, me, ops.MemberArgs { email: "eve@example.com", password: .Some("another password"), role: .Some(.Editor), sites: .Some(["docs"]) })?
+        let bob = "__Host-bh_session=${app.store.login("bob@example.com", "another password")?.token}"
+        let eve = "__Host-bh_session=${app.store.login("eve@example.com", "another password")?.token}"
+        let res = play(app, [
+            page_get("/settings", bob), page_post(CHANGE, "do=pick&what=tags&pick=docs", bob),
+            page_get("/settings", eve), page_post(CHANGE, "do=pick&what=tags&pick=docs&pick=shop", eve), page_post(CHANGE, "do=pick&what=archive&pick=docs", eve),
+            page_post(CHANGE, "do=pick&what=tags&pick=docs", k.cookie, "https://evil.example"),
+        ])?
+        assert !body_of(res[0]).contains("name=\"pick\"") && res[1].status == 403
+        assert body_of(res[2]).contains("name=\"pick\"") && !body_of(res[2]).contains("value=\"archive\"")
+        assert value_in(body_of(res[3]), "sites") == "docs" && res[4].status == 403 && res[5].status == 403
+    }
+}
+
+test "one's own name, and the browsers where somebody is signed in" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let two = "__Host-bh_session=${app.store.login("ann@example.com", "a long password")?.token}"
+        let three = "__Host-bh_session=${app.store.login("ann@example.com", "a long password")?.token}"
+        let to = "/settings/account"
+        let res = play(app, [page_post(to, "do=name&row=name&name=Ann+Lee", k.cookie), page_get(to, k.cookie)])?
+        let page = body_of(res[1])
+        assert where_to(res[0]) == "$to?ok=saved&row=name#name" && page.contains("Ann Lee")
+        assert page.count("Another browser") == 2 && page.count("This browser") == 1
+        for x in [k.cookie.clone(), two.clone(), three.clone()] { assert !page.contains(x.split("=")[1].trim()) }
+        // One of the others goes, then all of them.
+        let other = page.split("Another browser")[1].split("name=\"id\" value=\"")[1].split("\"")[0].clone()
+        assert where_to(play(app, [page_post(to, "do=sign-out&id=${ui.url_part(other)}", k.cookie)])?[0]) == "$to?ok=ended#sign-ins"
+        assert body_of(play(app, [page_get(to, k.cookie)])?[0]).count("Another browser") == 1
+        assert where_to(play(app, [page_post(to, "do=sign-out-others", k.cookie)])?[0]) == "$to?ok=ended-others#sign-ins"
+        assert statuses(play(app, [page_get(to, k.cookie), page_get(to, two), page_get(to, three)])?) == [200, 303, 303]
+    }
+}
+
+test "an invitation is withdrawn, and its link stops" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = play_with_mail(app, [page_post("/settings/people", "do=add&row=add&email=eve%40example.com&role=viewer&sites=&password=", k.cookie)])?
+        let secret = secret_in(deliver(app)[0].text)
+        let res = play_with_mail(app, [
+            page_get("/password?t=$secret"),
+            page_post("/settings/people", "do=withdraw&email=ann%40example.com", k.cookie),
+            page_post("/settings/people", "do=withdraw&email=eve%40example.com", k.cookie),
+            page_get("/password?t=$secret"),
+            page_get("/settings/people?ok=withdrawn", k.cookie),
+        ])?
+        assert statuses(res) == [200, 409, 303, 404, 200]
+        assert !body_of(res[4]).contains("eve@example.com") && app.store.users()?.len() == 1
+    }
+}
+
+test "a copy is made from the page, and the page says when it failed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        app.pulse.end_copy(.Some(core.Error.new(.DiskFull, "no copy was made", "enlarge the volume")))
+        let res = play(app, [page_get("/settings/server", k.cookie), page_post("/settings/server", "do=copy&row=backups", k.cookie), page_get("/settings/server?ok=copied&row=backups", k.cookie)])?
+        assert statuses(res) == [200, 303, 200] && where_to(res[1]) == "/settings/server?ok=copied&row=backups#backups"
+        assert body_of(res[0]).contains("Enlarge the volume") && !body_of(res[2]).contains("Enlarge the volume")
+        assert body_of(res[2]).contains("bloodhog-20261005-120000.db") && body_of(res[2]).contains("Running since 5 Oct 2026, 12:00")
+    }
+}
+
+test "many sites say how many events go, and take a week and a currency" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        add_site(app, "docs", [])?
+        let _ = play(app, [post("/batch/", old_event(k.secret))])?
+        let sites = "sites=docs%2Cshop"
+        let look = play(app, [page_post(CHANGE, "do=look&what=keep&$sites&keep=30", k.cookie), page_post(CHANGE, "do=look&what=keep&$sites&keep=9999", k.cookie), page_post(CHANGE, "do=look&what=keep&$sites&keep=many", k.cookie)])?
+        assert statuses(look) == [200, 200, 400] && set_now(app, .Prod)?.keep_days == 0
+        assert body_of(look[0]).contains("class=\"quest red\"") && body_of(look[0]).contains("1 event from before") && body_of(look[0]).contains("Change 2 sites and delete")
+        assert !body_of(look[1]).contains("class=\"quest red\"") && body_of(look[1]).contains("No event is that old today.")
+        let token = ui.url_part(value_in(body_of(look[0]), "confirm"))
+        assert statuses(play(app, [page_post(CHANGE, "do=apply&what=keep&$sites&keep=30&confirm=$token", k.cookie)])?) == [303] && set_now(app, .Prod)?.keep_days == 30
+        for (what, value) in [("week", "week_start=sunday"), ("currency", "currency=jpy")] {
+            let ask = play(app, [page_post(CHANGE, "do=look&what=$what&$sites&$value", k.cookie)])?
+            let sure = ui.url_part(value_in(body_of(ask[0]), "confirm"))
+            assert statuses(play(app, [page_post(CHANGE, "do=apply&what=$what&$sites&$value&confirm=$sure", k.cookie)])?) == [303]
+        }
+        assert app.store.catalog().sites.all({ x => x.week_start is .Sunday && x.currency == "JPY" })
+    }
+}

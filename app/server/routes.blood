@@ -27,6 +27,11 @@ priv const R_MAIL_TEST: u32 = 333
 priv const R_MAIL_CHOICE: u32 = 334
 priv const R_MAIL_CHOOSE: u32 = 335
 priv const R_PASSWORD: u32 = 336
+priv const R_SIGN_INS: u32 = 337
+priv const R_SIGN_INS_END: u32 = 338
+priv const R_ME_NAME: u32 = 339
+priv const R_WITHDRAW: u32 = 340
+priv const R_SERVER: u32 = 341
 
 /// Everything an SDK may call. What each means is up to `wire.Route`.
 priv const CLIENT_PATHS: [str; 25] = [
@@ -76,6 +81,11 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Get, "/api/v1/mail/mine", R_MAIL_CHOICE, api)?
     b.add_with_plan(.Post, "/api/v1/mail/mine", R_MAIL_CHOOSE, api)?
     b.add_with_plan(.Post, "/api/v1/password", R_PASSWORD, api)?
+    b.add_with_plan(.Get, "/api/v1/sign-ins", R_SIGN_INS, api)?
+    b.add_with_plan(.Post, "/api/v1/sign-ins/end", R_SIGN_INS_END, api)?
+    b.add_with_plan(.Post, "/api/v1/me", R_ME_NAME, api)?
+    b.add_with_plan(.Post, "/api/v1/members/withdraw", R_WITHDRAW, api)?
+    b.add_with_plan(.Get, "/api/v1/server", R_SERVER, api)?
     b.add_with_plan(.Post, "/api/v1/backup", R_BACKUP, api)?
     b.add_with_plan(.Post, "/mcp", R_MCP, api)?
     add_page_routes(mut b)?

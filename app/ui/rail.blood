@@ -1,0 +1,163 @@
+/// The frame of every settings page: one navigation for all of them, the page beside it.
+namespace ui
+
+/// What the navigation of the settings shows. What a reader may not open is not there.
+pub struct Rail {
+    /// `sites`, `account`, `people` or `server`.
+    pub here: str
+    pub sites: u64
+    pub people: Option<u64> = .None
+    /// For owners: whether something on the server needs a look.
+    pub server: Option<bool> = .None
+    pub version: str = ""
+    /// The site whose settings are open.
+    pub site: Option<RailSite> = .None
+    /// The page has a list of its own to look through.
+    pub who: str = ""
+}
+
+pub struct RailSite {
+    pub slug: str
+    pub name: str
+    /// The three things somebody opens the settings for, in a word.
+    pub visitors: str
+    pub goals: u64
+    pub last: str
+    pub may_delete: bool
+}
+
+priv const SECTIONS: [(str, str); 6] = [("general", "General"), ("visitors", "Visitors and privacy"), ("goals", "Goals"), ("keys", "Keys"), ("install", "Install"), ("end", "Archive or delete")]
+
+pub fn settings_page(f: Frame, r: Rail, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+    page(f, title) { v =>
+        let rows = "${f.assets}/rows.js"
+        v.el("script") { v =>
+            v.attr("src", rows)
+            v.attr("defer", "")
+        }
+        v.div(class: "set") { v =>
+            // One of the two is shown: the bar on a phone, the rail everywhere else.
+            v.el("details", class: "whereto") { v =>
+                v.el("summary") { v =>
+                    v.span(class: "at") { v =>
+                        say(mut v, "span", "soft", if r.here == "trouble" { "Settings" } else { "Settings / " })
+                        say(mut v, "strong", "", match r.site { .Some(s) => s.name.clone(), .None => here_name(r.here) })
+                    }
+                    icon(mut v, DOWN, "chev")
+                }
+                find_link(mut v)
+                rail_list(mut v, r)
+                act(mut v, "/logout", "", "out") { v => v.submit("Sign out", class: "plain") }
+            }
+            v.div(class: "rail") { v =>
+                find_link(mut v)
+                rail_list(mut v, r)
+                if !r.version.is_empty() { v.p(class: "ver") { v => v.text("bloodhog ${r.version}") } }
+            }
+            v.div(class: "room") { v => body(mut v) }
+        }
+    }
+}
+
+priv fn here_name(here: str) -> str { match here { "account" => "Your account", "people" => "People", "server" => "Server", "find" => "Find", "trouble" => "", _ => "Sites" } }
+
+/// Looks like a field and leads to the one search there is. The script opens it in place.
+priv fn find_link(mut v: web.View<web.Empty>) {
+    v.link("/settings/find", class: "seek") { v =>
+        icon(mut v, GLASS)
+        v.text("Find a setting")
+        v.el("kbd") { v =>
+            v.attr("aria-hidden", "true")
+            v.text("/")
+        }
+    }
+}
+
+priv fn rail_list(mut v: web.View<web.Empty>, r: Rail) {
+    v.nav(class: "steps-to", label: "Settings") { v =>
+        v.ul { v =>
+            v.li { v =>
+                rail_link(mut v, "/settings", "Sites", "${r.sites}", r.here == "sites" && r.site is .None, r.site is .Some(_))
+                if r.site is .Some(s) { site_links(mut v, s) }
+            }
+            v.li { v => rail_link(mut v, "/settings/account", "Your account", "", r.here == "account") }
+            if r.people is .Some(n) { v.li { v => rail_link(mut v, "/settings/people", "People", "$n", r.here == "people") } }
+            if r.server is .Some(look) {
+                v.li { v =>
+                    v.link("/settings/server", class: if r.here == "server" { "on" } else { "" }) { v =>
+                        if r.here == "server" { v.attr("aria-current", "page") }
+                        v.text("Server")
+                        if look {
+                            v.el("small") { v =>
+                                dot(mut v, "look")
+                                say(mut v, "span", "sr", "needs a look")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn rail_link(mut v: web.View<web.Empty>, href: str, text: str, more: str, on: bool, holds: bool = false) {
+    v.link(href, class: if on { "on" } else if holds { "in" } else { "" }) { v =>
+        if on { v.attr("aria-current", "page") }
+        v.text(text)
+        if !more.is_empty() { say(mut v, "small", "", more) }
+    }
+}
+
+priv fn site_links(mut v: web.View<web.Empty>, s: RailSite) {
+    let to = "/sites/${s.slug}/settings"
+    v.ul { v =>
+        v.li { v =>
+            v.link(to, class: "t") { v =>
+                v.attr("aria-current", "page")
+                v.text(s.name)
+            }
+        }
+        for i in 0..SECTIONS.len() {
+            let (id, name) = SECTIONS[i]
+            if id == "end" && !s.may_delete { continue }
+            // With its value beside it there is no room for the whole name.
+            let now = match id { "visitors" => s.visitors.clone(), "goals" => "${s.goals}", "install" => s.last.clone(), _ => "" }
+            v.li { v =>
+                v.link("$to#$id") { v =>
+                    v.text(if id == "visitors" { "Visitors" } else { name })
+                    if !now.is_empty() { say(mut v, "small", "", now) }
+                }
+            }
+        }
+    }
+}
+
+/// Where the page is, its name, what is true of it now, and what can be done.
+priv fn top(mut v: web.View<web.Empty>, title: str, crumb: bool, about: (mut web.View<web.Empty>) -> (), side: (mut web.View<web.Empty>) -> ()) {
+    v.div(class: "title-row") { v =>
+        v.div(class: "t") { v =>
+            if crumb {
+                v.p(class: "crumb") { v =>
+                    v.link("/settings") { v => v.text("Settings") }
+                    v.text(" / ")
+                    v.link("/settings") { v => v.text("Sites") }
+                }
+            }
+            v.h1 { v => v.text(title) }
+            v.p(class: "facts") { v => about(mut v) }
+        }
+        side(mut v)
+    }
+}
+
+/// A message that belongs to no row.
+priv fn told(mut v: web.View<web.Empty>, n: Option<Note>) {
+    let .Some(x) = n else { return }
+    v.div(class: if x.good { "tell ok" } else { "tell bad" }, role: if x.good { "status" } else { "alert" }) { v =>
+        icon(mut v, if x.good { TICK } else { ALERT })
+        v.p { v =>
+            v.el("strong") { v => v.text(x.text) }
+            if !x.fix.is_empty() { v.text(" ${x.fix}") }
+        }
+    }
+}

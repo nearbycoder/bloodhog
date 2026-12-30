@@ -1,4 +1,4 @@
-/// The pages about passwords and email, and their forms. What they do is in `ops/mail.blood`.
+/// The pages that a link in a mail leads to, and their forms. What they do is in `ops/mail.blood`.
 namespace server
 
 priv fn forgot_view(app: view App, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -46,46 +46,4 @@ priv fn stop_view(app: view App, req: http.Request) -> http.Response fails { cor
 /// From our own page, or from a mail program after one click (RFC 8058).
 priv fn stop_form(app: view App, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     html(req, 200, ui.stop_page(frame(req, "", ""), stop_text(ops.stop_mails(app.store, query_of(req).get("u") ?? "")?), ""))
-}
-
-priv fn you_view(app: view App, req: http.Request, user: store.User, note: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let c = ops.mail_choice(app.store, user)?
-    let setup = app.desk.mail_setup()
-    let y = ui.You { email: user.email.clone(), weekly: c.weekly, alerts: c.alerts, zone: c.zone, zones: core.zone_names(), mail: setup.text(), mail_on: setup.is_on(), note: note.clone() }
-    html(req, status, ui.you_page(frame(req, user.email, "settings"), y))
-}
-
-priv fn you_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let f = form_of(req)
-    match try { you_change(app, user, f)? } {
-        .Ok(r) => r,
-        .Err(e) => {
-            if e.code.status() >= 500 { fail e.clone() }
-            you_view(app, req, user, .Some(ui.Note.of(e)), e.code.status())?
-        }
-    }
-}
-
-priv fn you_change(app: view App, user: store.User, f: web.Form) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    if field(f, "do") == "password" { return enter(app, app.desk.change_password(app.store, user, f.get("current") ?? "", f.get("password") ?? "")?, "/settings/account?ok=changed") }
-    let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { weekly: .Some(f.get("weekly") is .Some(_)), alerts: .Some(f.get("alerts") is .Some(_)), tz: .Some(field(f, "tz")) })?
-    see("/settings/account?ok=saved")
-}
-
-/// `to` is where the test goes, by default to the reader.
-priv fn mailbox_view(app: view App, req: http.Request, user: store.User, note: Option<ui.Note>, to: str, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let setup = app.desk.mail_setup()
-    let m = ui.Mailbox { table: app.desk.mail_status(app.store, user, 50)?, mail: setup.text(), mail_on: setup.is_on(), to: if to.is_empty() { user.email.clone() } else { to.clone() }, note: note.clone() }
-    html(req, status, ui.mailbox_page(frame(req, user.email, "settings"), m))
-}
-
-priv fn mailbox_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let to = field(form_of(req), "to")
-    match try { send_test(app, user, to)? } {
-        .Ok(a) => mailbox_view(app, req, user, .Some(ui.Note { good: true, text: ui.sentence(a.head), fix: ui.sentence(a.notes[0]) }), to, 200)?,
-        .Err(e) => {
-            if e.code.status() >= 500 || e.code is .Forbidden { fail e.clone() }
-            mailbox_view(app, req, user, .Some(ui.Note.of(e)), to, e.code.status())?
-        }
-    }
 }

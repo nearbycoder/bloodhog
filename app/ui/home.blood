@@ -195,7 +195,7 @@ priv fn silent_sites(mut v: web.View<web.Empty>, p: HomePage) {
         v.h2 { v => v.text("No events yet") }
         v.p { v => v.text("Numbers appear here with the first event. Put the tag into your ${core.noun(all.len(), "site")} to begin.") }
         v.ul(class: "choices") { v =>
-            for x in all { v.li { v => v.link("/sites/${x.site.slug}/install") { v => v.text("Install ${x.site.name}") } } }
+            for x in all { v.li { v => v.link("/sites/${x.site.slug}/settings?open=tag#install") { v => v.text("Install ${x.site.name}") } } }
         }
     }
 }

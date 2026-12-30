@@ -182,7 +182,7 @@ priv fn name_list(mut v: web.View<web.Empty>, p: HomePage, list: Vec<u64>, title
                 v.link(s.lens.site_href(x.site.slug), class: "n") { v => v.text(x.site.name) }
                 if x.last is .None {
                     let label = "Install ${x.site.name}"
-                    v.link("/sites/${x.site.slug}/install", class: "soft", label: label) { v => v.text("install it") }
+                    v.link("/sites/${x.site.slug}/settings?open=tag#install", class: "soft", label: label) { v => v.text("install it") }
                 }
             }
         }

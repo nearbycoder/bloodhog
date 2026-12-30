@@ -9,6 +9,8 @@ priv fn text_of(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b) }
 
 priv fn frame() -> Frame { Frame { assets: "/assets/x", who: "ann@example.com", here: "sites" } }
 
+priv fn rail() -> Rail { Rail { here: "sites", sites: 1 } }
+
 test "an address holds everything the page shows and is read back as it was" {
     let l = Look { from: "2026-12-01", to: "2026-12-05", compare: false, where: ["page=/a&b=c", "country=DE|AT", "props.plan~é \"x\""], metric: "views", goal: "signup", env: .Dev }
     let url = l.href("/sites/a")
@@ -113,18 +115,18 @@ test "the question for an agent says the same as the page" {
 test "what somebody typed comes back as text and never the password" {
     let html = text_of(login_page(frame(), Gate { email: EVIL.clone(), next: EVIL.clone(), note: .Some(Note { text: EVIL.clone(), fix: EVIL.clone() }) }))
     assert !html.contains("<script>alert") && html.contains("&lt;script&gt;alert(1)")
-    let new = text_of(new_site_page(frame(), NewSite { name: EVIL.clone(), slug: EVIL.clone(), domain: EVIL.clone(), presets: ["saas"], note: .Some(Note { text: EVIL.clone() }) }))
+    let new = text_of(new_site_page(frame(), rail(), NewSite { name: EVIL.clone(), slug: EVIL.clone(), domain: EVIL.clone(), presets: ["saas"], note: .Some(Note { text: EVIL.clone() }) }))
     assert !new.contains("<script>alert")
     let lost = text_of(trouble_page(frame(), core.Error.new(.NotFound, EVIL, "sites lists the ones this token can see")))
     assert !lost.contains("<script>alert") && !lost.contains("token")
 }
 
 test "no page has a style or a script of its own" {
-    let html = text_of(new_site_page(frame(), NewSite { presets: ["saas"] }))
+    let html = text_of(new_site_page(frame(), rail(), NewSite { presets: ["saas"] }))
     // Whoever chooses how visitors are told apart has a privacy text to write.
     assert html.count("also stores the visitor&#39;s country") == 1
     assert !html.contains("style=") && !html.contains("<style") && !html.contains(" onclick")
-    assert html.count("<script") == html.count("<script type=\"module\" src=\"/assets/x/")
+    assert html.count("<script") == html.count("<script type=\"module\" src=\"/assets/x/") + html.count("<script src=\"/assets/x/rows.js\"")
 }
 
 test "the first event ends the wait, and a refusal is told" {
@@ -170,4 +172,19 @@ test "the keys of a chart stay within its points" {
     let none = plot_init(PlotProps {})
     plot_on(mut none, .Step(1), mut c)
     assert none.at is .None
+}
+
+priv fn found_for(names: Vec<FindSite>, all: Vec<FindSetting>, q: str) -> Vec<str> { [f.to.clone() for f in find_settings(names, all, q, "")] }
+
+test "a setting is found by its words, alone or after the name of a site" {
+    let all = settings_for(core.Role.Owner.scopes())
+    let names: Vec<FindSite> = [FindSite { slug: "wiki", name: "Wiki" }, FindSite { slug: "shop", name: "Harbor Shop" }, FindSite { slug: "blog", name: "Blog" }, FindSite { slug: "app", name: "App" }]
+    assert found_for(names, all, "wiki zone") == ["/sites/wiki/settings?open=dates#dates"]
+    assert found_for(names, all, "del shop").contains("/sites/shop/settings?open=delete#delete")
+    // Without a site the list asks for which one, and on the page of a site it is that one.
+    assert found_for(names, all, "archive") == ["/settings?to=archive", "/settings?state=archived"]
+    assert find_settings(names, all, "ip", "blog")[0].to == "/sites/blog/settings?open=mode#mode"
+    assert found_for(names, all, "backup") == ["/settings/server?open=backups#backups"] && found_for(names, all, "z").is_empty() && found_for(names, all, "nonsense").is_empty()
+    let reader = settings_for(core.Role.Viewer.scopes())
+    assert !reader.any({ x => x.to.contains("server") || x.to.contains("people") || x.to.contains("open=delete") || x.to.contains("*/settings?open=name") || x.to.contains("what=tags") })
 }

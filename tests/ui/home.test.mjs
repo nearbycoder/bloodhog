@@ -280,7 +280,7 @@ test('few sites and almost no visitors are shown as what they are', async () => 
     assert.equal(made.status, 200)
     await p.go(url)
     assert.match(await p.text('main'), /No events yet/)
-    assert.equal(await p.run(`document.querySelector('.choices a').getAttribute('href')`), '/sites/app/install')
+    assert.equal(await p.run(`document.querySelector('.choices a').getAttribute('href')`), '/sites/app/settings?open=tag#install')
     assert.equal(await p.run(`!!document.querySelector('main svg')`), false)
   })
 })

@@ -6,6 +6,7 @@ import http from 'node:http'
 import { after, before, test } from 'node:test'
 import { OWNER, PASSWORD, Server } from '../e2e/lib/server.mjs'
 import { Browser } from './browser.mjs'
+import { openRow } from './pages.mjs'
 
 const GAME = 'tinygame.example', NEWS = 'news.example', FORUM = 'forum.example'
 let b, s, page, web, port, tag, token
@@ -93,7 +94,7 @@ test('the setup token of the log makes the first user and leads to the first sit
   await page.fill('input[name=domain]', GAME)
   await page.click('input[value=views]')
   await page.after(() => page.click('main form .button'))
-  assert.match(await page.text('h1'), /^Tiny Game is ready/)
+  assert.match(await page.text('h1'), /^Tiny Game$/)
   tag = await page.text('.copy pre')
   assert.ok(tag.trim().includes(`("${s.url}/t.js?k=bhp_`), tag)
   assert.match(await page.text('.wait'), /Waiting for the first event/)
@@ -115,12 +116,13 @@ test('a try on localhost shows up as development, and not among the real numbers
 })
 
 test('a view appears with its source, and a click on the play link counts for that source', async () => {
+  // The old address of the install page still leads there.
   await page.go(`${s.url}/sites/tiny-game/install`)
-  await page.after(() => page.run(`document.querySelector('a[href$="#goals"]').click()`))
-  await page.fill('input[name=goal]', 'convert')
-  await page.fill('input[name=event]', '/play')
-  await page.after(() => page.run(`[...document.querySelectorAll('button')].find(e => e.innerText === 'Add or replace').click()`))
-  assert.match(await page.text('.note.good'), /goal is saved/)
+  await openRow(page, 'add-goal')
+  await page.fill('#add-goal input[name=goal]', 'convert')
+  await page.fill('#add-goal input[name=event]', '/play')
+  await page.after(() => page.click('#add-goal .button'))
+  assert.match(await page.text('#goal-convert'), /Saved\. Open pages count it within 10 minutes/)
 
   await visit(NEWS, false)
   await page.go(`${s.url}/sites/tiny-game`)
@@ -145,10 +147,10 @@ test('a view appears with its source, and a click on the play link counts for th
 })
 
 test('an agent gets a token from the page and the same numbers over MCP', async () => {
-  await page.go(`${s.url}/settings`)
-  await page.fill('input[name=name]', 'My agent')
-  await page.after(() => page.click('main form.form .button'))
-  token = /bh_[\w-]+/.exec(await page.text('.note.good'))[0]
+  await page.go(`${s.url}/settings/account?open=token`)
+  await page.fill('#token input[name=name]', 'My agent')
+  await page.after(() => page.click('#token .button'))
+  token = /bh_[\w-]+/.exec(await page.text('.once'))[0]
   const mcp = async (method, params) => {
     const r = await s.post('/mcp', { jsonrpc: '2.0', id: 1, method, params }, { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' })
     const text = await r.text()

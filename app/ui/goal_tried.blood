@@ -1,0 +1,189 @@
+/// What a goal would count, shown under its fields before it is saved.
+namespace ui
+
+/// One event of a goal, with its conditions.
+@derive(Eq, Show)
+pub struct TriedPart {
+    pub rule: core.Match
+    /// Events that fit it, and all of that name.
+    pub events: u64
+    pub all: u64
+    /// The newest event of that name, however old.
+    pub last: Option<i64> = .None
+    /// A place that links lead to.
+    pub link: bool = false
+    /// Names like it that the site sends. Only when none of this name ever came.
+    pub similar: Vec<str> = []
+    /// The most frequent values of the first condition's property.
+    pub values: Vec<(str, u64)> = []
+}
+
+@derive(Eq, Show)
+pub struct GoalTried {
+    /// Events that fit any part, each once.
+    pub events: u64
+    pub parts: Vec<TriedPart>
+    /// The whole rule.
+    pub rule: Vec<core.Match> = []
+    /// What the site sends, most frequent first, and how many more names there are.
+    pub known: Vec<str> = []
+    pub others: u64 = 0
+    pub days: u32 = 28
+    /// An address somebody wants to know about, the part that takes it, and one that would.
+    pub link: str = ""
+    pub by: Option<str> = .None
+    pub near: Option<str> = .None
+    /// The site names no domain, so a path was looked at as if the link stood on the host it leads to.
+    pub no_domain: bool = false
+}
+
+pub fn GoalTried.links(t: GoalTried) -> bool { t.parts.any({ p => p.link }) }
+
+/// The rule of one part, as it is written.
+priv fn part_rule(m: core.Match) -> str { goal_rule(core.Goal { name: "x", any: [m.clone()] }) }
+
+priv fn goal_tried(mut v: web.View<web.Empty>, id: str, t: GoalTried, now: i64) {
+    let class = if t.events > 0 { "tried" } else { "tried none-yet" }
+    v.div(class: class, role: "status") { v =>
+        answer_here(mut v)
+        let days = "the last ${t.days} days"
+        let only_links = t.parts.all({ p => p.link })
+        if t.events > 0 {
+            let of: str = if t.parts.len() == 1 && t.parts[0].all > t.events { " of ${charts.grouped(t.parts[0].all)}" } else { "" }
+            saved_text(mut v, "Counts ${charts.grouped(t.events)}$of ${core.noun(if of.is_empty() { t.events } else { t.parts[0].all }, if only_links { "click" } else { "event" })} of $days")
+        }
+        if t.parts.len() > 1 { tried_table(mut v, t) }
+        for p in t.parts { tried_part(mut v, t, p, days, now) }
+        if t.links() { try_link(mut v, id, t) }
+    }
+}
+
+priv fn tried_table(mut v: web.View<web.Empty>, t: GoalTried) {
+    v.ul(class: "counts") { v =>
+        for p in t.parts {
+            v.li { v =>
+                say(mut v, "code", "", part_rule(p.rule))
+                say(mut v, "b", "", charts.grouped(p.events))
+            }
+        }
+    }
+}
+
+/// What there is to say about one part: that nothing came, that its condition leaves something out, or that it is a link.
+priv fn tried_part(mut v: web.View<web.Empty>, t: GoalTried, p: TriedPart, days: str, now: i64) {
+    let name = p.rule.event
+    if p.link {
+        if p.events == 0 { v.p { v => v.text("Clicks on links to "); say(mut v, "code", "", name); v.text(" count from the moment you save, so there is no past to look at.") } }
+        return
+    }
+    if p.last is .None && p.all == 0 {
+        v.p(class: "warn") { v => v.el("strong") { v => v.text("No event is called “$name” so far.") } }
+        v.p { v =>
+            if !p.similar.is_empty() { v.text(if p.similar.len() == 1 { "Did you mean this one? " } else { "Did you mean one of these? " }) } else if !t.known.is_empty() {
+                v.text("This site sends ")
+                codes_in(mut v, t.known, if t.others == 0 { " and " } else { ", " })
+                v.text(if t.others > 0 { " and ${core.plural(t.others, "other name")}. " } else { ". " })
+            }
+            v.text("If your app will send it later, save it as it is.")
+        }
+        if !p.similar.is_empty() {
+            v.div(class: "btns") { v =>
+                for other in p.similar {
+                    // The same rule with this name. The button puts it into the field and tests again.
+                    let any = [if m == p.rule { core.Match { event: other.clone(), ..m.clone() } } else { m.clone() } for m in t.rule]
+                    press(mut v, "Use $other", "button quiet low", "use", goal_rule(core.Goal { name: "x", any }), true)
+                }
+            }
+        }
+        return
+    }
+    if p.all == 0 {
+        v.p(class: "warn") { v => v.el("strong") { v => v.text("No “$name” came in $days.") } }
+        if p.last is .Some(at) { v.p { v => v.text("The last one came ${ago(at, now)}.") } }
+        return
+    }
+    if p.rule.where.is_empty() {
+        if t.parts.len() == 1 { if p.last is .Some(at) { v.p(class: "soft") { v => v.text("The last one came ${ago(at, now)}.") } } }
+        return
+    }
+    if p.events == 0 {
+        let all = if p.all == 1 { "The one event of this name does not fit the condition." } else { "None of the ${charts.grouped(p.all)} events of this name fits the condition." }
+        v.p(class: "warn") { v => v.el("strong") { v => v.text(all) } }
+    }
+    if !p.values.is_empty() { tried_values(mut v, p) }
+}
+
+/// Where the condition names values, each one says whether it counts.
+priv fn tried_values(mut v: web.View<web.Empty>, p: TriedPart) {
+    let f = p.rule.where[0]
+    let named = p.rule.where.len() == 1 && (f.how is .Is || f.how is .Not)
+    let about = "${match f.field { .Prop(name) => name.clone(), _ => f.field.text().replace("_", " ") }}"
+    v.ul(class: "counts") { v =>
+        for (value, n) in p.values {
+            v.li { v =>
+                v.span { v =>
+                    v.text("$about ")
+                    say(mut v, "code", "", if value.is_empty() { "(empty)" } else { core.clip(value, 80) })
+                }
+                say(mut v, "b", "", charts.grouped(n))
+                if named { say(mut v, "span", "soft", if f.values.contains(value) == (f.how is .Is) { "counts" } else { "left out" }) }
+            }
+        }
+    }
+}
+
+priv fn codes_in(mut v: web.View<web.Empty>, names: Vec<str>, last: str) {
+    for i in 0..names.len() {
+        if i > 0 { v.text(if i + 1 == names.len() { last } else { ", " }) }
+        say(mut v, "code", "", names[i])
+    }
+}
+
+/// A field for an address, in the form of the goal itself, and what a click on it would do.
+priv fn try_link(mut v: web.View<web.Empty>, id: str, t: GoalTried) {
+    let here = "f-$id-link"
+    v.div(class: "fl") { v =>
+        v.div(class: "fld") { v =>
+            v.label { v =>
+                v.attr("for", here)
+                v.text("Would a link count? Type where it leads")
+            }
+            v.el("input", id: here, class: "try") { v =>
+                v.attr("type", "text")
+                v.attr("name", "link")
+                v.attr("autocomplete", "off")
+                v.attr("spellcheck", "false")
+                v.attr("placeholder", "https://example.com/play")
+                v.value(t.link)
+            }
+        }
+        press(mut v, "Try it", "button quiet", "test", "link", true)
+    }
+    if t.link.is_empty() { return }
+    match t.by {
+        .Some(part) => v.p { v =>
+            saved_text(mut v, "Yes, a click on it counts")
+            v.text(" through ")
+            say(mut v, "code", "", part)
+            if t.no_domain && part.starts_with("/") { v.text(", when it is on a page of the same domain") }
+        },
+        .None => v.p { v =>
+            v.el("strong", class: "warn") { v => v.text("No, a click on it does not count.") }
+            if t.near is .Some(wide) {
+                v.text(" For everything below that page write ")
+                say(mut v, "code", "", wide)
+            }
+        },
+    }
+}
+
+/// A button that says which of several things its form does. `free` lets it go while a needed field is empty.
+priv fn press(mut v: web.View<web.Empty>, text: str, class: str, name: str, value: str, free: bool = false) {
+    v.el("button", class: class) { v =>
+        v.attr("type", "submit")
+        v.attr("name", name)
+        v.attr("value", value)
+        if free { v.attr("formnovalidate", "") }
+        v.text(text)
+    }
+}
