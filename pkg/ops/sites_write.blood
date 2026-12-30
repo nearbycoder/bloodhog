@@ -115,12 +115,14 @@ priv fn changed(d: view Desk, s: view store.Store, who: core.Access, slug: str, 
 
 priv fn delete_preview(d: view Desk, s: view store.Store, all: store.Catalog, slug: str, what: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let parts: Vec<str> = []
+    let total: u64 = 0
     for x in all.datasets {
         if x.site != slug { continue }
         let n: u64 = 0
         for e in s.names(x.id)? { n += e.events }
+        total += n
         parts.push("$n ${core.wire_name(x.env)}")
     }
-    let notes: Vec<str> = ["this deletes ${std.text.join(parts, ", ")} events and all people, goals, flags and keys of $slug, for good", "sites_write archive $slug hides the site and keeps its data"]
+    let notes: Vec<str> = ["this deletes ${std.text.join(parts, ", ")} ${core.noun(total, "event")} and all people, goals, flags and keys of $slug, for good", "sites_write archive $slug hides the site and keeps its data"]
     preview(d, "delete $slug", notes, what)
 }

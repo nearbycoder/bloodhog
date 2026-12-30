@@ -79,7 +79,7 @@ priv fn refusal(req: http.Request, e: core.Error) -> http.Response {
 }
 
 priv fn too_many(req: http.Request, secs: u64) -> http.Response {
-    let out = refusal(req, core.Error.new(.Busy, "too many requests", "wait $secs seconds")).with_header("Retry-After", "$secs")
+    let out = refusal(req, core.Error.new(.Busy, "too many requests", "wait ${core.plural(secs, "second")}")).with_header("Retry-After", "$secs")
     out.status = 429
     out
 }

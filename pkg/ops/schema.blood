@@ -54,7 +54,7 @@ priv fn event_names(s: view store.Store, at: Picked, a: core.SchemaArgs) -> core
         rows.push([.Text(x.name.clone()), core.Cell.count(x.events), .Text(core.clock_text(zone, x.first)), .Text(core.clock_text(zone, x.last)), core.Cell.count(x.sites), text_cell(std.text.join(x.goals, " "))])
     }
     let notes: Vec<str> = ["schema with event=NAME shows its properties"]
-    if past > 0 { notes.push("$past events have a name past the first ${store.MAX_NAMES} of their site. They are together in ${core.OTHER_NAME} here, but query and goals find each by its name") }
+    if past > 0 { notes.push("${core.plural(past, "event")} ${if past == 1 { "has" } else { "have" }} a name past the first ${store.MAX_NAMES} of their site. ${if past == 1 { "It is" } else { "They are together" }} in ${core.OTHER_NAME} here, but query and goals find each by its name") }
     let where = if at.sites.len() == 1 { at.sites[0].slug.clone() } else { "${at.sites.len()} sites" }
     let several = at.sites.len() > 1
     let answer = core.Answer {
@@ -110,7 +110,7 @@ priv fn event_schema(d: view Desk, s: view store.Store, at: Picked, a: core.Sche
         if !matches(p.name, a.search) { continue }
         rows.push([.Text("props.${p.name}"), .Text(std.text.join(p.types, " ")), core.Cell.share(p.events, seen), .Text(top_values(p))])
     }
-    let notes: Vec<str> = ["read from the newest $seen events of the last 90 days. in_events is the share of them that has the property"]
+    let notes: Vec<str> = ["read from the newest ${core.plural(seen, "event")} of the last 90 days. in_events is the share of them that has the property"]
     if used < asked.len() { notes.push("only the first $used of ${asked.len()} sites were read. Name one site to see others") }
     core.Answer { head: "properties of ${core.one_line(one.text())}${env_text(a.env)}", notes, cols: ["property", "types", "in_events", "top_values"], rows, public: true }
 }

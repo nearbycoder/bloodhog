@@ -40,7 +40,7 @@ priv fn overlap(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> cor
         at += 1
     }
     spend(r, seen.len() * 8)?
-    if alone > 0 { notes.push("$alone of them have no id that other sites know, and count as people of one site") }
+    if alone > 0 { notes.push("$alone of them ${if alone == 1 { "has" } else { "have" }} no id that other sites know, and ${if alone == 1 { "counts" } else { "count" }} as people of one site") }
     count_shared(ask.link, sites, seen, alone)
 }
 

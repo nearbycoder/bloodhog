@@ -87,7 +87,7 @@ priv fn refusal(e: core.Event, keep_days: u32) -> Option<str> {
     if e.size() > core.max_event_bytes(e.name) + 1_024 { return .Some("event over ${core.max_event_bytes(e.name) / 1_024} KiB") }
     if e.ts > e.received_at + core.DAY_MS { return .Some("time more than a day in the future") }
     if e.ts < OLDEST_TS { return .Some("time before the year 2000") }
-    if keep_days > 0 && e.ts < e.received_at - keep_days.to_i64() * core.DAY_MS { return .Some("older than the $keep_days days this dataset keeps") }
+    if keep_days > 0 && e.ts < e.received_at - keep_days.to_i64() * core.DAY_MS { return .Some("older than the ${core.plural(keep_days.to_u64(), "day")} this dataset keeps") }
     .None
 }
 

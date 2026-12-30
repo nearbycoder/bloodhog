@@ -94,7 +94,7 @@ priv fn page_head(app: view App, meta: http.RequestMeta, req: http.Request) -> O
     if meta.route_id != R_LOGIN_FORM && meta.route_id != R_SETUP_FORM { return .None }
     let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
     let .Some(secs) = Limits.wait_for_ip(.SignIn, ip, std.sys.Clock.now()) else { return .None }
-    .Some(html(req, 429, ui.trouble_page(frame("", ""), core.Error.new(.Busy, "too many tries to sign in", "wait $secs seconds, then go back and try again"))).with_header("Retry-After", "$secs"))
+    .Some(html(req, 429, ui.trouble_page(frame("", ""), core.Error.new(.Busy, "too many tries to sign in", "wait ${core.plural(secs, "second")}, then go back and try again"))).with_header("Retry-After", "$secs"))
 }
 
 priv fn query_of(req: http.Request) -> web.Form { web.Form.from_urlencoded(text_of(req.query())) }

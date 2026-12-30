@@ -63,3 +63,20 @@ test "goals count page loads without a visitor beside the known visitors, and th
         for q in more_questions(site, mode, Look {}, "views", core.Zone.utc(), 1_791_201_600_000)? { if q.0 is .Goal | .Goals { assert q.1.measure == "conversions" } }
     }
 }
+
+/// The row of a site in the list of all sites.
+priv fn row_of(mode: core.IdMode, visitors: i64, views: i64, events: i64) -> str {
+    let table = core.Answer { head: "", notes: [], cols: ["site", "visitors", "change", "views", "events"], rows: [[.Text("a"), .Int(visitors), .Empty, .Int(views), .Int(events)]] }
+    home_rows(HomePage { look: Look {}, shelf: Shelf {}, table, sites: [SiteBrief { site: core.Site { slug: "a", name: "A" }, mode }], tags: [], all: 1, sparks: Sparks {}, now: 0, may_add: false })
+}
+
+test "one of something is said in the singular on the pages" {
+    for (n, end) in [(1i64, ""), (2, "s"), (0, "s")] {
+        assert row_of(.Persistent, n, n, n).contains("<small> visitor$end</small>")
+        if n > 0 {
+            assert row_of(.Views, 0, n, n).contains("<small> view$end</small>")
+            assert row_of(.Persistent, 0, 0, n).contains("<small> event$end</small>")
+            assert hidden_note(Hidden { events: n.to_u64(), of: 3 }) is .Some(h) && h.text.contains(": $n event$end in the last")
+        }
+    }
+}

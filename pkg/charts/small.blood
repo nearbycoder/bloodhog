@@ -47,7 +47,8 @@ pub struct Stage {
 }
 
 /// Stages from top to bottom, each with a bar that is a share of the first, and what was lost between.
-pub fn funnel(stages: Vec<Stage>, who: str) -> str {
+/// `one` and `many` name who takes the steps, such as `person` and `people`.
+pub fn funnel(stages: Vec<Stage>, one: str, many: str) -> str {
     let out = "<ol class=\"fn\">"
     let first: u64 = if stages.is_empty() { 0 } else { stages[0].count }
     for i in 0..stages.len() {
@@ -62,7 +63,7 @@ pub fn funnel(stages: Vec<Stage>, who: str) -> str {
             out.push("<small>${Unit.Share.full(part(s.count, before))} of step $i")
             if before > s.count {
                 out.push(", ${grouped(before - s.count)} ")
-                esc(mut out, who)
+                esc(mut out, if before - s.count == 1 { one } else { many })
                 out.push(" stopped")
             }
             if !s.time.is_empty() {

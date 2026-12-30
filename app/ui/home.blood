@@ -117,7 +117,7 @@ pub fn home_page(f: Frame, p: HomePage) -> Vec<u8> {
 
 priv fn home_dates(p: HomePage) -> str {
     let n = p.sites.len()
-    "$n ${if n == 1 { "site" } else { "sites" }}${if n < p.all { " of ${p.all}" } else { "" }}. Change is against the same time before"
+    "${core.plural(n, "site")}${if n < p.all { " of ${p.all}" } else { "" }}. Change is against the same time before"
 }
 
 /// The table alone, for the search that runs while typing.
@@ -192,7 +192,7 @@ priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, b: SiteBrief, cols: Ve
     let blind = b.mode is .Views || (people == 0.0 && views > 0.0)
     // A backend has neither, so it is measured by its events.
     let quiet = people == 0.0 && views == 0.0 && events > 0.0
-    let (count, unit) = if quiet { (events, "events") } else if blind { (views, "views") } else { (people, "visitors") }
+    let (count, unit) = if quiet { (events, "event") } else if blind { (views, "view") } else { (people, "visitor") }
     let line: Option<core.Report> = if quiet { p.sparks.events.clone() } else if blind { p.sparks.views.clone() } else { p.sparks.people.clone() }
     let silent = events == 0.0
     v.el("tr", class: if silent { "silent" } else { "" }) { v =>
@@ -204,7 +204,7 @@ priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, b: SiteBrief, cols: Ve
         v.el("td", class: "line") { v => markup(mut v, "spark", charts.spark(spark_points(line, slug), p.look.to == "now")) }
         v.el("td", class: "big") { v =>
             v.text(charts.Unit.Count.full(count))
-            say(mut v, "small", "", " $unit")
+            say(mut v, "small", "", " ${core.noun(count.round().to_u64(), unit)}")
         }
         say(mut v, "td", "soft c-change", if quiet { "" } else { cell_change(cell_of(p.table, slug, "change")) })
         for i in cols {

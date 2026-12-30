@@ -26,7 +26,7 @@
 }
 @view-transition { navigation: auto; }
 ::view-transition-group(*) { animation-duration: .12s; }
-@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } *, ::before, ::after { animation: none !important; transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { @view-transition { navigation: none; } *:not(.scroll), ::before, ::after { animation: none !important; transition: none !important; } }
 
 * { box-sizing: border-box; margin: 0; }
 html { background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; -webkit-text-size-adjust: 100%; scrollbar-gutter: stable; }
@@ -175,6 +175,17 @@ div.stat strong { font-size: 20px; line-height: 1.5; }
 .twin { margin-top: 8px; font-size: 13px; } .twin > summary { color: var(--soft); cursor: pointer; width: fit-content; } .twin > summary:hover { color: var(--ink); }
 .twin > :not(summary) { margin-top: 10px; }
 .scroll { position: relative; overflow-x: auto; max-height: 420px; overflow-y: auto; margin-top: 10px; }
+/* Columns out of view: the table fades out on the side where it goes on. A table that fits has nothing to scroll,
+   so the animation does not run and nothing fades. */
+@property --left { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --right { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@keyframes edges { from { --left: 0px; --right: 44px; } 10%, 90% { --left: 44px; --right: 44px; } to { --left: 44px; --right: 0px; } }
+@supports (animation-timeline: scroll()) {
+  .scroll { animation: edges linear both; animation-timeline: scroll(self inline); mask-image: linear-gradient(to right, transparent, #000 var(--left), #000 calc(100% - var(--right)), transparent); }
+}
+@supports not (animation-timeline: scroll()) {
+  .scroll { background: linear-gradient(to right, var(--panel) 40%, transparent) 0 0 / 40px 100% no-repeat local, linear-gradient(to left, var(--panel) 40%, transparent) 100% 0 / 40px 100% no-repeat local, linear-gradient(to right, var(--past), transparent) 0 0 / 14px 100% no-repeat scroll, linear-gradient(to left, var(--past), transparent) 100% 0 / 14px 100% no-repeat scroll; }
+}
 
 .scroll:has(.heat) { max-height: none; }
 
@@ -304,6 +315,7 @@ input[type=radio], input[type=checkbox] { accent-color: var(--thread); width: 15
   .top { flex-wrap: wrap; padding: 6px 12px 0; gap: 0 12px; } .menu { order: 3; width: 100%; margin: 0 -12px; } .menu a { padding: 9px 12px; } .who span { max-width: 38vw; }
   .controls > .seg, .controls > div:has(> .seg) { max-width: 100%; overflow-x: auto; }
   .controls > [data-bw-island=busy] { width: 100%; } .controls .seg { width: 100%; } .seg a { flex: 1; text-align: center; padding: 6px 7px; font-size: 13px; }
+  @media (max-width: 385px) { .seg a { padding: 6px 2px; font-size: 12.5px; letter-spacing: -.01em; } }
   .stat { flex-basis: 40%; padding: 10px 12px; } .stat strong { font-size: 21px; }
   .grid { grid-template-columns: minmax(0, 1fr); } .goals-panel, .live-panel { grid-column: auto !important; }
   .panel { padding: 12px; } .chart { --axis: 36px; } .ya { width: 31px; }

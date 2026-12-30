@@ -94,7 +94,7 @@ priv fn begin_erase(s: view Store, who: str, dataset: u32, keys: Vec<Vec<u8>>, a
     let ids = with_writer<Vec<u32>, core.Error>(s) { mut w =>
         let ids = conn_tx<Vec<u32>, core.Error>(mut w.conn) { mut c =>
             let ids = erase_rows(mut c, dataset, keys, at)?
-            add_entry(mut c, log_of(who, "person.erase", "dataset $dataset", "${ids.len()} ids"), now_ms())?
+            add_entry(mut c, log_of(who, "person.erase", "dataset $dataset", core.plural(ids.len(), "id")), now_ms())?
             ids
         }?
         forget_books(mut w)

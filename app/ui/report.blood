@@ -305,9 +305,9 @@ priv fn funnel_result(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel)
     if p.wish.by.is_empty() {
         let g = x.groups[0]
         let stages = [charts.Stage { name: s.name.clone(), count: s.actors, time: match s.median_ms { .Some(ms) => charts.duration(ms.to_f64() / 1_000.0), .None => "" } } for s in g.steps]
-        markup(mut v, "funnel", charts.funnel(stages, "people"))
+        markup(mut v, "funnel", charts.funnel(stages, "person", "people"))
     } else { funnel_groups(mut v, p, x) }
-    if x.open > 0 { v.ul(class: "notes") { v => say(mut v, "li", "", "${charts.grouped(x.open)} who did not finish still have time to, so the end of the funnel can grow.") } }
+    if x.open > 0 { v.ul(class: "notes") { v => say(mut v, "li", "", "${charts.grouped(x.open)} who did not finish still ${if x.open == 1 { "has" } else { "have" }} time to, so the end of the funnel can grow.") } }
 }
 
 priv fn funnel_groups(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel) {

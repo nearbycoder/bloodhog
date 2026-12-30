@@ -173,6 +173,8 @@ The CLI reads its address and token from `BLOODHOG_URL` and `BLOODHOG_TOKEN`, or
 - The content policy allows only files of this server: no inline script or style, no frame, no form to elsewhere. The module needs `wasm-unsafe-eval`. So a place on a chart is an SVG attribute or a class, never a style. A page with a new secret is not compressed. Files have the hash of their content in the address and are kept for a year.
 - Text from outside is escaped by blood-web, or by `charts.esc` in the markup of charts and lists. No other markup is inserted.
 - A site in `views` mode says "views" everywhere, and has no visitors, visits, bounce rate, funnel or retention to click on. A site whose events have no page views, such as a backend, has no panels for sources, pages and devices. Countries appear only once one is known. Views without anybody, because no address arrived, look like a site in `views` mode, with the reason above the numbers. Where only some visitors are known the lists count "visitors or views". What a site is follows only from answers that came: one that failed is shown as failed in its place and never makes the page leave a panel out.
+- A phone 320 px wide shows every range to choose. A table wider than its box fades out on the side where it goes on, because a box that ends between two columns looks complete.
+- One of something is said in the singular, on pages and in answers: `core.noun` gives the word.
 - One query takes 10 goals, so the page asks for more in several. A goal whose answer failed shows `–`, never 0.
 - The last point of a chart is dotted when its period is not over, and so is the last point of the period before, which ends at the same time of day. Changes have no colour, because more is not always better.
 

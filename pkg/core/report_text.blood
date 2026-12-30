@@ -44,7 +44,10 @@ priv fn key_name(p: Plan) -> str {
 
 priv fn seconds(ms: i64) -> Cell { .Real(ms.to_f64() / 1000.0) }
 
-priv fn plural(n: u64, one: str) -> str { if n == 1 { "1 $one" } else { "$n ${one}s" } }
+/// The word for `n` of something: `event` for one, else `events`.
+pub fn noun(n: u64, one: str) -> str { if n == 1 { one.clone() } else { "${one}s" } }
+
+pub fn plural(n: u64, one: str) -> str { "$n ${noun(n, one)}" }
 
 priv fn change_text(now: Cell, before: Option<Cell>, dates: Option<str>) -> str {
     let .Some(old) = before else { return "" }
@@ -59,6 +62,7 @@ priv fn compared(p: Plan) -> bool { !(p.compare is .None) }
 
 priv fn trend_table(t: Trend, a: About, p: Plan) -> Table {
     let measure = p.measure.text()
+    let single = measure[0..measure.len() - 1].clone()
     let several = t.series.any({ s => s.name != t.series[0].name })
     let once = p.measure is .Users | .Sessions | .Conversions
     if p.by is .None && !(p.interval is .Total) {
@@ -71,8 +75,9 @@ priv fn trend_table(t: Trend, a: About, p: Plan) -> Table {
         }
         for s in t.series {
             let total = s.total.text()
+            let one = s.total is .Int(1) && !(p.measure is .Of { .. })
             let rest = if once { ", each counted once, so not the sum of the rows" } else { "" }
-            if !total.is_empty() { out.notes.push("${s.name} over the whole range: $total $measure${change_text(s.total, s.before, a.before_dates)}$rest") }
+            if !total.is_empty() { out.notes.push("${s.name} over the whole range: $total ${if one { single } else { measure }}${change_text(s.total, s.before, a.before_dates)}$rest") }
         }
         return out
     }
@@ -266,9 +271,9 @@ priv fn errors_table(e: Errors, a: About) -> Table {
             .Text(std.text.join(g.releases, " ")),
         ])
     }
-    out.notes.push("${plural(e.values, "error group")}, ${plural(e.events, "event")}, ${plural(e.users, "user")}. $fresh of the listed groups are new in this range")
+    out.notes.push("${plural(e.values, "error group")}, ${plural(e.events, "event")}, ${plural(e.users, "user")}. $fresh of the listed groups ${if fresh == 1 { "is" } else { "are" }} new in this range")
     if e.sessions > 0 { out.notes.push("sessions without an error: ${Cell.share(e.sessions.saturating_sub(e.sessions_hit), e.sessions).text()} of ${e.sessions}") }
-    if e.values > e.groups.len() { out.notes.push("only the ${e.groups.len()} groups with the most users are listed") }
+    if e.values > e.groups.len() { out.notes.push("only the ${plural(e.groups.len(), "group")} with the most users ${if e.groups.len() == 1 { "is" } else { "are" }} listed") }
     out
 }
 
@@ -357,12 +362,13 @@ priv fn head_text(a: About, p: Plan) -> str {
 
 /// What the default `traffic` kept out of the numbers, or nothing.
 pub fn Excluded.note(x: Excluded) -> Option<str> {
-    if x.bot + x.internal + x.ci == 0 { return .None }
+    let all = x.bot + x.internal + x.ci
+    if all == 0 { return .None }
     let parts: Vec<str> = []
     if x.bot > 0 { parts.push("${grouped(x.bot)} bot") }
     if x.internal > 0 { parts.push("${grouped(x.internal)} internal") }
     if x.ci > 0 { parts.push("${grouped(x.ci)} CI") }
-    .Some("left out ${std.text.join(parts, ", ")} events. traffic=all includes them")
+    .Some("left out ${std.text.join(parts, ", ")} ${noun(all, "event")}. traffic=all includes ${if all == 1 { "it" } else { "them" }}")
 }
 
 /// The page of the report the plan asks for.

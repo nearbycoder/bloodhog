@@ -45,7 +45,7 @@ pub fn live_html(l: Live) -> str {
         let what = if quiet { "event" } else if blind { "view" } else { "visitor" }
         v.p(class: "now") { v =>
             say(mut v, "strong", if all.is_empty() { "" } else { "beat" }, charts.grouped(shown))
-            v.text(" $what${if shown == 1 { "" } else { "s" }}")
+            v.text(" ${core.noun(shown, what)}")
             say(mut v, "span", "soft", "as of ${l.at}")
         }
         if all.is_empty() {

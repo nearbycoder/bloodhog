@@ -82,7 +82,7 @@ test('from the setup token to the first event of a new site', async () => {
 })
 
 test('every page fits wide and narrow, names its fields and breaks no rule of its policy', async () => {
-  for (const width of [1440, 1280, 1024, 768, 390, 320]) {
+  for (const width of [1440, 1280, 1024, 768, 390, 360, 320]) {
     await page.look({ width })
     for (const [name, where] of PAGES) {
       await page.go(s.url + where)
@@ -94,6 +94,45 @@ test('every page fits wide and narrow, names its fields and breaks no rule of it
   }
   await page.look()
   clean(page)
+})
+
+test('a table that goes on beyond its box fades out there, until its end is in view', async () => {
+  // How far the picture of each table fades at its left and right edge.
+  const fades = `[...document.querySelectorAll('.scroll')].filter(e => e.getClientRects().length).map(e => {
+    const style = getComputedStyle(e)
+    return { hidden: e.scrollWidth - e.clientWidth, masked: style.maskImage !== 'none', left: parseFloat(style.getPropertyValue('--left')) || 0, right: parseFloat(style.getPropertyValue('--right')) || 0 }
+  })`
+  for (const [where, least] of [['/reports?kind=retention&site=fieldnotes&e=$pageview&interval=day', 1], ['/sites/fieldnotes/settings', 0], ['/sites/fieldnotes', 0]]) {
+    await page.look({ width: 390 })
+    await page.go(s.url + where)
+    const start = await page.run(fades)
+    const wide = start.filter(x => x.hidden > 1)
+    assert.ok(wide.length >= least, `${where} has a table to scroll`)
+    for (const x of start) assert.ok(x.hidden > 1 ? x.masked && x.right >= 20 && x.left === 0 : x.right === 0, `${where}: ${JSON.stringify(x)}`)
+    await page.run(`document.querySelectorAll('.scroll').forEach(e => e.scrollTo(1e6, 0))`)
+    await page.run(`new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))`)
+    for (const x of await page.run(fades)) if (x.hidden > 1) assert.ok(x.right < 1 && x.left >= 20, `${where} at its end: ${JSON.stringify(x)}`)
+  }
+  await page.look()
+  await page.go(`${s.url}/reports?kind=retention&site=fieldnotes&e=$pageview&interval=day`)
+  for (const x of await page.run(fades)) assert.ok(x.hidden <= 1 && x.right === 0, JSON.stringify(x))
+})
+
+test('every range can be read and pressed on the narrowest phone', async () => {
+  for (const width of [390, 375, 360, 320]) {
+    await page.look({ width })
+    for (const where of ['/', '/sites/fieldnotes?from=365d', '/settings']) {
+      await page.go(s.url + where)
+      const cut = await page.run(`[...document.querySelectorAll('.seg a')].filter(e => e.getClientRects().length).filter(e => {
+        const r = document.createRange(), box = e.closest('.seg').getBoundingClientRect()
+        r.selectNodeContents(e)
+        const text = r.getBoundingClientRect()
+        return text.right > box.right - 2 || text.left < box.left + 2 || e.scrollWidth > e.clientWidth
+      }).map(e => e.innerText)`)
+      assert.deepEqual(cut, [], `${where} at ${width}`)
+    }
+  }
+  await page.look()
 })
 
 test('a site that counts views never speaks of visitors and has no report it cannot answer', async () => {

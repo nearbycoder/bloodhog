@@ -22,7 +22,7 @@ export const STICKS_OUT = `(() => {
   const w = document.documentElement.clientWidth, bad = []
   if (document.documentElement.scrollWidth > w) bad.push('the page scrolls sideways')
   for (const e of document.querySelectorAll('main *, header *')) {
-    if (e.closest('.scroll, .sr, .seg, svg, .cut, .pop-in, .tip, .skip') || e.type === 'radio') continue
+    if (e.closest('.scroll, .sr, svg, .cut, .pop-in, .tip, .skip') || e.type === 'radio') continue
     const r = e.getBoundingClientRect()
     if (r.width && r.right > w + 0.5) bad.push(e.tagName + '.' + e.className + ' ends at ' + Math.round(r.right))
   }

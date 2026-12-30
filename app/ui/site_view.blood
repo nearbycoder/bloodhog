@@ -84,7 +84,7 @@ priv fn hidden_note(h: Hidden) -> Option<Note> {
     if h.events == 0 || h.events * 20 < h.of { return .None }
     let some = if h.events * 20 >= h.of * 19 { "Visitors cannot be told apart" } else { "Some visitors cannot be told apart" }
     .Some(Note {
-        text: "$some, because their address does not reach this server: ${charts.grouped(h.events)} events in the last 7 days came without one.",
+        text: "$some, because their address does not reach this server: ${charts.grouped(h.events)} ${core.noun(h.events, "event")} in the last 7 days came without one.",
         fix: "The proxy in front of it has to send X-Forwarded-For, and BLOODHOG_PROXY_HOPS has to say how many proxies there are. Until then these events count as views, and each view that reached a goal counts for itself.",
     })
 }
@@ -181,7 +181,7 @@ priv fn first_steps(mut v: web.View<web.Empty>, p: SitePage) {
         if p.elsewhere.is_empty() {
             v.p { v => v.text("Add the snippet to your site or app, open it once, and it shows up here within seconds.") }
         } else {
-            v.p { v => v.text("There is data in ${env_name(p.elsewhere[0].0)}, though: ${charts.grouped(p.elsewhere[0].1)} events in the last 7 days. Traffic from localhost always goes to Development.") }
+            v.p { v => v.text("There is data in ${env_name(p.elsewhere[0].0)}, though: ${charts.grouped(p.elsewhere[0].1)} ${core.noun(p.elsewhere[0].1, "event")} in the last 7 days. Traffic from localhost always goes to Development.") }
             go(mut v, Look { env: p.elsewhere[0].0, ..p.look.clone() }.href(p.path()), "Show ${env_name(p.elsewhere[0].0)}")
         }
         go(mut v, "${p.path()}/install", "How to install it")

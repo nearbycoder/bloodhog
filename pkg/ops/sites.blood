@@ -44,7 +44,7 @@ pub fn Desk.sites(d: view Desk, s: view store.Store, who: core.Access, a: core.S
     if hidden > 0 { notes.push("$hidden archived ${if hidden == 1 { "site is" } else { "sites are" }} not listed. archived=true lists them") }
     let tag = core.args_tag("sites", core.SitesArgs { limit: 0, cursor: .None, ..a.clone() })
     let count = rows.len()
-    let answer = core.Answer { head: "$count ${if count == 1 { "site" } else { "sites" }}, times in UTC", notes, cols: ["site", "name", "domains", "tags", "events", "refused", "last_event", "archived"], rows }
+    let answer = core.Answer { head: "${core.plural(count, "site")}, times in UTC", notes, cols: ["site", "name", "domains", "tags", "events", "refused", "last_event", "archived"], rows }
     drop_empty(answer, 1).page(a.cursor, a.limit, tag)?
 }
 
@@ -75,10 +75,10 @@ priv fn one_site(d: view Desk, s: view store.Store, who: core.Access, all: store
     for env in [core.Env.Prod, .Staging, .Dev] {
         let set = dataset_of(all, x.slug, env)?
         let r = recent(s, set.id)?
-        let keep = if set.keep_days == 0 { "keeps events for good" } else { "keeps events ${set.keep_days} days" }
+        let keep = if set.keep_days == 0 { "keeps events for good" } else { "keeps events ${core.plural(set.keep_days.to_u64(), "day")}" }
         let last = match r.last { .Some(ts) => ", last ${core.clock_text(zone, ts)}", .None => "" }
         let name = core.wire_name(env)
-        add(mut rows, name, "id_mode ${core.wire_name(set.id_mode)}, $keep, ${r.stored} events and ${r.dropped} refused in $HEALTH_DAYS days$last")
+        add(mut rows, name, "id_mode ${core.wire_name(set.id_mode)}, $keep, ${core.plural(r.stored, "event")} and ${r.dropped} refused in $HEALTH_DAYS days$last")
         for k in keys {
             if k.env != env { continue }
             let state = if k.key.state is .Active { "" } else { " (${core.wire_name(k.key.state)})" }
