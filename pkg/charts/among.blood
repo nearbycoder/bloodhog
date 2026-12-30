@@ -1,0 +1,153 @@
+/// Where a few sites stand among all of them: a line with a tick for every site and a coloured dot for each picked one.
+namespace charts
+
+/// What a scale counts, which decides how far apart two numbers are.
+@derive(Copy, Eq, Show)
+pub enum Spread {
+    /// Ten times as many is always the same distance. For counts, which differ by thousands.
+    Times
+    /// Changes: twice as many is as far to the right as half as many is to the left. -0.5 is half.
+    Change
+    /// The numbers as they are.
+    Even
+}
+
+@derive(Eq, Show)
+pub struct Dot {
+    pub value: f64
+    /// As in `Track`.
+    pub slot: u64
+    pub mark: Option<u64> = .None
+    /// Said when somebody points at it: a name and its number.
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub struct Among {
+    /// What it shows and what each dot is, for a reader who cannot see it.
+    pub title: str
+    /// One for every site.
+    pub all: Vec<f64>
+    pub dots: Vec<Dot>
+    pub spread: Spread
+    pub unit: Unit = .Count
+}
+
+/// Where `x` lies before the line is stretched to its ends.
+priv fn Spread.place(s: Spread, x: f64) -> f64 {
+    match s {
+        .Times => std.num.max(x, 0.5).ln(),
+        .Change => (1.0 + std.num.max(x, -0.98)).ln(),
+        .Even => x,
+    }
+}
+
+/// Where `x` is, in percent of the width. A dot at an end of the line is not cut in half.
+priv fn Among.at(a: Among, x: f64, low: f64, high: f64) -> f64 {
+    let (from, to) = (a.spread.place(low), a.spread.place(high))
+    1.5 + 97.0 * std.num.clamp((a.spread.place(x) - from) / (to - from), 0.0, 1.0)
+}
+
+/// Distance between two numbers below the line, in percent of its width.
+priv const LEAST_GAP: f64 = 13.0
+
+/// Round numbers that a reader of the line can hold on to, with their places.
+priv fn Among.steps(a: Among, low: f64, high: f64) -> Vec<(f64, f64)> {
+    let list: Vec<f64> = match a.spread {
+        // The first ones win where there is no room for all: the powers of ten.
+        .Times => {
+            let out: Vec<f64> = []
+            for by in [1.0f64, 3.0, 5.0, 2.0] { for p in 0..10 { out.push(by * tens(p)) } }
+            out
+        },
+        .Change => [0.0, 1.0, -0.5, 3.0, -0.75, 9.0, -0.9, 0.5, -0.25, 0.25, 0.1, -0.1],
+        .Even => {
+            let step = round_step((high - low) / 4.0)
+            let first = (low / step).ceil()
+            [(first + i.to_f64()) * step for i in 0..9]
+        },
+    }
+    let out: Vec<(f64, f64)> = []
+    for x in list {
+        if x < low || x > high { continue }
+        let at = a.at(x, low, high)
+        if out.any({ o => (o.1 - at).abs() < LEAST_GAP }) { continue }
+        out.push((x, at))
+    }
+    out
+}
+
+/// The next of 1, 2, 5 and 10 and their tenths.
+priv fn round_step(least: f64) -> f64 {
+    let p: f64 = 1.0
+    while p > least { p = p / 10.0 }
+    while p * 10.0 < least { p = p * 10.0 }
+    for by in [1.0f64, 2.0, 5.0] { if by * p >= least { return by * p } }
+    10.0 * p
+}
+
+priv fn tens(p: u64) -> f64 {
+    let out: f64 = 1.0
+    for _ in 0..p { out = out * 10.0 }
+    out
+}
+
+/// The line. Empty when all have the same number, because nobody stands anywhere then.
+pub fn Among.draw(a: Among) -> str {
+    let low = f64_most(a.all, false)
+    let high = f64_most(a.all, true)
+    if !(high > low) { return "" }
+    let out = std.text.with_capacity(6_000)
+    out.push("<div class=\"among\" role=\"img\" aria-label=\"")
+    esc(mut out, a.title)
+    for i in 0..a.dots.len() {
+        out.push(if i == 0 { ": " } else { "; " })
+        esc(mut out, a.dots[i].text)
+    }
+    out.push("\"><svg class=\"ticks\" viewBox=\"0 0 1000 14\" preserveAspectRatio=\"none\" aria-hidden=\"true\"><path class=\"g0\" d=\"M0 7H1000\"/><path class=\"tick\" d=\"")
+    for x in a.all {
+        out.push("M")
+        put_num(mut out, a.at(x, low, high) * 10.0)
+        out.push(" 0v14")
+    }
+    out.push("\"/></svg><svg class=\"dots\" aria-hidden=\"true\">")
+    for (x, place) in a.steps(low, high) {
+        out.push("<text class=\"step\" y=\"33\" x=\"")
+        put_num(mut out, place)
+        out.push("%\"${anchor(place)}>")
+        esc(mut out, a.said(x))
+        out.push("</text>")
+    }
+    for d in a.dots {
+        let mark = match d.mark { .Some(m) if m < MARKS => " qq q$m g$m", _ => "" }
+        out.push("<circle class=\"c${d.slot}$mark\" r=\"6\" cy=\"11\" cx=\"")
+        put_num(mut out, a.at(d.value, low, high), 2)
+        out.push("%\"/>")
+    }
+    // The words lie over all dots.
+    for d in a.dots {
+        let .Some(m) = d.mark else { continue }
+        if m >= MARKS { continue }
+        out.push("<text class=\"who g$m\" y=\"33\" x=\"")
+        put_num(mut out, a.at(d.value, low, high), 2)
+        out.push("%\"${anchor(a.at(d.value, low, high))}>")
+        esc(mut out, d.text)
+        out.push("</text>")
+    }
+    out.push("</svg></div>")
+    out
+}
+
+/// Words near an end of the line stay on it.
+priv fn anchor(at: f64) -> str { if at < 14.0 { " text-anchor=\"start\"" } else if at > 86.0 { " text-anchor=\"end\"" } else { "" } }
+
+priv fn Among.said(a: Among, x: f64) -> str {
+    if a.spread is .Change { return if x > 0.0 { "+${trimmed(x * 100.0, 0)}%" } else { "${trimmed(x * 100.0, 0)}%" } }
+    a.unit.short(x)
+}
+
+priv fn f64_most(list: Vec<f64>, top: bool) -> f64 {
+    let out = if list.is_empty() { 0.0 } else { list[0] }
+    for x in list { out = if top { std.num.max(out, x) } else { std.num.min(out, x) } }
+    out
+}
