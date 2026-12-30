@@ -14,6 +14,8 @@ pub struct Outgoing {
     pub text: str
     /// The address that ends such mails with one click, or empty.
     pub stop: str = ""
+    /// The secret in the texts, or empty. It is sent only as a part of them.
+    pub secret: str = ""
 }
 
 /// What became of one try.
@@ -23,8 +25,8 @@ pub enum Verdict {
     Taken
     /// Try the same mail again. `wait_ms` is what the service asked for, and holds for every mail.
     Later { why: core.Error, wait_ms: Option<i64> }
-    /// Another try would end the same.
-    Never { why: core.Error }
+    /// Another try would end the same. `may_have_gone` when an earlier one may have worked after all.
+    Never { why: core.Error, may_have_gone: bool }
 }
 
 pub shareable service Courier {
@@ -84,31 +86,43 @@ priv fn advice(status: u16, code: str) -> str {
     }
 }
 
-/// Whether the same request may succeed later. The service says so, and a proxy in front of it by its status.
-priv fn may_pass(status: u16, f: Fault) -> bool {
-    match f.code {
-        "IDEMPOTENCY_IN_PROGRESS" => return true,
-        "IDEMPOTENCY_OUTCOME_UNKNOWN" | "IDEMPOTENCY_CONFLICT" => return false,
-        _ => {}
-    }
-    f.retryable || status == 408 || status == 425 || status == 429 || status >= 500
+/// Whether the service has seen this mail before and cannot say that it did not send it.
+priv fn may_have_gone(f: Fault) -> bool { f.code == "IDEMPOTENCY_OUTCOME_UNKNOWN" || f.code == "IDEMPOTENCY_CONFLICT" }
+
+/// Whether it is the key, the sender or the balance that was refused, and not this mail. The owner can mend that, and a
+/// refused request leaves nothing behind at the service.
+priv fn is_setup_fault(status: u16, f: Fault) -> bool {
+    match f.code { "RECIPIENT_INELIGIBLE" | "BUILTIN_DOMAIN_RECIPIENT" => return false, _ => {} }
+    !f.code.starts_with("CONTENT_") && (status == 401 || status == 402 || status == 403)
 }
 
-/// Text of the service, for a log and a page. It should never repeat the key, and here it cannot.
-priv fn said_by(raw: str, key: str) -> str {
-    let line = core.one_line(core.clip(raw, 300))
-    if key.is_empty() { line } else { line.replace(key, "(key)") }
+/// Whether the same request may succeed later. The service says so, and a proxy in front of it by its status.
+priv fn may_pass(status: u16, f: Fault) -> bool {
+    if f.code == "IDEMPOTENCY_IN_PROGRESS" { return true }
+    if may_have_gone(f) { return false }
+    is_setup_fault(status, f) || f.retryable || status == 408 || status == 425 || status == 429 || status >= 500
+}
+
+/// What a service may repeat of a request and nobody else may read, and what stands there instead.
+priv fn hidden_in(m: Outgoing, key: str) -> Vec<(str, str)> { [(key.clone(), "(key)"), (m.secret.clone(), "(secret)"), (m.stop.clone(), "(link)")] }
+
+/// Text of the service, for a log and a page. It should never repeat a secret, and here it cannot: they are taken out
+/// before the text is cut, or half of one could stay at the end.
+priv fn said_by(raw: str, hidden: Vec<(str, str)>) -> str {
+    let all = raw.clone()
+    for (secret, name) in hidden { if !secret.is_empty() { all = all.replace(secret, name) } }
+    core.one_line(core.clip(all, 300))
 }
 
 /// Reads an answer. `retry_after` is the header as it came.
-priv fn read_answer(status: u16, retry_after: Option<str>, body: str, key: str) -> Verdict {
+priv fn read_answer(status: u16, retry_after: Option<str>, body: str, hidden: Vec<(str, str)>) -> Verdict {
     if status == 200 || status == 202 { return .Taken }
     let given: Option<FaultBody> = try std.json.decode<FaultBody>(body)
     let f = match given { .Some(b) => b.error, .None => Fault {} }
-    let what = if f.message.is_empty() { "the mail service answered $status" } else { "the mail service said: ${said_by(f.message, key)}" }
-    let code = if f.code.is_empty() { "" } else { " (${said_by(f.code, key)}, $status)" }
+    let what = if f.message.is_empty() { "the mail service answered $status" } else { "the mail service said: ${said_by(f.message, hidden)}" }
+    let code = if f.code.is_empty() { "" } else { " (${said_by(f.code, hidden)}, $status)" }
     let why = core.Error.new(.Conflict, "$what$code", advice(status, f.code))
-    if !may_pass(status, f) { return .Never { why } }
+    if !may_pass(status, f) { return .Never { why, may_have_gone: may_have_gone(f) } }
     let secs: Option<u64> = match retry_after { .Some(raw) => http.parse_retry_after_secs(raw.trim()), .None => .None }
     .Later { why, wait_ms: match secs { .Some(n) => .Some(std.num.min(n, 30 * 86_400).to_i64() * 1_000), .None => .None } }
 }
@@ -149,9 +163,9 @@ priv fn send_request(cfg: MailConfig, m: Outgoing) -> Option<http.ClientRequest>
 }
 
 priv fn hand_over(cfg: MailConfig, m: Outgoing) -> Verdict needs { http.Client } {
-    let .Some(req) = send_request(cfg, m) else { return .Never { why: core.Error.new(.Internal, "the request could not be written", "check BLOODHOG_NIGHTMAIL_KEY") } }
+    let .Some(req) = send_request(cfg, m) else { return .Never { why: core.Error.new(.Internal, "the request could not be written", "check BLOODHOG_NIGHTMAIL_KEY"), may_have_gone: false } }
     match try http.Client.execute(req) {
-        .Ok(r) => read_answer(r.status, r.headers.get("Retry-After"), text_of(r.body), cfg.key.raw),
+        .Ok(r) => read_answer(r.status, r.headers.get("Retry-After"), text_of(r.body), hidden_in(m, cfg.key.raw)),
         .Err(e) => read_failure(e, cfg.api),
     }
 }

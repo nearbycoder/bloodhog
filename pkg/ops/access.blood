@@ -71,8 +71,9 @@ pub struct MemberArgs {
     pub invite: bool = false
 }
 
-/// Adds a user, or changes one who is there already. `Desk.set_member` can also invite.
-pub fn set_member(s: view store.Store, user: store.User, a: MemberArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+/// Adds a user, or changes one who is there already. `Desk.set_member` can also invite, and tells whose password changed
+/// with `notice`.
+pub fn set_member(s: view store.Store, user: store.User, a: MemberArgs, notice: Option<store.NewMail> = .None) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let mine = user.access()
     mine.need(.MembersWrite)?
     let email = std.text.ascii_lower_str(a.email.trim())
@@ -81,7 +82,7 @@ pub fn set_member(s: view store.Store, user: store.User, a: MemberArgs) -> core.
     match old {
         .Some(u) => {
             s.update_user(mine.who, u.id, m)?
-            if a.password is .Some(p) { s.set_password(mine.who, u.id, p)? }
+            if a.password is .Some(p) { s.set_password(mine.who, u.id, p, notice)? }
         }
         .None => {
             let .Some(p) = a.password else { fail core.Error.new(.NotFound, "no user ${core.one_line(core.clip(email, 80))}", "to add one, send a password, or invite to email them a link") }

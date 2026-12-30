@@ -121,9 +121,11 @@ priv fn cost_of(part: str, name: str) -> u64 fails { std.Malformed, std.Overflow
 /// The address as it is stored, in small letters.
 pub fn clean_email(raw: str) -> str fails { core.Error } {
     let email = std.text.ascii_lower_str(raw.trim())
-    let at: Option<u64> = try email.find("@")
-    let bad = email.len() > 254 || core.one_line(email) != email || email.contains(" ") || (at ?? 0) == 0 || (at ?? 0) + 1 >= email.len()
-    if bad { fail core.Error.bad("'${core.one_line(core.clip(raw, 80))}' is not an email address", "send one such as ann@example.com") }
+    let parts = email.split("@")
+    let bad = email.len() > 254 || core.one_line(email) != email || parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty()
+    // With these a mail program or service could read a list of addresses, or a name with an address.
+    let more = [" ", ",", ";", ":", "<", ">", "(", ")", "[", "]", "\"", "\\"].any({ x => email.contains(x) })
+    if bad || more { fail core.Error.bad("'${core.one_line(core.clip(raw, 80))}' is not an email address", "send one such as ann@example.com") }
     email
 }
 
@@ -176,7 +178,7 @@ pub fn Store.setup(s: view Store, token: str, email: str, name: str, password: s
         let _ = conn_run(mut c, "DELETE FROM meta WHERE k='setup'", [])?
         insert_user(mut c, address, phc, Member { name: name.clone(), role: .Owner })?
     } }?
-    open_login(s, id)?
+    open_login(s, id, phc)?
 }
 
 priv fn is_setup(mut c: Conn, given: str) -> bool needs { std.sys.Fs } fails { core.Error } {
@@ -209,8 +211,8 @@ pub fn Store.update_user(s: view Store, who: str, id: u32, member: Member) needs
         need_owner(mut c)?
         if member.disabled {
             sign_out_all(s, mut c, id)?
-            drop_links(mut c, id)?
             drop_mails(mut c, id)?
+            drop_links(mut c, id)?
         }
     } }?
 }
@@ -221,24 +223,25 @@ pub fn Store.delete_user(s: view Store, who: str, id: u32) needs { std.sys.Fs, s
         let _ = conn_run(mut c, "DELETE FROM user WHERE id=?", [int(id.to_i64())])?
         need_owner(mut c)?
         sign_out_all(s, mut c, id)?
-        drop_links(mut c, id)?
         drop_mails(mut c, id)?
+        drop_links(mut c, id)?
         let _ = conn_run(mut c, "DELETE FROM mail_choice WHERE user=?", [int(id.to_i64())])?
         let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
     } }?
 }
 
-/// Signs the user out everywhere.
-pub fn Store.set_password(s: view Store, who: str, id: u32, password: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+/// Signs the user out everywhere. `notice` tells them, unless this is their first password or they may not sign in.
+pub fn Store.set_password(s: view Store, who: str, id: u32, password: str, notice: Option<NewMail> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let phc = hash_password(password)?
     change<()>(s, log_of(who, "user.password", "user $id"), false) { mut c, mut _ => try {
-        let _ = user_row(mut c, id)?
+        let u = user_row(mut c, id)?
         put_password(s, mut c, id, phc)?
+        if notice is .Some(m) && !u.invited && !u.disabled { put_mail(mut c, id, m)? }
     } }?
 }
 
 /// Ends every sign-in and every link that was sent for the old password.
-priv fn put_password(s: view Store, mut c: Conn, id: u32, phc: str) needs { std.sys.Fs } fails { core.Error } {
+priv fn put_password(s: view Store, mut c: Conn, id: u32, phc: str) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
     let _ = conn_run(mut c, "UPDATE user SET password=? WHERE id=?", [text(phc), int(id.to_i64())])?
     sign_out_all(s, mut c, id)?
     drop_links(mut c, id)?
@@ -261,22 +264,43 @@ pub fn Store.login(s: view Store, email: str, password: str) -> Login needs { st
     // Somebody who was invited has none yet, and that takes as long too.
     let phc = match row { .Some(r) if !as_text(r[8]).is_empty() => as_text(r[8]), _ => DECOY_HASH }
     let good = is_password(password, phc)
-    let wrong = core.Error.new(.Unauthorized, "the email address or the password is wrong", "try again, or ask an owner for a new password")
-    let .Some(r) = row else { fail wrong.clone() }
+    let .Some(r) = row else { fail wrong_login() }
     let user = user_from(r)?
-    if !good || user.disabled { fail wrong.clone() }
-    open_login(s, user.id)?
+    if !good || user.disabled { fail wrong_login() }
+    open_login(s, user.id, phc)?
 }
 
-priv fn open_login(s: view Store, id: u32) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn wrong_login() -> core.Error { core.Error.new(.Unauthorized, "the email address or the password is wrong", "try again, or ask an owner for a new password") }
+
+/// Signs in whoever knew the password behind `phc`. To check a password takes long enough for somebody else to change it,
+/// or to shut the user out, and that ends only the sign-ins it finds. So it is looked at again together with the write.
+priv fn open_login(s: view Store, id: u32, phc: str) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let (token, one) = new_login(id)?
+    let written = try change<User>(s, login_entry(id), false) { mut c, mut _ => try {
+        let u = user_with(mut c, id, phc)?
+        insert_login(mut c, one)?
+        u
+    } }
+    let user = match written {
+        .Ok(u) => u,
+        // Whoever has to make room must be able to sign in.
+        .Err(e) => if e.code is .DiskFull { hold_checked(s, one.clone(), phc)? } else { fail e },
+    }
+    Login { user, token, expires: one.expires }
+}
+
+/// The secret of a new sign-in and what is kept of it.
+priv fn new_login(id: u32) -> (str, HeldLogin) needs { std.sys.Clock, std.sys.Random } fails { core.Error } {
     let token = new_token("bh_login_")?
     let now = now_ms()
-    let user = read<User, core.Error>(s) { mut c => user_row(mut c, id)? }?
     let one = HeldLogin { hash: token_hash(token), user: id, created: now, expires: now + LOGIN_MS }
-    let written = try change<()>(s, login_entry(id), false) { mut c, mut _ => try { insert_login(mut c, one)? } }
-    // Whoever has to make room must be able to sign in.
-    if written is .Err(e) { if e.code is .DiskFull { hold_login(s, one) } else { fail e } }
-    Login { user, token, expires: now + LOGIN_MS }
+    (token, one)
+}
+
+/// The user, if this is still the hash of their password and they may sign in.
+priv fn user_with(mut c: Conn, id: u32, phc: str) -> User needs { std.sys.Fs } fails { core.Error } {
+    let .Some(r) = conn_first(mut c, "$USER_COLUMNS WHERE id=? AND password=? AND disabled=0", [int(id.to_i64()), text(phc)])? else { fail wrong_login() }
+    user_from(r)?
 }
 
 /// The user behind the cookie, if the sign-in is still good.

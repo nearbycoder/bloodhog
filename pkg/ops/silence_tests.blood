@@ -31,7 +31,7 @@ test "sites that stopped are told in one mail, once, and once more when they are
         let _ = d.set_mail_choice(s, person(s, "bob@example.com")?, alerted())?
         // It is noon. Two stopped at 09:00, one goes on.
         for (id, end) in [(shop, NOON - 3 * HOUR), (blog, NOON - 3 * HOUR), (docs, NOON)] { steadily(s, id, 960, 8, 0, 24, end)? }
-        assert d.watch_sites(s, 0)? == 1 && d.watch_sites(s, 0)? == 0
+        assert d.watch_sites(s, 0)?.mails == 1 && d.watch_sites(s, 0)?.mails == 0
         let mails = sent(s)?
         assert mails.len() == 1 && mails[0].to == "ann@example.com" && mails[0].subject == "2 sites are no longer sending events"
         assert mails[0].text.contains("- shop, last event 2026-10-05 08:58") && mails[0].text.contains("- blog,") && !mails[0].text.contains("docs")
@@ -39,15 +39,63 @@ test "sites that stopped are told in one mail, once, and once more when they are
         // An event from before the alert that only arrives now is no sign of life.
         go_to(NOON + HOUR)
         put(s, shop, [event(1, "$$pageview", "late", NOON - HOUR)])?
-        assert d.watch_sites(s, 0)? == 0
+        assert d.watch_sites(s, 0)?.mails == 0
         put(s, shop, [event(2, "$$pageview", "new", NOON + HOUR - 1_000)])?
         put(s, docs, [event(3, "$$pageview", "new", NOON + HOUR - 1_000)])?
-        assert d.watch_sites(s, 0)? == 1
+        assert d.watch_sites(s, 0)?.mails == 1
         let again = sent(s)?
         assert again.len() == 1 && again[0].subject == "shop is sending events again" && !again[0].text.contains("blog")
         // Short after that it is quiet again. The days before are no longer steady, so nobody is told every few hours.
         go_to(NOON + DAY + 4 * HOUR)
-        assert !(d.watch_sites(s, 0)? == 1 && sent(s)?[0].text.contains("shop"))
+        assert !(d.watch_sites(s, 0)?.mails == 1 && sent(s)?[0].text.contains("shop"))
+    }
+}
+
+test "an event dated in the future neither hides a silence nor dates the end of one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let (shop, blog) = (make(d, s, "shop", "apps", [])?, make(d, s, "blog", "docs", [])?)
+        let _ = d.set_mail_choice(s, owner_of(s)?, alerted())?
+        for id in [shop, blog] { steadily(s, id, 960, 8, 0, 24, NOON - 3 * HOUR)? }
+        // Its clock is 20 hours ahead, and it came with the last of the others.
+        put(s, shop, [core.Event { received_at: NOON - 3 * HOUR, ..event(1, "$$pageview", "ahead", NOON + 17 * HOUR) }])?
+        assert d.watch_sites(s, 0)?.mails == 1
+        assert sent(s)?[0].subject == "2 sites are no longer sending events"
+        go_to(NOON + HOUR)
+        assert d.watch_sites(s, 0)? == Round {}
+        // The time that is told is when it arrived.
+        put(s, blog, [core.Event { received_at: now_ms(), ..event(2, "$$pageview", "ahead", now_ms() + 22 * HOUR) }])?
+        assert d.watch_sites(s, 0)?.mails == 1
+        let back = sent(s)?[0].text.clone()
+        assert back.contains("- blog, since 2026-10-05 13:00") && !back.contains("shop")
+    }
+}
+
+test "what came before an update to a version that notes signs of life is at most as new as the start" {
+    let h = store.Health { last_event: .Some(NOON + DAY), tallies: [] }
+    assert last_sign(h, NOON) == .Some(NOON) && last_sign(store.Health { last_event: .Some(NOON - DAY), ..h.clone() }, NOON) == .Some(NOON - DAY)
+    assert last_sign(store.Health { heard: .Some(NOON - HOUR), ..h.clone() }, NOON) == .Some(NOON - HOUR)
+    assert last_sign(store.Health { last_event: .None, tallies: [] }, NOON) == .None
+}
+
+test "a site whose report fails costs no other site its alert" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let (large, shop) = (make(d, s, "large", "apps", [])?, make(d, s, "shop", "apps", [])?)
+        let _ = d.set_mail_choice(s, owner_of(s)?, alerted())?
+        steadily(s, large, 20_000, 8, 0, 24, NOON - 3 * HOUR)?
+        steadily(s, shop, 300, 8, 0, 24, NOON - 3 * HOUR)?
+        d.limits.memory = 2_000_000
+        let r = d.watch_sites(s, 0)?
+        assert r.mails == 1 && r.failed.len() == 1 && r.failed[0].what == "site large"
+        assert sent(s)?[0].subject == "shop is no longer sending events"
+        // It is not forgotten.
+        d.limits.memory = Limits {}.memory
+        assert d.watch_sites(s, 0)? == Round { mails: 1 } && sent(s)?[0].subject == "large is no longer sending events"
     }
 }
 
@@ -71,7 +119,7 @@ test "small sites, nights, days off and new sites raise no alarm" {
             go_to(NOON + hour * HOUR)
             // It opens at 14:30 today, half an hour late.
             if hour >= 3 && hour < 11 { put(s, night, [event(950_000 + hour.to_u64() * 100 + i, "$$pageview", "n", now_ms() - 60_000 * (i.to_i64() + 1)) for i in 0..30u64])? }
-            assert (try d.watch_sites(s, 0)) == .Ok(0)
+            assert (try d.watch_sites(s, 0)) == .Ok(Round {})
             assert s.quiet()?.is_empty()
         }
     }
@@ -86,11 +134,11 @@ test "a server that was down blames no site before it has listened for two hours
         let ann = owner_of(s)?
         let _ = d.set_mail_choice(s, ann, alerted())?
         steadily(s, shop, 960, 8, 0, 24, NOON - 5 * HOUR)?
-        assert d.watch_sites(s, NOON - HOUR)? == 0
+        assert d.watch_sites(s, NOON - HOUR)?.mails == 0
         go_to(NOON + HOUR)
-        assert d.watch_sites(s, NOON - HOUR)? == 1
+        assert d.watch_sites(s, NOON - HOUR)?.mails == 1
         // Its data set goes, and nobody hears of it again.
         let _ = s.delete_site("ann", "shop")?
-        assert d.watch_sites(s, 0)? == 0 && s.quiet()?.is_empty()
+        assert d.watch_sites(s, 0)?.mails == 0 && s.quiet()?.is_empty()
     }
 }

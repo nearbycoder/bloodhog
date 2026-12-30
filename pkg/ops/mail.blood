@@ -34,26 +34,29 @@ priv fn mail_of(l: letter.Letter, kind: store.MailKind, to: str, until: i64) -> 
     store.NewMail { kind, to: to.clone(), subject: l.subject.clone(), html: l.html.clone(), text: l.text.clone(), until }
 }
 
-/// Adds or changes a user like `set_member`, and with `invite` sends an email instead of taking a password. The link
-/// is in that email only: no answer has it.
+/// Adds or changes a user like `set_member`, and mails them when that replaced their password. With `invite` it sends an
+/// email instead of taking a password. The link is in that email only: no answer has it.
 pub fn Desk.set_member(d: view Desk, s: view store.Store, user: store.User, a: MemberArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    if !a.invite { return set_member(s, user, a)? }
+    let email = std.text.ascii_lower_str(a.email.trim())
+    if !a.invite { return set_member(s, user, a, notice_for(d, email))? }
     let mine = user.access()
     mine.need(.MembersWrite)?
     need_mail(d)?
     if a.password is .Some(_) { fail core.Error.bad("an invitation has no password", "leave the password out: whoever is invited chooses one") }
-    let email = std.text.ascii_lower_str(a.email.trim())
     let old = s.users()?.find({ u => u.email == email })
+    if old is .Some(u) && !u.invited { fail core.Error.new(.Conflict, "$email has a password already", "they can choose a new one with 'Forgot your password?' on the sign-in page") }
+    let m = member_of(old, a)?
+    // Before anything is changed: their link would not work.
+    if m.disabled { fail store.shut_out(email) }
     let secret = store.new_link_secret()?
     let mail = mail_of(letter.invitation(d.mail.base, user.email, store.INVITE_MS / core.DAY_MS), .Invitation, email, now_ms() + store.INVITE_MS)
     mail.secret = secret.clone()
     match old {
         .Some(u) => {
-            if !u.invited { fail core.Error.new(.Conflict, "$email has a password already", "they can choose a new one with 'Forgot your password?' on the sign-in page") }
-            s.update_user(mine.who, u.id, member_of(old, a)?)?
+            s.update_user(mine.who, u.id, m)?
             s.invite_again(mine.who, u.id, secret, mail)?
         }
-        .None => { let _ = s.invite(mine.who, email, member_of(.None, a)?, secret, mail)? }
+        .None => { let _ = s.invite(mine.who, email, m, secret, mail)? }
     }
     let out = list_members(s, user)?
     out.notes.push("an invitation to $email is on its way. The link in it works once, for ${store.INVITE_MS / core.DAY_MS} days")

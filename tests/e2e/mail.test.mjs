@@ -93,6 +93,8 @@ describe('mail', () => {
       [{ status: 503, body: '<html>down</html>' }, /503/],
       [{ status: 302, headers: { location: `${service.url}/elsewhere` } }, /302/],
       [{ status: 401, body: fault('AUTH_INVALID', `The key ${KEY} is unknown.`) }, /AUTH_INVALID/],
+      // The key stands where a long text is cut.
+      [{ status: 401, body: fault('AUTH_INVALID', `${'x'.repeat(280)}${KEY}`) }, /AUTH_INVALID/],
       ['cut', /connection to .* failed|could not be read/],
       ['half', /could not be read|connection to .* failed/],
     ]
@@ -104,7 +106,7 @@ describe('mail', () => {
       assert.equal(r.status, 409, `${JSON.stringify(plan)}: ${said}`)
       assert.match(said, want)
       assert.match(said, /\nfix: ./)
-      assert.ok(!said.includes(KEY))
+      assert.ok(!said.includes(KEY.slice(0, 6)), said)
     }
     service.next = [cases[1][0]]
     const bad = await mailCli(server, ['test', 'x@example.com'])
@@ -113,6 +115,22 @@ describe('mail', () => {
     assert.ok(!service.asked.some(a => a.path === '/elsewhere'))
     const good = await mailCli(server, ['test', 'x@example.com'])
     assert.ok(good.code === 0 && /handed over/.test(good.out), good.err)
+  })
+
+  test('a link that the service repeats is not written down, and ends when its mail is given up', async () => {
+    const { server, service } = w
+    service.next = [body => ({ status: 422, body: fault('CONTENT_REJECTED_SPAM', `Bad link ${/https\S+t=\S+/.exec(body.text)[0]}`) })]
+    const r = await invite(server, 'dan@example.com')
+    assert.equal(r.code, 0, r.err)
+    const session = cookieOf(await signIn(server, OWNER, PASSWORD))
+    const lines = async () => (await fetch(`${server.url}/api/v1/mail`, { headers: { cookie: session, accept: 'text/plain' } })).text()
+    for (let i = 0; !/dan@example\.com\|given up/.test(await lines()); i++) {
+      assert.ok(i < 100, await lines())
+      await wait(100)
+    }
+    const secret = secretOf(service.asked.at(-1).body)
+    assert.ok(!(server.log + await lines()).includes(secret.slice(0, 16)))
+    assert.equal((await fetch(`${server.url}/password?t=${secret}`)).status, 404)
   })
 
   test('a slow mail service holds up neither pages nor events', async () => {
@@ -140,6 +158,7 @@ describe('mail', () => {
     assert.ok(!kept.includes(KEY))
     const secrets = service.mails.filter(m => m.text.includes('bh_link_')).map(secretOf)
     assert.equal(secrets.length, 2)
+    secrets.push(...service.asked.filter(a => a.body?.text.includes('bh_link_')).map(a => secretOf(a.body)))
     for (const s of secrets) assert.ok(!kept.includes(s), 'the secret of a link is left after the mail was sent')
   })
 })
