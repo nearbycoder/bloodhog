@@ -53,3 +53,11 @@ test "a bounce is one short view with nothing done" {
     assert !Session { views: 0, ..s.clone() }.bounced()
     assert is_passive("$$web_vitals") && !is_passive("$$pageview") && is_view("$$screen")
 }
+
+test "the size of an event counts everything a client can make long" {
+    let long = std.text.repeat("x", 1000)
+    let base = Event { ts: 0, received_at: 0, uuid: std.Uuid.nil(), name: "a" }
+    let change = Change { link: long.clone(), unset: [long.clone()], set: [Prop { key: "k", value: .Str(long.clone()) }], group: .Some(GroupKey { kind: "company", key: long.clone() }) }
+    assert Event { change: .Some(change), ..base.clone() }.size() >= base.size() + 4000
+    assert Event { props: [Prop { key: long.clone(), value: .Json(long.clone()) }], path: long, ..base.clone() }.size() >= base.size() + 3000
+}

@@ -222,9 +222,13 @@ pub fn Event.size(e: Event) -> u64 {
     for g in e.groups { n += 48 + g.kind.len() + g.key.len() }
     n += props_size(e.props)
     if e.entry is .Some(x) {
-        n += 216 + x.referrer.len() + x.utm_source.len() + x.utm_medium.len() + x.utm_campaign.len() + x.utm_term.len() + x.utm_content.len() + x.landing.len()
+        n += 216 + x.referrer.len() + x.utm_source.len() + x.utm_medium.len() + x.utm_campaign.len() + x.utm_term.len() + x.utm_content.len() + x.click.len() + x.landing.len() + x.channel.len()
     }
-    if e.change is .Some(c) { n += 128 + props_size(c.set) + props_size(c.set_once) }
+    if e.change is .Some(c) {
+        n += 200 + c.link.len() + props_size(c.set) + props_size(c.set_once)
+        for key in c.unset { n += 24 + key.len() }
+        if c.group is .Some(g) { n += g.kind.len() + g.key.len() }
+    }
     n
 }
 
