@@ -40,7 +40,7 @@ This document is binding. If code needs to differ, change this file in the same 
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
-`scripts/check.sh` runs check, lint and tests, then builds the website's program and runs `tests/site`, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node, Google Chrome (or `BROWSER=webkit` and the like) and, the first time, npm. It also fails when `tracker_js.blood` is not what `tracker.js` gives or is over its size limit. `node --test tests/deploy/*.test.mjs` needs Node and git. `scripts/ui.sh` runs `tests/ui`; it needs Node and a Chrome. CI runs all of them.
+`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/site.sh` builds the website's program and runs `tests/site`; it needs Node. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node, Google Chrome (or `BROWSER=webkit` and the like) and, the first time, npm. It also fails when `tracker_js.blood` is not what `tracker.js` gives or is over its size limit. `node --test tests/deploy/*.test.mjs` needs Node and git. `scripts/ui.sh` runs `tests/ui`; it needs Node and a Chrome. CI runs all of them, `tests/site` only in `site.yml`.
 
 `node scripts/build-ui.mjs` writes `app/assets/files.blood` and must run after a change to the style sheet, the live parts, `pkg/charts` or `app/wasm`; it needs `wasm-ld` from LLVM. The result is committed, so building the server needs no second target, and `scripts/check.sh` fails when it is older than its sources.
 
@@ -242,8 +242,11 @@ For sites that want to know where visits come from and what gets used, without f
 - The image goes into the package of bloodhog under the tag `site-sha-` and the commit, because a package of its own would start private.
 - The branch is `production-site`. It holds `docker-compose.site.yml` with the image by digest, the licence and a README. Going back means moving that branch to an earlier commit.
 - A fork never releases it.
+- A new version of Blood releases it too, because the HTTP library is most of its program.
+- `deploy/site-claims.mjs` stops the release while the page tells of a feature that is not in `main`.
+- What only `tests/site` finds does not stop a release of bloodhog. A website that does not compile or fails its unit tests does, because `scripts/check.sh` covers the whole workspace.
 
-On Coolify it is an application of its own: Docker Compose, branch `production-site`, file `docker-compose.site.yml`, the domain on port 8080 of the service `site`. It has no settings and no data. `ci.yml` still runs for every push, so a change of the website alone also releases bloodhog again.
+On Coolify it is an application of its own: Docker Compose, branch `production-site`, file `docker-compose.site.yml`, the domain on port 8080 of the service `site`. It has no settings and no data. Do not publish its port: it lets in 500 connections and gives a silent one 120 seconds, longer than proxies keep theirs, so without a proxy anybody could keep all others out. `ci.yml` still runs for every push, so a change of the website alone also releases bloodhog again.
 
 ## Operating limits
 
