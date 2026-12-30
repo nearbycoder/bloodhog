@@ -25,6 +25,8 @@ export class Browser {
     b.process = spawn(bin, [
       '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${b.dir}`, '--no-first-run', '--no-default-browser-check',
       '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions', '--hide-scrollbars', '--mute-audio',
+      // Windows lie over each other, and a page that is covered counts as hidden: it then draws nothing and stops its moves.
+      '--disable-backgrounding-occluded-windows',
       ...(hosts.length ? [`--host-resolver-rules=${hosts.map(h => `MAP ${h} 127.0.0.1`).join(',')}`] : []),
       ...(process.env.CI ? ['--no-sandbox'] : []), 'about:blank',
     ], { stdio: 'ignore', detached: true })
