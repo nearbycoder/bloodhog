@@ -26,7 +26,7 @@ This document is binding. If code needs to differ, change this file in the same 
 | `pkg/charts` | `charts` | none | SVG/HTML string charts used by UI and exports; `many.blood` has the plot of many sites, its strips of days and small lines |
 | `app/server` | `server` | host | HTTP, the two worker pools, jobs, signing in, MCP over HTTP, static assets, UI pages |
 | `app/ui`, `app/wasm` | `ui`, `island` | none | pages, and the one WASM module with their six live parts, on blood-web |
-| `app/assets` | `assets` | none | the style sheet and `many.css`, which the build joins to it, icon, the rules for loading ahead (`ahead.json`), blood-web's three small scripts, and `files.blood`, which holds all of them and the module, packed |
+| `app/assets` | `assets` | none | the style sheet, `many.css` for the pages about many sites and a file for each page that needs its own, which the build joins to one, icon, the rules for loading ahead (`ahead.json`), blood-web's three small scripts, and `files.blood`, which holds all of them and the module, packed |
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
 | `js/` | | | the browser counter (`tracker.js`), the only hand-written JavaScript of the product, and its build, which writes `pkg/wire/tracker_js.blood` |
 | `deploy/` | | | Dockerfile, compose files, smoke tests of an image and of the compose files, the release script |

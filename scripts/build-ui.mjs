@@ -25,8 +25,11 @@ const files = [
   ['blood-tap.min.js', 'text/javascript; charset=utf-8', 'app/assets/web/blood-tap.min.js'],
 ]
 const code = (dir) => readdirSync(join(root, dir)).filter((f) => f.endsWith('.blood') && !f.endsWith('_tests.blood')).sort().map((f) => `${dir}/${f}`)
+// One style sheet: the general rules, those of many sites, then one file for each page that needs its own.
+const first = ['style.css', 'many.css']
+const styles = [...first, ...readdirSync(join(root, 'app/assets')).filter((f) => f.endsWith('.css') && !first.includes(f)).sort()].map((f) => `app/assets/${f}`)
 // The module holds the parts and what they call, not the pages.
-const sources = [...files.map((f) => f[2]), 'app/assets/many.css', 'app/ui/parts.blood', 'app/ui/many.blood', 'app/ui/find.blood', 'app/ui/links.blood', 'app/ui/package.blood', ...code('app/wasm'), ...code('pkg/charts')]
+const sources = [...files.map((f) => f[2]), ...styles.slice(1), 'app/ui/parts.blood', 'app/ui/many.blood', 'app/ui/find.blood', 'app/ui/links.blood', 'app/ui/package.blood', ...code('app/wasm'), ...code('pkg/charts')]
 const inputs = createHash('sha256')
 for (const path of sources) inputs.update(`${path}\0`).update(read(path)).update('\0')
 const mark = inputs.digest('hex').slice(0, 24)
@@ -94,7 +97,7 @@ const places = times(51, (i) => `.x${i}{--at:${i / 50}}`) + times(201, (i) => `.
 // selector says "the same number", so each mark has a rule. 200 is MARKS of pkg/charts/many.blood.
 const lit = ':is(:hover,:focus-within,.on)'
 const marks = times(200, (i) => `body:has(.q${i}${lit}) .g${i}{--lit:1}`)
-const all = files.map(([name, kind, path]) => [name, kind, name === 'style.css' ? Buffer.from(small(read(path)) + small(read('app/assets/many.css')) + places + marks) : read(path)])
+const all = files.map(([name, kind, path]) => [name, kind, name === 'style.css' ? Buffer.from(styles.map((f) => small(read(f))).join('') + places + marks) : read(path)])
 all.push(['ui.wasm', 'application/wasm', module])
 
 console.log(`${write(all)} lines, module ${module.length} bytes, ${gzipSync(module, { level: 9 }).length} packed`)
