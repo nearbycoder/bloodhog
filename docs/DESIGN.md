@@ -125,6 +125,12 @@ For sites that want to know where visits come from and what gets used, without f
 - Answers say "views", never "visitors" or "users". Queries that need an actor (uniques, retention, multi-page funnels, overlap, lifecycle, link groups) are refused for these datasets with the reason, and cross-site answers leave them out of such measures with a note.
 - PostHog SDKs work by changing their host.
 
+## Release and deploy
+
+- Images are built, smoke-tested and published to ghcr.io by GitHub Actions. Servers only pull; they never compile.
+- A push to `main` that passes every check publishes an image tagged with its commit, then moves the `production` branch to a commit whose compose file pins that image by digest. Coolify watches `production` through its signed push webhook, so a failed build never deploys and no Coolify credential is stored in GitHub.
+- The old container stops before the new one starts, because there is one writer. The new one waits for the data lock. Rolling back is moving `production` to an earlier commit, unless a migration ran.
+
 ## Operating limits
 
 Exactly one replica. Comfortable to about 25 million events on a small VPS; that figure is an estimate until measured there.
