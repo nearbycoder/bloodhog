@@ -9,7 +9,7 @@ Product analytics that you run yourself, for any web app or application: a SaaS,
 - **Reports** over one site or all: trends, breakdowns, funnels, retention, visits and their sources, revenue, errors, lifecycle, and people who use several of your sites.
 - **Made for agents.** An MCP server, a REST API and a command line run the same operations, and answer in short tables.
 - **Honest numbers.** An answer says what was left out, capped or still incomplete. Unique visitors are never added up.
-- **Private by default.** No full IP address or user agent is stored, and visitors get a daily id until they consent. Set to `views`, a site follows nobody at all.
+- **Private by default.** No full IP address or user agent is stored, and visitors get a daily id until they consent. Countries come from a table inside the program, so no other service learns who visits you. Set to `views`, a site follows nobody at all.
 - **One process, one SQLite file.** It answers an SDK only after the event is on disk.
 
 It is written in [Blood](https://github.com/anomalyco/blood). [docs/DESIGN.md](docs/DESIGN.md) says how it works and why.
@@ -27,7 +27,7 @@ What is missing or limited:
 | Feature flags | None. SDKs that ask get no flags |
 | Session replay, surveys, heatmaps | None. Replay data is accepted and thrown away |
 | SQL | None |
-| Countries | Only from a header of your proxy or CDN |
+| Countries | From a table inside the program, which is wrong for a few addresses in a hundred and as old as your release. A header of your CDN wins if you name one. No regions, no cities |
 | Tested SDKs | posthog-js and posthog-node. Others speak the same protocol but were not tried |
 | Tested browsers | The script in Chrome and WebKit, the web pages in Chrome |
 | MCP sign-in | A token. No OAuth, so clients that insist on it cannot connect |
@@ -120,7 +120,8 @@ scripts/check.sh                        # types, lint and tests
 scripts/e2e.sh                          # the built program, driven by real SDKs, MCP clients and a browser
 scripts/ui.sh                           # its web pages in Chrome
 scripts/build.sh out                    # what a release holds
+node scripts/build-geo.mjs              # fetches the newest table of countries, which then belongs into a commit
 deploy/smoke.sh program out/bloodhog    # start, first login, hand-over, kill, backup, restore
 ```
 
-Please report security problems as [SECURITY.md](SECURITY.md) says. Licence: [MIT](LICENSE).
+Please report security problems as [SECURITY.md](SECURITY.md) says. Licence: [MIT](LICENSE). The table of countries is in the public domain, see [docs/self-hosting.md](docs/self-hosting.md#countries).
