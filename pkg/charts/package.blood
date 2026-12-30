@@ -1,0 +1,7 @@
+/// Charts as strings of SVG and HTML: the same for the server, the browser and exports. Colours, sizes
+/// and fonts come from the page's style sheet, and nothing here writes a `style` attribute, so a strict
+/// Content-Security-Policy holds.
+Package {
+    name: "charts"
+    caps: []
+}

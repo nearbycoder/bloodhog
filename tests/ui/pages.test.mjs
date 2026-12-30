@@ -1,0 +1,273 @@
+// Drives the pages in a real Chrome, as somebody who uses them. Run it with scripts/ui.sh.
+import assert from 'node:assert/strict'
+import { after, before, test } from 'node:test'
+import { OWNER, PASSWORD, SETUP, Server, wait } from '../e2e/lib/server.mjs'
+import { Browser } from './browser.mjs'
+import { PAGES, signIn, STICKS_OUT, UNCLEAR } from './pages.mjs'
+import { seed } from './seed.mjs'
+
+let b, s, keys, page
+
+before(async () => {
+  ;[b, s] = await Promise.all([Browser.start(), Server.start()])
+  await s.login()
+  keys = (await seed(s.url, s.token, { days: 60 })).keys
+  page = await b.page()
+  await signIn(page, s.url, OWNER, PASSWORD)
+})
+
+after(async () => {
+  await b?.stop()
+  await s?.remove()
+})
+
+const event = (key, name, properties = {}, more = {}) => s.post('/v1/events', { batch: [{ event: name, distinct_id: 'visitor-of-a-test', properties, ...more }] }, { authorization: `Bearer ${key}` })
+const clean = p => { const all = p.problems.splice(0); assert.deepEqual(all, []) }
+
+test('from the setup token to the first event of a new site', async () => {
+  const fresh = await Server.start()
+  const p = await b.page()
+  try {
+    await p.go(`${fresh.url}/sites/anything`)
+    assert.equal(await p.run('location.pathname'), '/setup')
+    const fill = async token => {
+      await p.run(`for (const e of document.querySelectorAll('form input:not([type=hidden])')) e.value = ''`)
+      await p.fill('input[name=token]', token)
+      await p.fill('input[name=email]', OWNER)
+      await p.fill('input[name=password]', PASSWORD)
+      await p.after(() => p.click('main form button'))
+    }
+    await fill('a-wrong-setup-token')
+    assert.match(await p.text('.note.bad'), /setup token/i)
+    assert.equal(await p.run(`document.querySelector('input[name=email]').value`), OWNER, 'what was typed is kept')
+    assert.equal(await p.run(`document.querySelector('input[name=password]').value`), '')
+    p.problems.length = 0
+    await fill(SETUP)
+    assert.match(await p.text('h1'), /first site/i)
+
+    // A name that gives no id is refused with a way out.
+    await p.fill('input[name=name]', '—')
+    await p.after(() => p.click('main form .button'))
+    assert.ok(await p.text('.note.bad'))
+    p.problems.length = 0
+    await p.run(`document.querySelector('input[name=name]').value = ''`)
+    await p.fill('input[name=name]', 'My <b>app</b>')
+    await p.fill('input[name=domain]', 'app.example')
+    await p.click('input[value=cookieless]')
+    await p.after(() => p.click('main form .button'))
+    assert.match(await p.text('h1'), /^My <b>app<\/b> is ready/)
+    const snippet = await p.text('.copy pre')
+    const key = /bhp_[\w-]+/.exec(snippet)[0]
+    assert.ok(snippet.includes(`api_host: '${fresh.url}'`), snippet)
+    assert.match(await p.text('.wait'), /Waiting for the first event/)
+
+    const sent = await fresh.post('/i', { api_key: key, event: 'job_finished', distinct_id: 'user-1' })
+    assert.equal(sent.status, 200)
+    await p.until(`document.querySelector('.wait.done')`, 9_000)
+    assert.match(await p.text('.wait'), /first event is here/)
+    // It has its answer, so it stops asking.
+    const asked = `performance.getEntriesByType('resource').filter(e => e.name.includes('/ui/wait/')).length`
+    const n = await p.run(asked)
+    await wait(4_600)
+    assert.equal(await p.run(asked), n)
+    await p.after(() => p.click('.wait .button'))
+    assert.match(await p.text('.stats'), /Events\s*1/)
+    clean(p)
+  } finally {
+    p.close()
+    await fresh.remove()
+  }
+})
+
+test('every page fits wide and narrow, names its fields and breaks no rule of its policy', async () => {
+  for (const width of [1440, 768, 390, 320]) {
+    await page.look({ width })
+    for (const [name, where] of PAGES) {
+      await page.go(s.url + where)
+      assert.equal(await page.run('location.pathname'), where.split('?')[0], 'still signed in')
+      assert.deepEqual(await page.run(STICKS_OUT), [], `${name} at ${width}`)
+      if (width === 1440) assert.deepEqual(await page.run(UNCLEAR), [], name)
+      if (name === 'not-found') page.problems.length = 0
+    }
+  }
+  await page.look()
+  clean(page)
+})
+
+test('a site that counts views never speaks of visitors and has no report it cannot answer', async () => {
+  await page.go(`${s.url}/sites/orbit-drop`)
+  const text = await page.text('main')
+  assert.doesNotMatch(text, /visitor|bounce|visits|people/i)
+  assert.match(text, /Views\s+[\d,]{4,}/)
+  assert.match(text, /Views per day/)
+  await page.go(`${s.url}/reports?kind=retention&site=orbit-drop&e=play_click`)
+  assert.match(await page.text('main'), /views only/)
+  page.problems.length = 0
+  await page.go(`${s.url}/sites/fieldnotes`)
+  assert.match(await page.text('main'), /Visitors per day/)
+})
+
+test('the chart tells its values to a pointer, to the keyboard and in a table', async () => {
+  await page.go(`${s.url}/sites/fieldnotes`)
+  assert.equal(await page.text('.tip'), null)
+  const box = await page.box('.over')
+  await page.move(box.x + box.w * 0.5, box.y + 90)
+  await page.until(`document.querySelector('.tip')`)
+  const middle = await page.text('.tip')
+  assert.match(middle, /\w{3}, \w{3} \d+/)
+  assert.match(middle, /\d+\s+Visitors/)
+  // The box stands beside the line it speaks about, and within the plot, at both ends too.
+  for (const width of [1440, 390]) {
+    await page.look({ width })
+    for (const part of [0.02, 0.3, 0.6, 0.98]) {
+      const plot = await page.box('.over')
+      const x = plot.x + plot.w * part
+      await page.move(x, plot.y + 60)
+      await page.until(`Math.abs((document.querySelector('.cu line')?.getBoundingClientRect().x ?? 0) - ${x}) < ${plot.w / 20}`)
+      const tip = await page.box('.tip')
+      const gap = part < 0.5 ? tip.x - x : x - (tip.x + tip.w)
+      assert.ok(gap > -plot.w / 25 && gap < 60, `the box is ${gap} px from the line at ${part} of ${width}`)
+      assert.equal(await page.run(`[...document.querySelectorAll('.tip .k')].filter(e => e.scrollWidth > e.clientWidth + 1).length`), 0)
+      assert.ok(tip.x >= 0 && tip.x + tip.w <= width, `the box is cut off at ${part} of ${width}`)
+    }
+  }
+  await page.look()
+  await page.move(5, 5)
+  await page.until(`getComputedStyle(document.querySelector('.tip')).visibility === 'hidden'`)
+
+  await page.run(`document.querySelector('.over').focus()`)
+  await page.key('Escape')
+  await page.until(`!document.querySelector('.tip')`)
+  await page.key('ArrowLeft')
+  await page.until(`document.querySelector('.tip')`)
+  assert.match(await page.text('.tip'), /so far/, 'the first press shows the newest day')
+  await page.key('ArrowLeft')
+  await page.until(`!document.querySelector('.tip').innerText.includes('so far')`)
+  const picked = await page.text('.tip')
+  const spoken = await page.run(`document.querySelector('.over').getAttribute('aria-valuetext')`)
+  const value = /(\d+)\s+Visitors/.exec(picked)[1]
+  assert.ok(spoken.includes(`${value} Visitors`), spoken)
+  const day = picked.split('\n')[0].trim()
+  const row = await page.run(`[...document.querySelectorAll('.nums tbody tr')].find(r => r.cells[0].textContent.startsWith(${JSON.stringify(day)})).cells[1].textContent`)
+  assert.equal(row, value)
+  await page.key('Escape')
+  await page.until(`!document.querySelector('.tip')`)
+  clean(page)
+})
+
+test('a site is found while typing, also by its domain, and nothing found says so', async () => {
+  await page.go(`${s.url}/`)
+  const names = `[...document.querySelectorAll('.site')].filter(e => e.offsetParent).map(e => e.innerText)`
+  assert.equal((await page.run(names)).length, 8)
+  await page.fill('input[name=q]', 'orbitdrop.ex')
+  await page.until(`${names}.length === 1`)
+  assert.deepEqual(await page.run(names), ['Orbit Drop'])
+  await page.type('zzz')
+  await page.until(`${names}.length === 0`)
+  assert.match(await page.text('main'), /no site|nothing/i)
+  await page.after(() => page.key('Enter'))
+  assert.match(await page.run('location.search'), /q=orbitdrop\.exzzz/)
+  clean(page)
+})
+
+test('live numbers move by themselves, and what an event says is only text', async () => {
+  await page.go(`${s.url}/sites/lantern`)
+  const evil = '<img src=x onerror=alert(1)>'
+  assert.equal((await event(keys.lantern, evil, { $current_url: 'https://lantern.example/<script>alert(2)</script>', $referrer: 'https://"><svg onload=alert(3)>.example/' }, { source: 'web' })).status, 200)
+  await page.until(`document.querySelector('.live').innerText.includes(${JSON.stringify(evil)})`, 14_000)
+  await page.go(`${s.url}/sites/lantern?from=today`)
+  assert.ok((await page.text('main')).includes(evil))
+  assert.equal(await page.run(`document.querySelectorAll('main img, main script, main [onerror], main [onload]').length`), 0)
+  await page.go(`${s.url}/reports?site=lantern&e=${encodeURIComponent('"><script>alert(4)</script>')}&from=today`)
+  assert.equal(await page.run(`document.querySelectorAll('main script').length`), 0)
+  page.problems.splice(0).forEach(p => assert.doesNotMatch(p, /Content Security Policy/))
+})
+
+test('without the script the numbers, the filters and the forms still work', async () => {
+  const p = await b.page({ script: false })
+  // Reading the page needs its own script, so this asks the server for the same page.
+  const cookie = (await page.send('Network.getCookies', { urls: [s.url] })).cookies.map(c => `${c.name}=${c.value}`).join('; ')
+  const get = async where => (await fetch(s.url + where, { headers: { cookie, accept: 'text/html' } })).text()
+  const site = await get('/sites/fieldnotes')
+  assert.match(site, /<table class="nums">/)
+  assert.match(site, /<path class="l s1"/)
+  assert.match(site, /href="\/sites\/fieldnotes\?from=7d"/)
+  assert.match(await get('/?q=kite'), />Kite</)
+  assert.doesNotMatch(await get('/?q=kite'), />Fieldnotes</)
+  assert.match(await get('/sites/new-idea/install'), /<noscript>.*Check again/)
+  await signInWithoutScript(p)
+  p.close()
+})
+
+async function signInWithoutScript(p) {
+  await p.go(`${s.url}/login`)
+  // Keys only: the first field has the focus already.
+  await p.type(OWNER)
+  await p.key('Tab')
+  await p.type(PASSWORD)
+  await p.after(() => p.key('Enter'))
+  const { entries, currentIndex } = await p.send('Page.getNavigationHistory')
+  assert.equal(new URL(entries[currentIndex].url).pathname, '/')
+}
+
+test('a filter from a list narrows everything and can be taken away', async () => {
+  await page.go(`${s.url}/sites/fieldnotes?compare=no`)
+  const all = await page.text('.stat strong')
+  await page.after(() => page.run(`[...document.querySelectorAll('.tab a.cut')].find(a => a.innerText === '/pricing').click()`))
+  assert.match(await page.text('.chip'), /page=\/pricing/)
+  assert.notEqual(await page.text('.stat strong'), all)
+  await page.after(() => page.click('.chip'))
+  assert.equal(await page.text('.stat strong'), all)
+  await page.go(`${s.url}/sites/fieldnotes?where=nonsense`)
+  assert.match(await page.text('.note.bad'), /nonsense/)
+  assert.equal(await page.text('.stat strong'), all, 'the page stays usable')
+  page.problems.length = 0
+})
+
+test('a token is shown once with the command for Claude Code, and it works', async () => {
+  await page.go(`${s.url}/settings`)
+  await page.fill('input[name=name]', 'Claude Code')
+  await page.after(() => page.click('main form.form .button'))
+  const text = await page.text('.note.good')
+  const token = /bh_[\w-]+/.exec(text)[0]
+  assert.ok(text.includes(`claude mcp add --transport http bloodhog ${s.url}/mcp --header "Authorization: Bearer ${token}"`), text)
+  const ask = () => s.post('/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream' })
+  assert.equal((await ask()).status, 200)
+  await page.go(`${s.url}/settings`)
+  assert.ok(!(await page.run('document.documentElement.outerHTML')).includes(token))
+  await page.after(() => page.run(`document.querySelector('[aria-label="Revoke Claude Code"]').click()`))
+  assert.match(await page.text('.note.good'), /revoked/)
+  assert.equal((await ask()).status, 401)
+  clean(page)
+})
+
+test('deleting a site asks once more and names what goes', async () => {
+  await s.site('short-lived')
+  await page.go(`${s.url}/sites/short-lived/settings`)
+  await page.after(() => page.run(`[...document.querySelectorAll('button')].find(b => b.innerText.startsWith('Delete')).click()`))
+  assert.match(await page.text('main'), /delete short-lived/i)
+  assert.equal((await page.run(`fetch('/sites/short-lived').then(r => r.status)`)), 200, 'nothing is gone yet')
+  await page.after(() => page.run(`[...document.querySelectorAll('button')].find(b => b.innerText === 'Delete it for good').click()`))
+  assert.match(await page.text('.note.good'), /deleted/)
+  assert.equal(await page.run(`fetch('/sites/short-lived').then(r => r.status)`), 404)
+  page.problems.length = 0
+})
+
+test('somebody who may only read sees no way to change things, and is refused when they try', async () => {
+  await s.op('schema')
+  const made = await fetch(`${s.url}/api/v1/login`, { method: 'POST', body: JSON.stringify({ email: OWNER, password: PASSWORD }), headers: { 'content-type': 'application/json' } })
+  const cookie = made.headers.get('set-cookie').split(';')[0]
+  const add = await fetch(`${s.url}/settings/people`, { method: 'POST', redirect: 'manual', body: new URLSearchParams({ do: 'add', email: 'reader@example.com', password: 'another long password', role: 'viewer', sites: 'kite' }), headers: { cookie, origin: s.url } })
+  assert.equal(add.status, 303)
+  const p = await b.page()
+  await signIn(p, s.url, 'reader@example.com', 'another long password')
+  assert.deepEqual(await p.run(`[...document.querySelectorAll('.site')].map(e => e.innerText)`), ['Kite'])
+  assert.doesNotMatch(await p.text('main'), /Add a site/)
+  await p.go(`${s.url}/sites/kite`)
+  assert.doesNotMatch(await p.text('main'), /Newest events/, 'single events need persons:read')
+  assert.equal(await p.run(`fetch('/sites/fieldnotes').then(r => r.status)`), 404)
+  assert.equal(await p.run(`fetch('/sites/kite/settings', { method: 'POST', body: new URLSearchParams({ do: 'archive' }) }).then(r => r.status)`), 403)
+  await p.after(() => p.click('.who button'))
+  assert.equal(await p.run('location.pathname'), '/login')
+  p.close()
+})

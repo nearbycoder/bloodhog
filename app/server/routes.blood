@@ -64,4 +64,5 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Post, "/api/v1/members", R_MEMBER_SET, api)?
     b.add_with_plan(.Post, "/api/v1/backup", R_BACKUP, api)?
     b.add_with_plan(.Post, "/mcp", R_MCP, api)?
+    add_page_routes(mut b)?
 }

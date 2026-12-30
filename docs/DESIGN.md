@@ -25,16 +25,20 @@ This document is binding. If code needs to differ, change this file in the same 
 | `pkg/ops` | `ops` | from store | operation structs and handlers, permission checks, query admission |
 | `pkg/charts` | `charts` | none | SVG/HTML string charts used by UI and exports |
 | `app/server` | `server` | host | HTTP, the two worker pools, jobs, signing in, MCP over HTTP, static assets, UI pages |
-| `app/ui`, `app/wasm` | `ui`, `island` | none | pages and the WASM island on blood-web |
+| `app/ui`, `app/wasm` | `ui`, `island` | none | pages, and the one WASM module with their four live parts, on blood-web |
+| `app/assets` | `assets` | none | style sheet, icon, blood-web's three small scripts, and `files.blood`, which holds all of them and the module, packed |
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
-| `js/` | | | the browser tracker, the only hand-written JavaScript |
+| `js/` | | | the browser tracker, the only JavaScript written for this project that a browser runs |
 | `deploy/` | | | Dockerfile, compose files, smoke test |
 | `tests/e2e/` | | | the built program driven from outside by posthog-node, recorded posthog-js bodies, the MCP SDKs, REST and the CLI, checked against a count made in the test |
+| `tests/ui/` | | | the pages in a real headless Chrome with made-up traffic, and `shots.mjs`, which takes pictures of all of them |
 | `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
-`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node and, the first time, npm.
+`scripts/check.sh` runs check, lint and tests, and must pass before a commit. `scripts/e2e.sh` builds the program and runs `tests/e2e`; it needs Node and, the first time, npm. `scripts/ui.sh` does the same with `tests/ui`; it needs Node and a Chrome.
+
+`node scripts/build-ui.mjs` writes `app/assets/files.blood` and must run after a change to the style sheet, the live parts, `pkg/charts` or `app/wasm`; it needs `wasm-ld` from LLVM. The result is committed, so building the server needs no second target, and `scripts/check.sh` fails when it is older than its sources.
 
 Files stay under 800 lines. Packages without caps stay pure so they test fast and can compile to WASM.
 
@@ -144,6 +148,17 @@ Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`
 - Settings come from the environment, and the options of `serve` win: `PORT` or `BLOODHOG_PORT`, `BLOODHOG_DATA`, `BLOODHOG_URL`, `BLOODHOG_SETUP_TOKEN`, `BLOODHOG_PROXY_HOPS`, `BLOODHOG_COUNTRY_HEADER`, `BLOODHOG_SECURE_COOKIES`, `BLOODHOG_LOCK_WAIT_S`, `BLOODHOG_INGEST_WORKERS`, `BLOODHOG_QUERY_WORKERS`, `BLOODHOG_QUERIES`, `BLOODHOG_QUERY_MB`, `BLOODHOG_IP_PER_SEC`, `BLOODHOG_IP_BURST`, `BLOODHOG_KEY_PER_SEC`, `BLOODHOG_KEY_BURST`, `BLOODHOG_BACKUP_KEEP`. A value that cannot be read stops the start and is named.
 
 The CLI reads its address and token from `BLOODHOG_URL` and `BLOODHOG_TOKEN`, or from the file `login` writes with mode 0600. Secrets come from a hidden prompt or stdin, never from the command line. It exits with 0 when the server did it, 1 when the server refused, and 3 when there was no usable answer.
+
+## Pages
+
+- Addresses: `/` (all sites), `/sites/{site}`, `/sites/{site}/install`, `/sites/{site}/settings`, `/new`, `/reports`, `/settings` (API tokens), `/settings/people`, `/setup`, `/login`. Range, filters, environment and the chosen number are in the query string, so every view can be kept and shared. `/ui/...` answers parts of a page to its own script.
+- The query pool answers them, so a page never delays an event. Pages call `pkg/ops` like an agent does, with the rights of the signed-in user. `pkg/ops/board.blood` adds what an answer in text cannot give: several reports in one slot, where a refused one costs only its own panel, and typed facts about a site.
+- **Every page is complete without a script.** Links and forms do everything; each chart has its numbers as a table. The module (93 KB packed) adds four parts: values of a chart by pointer and arrow keys, the live panel, finding a site while typing, and a sign that a page is loading. Copy buttons come from blood-web.
+- A form posts to its own page and is refused unless `Origin` or `Sec-Fetch-Site` says it comes from there. When it worked the reader is sent on; when not, the page returns with what was typed, except a password. Deleting a site and making a key ask once more with the confirm token of `sites_write`.
+- The content policy allows only files of this server: no inline script or style, no frame, no form to elsewhere. The module needs `wasm-unsafe-eval`. So a place on a chart is an SVG attribute or a class, never a style. A page with a new secret is not compressed. Files have the hash of their content in the address and are kept for a year.
+- Text from outside is escaped by blood-web, or by `charts.esc` in the markup of charts and lists. No other markup is inserted.
+- A site in `views` mode says "views" everywhere, and has no visitors, visits, bounce rate, funnel or retention to click on. A site whose events have no page views, such as a backend, has no panels for sources, pages and devices. Countries appear only once one is known.
+- The last point of a chart is dotted when its period is not over, and so is the last point of the period before, which ends at the same time of day. Changes have no colour, because more is not always better.
 
 ## Client side
 

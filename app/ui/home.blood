@@ -1,0 +1,236 @@
+/// All sites at once: who grew, who fell, and whether everything still sends.
+namespace ui
+
+/// A site as the list of all sites knows it.
+@derive(Eq, Show)
+pub struct SiteBrief {
+    pub site: core.Site
+    pub mode: core.IdMode
+    pub last: Option<i64> = .None
+}
+
+/// What the list is limited to and how it is ordered.
+@derive(Eq, Show)
+pub struct Shelf {
+    pub q: str = ""
+    pub tag: str = ""
+    /// visitors, change, revenue, errors, events, conversions or name
+    pub sort: str = "visitors"
+}
+
+pub struct HomePage {
+    pub look: Look
+    pub shelf: Shelf
+    /// The answer of `overview` for the sites below.
+    pub table: core.Answer
+    /// The sites that `shelf` lets through.
+    pub sites: Vec<SiteBrief>
+    /// Tags of all sites.
+    pub tags: Vec<str>
+    /// How many sites there are without `shelf`.
+    pub all: u64
+    pub sparks: Sparks
+    pub now: i64
+    pub may_add: bool
+    pub note: Option<Note> = .None
+}
+
+/// A value for each day and site, for whatever each site is measured by.
+pub struct Sparks {
+    pub people: Option<core.Report> = .None
+    pub views: Option<core.Report> = .None
+    pub events: Option<core.Report> = .None
+}
+
+/// The three questions behind the small lines. A site shows only one of them.
+pub fn spark_questions(slugs: Vec<str>, l: Look) -> Vec<(Ask, core.Query)> {
+    let base = core.Query { kind: .Trend, sites: slugs.clone(), env: l.env, from: l.from.clone(), to: l.to.clone(), by: .Some("site"), interval: spark_interval(l), limit: 200 }
+    [
+        (.People, base.clone()),
+        (.Visits, core.Query { measure: "events", events: ["$$pageview", "$$screen"], ..base.clone() }),
+        (.All, core.Query { measure: "events", ..base.clone() }),
+    ]
+}
+
+/// Split by site, a query has one number for the whole range unless it is told otherwise.
+priv fn spark_interval(l: Look) -> core.Interval {
+    match l.from { "today" | "24h" => .Hour, "365d" => .Week, _ => .Day }
+}
+
+pub fn Shelf.read(f: web.Form) -> Shelf { Shelf { q: given(f, "q", ""), tag: given(f, "tag", ""), sort: given(f, "sort", "visitors") } }
+
+pub fn Shelf.takes(s: Shelf, x: core.Site) -> bool {
+    if !s.tag.is_empty() && !x.tags.contains(s.tag) { return false }
+    let part = std.text.ascii_lower_str(s.q)
+    if part.is_empty() { return true }
+    let all: Vec<str> = [x.slug.clone(), x.name.clone()]
+    for d in x.domains { all.push(d.text()) }
+    for t in x.tags { all.push(t.clone()) }
+    all.any({ t => std.text.ascii_lower_str(t).contains(part) })
+}
+
+priv fn home_href(l: Look, s: Shelf, path: str = "/") -> str {
+    let out = l.pairs()
+    out.push(("tag", s.tag.clone()))
+    if s.sort != "visitors" { out.push(("sort", s.sort.clone())) }
+    out.push(("q", s.q.clone()))
+    address(path, out)
+}
+
+pub fn home_page(f: Frame, p: HomePage) -> Vec<u8> {
+    page(f, "Sites") { v =>
+        let sub = if p.table.cols.is_empty() { "" } else { home_dates(p) }
+        heading(mut v, "Sites", sub) { v => if p.may_add { go(mut v, "/new", "Add a site") } }
+        notice(mut v, p.note)
+        if p.all == 0 {
+            v.div(class: "none big") { v =>
+                v.h2 { v => v.text("No sites yet") }
+                v.p { v => v.text("A site is one website, app or service. Each gets its own key, its own numbers and its own privacy setting.") }
+                if p.may_add { go(mut v, "/new", "Add the first one") } else { v.p(class: "sub") { v => v.text("Ask an owner to add one, or to let you see one.") } }
+            }
+            return
+        }
+        v.div(class: "controls") { v =>
+            let src = f.module()
+            // Ranges keep the search, and the search keeps the range.
+            let choices = range_choices(p.look, "/")
+            for i in 0..choices.len() { choices[i].href = home_href(p.look.over(RANGES[i].0), p.shelf) }
+            v.island(busy_part().with(BusyProps { label: "Range", choices }), src: src)
+            ask(mut v, "/", "find") { v =>
+                keep(mut v, p.look, "")
+                if !p.shelf.tag.is_empty() { hidden(mut v, "tag", p.shelf.tag) }
+                if p.shelf.sort != "visitors" { hidden(mut v, "sort", p.shelf.sort) }
+                let url = home_href(p.look, Shelf { q: "", ..p.shelf.clone() }, "/ui/sites")
+                v.island(finder_part().with(FinderProps { url: "$url${if url.contains("?") { "&" } else { "?" }}", text: p.shelf.q.clone() }), src: src, class: "finder-box")
+            }
+            for t in p.tags {
+                let on = t == p.shelf.tag
+                v.link(home_href(p.look, Shelf { tag: if on { "" } else { t.clone() }, ..p.shelf.clone() }), class: if on { "chip on" } else { "chip" }) { v =>
+                    if on { v.attr("aria-current", "true") }
+                    v.text(t)
+                }
+            }
+        }
+        v.div(id: "sites") { v => site_table(mut v, p) }
+    }
+}
+
+priv fn home_dates(p: HomePage) -> str {
+    let n = p.sites.len()
+    "$n ${if n == 1 { "site" } else { "sites" }}${if n < p.all { " of ${p.all}" } else { "" }}. Change is against the same time before"
+}
+
+/// The table alone, for the search that runs while typing.
+pub fn home_rows(p: HomePage) -> str { web.render_html { v => site_table(mut v, p) } }
+
+priv fn cell_of(a: core.Answer, slug: str, col: str) -> core.Cell {
+    let at = a.cols.find_index({ c => c == col }) ?? return .Empty
+    for r in a.rows { if r[0].text() == slug { return r[at].clone() } }
+    .Empty
+}
+
+priv fn has_col(a: core.Answer, col: str) -> bool { a.cols.any({ c => c == col }) }
+
+priv const SITE_COLUMNS: [(str, str, str); 7] = [
+    ("sessions", "Visits", ""),
+    ("views", "Views", ""),
+    ("conversions", "Conversions", "conversions"),
+    ("rate", "Rate", ""),
+    ("revenue", "Revenue", "revenue"),
+    ("events", "Events", "events"),
+    ("errors", "Errors", "errors"),
+]
+
+priv fn site_table(mut v: web.View<web.Empty>, p: HomePage) {
+    if p.sites.is_empty() {
+        nothing(mut v, "No site matches.", "The search looks at names, ids, domains and tags.")
+        return
+    }
+    let cols = [i for i in 0..SITE_COLUMNS.len() if has_col(p.table, SITE_COLUMNS[i].0)]
+    v.el("table", class: "sites") { v =>
+        v.el("thead") { v =>
+            v.el("tr") { v =>
+                sort_column(mut v, p, "Site", "name", "")
+                v.el("th", class: "line") { v => say(mut v, "span", "sr", "Over time") }
+                sort_column(mut v, p, "Visitors or views", "visitors", "")
+                sort_column(mut v, p, "Change", "change", "")
+                for i in cols { sort_column(mut v, p, SITE_COLUMNS[i].1, SITE_COLUMNS[i].2, "c-${SITE_COLUMNS[i].0}") }
+                sort_column(mut v, p, "Last event", "", "c-last")
+            }
+        }
+        v.el("tbody") { v =>
+            for r in p.table.rows {
+                let .Some(b) = p.sites.find({ x => x.site.slug == r[0].text() }) else { continue }
+                site_row(mut v, p, b, cols)
+            }
+        }
+    }
+    // The rows say themselves which sites count views, and the settings are a click away.
+    let notes = [n.clone() for n in p.table.notes if !n.contains("sites_write") && !n.contains("count views only") && !n.contains("counts views only")]
+    if !notes.is_empty() { v.ul(class: "notes") { v => for n in notes { say(mut v, "li", "", sentence(n.replace("@convert", "the goal @convert"))) } } }
+}
+
+priv fn sort_column(mut v: web.View<web.Empty>, p: HomePage, text: str, sort: str, class: str) {
+    v.el("th", class: class) { v =>
+        v.attr("scope", "col")
+        if sort.is_empty() {
+            v.text(text)
+            return
+        }
+        let on = p.shelf.sort == sort
+        if on { v.attr("aria-sort", if sort == "name" { "ascending" } else { "descending" }) }
+        v.link(home_href(p.look, Shelf { sort: sort.clone(), ..p.shelf.clone() }), class: if on { "on" } else { "" }) { v => v.text(text) }
+    }
+}
+
+priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, b: SiteBrief, cols: Vec<u64>) {
+    let slug = b.site.slug.clone()
+    let blind = b.mode is .Views
+    let people = cell_of(p.table, slug, "visitors").number() ?? 0.0
+    let views = cell_of(p.table, slug, "views").number() ?? 0.0
+    let events = cell_of(p.table, slug, "events").number() ?? 0.0
+    // A backend has neither, so it is measured by its events.
+    let quiet = people == 0.0 && views == 0.0 && events > 0.0
+    let (count, unit) = if quiet { (events, "events") } else if blind { (views, "views") } else { (people, "visitors") }
+    let line: Option<core.Report> = if quiet { p.sparks.events.clone() } else if blind { p.sparks.views.clone() } else { p.sparks.people.clone() }
+    let silent = events == 0.0
+    v.el("tr", class: if silent { "silent" } else { "" }) { v =>
+        v.el("th") { v =>
+            v.attr("scope", "row")
+            v.link(p.look.href("/sites/$slug"), class: "site") { v => v.text(b.site.name) }
+            v.span(class: "soft") { v => v.text(std.text.join([d.text() for d in b.site.domains], ", ")) }
+        }
+        v.el("td", class: "line") { v => markup(mut v, "spark", charts.spark(spark_points(line, slug), p.look.to == "now")) }
+        v.el("td", class: "big") { v =>
+            v.text(charts.Unit.Count.full(count))
+            say(mut v, "small", "", " $unit")
+        }
+        say(mut v, "td", "soft c-change", if quiet { "" } else { cell_change(cell_of(p.table, slug, "change")) })
+        for i in cols {
+            let name = SITE_COLUMNS[i].0
+            let c = cell_of(p.table, slug, name)
+            say(mut v, "td", "c-$name", match c { .Int(n) => charts.grouped(n.to_u64()), .Cash(m) => money(m), .Share(x) => charts.Unit.Share.full(x), _ => c.text() })
+        }
+        v.el("td", class: "soft c-last") { v => match b.last {
+            .Some(at) => v.text(ago(at, p.now)),
+            .None => v.link("/sites/$slug/install") { v => v.text("never, install it") },
+        } }
+    }
+}
+
+priv fn cell_change(c: core.Cell) -> str {
+    let .Share(x) = c else { return "" }
+    if x < 0.0005 && x > -0.0005 { return "no change" }
+    "${if x > 0.0 { "▲" } else { "▼" }} ${charts.Unit.Share.full(if x < 0.0 { 0.0 - x } else { x })}"
+}
+
+/// The values of one site. Page views and screens are two series that add up, since both are events.
+priv fn spark_points(r: Option<core.Report>, slug: str) -> Vec<f64> {
+    let .Some(t) = trend_of(r) else { return [] }
+    let out: Vec<f64> = [0.0f64 for _ in t.buckets]
+    for s in t.series {
+        if s.key != core.Slice.Is(slug.clone()) { continue }
+        for i in 0..std.num.min(out.len(), s.points.len()) { out[i] = out[i] + (s.points[i].number() ?? 0.0) }
+    }
+    out
+}

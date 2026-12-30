@@ -48,7 +48,7 @@ priv fn web(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core.Vi
     if splits_sites(p) { for x in ask.parts { let _ = words.add(x.site.slug) } }
     let blind = [x.site.slug.clone() for x in ask.parts if x.dataset.id_mode is .Views]
     if !blind.is_empty() {
-        notes.push("${std.text.join(blind, " ")} ${if blind.len() == 1 { "counts" } else { "count" }} views only: no visitors or visits, and converted is page loads")
+        notes.push("${std.text.join(blind, ", ")} ${if blind.len() == 1 { "counts" } else { "count" }} views only: no visitors or visits, and converted is page loads")
     }
     let now = rounds(mut r, ask, axis, false, mut words)?
     let before: Option<Rounds> = if p.compare is .None { .None } else { .Some(rounds(mut r, ask, axis, true, mut words)?) }

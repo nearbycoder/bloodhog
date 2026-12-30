@@ -1,0 +1,243 @@
+/// The frame around every page, and the small pieces pages are made of.
+namespace ui
+
+/// What the frame shows besides the page itself.
+@derive(Eq, Show)
+pub struct Frame {
+    /// Where the style sheet, the scripts and the module are, such as `/assets/3f2a9c`.
+    pub assets: str
+    /// The address of who is signed in. Empty before that.
+    pub who: str = ""
+    /// The part of the navigation this page belongs to: `sites`, `reports` or `settings`.
+    pub here: str = ""
+}
+
+/// The one WebAssembly module, with all parts.
+pub fn Frame.module(f: Frame) -> str { "${f.assets}/ui.wasm" }
+
+/// What just happened, or what went wrong.
+@derive(Eq, Show)
+pub struct Note {
+    pub good: bool = false
+    pub text: str
+    pub fix: str = ""
+}
+
+pub fn Note.of(e: core.Error) -> Note { Note { text: sentence(e.message), fix: sentence(e.fix) } }
+
+/// With a capital letter and a full stop, because errors are written for a line of a log.
+pub fn sentence(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    let first = t.byte(0)
+    let out = ""
+    if first >= 'a' && first <= 'z' {
+        out.push(std.text.ascii_upper_str(t[0..1].clone()))
+        out.push(t[1..])
+    } else { out.push(t) }
+    if !out.ends_with(".") && !out.ends_with("?") && !out.ends_with("!") { out.push(".") }
+    out
+}
+
+/// A whole page.
+pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+    let full = "$title · bloodhog"
+    let styles = "${f.assets}/style.css"
+    let icon = "${f.assets}/icon.svg"
+    let more: Vec<web.Tag> = [
+        web.Tag.meta("color-scheme", "light dark"),
+        web.Tag.meta("referrer", "same-origin"),
+        web.Tag.script("${f.assets}/blood-boot.min.js"),
+        web.Tag.script("${f.assets}/blood-tap.min.js"),
+    ]
+    web.page_bytes(web.Head { title: full, styles, icon, noindex: true, more }) { v =>
+        v.link("#main", class: "skip") { v => v.text("Skip to the content") }
+        v.header(class: "top") { v =>
+            v.link("/", class: "brand", label: "bloodhog, all sites") { v =>
+                markup(mut v, "mark", MARK)
+                v.span { v => v.text("bloodhog") }
+            }
+            if !f.who.is_empty() {
+                v.nav(class: "menu", label: "Main") { v =>
+                    menu(mut v, "/", "Sites", f.here == "sites")
+                    menu(mut v, "/reports", "Reports", f.here == "reports")
+                    menu(mut v, "/settings", "Settings", f.here == "settings")
+                }
+                v.el("form", class: "who") { v =>
+                    v.attr("method", "post")
+                    v.attr("action", "/logout")
+                    v.span(title: f.who) { v => v.text(f.who) }
+                    v.submit("Sign out", class: "plain")
+                }
+            }
+        }
+        v.main_el(id: "main") { v => body(mut v) }
+    }
+}
+
+/// A red thread through grey cloth: what the numbers of a site look like when they matter.
+priv const MARK: str = "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path class=\"m1\" d=\"M3 7h18M3 12h18M3 17h18\"/><path class=\"m2\" d=\"M3 17c4 0 4.500-9 8-9s2.500 7 5 7 2.500-5 5-9\"/></svg>"
+
+priv fn menu(mut v: web.View<web.Empty>, href: str, text: str, on: bool) {
+    v.link(href, class: if on { "on" } else { "" }) { v =>
+        if on { v.attr("aria-current", "page") }
+        v.text(text)
+    }
+}
+
+/// Title, what it is about, and what can be done, in one row.
+priv fn heading(mut v: web.View<web.Empty>, title: str, sub: str, side: (mut web.View<web.Empty>) -> ()) {
+    v.div(class: "head") { v =>
+        v.div { v =>
+            v.h1 { v => v.text(title) }
+            if !sub.is_empty() { v.p(class: "sub") { v => v.text(sub) } }
+        }
+        v.div(class: "side") { v => side(mut v) }
+    }
+}
+
+priv fn notice(mut v: web.View<web.Empty>, n: Option<Note>) {
+    let .Some(x) = n else { return }
+    v.div(class: if x.good { "note good" } else { "note bad" }, role: if x.good { "status" } else { "alert" }) { v =>
+        v.p { v =>
+            v.el("strong") { v => v.text(x.text) }
+            if !x.fix.is_empty() { v.text(" ${x.fix}") }
+        }
+    }
+}
+
+/// Text of a kind, such as `say(mut v, "small", "", "12 sites")`.
+priv fn say(mut v: web.View<web.Empty>, tag: str, class: str, text: str) { v.el(tag, class: class) { v => v.text(text) } }
+
+/// A way to somewhere else that looks like a button.
+priv fn go(mut v: web.View<web.Empty>, href: str, text: str, class: str = "button") { v.link(href, class: class) { v => v.text(text) } }
+
+priv fn panel(mut v: web.View<web.Empty>, title: str, class: str, body: (mut web.View<web.Empty>) -> ()) {
+    let all = "panel $class"
+    v.section(class: all, label: title) { v =>
+        v.h2 { v => v.text(title) }
+        body(mut v)
+    }
+}
+
+/// Nothing to show, and why.
+priv fn nothing(mut v: web.View<web.Empty>, text: str, more: str = "") {
+    v.div(class: "none") { v =>
+        v.p { v => v.text(text) }
+        if !more.is_empty() { v.p(class: "sub") { v => v.text(more) } }
+    }
+}
+
+/// A report that failed keeps its place, so the others stay where they are.
+priv fn failed(mut v: web.View<web.Empty>, e: core.Error) {
+    v.div(class: "none bad", role: "alert") { v =>
+        v.p { v => v.text(sentence(e.message)) }
+        v.p(class: "sub") { v => v.text(sentence(e.fix)) }
+    }
+}
+
+/// Text that is meant to be copied, with a button that does it.
+priv fn copyable(mut v: web.View<web.Empty>, text: str, name: str) {
+    v.div(class: "copy") { v =>
+        v.pre(tab: .Yes, label: name, role: "region") { v => v.code { v => v.text(text) } }
+        v.el("button", class: "small") { v =>
+            v.attr("type", "button")
+            v.tap(.Copy { text: text.clone(), done: "Copied" })
+            v.text("Copy")
+        }
+    }
+}
+
+/// `11,786.00 EUR`
+priv fn money(m: core.Money) -> str {
+    let text = m.amount()
+    let below = text.starts_with("-")
+    let plain: str = if below { text[1..].clone() } else { text.clone() }
+    let parts = plain.split(".")
+    let whole: u64 = std.num.parse_u64(parts[0]) ?? return m.to_text()
+    "${if below { "-" } else { "" }}${charts.grouped(whole)}${if parts.len() > 1 { ".${parts[1]}" } else { "" }} ${m.currency}"
+}
+
+// ── Forms ────────────────────────────────────────────────────────────────────────────────────────────
+
+priv struct Input {
+    /// text, email, password, date, number or search
+    kind: view str = "text"
+    help: view str = ""
+    place: view str = ""
+    /// What a browser may fill in, such as `current-password`.
+    fill: view str = "off"
+    /// The id of a list of suggestions.
+    list: view str = ""
+    needed: bool = false
+    focus: bool = false
+}
+
+/// The label holds its field, so a form can be on a page several times.
+priv fn input(mut v: web.View<web.Empty>, name: str, label: str, value: str, o: Input = Input {}) {
+    let hint = "h-$name"
+    v.div(class: "field") { v =>
+        v.label { v =>
+            v.span { v => v.text(label) }
+            v.el("input", autofocus: o.focus) { v =>
+                v.attr("type", o.kind)
+                v.attr("name", name)
+                v.attr("autocomplete", o.fill)
+                if o.kind != "password" { v.value(value) }
+                if !o.place.is_empty() { v.attr("placeholder", o.place) }
+                if !o.list.is_empty() { v.attr("list", o.list) }
+                if o.needed { v.attr("required", "") }
+                if !o.help.is_empty() { v.attr("aria-describedby", hint) }
+                if o.kind == "text" { v.attr("spellcheck", "false") }
+            }
+        }
+        if !o.help.is_empty() { v.p(class: "hint", id: hint) { v => v.text(o.help) } }
+    }
+}
+
+/// `options` are value and text.
+priv fn select(mut v: web.View<web.Empty>, name: str, label: str, value: str, options: [(str, str)], help: str = "") {
+    v.div(class: "field") { v =>
+        v.label { v =>
+            v.span { v => v.text(label) }
+            v.el("select") { v =>
+                v.attr("name", name)
+                for i in 0..options.len() {
+                    v.el("option") { v =>
+                        v.attr("value", options[i].0)
+                        if options[i].0 == value { v.attr("selected", "") }
+                        v.text(options[i].1)
+                    }
+                }
+            }
+        }
+        if !help.is_empty() { v.p(class: "hint") { v => v.text(help) } }
+    }
+}
+
+priv fn hidden(mut v: web.View<web.Empty>, name: str, value: str) {
+    v.el("input") { v =>
+        v.attr("type", "hidden")
+        v.attr("name", name)
+        v.attr("value", value)
+    }
+}
+
+/// A form that changes something.
+priv fn act(mut v: web.View<web.Empty>, to: str, what: str, class: str, body: (mut web.View<web.Empty>) -> ()) {
+    v.el("form", class: class) { v =>
+        v.attr("method", "post")
+        v.attr("action", to)
+        if !what.is_empty() { hidden(mut v, "do", what) }
+        body(mut v)
+    }
+}
+
+/// A form whose answers become part of the address.
+priv fn ask(mut v: web.View<web.Empty>, to: str, class: str, body: (mut web.View<web.Empty>) -> ()) {
+    v.el("form", class: class) { v =>
+        v.attr("method", "get")
+        v.attr("action", to)
+        body(mut v)
+    }
+}

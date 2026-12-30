@@ -4,7 +4,7 @@ namespace server
 
 /// Everything that is answered on a worker. Without workers, as in tests, the reactor calls it too.
 priv fn answer(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
-    if meta.route_id >= R_API { answer_api(app, meta, req) } else { answer_wire(app, meta, req) }
+    if meta.route_id >= R_PAGE { answer_page(app, meta, req) } else if meta.route_id >= R_API { answer_api(app, meta, req) } else { answer_wire(app, meta, req) }
 }
 
 /// The one `App`, as workers can hold it. A shareable layer cannot take a view.
@@ -38,7 +38,7 @@ pub layer Exchange.Main(app: view App): http.Exchange needs { Limits, std.sys.Fs
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let no = if meta.route_id == http.NO_ROUTE || meta.route_id < R_LIGHT { return .Proceed } else if meta.route_id >= R_API { api_head(app, meta, req) } else { wire_head(app, meta, req) }
+        let no = if meta.route_id == http.NO_ROUTE || meta.route_id < R_LIGHT { return .Proceed } else if meta.route_id >= R_PAGE { page_head(app, meta, req) } else if meta.route_id >= R_API { api_head(app, meta, req) } else { wire_head(app, meta, req) }
         match move no {
             .Some(r) => .Reply(move r),
             .None => .Proceed,
@@ -53,7 +53,7 @@ pub layer Exchange.Main(app: view App): http.Exchange needs { Limits, std.sys.Fs
                 http.Response.text(if h.ready { 200 } else { 503 }, std.json.encode(h)).with_content_type(JSON).with_header("Cache-Control", "no-store")
             }
             id if id == http.NO_ROUTE => {
-                if req.method() is .Options && wire.Route.of(text_of(req.path())) is .Some(_) { with_cors(http.Response.empty(204)) } else { http.unmatched_response(req) ?? refusal(req, core.Error.new(.NotFound, "no such path", "GET /api/v1/ops lists the operations")) }
+                if req.method() is .Options && wire.Route.of(text_of(req.path())) is .Some(_) { with_cors(http.Response.empty(204)) } else if wants_page(req) { lost_page(app, req) } else { http.unmatched_response(req) ?? refusal(req, core.Error.new(.NotFound, "no such path", "GET /api/v1/ops lists the operations")) }
             }
             _ => answer(app, meta, req),
         })

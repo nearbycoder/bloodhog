@@ -1,0 +1,301 @@
+/// The four parts of a page that come alive in the browser. The server draws each of them first, and
+/// a page without WebAssembly keeps that drawing.
+namespace ui
+
+/// All parts by name, for the one module that holds them.
+pub fn parts(mut b: web.Bundle) {
+    b.add(chart_part())
+    b.add(live_part())
+    b.add(finder_part())
+    b.add(busy_part())
+}
+
+/// Markup made on the server or by `charts`, where every text from outside was escaped.
+///
+/// Not `View.html`: inside a part its elements would not be found again when the browser takes over.
+priv fn markup<M>(mut v: web.View<M>, class: str, html: str) {
+    if v.core.is_route() { return }
+    let had = v.core.open_el("div", web.Attrs { class })
+    if v.core.is_ssr() { v.core.push_raw_html(html) } else { v.core.set_str_prop("innerHTML", html) }
+    v.core.close_el(had)
+}
+
+// ── A plot whose points can be picked with the pointer or the arrow keys ─────────────────────────────
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct PlotLine {
+    pub name: str = ""
+    pub values: Vec<Option<f64>> = []
+    pub faint: bool = false
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct PlotProps {
+    pub labels: Vec<str> = []
+    pub ticks: Vec<str> = []
+    pub lines: Vec<PlotLine> = []
+    /// 0 counts, 1 shares, 2 seconds, 3 anything else
+    pub unit: u8 = 0
+    pub open: bool = false
+    pub title: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct PlotState { plot: PlotProps, at: Option<u64> = .None }
+
+@derive(Copy, Eq, Show)
+priv enum PlotMsg {
+    Pick(u64)
+    Step(i64)
+    Drop
+}
+
+pub fn PlotProps.of(p: charts.Plot) -> PlotProps {
+    PlotProps {
+        labels: p.labels.clone(),
+        ticks: p.ticks.clone(),
+        lines: [PlotLine { name: l.name.clone(), values: l.values.clone(), faint: l.faint } for l in p.lines],
+        unit: match p.unit { .Count => 0, .Share => 1, .Seconds => 2, .Plain => 3 },
+        open: p.open,
+        title: p.title.clone(),
+    }
+}
+
+priv fn PlotProps.plot(p: PlotProps) -> charts.Plot {
+    charts.Plot {
+        labels: p.labels.clone(),
+        ticks: p.ticks.clone(),
+        lines: [charts.Line { name: l.name.clone(), values: l.values.clone(), faint: l.faint } for l in p.lines],
+        unit: match p.unit { 0 => .Count, 1 => .Share, 2 => .Seconds, _ => .Plain },
+        open: p.open,
+        title: p.title.clone(),
+    }
+}
+
+pub fn chart_part() -> web.Part<PlotState, PlotMsg, PlotProps> { web.Part.from("chart", plot_init, plot_draw, plot_on) }
+
+priv fn plot_init(move p: PlotProps) -> PlotState { PlotState { plot: move p } }
+
+priv fn plot_on(mut s: PlotState, move m: PlotMsg, mut c: web.Cmds<PlotMsg>) {
+    let n = s.plot.labels.len()
+    if n == 0 { return }
+    let old = s.at
+    match m {
+        .Pick(i) => s.at = .Some(std.num.min(i, n - 1)),
+        .Drop => s.at = .None,
+        .Step(by) => {
+            // The first press shows the newest point.
+            let to = match s.at { .Some(i) => i.to_i64() + by, .None => n.to_i64() - 1 }
+            s.at = .Some(if to < 0 { 0 } else { std.num.min(to.to_u64(), n - 1) })
+        }
+    }
+    if s.at == old { c.skip_draw() }
+}
+
+priv fn plot_key(k: web.KeyEv) -> Option<PlotMsg> {
+    if k.ctrl || k.meta || k.alt { return .None }
+    // Keys that also scroll the page keep doing that.
+    let far: i64 = if k.shift { 7 } else { 1 }
+    match k.key {
+        "ArrowLeft" => .Some(.Step(0 - far)),
+        "ArrowRight" => .Some(.Step(far)),
+        "Escape" => .Some(.Drop),
+        _ => .None,
+    }
+}
+
+priv fn plot_draw(s: PlotState, mut v: web.View<PlotMsg>) {
+    let p = s.plot.plot()
+    let n = p.labels.len()
+    v.div(class: "chart") { v =>
+        if !v.core.is_route() { v.memo(1, 1) { v => markup(mut v, "plot", p.draw()) } }
+        let label = "Values of ${p.title}"
+        v.div(class: "over", role: "slider", tab: .Yes, label: label) { v =>
+            let at = s.at ?? n.saturating_sub(1)
+            v.attr("aria-valuemin", "0")
+            v.attr("aria-valuemax", "${n.saturating_sub(1)}")
+            v.attr("aria-valuenow", "$at")
+            v.attr("aria-valuetext", p.spoken(at))
+            v.on(web.KEY_DOWN) { k => plot_key(k) }
+            v.on(web.FOCUS_OUT) { _ => .Some(.Drop) }
+            for i in 0..n {
+                v.div(class: "hit") { v =>
+                    v.on(web.POINTER_MOVE) { _ => .Some(.Pick(i)) }
+                    v.on(web.POINTER_DOWN) { _ => .Some(.Pick(i)) }
+                }
+            }
+        }
+        if s.at is .Some(at) && !v.core.is_route() {
+            let x = (charts.x_of(at, n) / 2.0 + 0.5).to_u64()
+            markup(mut v, "cursor", p.cursor(at))
+            markup(mut v, if x > 25 { "tip left x$x" } else { "tip x$x" }, p.tip(at))
+        }
+    }
+}
+
+// ── A panel the server draws again every few seconds ─────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct LiveProps {
+    /// Answers with the inside of the panel.
+    pub url: str = ""
+    pub every_s: u32 = 10
+    pub html: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct LiveState { p: LiveProps, turn: u32 = 0, failed: bool = false, over: bool = false }
+
+@derive(Eq, Show)
+priv enum LiveMsg {
+    Tick
+    Got(str)
+    Gone
+    /// The session ended, so asking again is of no use.
+    Out
+}
+
+/// A panel that begins with this is final and is not asked for again.
+pub const DONE: str = "<!--done-->"
+
+pub fn live_part() -> web.Part<LiveState, LiveMsg, LiveProps> { web.Part.from("live", live_init, live_draw, live_on) }
+
+priv fn live_init(move p: LiveProps) -> LiveState {
+    let over = p.html.starts_with(DONE)
+    LiveState { p: move p, over }
+}
+
+priv fn live_on(mut s: LiveState, move m: LiveMsg, mut c: web.Cmds<LiveMsg>) {
+    match move m {
+        .Tick => c.fetch("live", s.p.url),
+        .Got(html) => {
+            s.over = html.starts_with(DONE)
+            s.p.html = html
+            s.failed = false
+            s.turn += 1
+        }
+        .Gone => {
+            s.failed = true
+            s.turn += 1
+        }
+        .Out => {
+            s.failed = true
+            s.over = true
+        }
+    }
+}
+
+priv fn live_draw(s: LiveState, mut v: web.View<LiveMsg>) {
+    v.div(class: if s.failed { "live late" } else { "live" }) { v =>
+        markup(mut v, "live-in", s.p.html)
+        v.p(class: "live-no", role: "status") { v =>
+            if s.failed { v.text(if s.over { "You are signed out. Reload the page to sign in again." } else { "No answer from the server. Trying again." }) }
+        }
+        if !s.over { v.after("tick${s.turn}", std.time.seconds(s.p.every_s.to_i64()), .Tick) }
+        v.on_fetch("live") { move r => match move r {
+            .Ok(reply) => .Got(reply.text()),
+            .Err(.Status(401, _)) => .Out,
+            .Err(_) => .Gone,
+        } }
+    }
+}
+
+// ── Finding a site while typing ──────────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct FinderProps {
+    /// Everything of the address but `q`, and it ends with `?` or `&`.
+    pub url: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct FinderState { p: FinderProps, html: str = "", asked: bool = false, failed: bool = false }
+
+@derive(Eq, Show)
+priv enum FinderMsg {
+    Typed(str)
+    Found(str)
+    Lost
+}
+
+pub fn finder_part() -> web.Part<FinderState, FinderMsg, FinderProps> { web.Part.from("finder", finder_init, finder_draw, finder_on) }
+
+priv fn finder_init(move p: FinderProps) -> FinderState { FinderState { p: move p } }
+
+priv fn finder_on(mut s: FinderState, move m: FinderMsg, mut c: web.Cmds<FinderMsg>) {
+    match move m {
+        .Typed(text) => {
+            s.p.text = text
+            s.asked = true
+            c.fetch("find", "${s.p.url}q=${url_part(s.p.text)}")
+        }
+        .Found(html) => {
+            s.html = html
+            s.asked = false
+            s.failed = false
+        }
+        .Lost => {
+            s.asked = false
+            s.failed = true
+        }
+    }
+}
+
+priv fn finder_draw(s: FinderState, mut v: web.View<FinderMsg>) {
+    v.div(class: if s.asked { "finder busy" } else { "finder" }) { v =>
+        v.field("q", "Find a site", s.p.text, kind: .Search, name: "q", placeholder: "Find a site, domain or tag", autocomplete: "off") { move t => .Typed(t) }
+        v.on_fetch("find") { move r => match move r { .Ok(reply) => .Found(reply.text()), .Err(_) => .Lost } }
+        if s.failed { v.p(class: "live-no", role: "status") { v => v.text("No answer from the server. Press Enter to search again.") } }
+        if !s.html.is_empty() && !v.core.is_route() { markup(mut v, "found", s.html) }
+    }
+}
+
+// ── A line that moves while the next page is on its way ──────────────────────────────────────────────
+
+/// One of several answers to the same question. The one that is on has no address.
+@derive(Eq, Show, Default, web.Wire)
+pub struct Choice {
+    pub text: str = ""
+    pub href: str = ""
+    pub on: bool = false
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct BusyProps {
+    pub label: str = ""
+    pub choices: Vec<Choice> = []
+}
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct BusyState { p: BusyProps, busy: bool = false, turn: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+priv enum BusyMsg {
+    Left
+    Still
+}
+
+pub fn busy_part() -> web.Part<BusyState, BusyMsg, BusyProps> { web.Part.from("busy", busy_init, busy_draw, busy_on) }
+
+priv fn busy_init(move p: BusyProps) -> BusyState { BusyState { p: move p } }
+
+priv fn busy_on(mut s: BusyState, move m: BusyMsg, mut _c: web.Cmds<BusyMsg>) {
+    s.busy = m is .Left
+    s.turn += 1
+}
+
+priv fn busy_draw(s: BusyState, mut v: web.View<BusyMsg>) {
+    v.nav(class: if s.busy { "seg busy" } else { "seg" }, label: s.p.label) { v =>
+        for i in 0..s.p.choices.len() {
+            let c = s.p.choices[i]
+            v.link(c.href, class: if c.on { "on" } else { "" }) { v =>
+                if c.on { v.attr("aria-current", "true") }
+                v.on_click(.Left)
+                v.text(c.text)
+            }
+        }
+        // Opened in another tab, or stopped: this page is still here.
+        if s.busy { v.after("back${s.turn}", std.time.seconds(8), .Still) }
+    }
+}

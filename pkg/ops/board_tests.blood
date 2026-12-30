@@ -1,0 +1,63 @@
+/// What the pages load beside the operations: the same rights, and one bad question spoils no other.
+namespace ops
+
+test "several reports run at once and a refused one costs only itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        let q = core.Query { kind: .Trend, sites: ["shop"], from: "today", interval: .Total }
+        let got = d.query_reports(s, admin(), [q.clone(), core.Query { sites: ["nowhere"], ..q.clone() }, core.Query { from: "nonsense", ..q.clone() }, core.Query { measure: "events", ..q.clone() }])?
+        assert [code_of(r) for r in got] == ["ok", "not_found", "bad_argument", "ok"]
+        assert got[0] is .Ok(r) && r.data is .Trend(t) && t.series[0].total == core.Cell.count(3)
+        let few = d.query_reports(s, agent([.Slug("blog")]), [q.clone(), core.Query { sites: ["blog"], ..q.clone() }])?
+        assert [code_of(r) for r in few] == ["not_found", "ok"]
+    }
+}
+
+test "a reader sees only their sites, and archived ones only when asked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        assert [x.site.slug.clone() for x in d.site_lines(s, admin(), false)?] == ["blog", "kiosk", "shop"]
+        assert [x.site.slug.clone() for x in d.site_lines(s, agent([.Tag("apps")]), false)?] == ["kiosk", "shop"]
+        let kiosk = d.site_lines(s, agent([.Slug("kiosk")]), false)?[0].clone()
+        assert kiosk.mode is .Views && kiosk.last == .Some(NOON - 2_000)
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Archive, site: "blog" })?
+        assert d.site_lines(s, admin(), false)?.len() == 2 && d.site_lines(s, admin(), true)?.len() == 3
+        let blind = core.Access { who: "x", scopes: core.Scopes.of([.QueryRead]), sites: [.All] }
+        assert code_of(try { d.site_lines(s, blind, false)? }) == "forbidden"
+        assert code_of(try { d.site_facts(s, blind, "shop")? }) == "forbidden"
+        assert code_of(try { d.site_facts(s, agent([.Slug("blog")]), "shop")? }) == "not_found"
+    }
+}
+
+test "facts of a site tell each environment apart, and suggestions start with its goals" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        let f = d.site_facts(s, admin(), "shop")?
+        assert [a.env for a in f.arrived] == [core.Env.Prod, .Staging, .Dev]
+        assert f.arrived[0].last == .Some(NOON - 1_000) && f.arrived[1].last is .None && f.arrived[2].stored == 0
+        assert f.keys.len() == 3 && f.linked.is_empty()
+        let names = d.known_events(s, admin(), "shop", .Prod, 3)?
+        assert names == ["@convert", "$$pageview", "sign_up"]
+        assert code_of(try { d.known_events(s, agent([.Slug("blog")]), "shop", .Prod, 3)? }) == "not_found"
+    }
+}
+
+test "setup is needed until somebody signed up" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        assert needs_setup(s)?
+        let _ = s.setup_token(.Some("a-setup-token-for-this"))?
+        let _ = s.setup("a-setup-token-for-this", "ann@example.com", "Ann", "a long password")?
+        assert !needs_setup(s)?
+    }
+}

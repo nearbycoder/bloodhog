@@ -1,0 +1,603 @@
+/// The page of one site.
+namespace ui
+
+pub struct SitePage {
+    pub site: core.Site
+    pub mode: core.IdMode
+    pub look: Look
+    /// The number the chart shows, from `metric_of`.
+    pub metric: str
+    pub first: Answers
+    pub rest: Answers
+    /// The inside of the live panel.
+    pub live: str
+    /// Every site the reader may see, to go to another one.
+    pub others: Vec<(str, str)>
+    /// Environments besides the shown one that got events lately, with how many.
+    pub elsewhere: Vec<(core.Env, u64)>
+    /// Nothing has ever arrived in this environment.
+    pub fresh: bool
+    pub note: Option<Note> = .None
+}
+
+priv fn SitePage.blind(p: SitePage) -> bool { p.mode is .Views }
+priv fn SitePage.path(p: SitePage) -> str { "/sites/${p.site.slug}" }
+
+/// What the rows of a list count.
+priv fn SitePage.crowd(p: SitePage) -> str { if p.blind() { "Views" } else { "Visitors" } }
+
+/// How visitors are told apart, in two or three words.
+pub fn mode_name(m: core.IdMode) -> str {
+    match m { .Views => "counts views only", .Cookieless => "cookieless", .Consent => "asks for consent", .Persistent => "remembers visitors" }
+}
+
+pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
+    page(f, p.site.name) { v =>
+        v.div(class: "head") { v =>
+            v.div { v =>
+                v.div(class: "title") { v =>
+                    v.h1 { v => v.text(p.site.name) }
+                    switcher(mut v, p)
+                }
+                v.p(class: "sub") { v =>
+                    v.text(std.text.join([d.text() for d in p.site.domains], ", "))
+                    say(mut v, "span", "tag", mode_name(p.mode))
+                    if p.site.archived { say(mut v, "span", "tag", "archived") }
+                }
+            }
+            v.div(class: "side") { v =>
+                go(mut v, "${p.path()}/install", "Install", "plain")
+                go(mut v, "${p.path()}/settings", "Site settings", "plain")
+            }
+        }
+        notice(mut v, p.note)
+        if !p.fresh || !p.look.where.is_empty() || p.look.env != core.Env.Prod { controls(mut v, f, p.look, p.path(), p.elsewhere) }
+        if p.fresh && p.look.where.is_empty() {
+            first_steps(mut v, p)
+            return
+        }
+        numbers(mut v, p)
+        main_chart(mut v, f, p)
+        v.div(class: "grid") { v =>
+            if !is_quiet(p.first) {
+                sources(mut v, p)
+                pages(mut v, p)
+                devices(mut v, p)
+            }
+            if !p.site.goals.is_empty() { goals(mut v, p) }
+            events(mut v, p)
+            countries(mut v, p)
+            live_panel(mut v, f, p)
+        }
+    }
+}
+
+priv fn switcher(mut v: web.View<web.Empty>, p: SitePage) {
+    if p.others.len() < 2 { return }
+    v.el("details", class: "pop") { v =>
+        // Opening one closes the others.
+        v.attr("name", "pop")
+        v.el("summary", label: "Go to another site") { v => v.text("Switch site") }
+        v.ul(class: "pop-in") { v =>
+            for i in 0..p.others.len() {
+                let here = p.others[i].0 == p.site.slug
+                v.li { v =>
+                    v.link(p.look.over(p.look.from, p.look.to).plain().href("/sites/${p.others[i].0}"), class: if here { "on" } else { "" }) { v =>
+                        if here { v.attr("aria-current", "page") }
+                        v.text(p.others[i].1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Range and comparison without what only fits one site.
+priv fn Look.plain(l: Look) -> Look { Look { from: l.from.clone(), to: l.to.clone(), compare: l.compare } }
+
+/// The one row of filters above everything they change.
+priv fn controls(mut v: web.View<web.Empty>, f: Frame, l: Look, path: str, elsewhere: Vec<(core.Env, u64)>) {
+    v.div(class: "controls") { v =>
+        let src = f.module()
+        v.island(busy_part().with(BusyProps { label: "Range", choices: range_choices(l, path) }), src: src)
+        v.el("details", class: "pop") { v =>
+            v.attr("name", "pop")
+            let own = !is_usual_range(l)
+            v.el("summary", class: if own { "on" } else { "" }) { v => v.text(if own { "${l.from} to ${l.to}" } else { "Other dates" }) }
+            ask(mut v, path, "pop-in dates") { v =>
+                keep(mut v, l, "from to")
+                input(mut v, "from", "From", if own { l.from } else { "" }, kind: "date", needed: true)
+                input(mut v, "to", "To, included", if own && l.to != "now" { l.to } else { "" }, kind: "date")
+                v.submit("Show")
+            }
+        }
+        v.link(Look { compare: !l.compare, ..l.clone() }.href(path), class: if l.compare { "toggle on" } else { "toggle" }) { v =>
+            v.attr("aria-pressed", if l.compare { "true" } else { "false" })
+            v.attr("role", "button")
+            v.text("Compare with the time before")
+        }
+        v.el("details", class: "pop") { v =>
+            v.attr("name", "pop")
+            v.el("summary") { v => v.text("Add a filter") }
+            ask(mut v, path, "pop-in filter") { v =>
+                keep(mut v, l, "")
+                input(mut v, "where", "Condition", "", place: "country=DE|AT", needed: true, help: "FIELD=VALUE with =, !=, ~ (contains), > or <. Fields: page, channel, referrer, landing, country, browser, os, device_type, release, utm_campaign, props.NAME")
+                v.submit("Add")
+            }
+        }
+        for i in 0..l.where.len() {
+            let rest = Look { where: [l.where[j].clone() for j in 0..l.where.len() if j != i], ..l.clone() }
+            v.link(rest.href(path), class: "chip", title: "Remove this filter") { v =>
+                v.text(l.where[i])
+                v.span(class: "x", decorative: true) { v => v.text("×") }
+                say(mut v, "span", "sr", ", remove this filter")
+            }
+        }
+        if l.env != core.Env.Prod || !elsewhere.is_empty() {
+            v.nav(class: "seg env", label: "Environment") { v =>
+                for env in [core.Env.Prod, .Staging, .Dev] {
+                    let on = env == l.env
+                    let count: Option<u64> = match elsewhere.find({ x => x.0 == env }) { .Some(x) => .Some(x.1), .None => .None }
+                    if !on && count is .None && env != core.Env.Prod { continue }
+                    v.link(Look { env, ..l.clone() }.href(path), class: if on { "on" } else { "" }) { v =>
+                        if on { v.attr("aria-current", "true") }
+                        v.text(env_name(env))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn env_name(e: core.Env) -> str { match e { .Prod => "Production", .Staging => "Staging", .Dev => "Development" } }
+
+/// Hidden fields for everything of `l` that a form does not ask for itself.
+priv fn keep(mut v: web.View<web.Empty>, l: Look, but: str) {
+    for (name, value) in l.pairs() {
+        if !but.split(" ").contains(name) { hidden(mut v, name, value) }
+    }
+}
+
+priv fn first_steps(mut v: web.View<web.Empty>, p: SitePage) {
+    v.div(class: "none big") { v =>
+        v.h2 { v => v.text(if p.look.env is .Prod { "No event has arrived yet" } else { "No event has arrived in ${env_name(p.look.env)} yet" }) }
+        if p.elsewhere.is_empty() {
+            v.p { v => v.text("Add the snippet to your site or app, open it once, and it shows up here within seconds.") }
+        } else {
+            v.p { v => v.text("There is data in ${env_name(p.elsewhere[0].0)}, though: ${charts.grouped(p.elsewhere[0].1)} events in the last 7 days. Traffic from localhost always goes to Development.") }
+            go(mut v, Look { env: p.elsewhere[0].0, ..p.look.clone() }.href(p.path()), "Show ${env_name(p.elsewhere[0].0)}")
+        }
+        go(mut v, "${p.path()}/install", "How to install it")
+    }
+}
+
+// ── The numbers, and the chart of the chosen one ─────────────────────────────────────────────────────
+
+priv struct Stat { metric: str, name: str, unit: charts.Unit, figure: Figure, ask: Ask }
+
+priv fn stats_of(p: SitePage) -> Vec<Stat> {
+    let compare = p.look.compare
+    let visits = visits_of(p.first.get(.Visits))
+    let all = Stat { metric: "events", name: "Events", unit: .Count, figure: trend_figure(trend_of(p.first.get(.All)), compare), ask: .All }
+    let out: Vec<Stat> = []
+    if !is_quiet(p.first) {
+        if !p.blind() {
+            out.push(Stat { metric: "people", name: "Visitors", unit: .Count, figure: trend_figure(trend_of(p.first.get(.People)), compare), ask: .People })
+            for (metric, name) in [("visits", "Visits"), ("views", "Views"), ("bounce", "Bounce rate"), ("engaged", "Time per visit")] {
+                out.push(Stat { metric: metric.clone(), name: name.clone(), unit: unit_of(metric), figure: visit_figure(visits, metric), ask: .Visits })
+            }
+        } else { out.push(Stat { metric: "views", name: "Views", unit: .Count, figure: visit_figure(visits, "views"), ask: .Visits }) }
+    }
+    let goal = goal_of(p.site, p.look)
+    if !goal.is_empty() { out.push(Stat { metric: "goal", name: "@$goal", unit: .Count, figure: trend_figure(trend_of(p.rest.get(.Goal)), compare), ask: .Goal }) }
+    out.push(all)
+    out
+}
+
+/// `▲ 12.3%`. More is not always better, so it has no colour of its own.
+priv fn change_text(f: Figure) -> str {
+    let .Some(now) = f.now else { return "" }
+    let .Some(before) = f.before else { return "" }
+    if before <= 0.0 { return if now > 0.0 { "none before" } else { "" } }
+    let by = (now - before) / before
+    if by < 0.0005 && by > -0.0005 { return "no change" }
+    "${if by > 0.0 { "▲" } else { "▼" }} ${charts.Unit.Share.full(if by < 0.0 { 0.0 - by } else { by })}"
+}
+
+priv fn numbers(mut v: web.View<web.Empty>, p: SitePage) {
+    v.nav(class: "stats", label: "Numbers, each opens its chart") { v =>
+        for s in stats_of(p) {
+            let on = s.metric == p.metric
+            v.link(Look { metric: s.metric.clone(), ..p.look.clone() }.href(p.path()), class: if on { "stat on" } else { "stat" }) { v =>
+                if on { v.attr("aria-current", "true") }
+                say(mut v, "span", "name", s.name)
+                say(mut v, "strong", "", if s.figure.now is .Some(x) { s.unit.full(x) } else { "–" })
+                say(mut v, "span", "change", change_text(s.figure))
+            }
+        }
+        revenue(mut v, p)
+    }
+}
+
+/// Money has a row for each currency and no chart of its own here.
+priv fn revenue(mut v: web.View<web.Empty>, p: SitePage) {
+    let .Some(r) = p.rest.get(.Revenue) else { return }
+    let .Revenue(m) = r.data else { return }
+    for t in m.totals {
+        if t.now.orders == 0 && t.now.refunds == 0 { continue }
+        let now = t.now.gross - t.now.refunds
+        let before: Option<f64> = match t.before { .Some(b) => .Some((b.gross - b.refunds).to_f64()), .None => .None }
+        v.div(class: "stat") { v =>
+            say(mut v, "span", "name", "Net revenue")
+            say(mut v, "strong", "", money(core.Money { minor: now, currency: t.currency.clone() }))
+            say(mut v, "span", "change", change_text(Figure { now: .Some(now.to_f64()), before }))
+        }
+    }
+}
+
+priv fn per_what(b: Vec<core.Bucket>) -> str {
+    if b.is_empty() { return "" }
+    if b[0].label.len() >= 16 { " per hour" } else if b[0].label.len() < 10 { " per month" } else if are_weeks(b) { " per week" } else { " per day" }
+}
+
+priv fn main_chart(mut v: web.View<web.Empty>, f: Frame, p: SitePage) {
+    let all = stats_of(p)
+    let .Some(s) = all.find({ x => x.metric == p.metric }) else {
+        panel(mut v, "Over time", "wide") { v => nothing(mut v, "This site has no goal yet.", "Name one in the site settings to see it here.") }
+        return
+    }
+    let from: Option<core.Report> = if s.ask is .Goal { p.rest.get(.Goal) } else { p.first.get(s.ask) }
+    let .Some(r) = from else {
+        panel(mut v, s.name, "wide") { v => failed(mut v, (if s.ask is .Goal { p.rest.error(.Goal) } else { p.first.error(s.ask) }) ?? core.Error.new(.Internal, "this was not asked", "reload the page")) }
+        return
+    }
+    let buckets = buckets_of(r)
+    let hours = !buckets.is_empty() && buckets[0].label.len() >= 16
+    let dates = if hours { read_dates(r.about.dates) } else { read_days(r.about.dates) }
+    let lines: Vec<charts.Line> = [charts.Line { name: s.name.clone(), values: points_of(r, s.metric) }]
+    if p.rest.get(.Before) is .Some(b) {
+        // The range before can have a day more or less, such as February.
+        let old = points_of(b, s.metric)
+        while old.len() < buckets.len() { old.push(.None) }
+        old.truncate(buckets.len())
+        lines.push(charts.Line { name: if hours { read_dates(b.about.dates) } else { read_days(b.about.dates) }, values: old, faint: true })
+    }
+    let weeks = are_weeks(buckets)
+    let what = "${s.name}${per_what(buckets)}"
+    let plot = charts.Plot { labels: [name_of(b, weeks) for b in buckets], ticks: [tick_of(b) for b in buckets], lines, unit: s.unit, open: !buckets.is_empty() && buckets[buckets.len() - 1].partial && p.look.to == "now", title: "$what, $dates" }
+    panel(mut v, what, "wide") { v =>
+        v.p(class: "dates") { v =>
+            v.text("$dates, ${if r.about.zone == "UTC" { "UTC" } else { "times in ${r.about.zone}" }}")
+        }
+        draw_plot(mut v, f, plot, "Period")
+        notes(mut v, r.about)
+    }
+}
+
+/// A plot with its legend, and the same numbers as a table.
+priv fn draw_plot(mut v: web.View<web.Empty>, f: Frame, plot: charts.Plot, first: str) {
+    if plot.is_empty() {
+        nothing(mut v, "Nothing in this range.", "Try a longer one, or take a filter away.")
+        return
+    }
+    if plot.lines.len() > 1 { markup(mut v, "legend", plot.legend()) }
+    let src = f.module()
+    v.island(chart_part().with(PlotProps.of(plot)), src: src)
+    v.el("details", class: "twin") { v =>
+        v.el("summary") { v => v.text("Show as a table") }
+        markup(mut v, "scroll", plot.table(first))
+    }
+}
+
+/// What a reader has to know to use the numbers.
+priv fn notes(mut v: web.View<web.Empty>, a: core.About) {
+    // That a site counts views is said at its name and in every heading.
+    let all = [n.clone() for n in a.notes if !n.contains("counts views only")]
+    if a.excluded.note() is .Some(n) { all.push(n) }
+    if all.is_empty() { return }
+    v.ul(class: "notes") { v => for n in all { say(mut v, "li", "", sentence(n)) } }
+}
+
+// ── Lists ────────────────────────────────────────────────────────────────────────────────────────────
+
+/// One way to split the numbers: what the tab says, what a query calls it, and what is shown for
+/// events that do not have it.
+priv struct Split { ask: Ask, tab: str, field: str, missing: str }
+
+priv fn tabs(mut v: web.View<web.Empty>, p: SitePage, name: str, all: Vec<Split>) {
+    let group = "tab-$name"
+    v.div(class: "tabs") { v =>
+        for i in 0..all.len() {
+            let id = "$group-$i"
+            v.el("input", id: id) { v =>
+                v.attr("type", "radio")
+                v.attr("name", group)
+                if i == 0 { v.attr("checked", "") }
+            }
+            v.label { v =>
+                v.attr("for", id)
+                v.text(all[i].tab)
+            }
+        }
+        for s in all { v.div(class: "tab") { v => split_list(mut v, p, s) } }
+    }
+}
+
+priv fn split_list(mut v: web.View<web.Empty>, p: SitePage, s: Split) {
+    if p.rest.error(s.ask) is .Some(e) {
+        failed(mut v, e)
+        return
+    }
+    let (rows, values) = rows_of(p.rest.get(s.ask), p.blind())
+    if !rows.any({ r => r.count > 0 }) {
+        nothing(mut v, "Nothing in this range.")
+        return
+    }
+    if !any_known(rows) {
+        nothing(mut v, "Not known for these ${if p.blind() { "views" } else { "visitors" }}.")
+        return
+    }
+    list_table(mut v, p, s, rows)
+    if values > rows.len() { say(mut v, "p", "more", "and ${charts.grouped(values - rows.len())} more") }
+}
+
+priv fn slice_text(k: core.Slice, missing: str) -> str {
+    match k { .Is(s) => s.clone(), .Missing => missing.clone(), .Other => "Everything else", _ => "All" }
+}
+
+priv fn share(part: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() } }
+
+priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<Row>) {
+    let goal = goal_of(p.site, p.look)
+    let most: u64 = 0
+    for r in rows { most = std.num.max(most, r.count) }
+    v.el("table", class: "list") { v =>
+        v.el("thead") { v =>
+            v.el("tr") { v =>
+                column(mut v, s.tab)
+                column(mut v, p.crowd())
+                if !goal.is_empty() {
+                    column(mut v, "@$goal")
+                    column(mut v, "Rate")
+                }
+            }
+        }
+        v.el("tbody") { v =>
+            for r in rows {
+                if r.count == 0 { continue }
+                v.el("tr") { v =>
+                    v.el("th") { v =>
+                        v.attr("scope", "row")
+                        markup(mut v, "bar", charts.bar(share(r.count, most)))
+                        row_name(mut v, p, s, r.key)
+                    }
+                    say(mut v, "td", "", charts.grouped(r.count))
+                    if !goal.is_empty() {
+                        say(mut v, "td", "", charts.grouped(r.hits))
+                        say(mut v, "td", "soft", charts.Unit.Share.full(share(r.hits, r.count)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn column(mut v: web.View<web.Empty>, text: str) {
+    v.el("th") { v =>
+        v.attr("scope", "col")
+        v.text(text)
+    }
+}
+
+/// The name of a row. It filters the page, unless there is no way to say so.
+priv fn row_name(mut v: web.View<web.Empty>, p: SitePage, s: Split, key: core.Slice) {
+    let text = if s.field == "country" { country_name(slice_text(key, s.missing)) } else { slice_text(key, s.missing) }
+    let where = condition(s.field, key)
+    if where.is_empty() || p.look.where.contains(where) {
+        v.span(class: "cut", title: text) { v => v.text(text) }
+        return
+    }
+    let all = p.look.where.clone()
+    all.push(where)
+    let title = "Show only $text"
+    v.link(Look { where: all, ..p.look.clone() }.href(p.path()), class: "cut", title: title) { v => v.text(text) }
+}
+
+/// `field=value` for a row, or nothing for rows that hold several values.
+priv fn condition(field: str, key: core.Slice) -> str {
+    let one: Option<core.Field> = try core.Field.parse(field)
+    let .Some(f) = one else { return "" }
+    match key {
+        .Is(x) => core.Filter { field: f, how: .Is, values: [x.clone()] }.text(),
+        .Missing => "$field!=*",
+        _ => "",
+    }
+}
+
+priv fn sources(mut v: web.View<web.Empty>, p: SitePage) {
+    let inside = "From within the site, or not known"
+    panel(mut v, "Where they come from", "") { v =>
+        tabs(mut v, p, "from", [
+            Split { ask: .Channels, tab: "Channel", field: "channel", missing: if p.blind() { inside.clone() } else { "Not known" } },
+            Split { ask: .Sources, tab: "Source", field: "referrer", missing: if p.blind() { inside.clone() } else { "Direct, or not known" } },
+            Split { ask: .Campaigns, tab: "Campaign", field: "utm_campaign", missing: "No campaign" },
+        ])
+    }
+}
+
+priv fn pages(mut v: web.View<web.Empty>, p: SitePage) {
+    let all: Vec<Split> = [Split { ask: .Pages, tab: "Page", field: "page", missing: "Without a page" }]
+    if !p.blind() { all.push(Split { ask: .Landings, tab: "First page", field: "landing", missing: "Without a page" }) }
+    panel(mut v, "What they look at", "") { v => tabs(mut v, p, "page", all) }
+}
+
+priv fn devices(mut v: web.View<web.Empty>, p: SitePage) {
+    panel(mut v, "What they use", "") { v =>
+        tabs(mut v, p, "device", [
+            Split { ask: .Devices, tab: "Device", field: "device_type", missing: "Not known" },
+            Split { ask: .Browsers, tab: "Browser", field: "browser", missing: "Not known" },
+            Split { ask: .Systems, tab: "System", field: "os", missing: "Not known" },
+        ])
+    }
+}
+
+/// Only behind a proxy that names the country. Without one there is nothing to show, so no panel.
+priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
+    let (rows, _) = rows_of(p.rest.get(.Countries), p.blind())
+    if !any_known(rows) { return }
+    panel(mut v, "Where they are", "places") { v => split_list(mut v, p, Split { ask: .Countries, tab: "Country", field: "country", missing: "Not known" }) }
+}
+
+/// Every goal with its number, and where those who did the chosen one came from.
+priv fn goals(mut v: web.View<web.Empty>, p: SitePage) {
+    let chosen = goal_of(p.site, p.look)
+    panel(mut v, "Goals", "goals-panel") { v =>
+        if p.rest.error(.Goals) is .Some(e) {
+            failed(mut v, e)
+            return
+        }
+        let t = trend_of(p.rest.get(.Goals))
+        let crowd = if p.blind() { visit_figure(visits_of(p.first.get(.Visits)), "views").now ?? 0.0 } else { trend_figure(trend_of(p.first.get(.People)), false).now ?? 0.0 }
+        // Events of a backend have no source, so there is nothing to split them by.
+        if is_quiet(p.first) {
+            goal_table(mut v, p, t, crowd, chosen)
+            return
+        }
+        v.div(class: "pair") { v =>
+            v.div { v => goal_table(mut v, p, t, crowd, chosen) }
+            v.div { v => goal_sources(mut v, p, chosen) }
+        }
+    }
+}
+
+priv fn goal_table(mut v: web.View<web.Empty>, p: SitePage, t: Option<core.Trend>, crowd: f64, chosen: str) {
+    v.el("table", class: "list goals") { v =>
+        v.el("thead") { v =>
+            v.el("tr") { v =>
+                column(mut v, "Goal")
+                column(mut v, if p.blind() { "Times" } else if crowd > 0.0 { "Visitors" } else { "People" })
+                column(mut v, "Change")
+                if crowd > 0.0 { column(mut v, "Rate") }
+            }
+        }
+        v.el("tbody") { v =>
+            for g in p.site.goals {
+                let name = "@${g.name}"
+                let figure = goal_figure(t, name, p.look.compare)
+                let n = figure.now ?? 0.0
+                let on = g.name == chosen
+                v.el("tr", class: if on { "on" } else if n == 0.0 { "zero" } else { "" }) { v =>
+                    v.el("th") { v =>
+                        v.attr("scope", "row")
+                        v.link(Look { goal: g.name.clone(), ..p.look.clone() }.href(p.path()), class: "cut", title: g.text()) { v =>
+                            if on { v.attr("aria-current", "true") }
+                            v.text(name)
+                        }
+                    }
+                    say(mut v, "td", "", charts.Unit.Count.full(n))
+                    say(mut v, "td", "soft", change_text(figure))
+                    if crowd > 0.0 { say(mut v, "td", "soft", charts.Unit.Share.full(n / crowd)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn goal_figure(t: Option<core.Trend>, name: str, compare: bool) -> Figure {
+    let .Some(x) = t else { return Figure {} }
+    for s in x.series {
+        if s.name != name { continue }
+        return Figure { now: s.total.number(), before: match s.before { .Some(c) => c.number(), .None => .None } }
+    }
+    Figure { now: .Some(0.0), before: if compare { .Some(0.0) } else { .None } }
+}
+
+priv fn goal_sources(mut v: web.View<web.Empty>, p: SitePage, goal: str) {
+    let (rows, _) = rows_of(p.rest.get(.Sources), p.blind())
+    rows = [r.clone() for r in rows if r.hits > 0]
+    rows.sort_by { a, b => b.hits.cmp(a.hits) }
+    rows.truncate(5)
+    v.h3(class: "over-list") { v => v.text("Sources of @$goal") }
+    if rows.is_empty() {
+        nothing(mut v, "Nobody reached this goal in this range.")
+        return
+    }
+    let most = rows[0].hits
+    let s = Split { ask: .Sources, tab: "Source", field: "referrer", missing: if p.blind() { "From within the site, or not known" } else { "Direct, or not known" } }
+    v.el("table", class: "list") { v =>
+        v.el("tbody") { v =>
+            for r in rows {
+                v.el("tr") { v =>
+                    v.el("th") { v =>
+                        v.attr("scope", "row")
+                        markup(mut v, "bar", charts.bar(share(r.hits, most)))
+                        row_name(mut v, p, s, r.key)
+                    }
+                    say(mut v, "td", "", charts.grouped(r.hits))
+                    say(mut v, "td", "soft of", "of ${charts.grouped(r.count)}")
+                }
+            }
+        }
+    }
+}
+
+priv fn events(mut v: web.View<web.Empty>, p: SitePage) {
+    panel(mut v, "Events", "") { v =>
+        if p.rest.error(.Events) is .Some(e) {
+            failed(mut v, e)
+            return
+        }
+        let t = trend_of(p.rest.get(.Events))
+        let all: Vec<(str, u64)> = event_rows(t)
+        event_table(mut v, all, "Event")
+        if t is .Some(x) && x.values > all.len() { say(mut v, "p", "more", "and ${charts.grouped(x.values - all.len())} more") }
+        go(mut v, address("/reports", [("site", p.site.slug.clone()), ("from", p.look.from.clone())]), "Build a report from these", "plain more")
+    }
+}
+
+/// The largest groups of a trend that is split by one field.
+priv fn event_rows(t: Option<core.Trend>) -> Vec<(str, u64)> {
+    let .Some(x) = t else { return [] }
+    let out: Vec<(str, u64)> = []
+    for s in x.series {
+        if out.len() == LIST_ROWS { break }
+        if s.total is .Int(n) && n > 0 { out.push((slice_text(s.key, "Without a name"), n.to_u64())) }
+    }
+    out
+}
+
+priv fn event_table(mut v: web.View<web.Empty>, rows: Vec<(str, u64)>, first: str) {
+    if rows.is_empty() {
+        nothing(mut v, "Nothing in this range.")
+        return
+    }
+    let most: u64 = 0
+    for (_, n) in rows { most = std.num.max(most, n) }
+    v.el("table", class: "list") { v =>
+        v.el("thead") { v =>
+            v.el("tr") { v =>
+                column(mut v, first)
+                column(mut v, "Times")
+            }
+        }
+        v.el("tbody") { v =>
+            for i in 0..rows.len() {
+                v.el("tr") { v =>
+                    v.el("th") { v =>
+                        v.attr("scope", "row")
+                        markup(mut v, "bar", charts.bar(share(rows[i].1, most)))
+                        v.span(class: "cut", title: rows[i].0) { v => v.text(rows[i].0) }
+                    }
+                    say(mut v, "td", "", charts.grouped(rows[i].1))
+                }
+            }
+        }
+    }
+}
+
+priv fn live_panel(mut v: web.View<web.Empty>, f: Frame, p: SitePage) {
+    panel(mut v, "The last 30 minutes", "live-panel") { v =>
+        let src = f.module()
+        v.island(live_part().with(LiveProps { url: address("/ui/live/${p.site.slug}", [("env", if p.look.env is .Prod { "" } else { core.wire_name(p.look.env) })]), every_s: 10, html: p.live.clone() }), src: src)
+    }
+}

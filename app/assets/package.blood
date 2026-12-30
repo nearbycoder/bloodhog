@@ -1,0 +1,5 @@
+/// What a browser needs besides the pages: style sheet, scripts, icon and the module of `app/wasm`.
+/// They are inside the program, so a container is one file and a page never waits for another server.
+Package {
+    name: "assets"
+}

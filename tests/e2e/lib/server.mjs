@@ -10,7 +10,7 @@ if (!BIN || !fs.existsSync(BIN)) throw new Error('set BLOODHOG_BIN to the progra
 
 export const OWNER = 'owner@example.com'
 export const PASSWORD = 'correct horse battery'
-const SETUP = 'setup-token-of-the-e2e-tests'
+export const SETUP = 'setup-token-of-the-e2e-tests'
 
 export const wait = ms => new Promise(r => setTimeout(r, ms))
 

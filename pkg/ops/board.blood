@@ -1,0 +1,110 @@
+/// What the web pages need besides the operations agents see: several reports in one go, and typed
+/// facts where an `Answer` has text. The same checks apply, and no number is made here.
+namespace ops
+
+/// Runs several reports in one slot and one budget of time. One that is refused does not cost the
+/// others. Fails only when nothing could run.
+pub fn Desk.query_reports(d: view Desk, s: view store.Store, who: core.Access, list: Vec<core.Query>) -> Vec<Result<core.Report, core.Error>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    admitted<Vec<Result<core.Report, core.Error>>, core.Error>(d) { t =>
+        let out: Vec<Result<core.Report, core.Error>> = []
+        for q in list { out.push(try { one_report(s, t, who, q)? }) }
+        out
+    }?
+}
+
+priv fn one_report(s: view store.Store, t: Turn, who: core.Access, q: core.Query) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let plan = q.check(now_ms())?
+    need_all(who, plan.scopes())?
+    let at = pick(s, who, plan.sites, plan.env)?
+    let r = report(s, t, ids_of(at), plan)?
+    for n in at.notes { r.about.notes.push(n.clone()) }
+    r
+}
+
+/// A site as a list shows it.
+@derive(Eq, Show)
+pub struct SiteLine {
+    pub site: core.Site
+    /// Of production.
+    pub mode: core.IdMode
+    /// The newest event of production.
+    pub last: Option<i64>
+}
+
+/// Every site the caller may see, without the archived ones unless asked for.
+pub fn Desk.site_lines(_d: view Desk, s: view store.Store, who: core.Access, archived: bool) -> Vec<SiteLine> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    let all = s.catalog()
+    let out: Vec<SiteLine> = []
+    for x in all.sites {
+        if !who.sees(x) || (x.archived && !archived) { continue }
+        let set = dataset_of(all, x.slug, .Prod)?
+        out.push(SiteLine { site: x.clone(), mode: set.id_mode, last: s.health(set.id, 1)?.last_event })
+    }
+    out.sort_by { a, b => a.site.name.cmp(b.site.name) }
+    out
+}
+
+/// What came in for one environment of a site in the last 7 days.
+@derive(Eq, Show)
+pub struct Arrived {
+    pub env: core.Env
+    pub last: Option<i64>
+    pub stored: u64
+    /// Reasons, with how often.
+    pub refused: Vec<(str, u64)>
+}
+
+/// One site with everything its settings and its install page show.
+@derive(Eq, Show)
+pub struct SiteFacts {
+    pub site: core.Site
+    pub sets: Vec<core.Dataset>
+    pub keys: Vec<store.KeyInfo>
+    pub arrived: Vec<Arrived>
+    /// The other sites of its link group that the caller may see.
+    pub linked: Vec<str>
+}
+
+pub fn Desk.site_facts(_d: view Desk, s: view store.Store, who: core.Access, slug: str) -> SiteFacts needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    let all = s.catalog()
+    let site = all.sites[who.one(slug, all.sites)?].clone()
+    let sets: Vec<core.Dataset> = []
+    let arrived: Vec<Arrived> = []
+    for env in [core.Env.Prod, .Staging, .Dev] {
+        let set = dataset_of(all, slug, env)?
+        let h = s.health(set.id, HEALTH_DAYS)?
+        let one = Arrived { env, last: h.last_event, stored: 0, refused: [] }
+        for t in h.tallies {
+            if t.what == "stored" { one.stored += t.n }
+            if !t.what.starts_with("dropped") { continue }
+            match one.refused.find_index({ r => r.0 == t.what }) {
+                .Some(i) => one.refused[i] = (t.what.clone(), one.refused[i].1 + t.n),
+                .None => one.refused.push((t.what.clone(), t.n)),
+            }
+        }
+        sets.push(set)
+        arrived.push(one)
+    }
+    let linked: Vec<str> = []
+    for (_, list) in s.link_groups() {
+        if !list.contains(slug) { continue }
+        for x in all.sites { if x.slug != slug && list.contains(x.slug) && who.sees(x) { linked.push(x.slug.clone()) } }
+    }
+    SiteFacts { site, sets, keys: s.keys(slug)?, arrived, linked }
+}
+
+/// Goals and event names of one site, goals first and then the most frequent, for suggestions.
+pub fn Desk.known_events(_d: view Desk, s: view store.Store, who: core.Access, slug: str, env: core.Env, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    let at = pick(s, who, [.Slug(slug.clone())], env)?
+    let names = [n.clone() for n in s.names(at.datasets[0].id)? if n.events > 0]
+    names.sort_by { a, b => if a.events != b.events { b.events.cmp(a.events) } else { a.name.cmp(b.name) } }
+    let out = ["@${g.name}" for g in at.sites[0].goals]
+    for n in names { if out.len() < limit { out.push(n.name.clone()) } }
+    out
+}
+
+/// Whether the first user still has to be made. Tells nothing else about users.
+pub fn needs_setup(s: view store.Store) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { s.users()?.is_empty() }

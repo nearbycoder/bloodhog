@@ -1,0 +1,103 @@
+/// Numbers, axes and markup of the charts.
+namespace charts
+
+priv fn line(name: str, values: Vec<Option<f64>>, faint: bool = false) -> Line { Line { name: name.clone(), values: values.clone(), faint } }
+
+priv fn some(values: Vec<f64>) -> Vec<Option<f64>> { [.Some(x) for x in values] }
+
+/// Four days, the last one not over, with the four days before.
+priv fn days() -> Plot {
+    Plot {
+        labels: ["Mon", "Tue", "Wed", "Thu"],
+        ticks: ["1", "2", "3", "4"],
+        lines: [line("Visitors", some([10.0, 47.0, 0.0, 5.0])), line("Before", some([8.0, 20.0, 30.0, 2.0]), true)],
+        open: true,
+        title: "Visitors per day",
+    }
+}
+
+test "numbers read the way people write them" {
+    assert [grouped(n) for n in [0u64, 999, 1_000, 12_904, 1_234_567]] == ["0", "999", "1,000", "12,904", "1,234,567"]
+    assert [compact(x) for x in [0.0f64, 0.25, 950.0, 9_999.0, 12_900.0, 999_960.0, 4_200_000.0]] == ["0", "0.25", "950", "9,999", "12.9K", "1M", "4.2M"]
+    assert [duration(x) for x in [0.0f64, 59.4, 59.6, 185.0, 7_800.0, 180_000.0]] == ["0s", "59s", "1m 00s", "3m 05s", "2h 10m", "2d 2h"]
+    assert [Unit.Share.full(x) for x in [0.0f64, 0.07, 0.123, 0.9999, 1.0]] == ["0%", "7.0%", "12.3%", "100.0%", "100%"]
+    assert Unit.Count.full(2.0) == "2"
+}
+
+test "what is not a number is not shown as one" {
+    let nan: f64 = 0.0 / 0.0
+    assert Unit.Share.full(nan) == "" && duration(nan) == "" && trimmed(nan, 1) == ""
+    assert duration(-3.0) == ""
+    assert !std.text.ascii_lower_str(spark([nan, 3.0, nan], false)).contains("nan")
+}
+
+test "an axis has four round steps, and people come in whole numbers" {
+    let tops = [nice_top(x, .Count) for x in [0.0f64, 1.0, 3.0, 5.0, 47.0, 90.0, 207.0, 1_001.0]]
+    assert tops == [4.0f64, 4.0, 4.0, 8.0, 60.0, 100.0, 240.0, 1_200.0]
+    for i in 1..400 {
+        let x = i.to_f64() * 3.7
+        let top = nice_top(x, .Count)
+        assert top >= x && top <= x * 1.7 + 4.0
+        assert (top / 4.0).floor() == top / 4.0
+    }
+    assert nice_top(0.97, .Share) == 1.0
+    assert nice_top(170.0, .Seconds) == 240.0
+}
+
+test "text from outside stays text in every place of a chart" {
+    let evil = "\"><script>alert('1')</script>&"
+    let p = Plot { labels: [evil.clone(), "b"], ticks: [evil.clone(), "b"], lines: [line(evil, some([1.0, 2.0])), line("b", some([1.0, 2.0]))], title: evil.clone() }
+    let all = [p.draw(), p.tip(0), p.legend(), p.table(evil), funnel([Stage { name: evil.clone(), count: 3, time: evil.clone() }, Stage { name: evil.clone(), count: 1, time: evil.clone() }], evil), heat(evil, [evil.clone()], [Cohort { label: evil.clone(), size: 1, kept: [.Some(0.5)] }])]
+    for html in all {
+        assert !html.contains("<script") && !html.contains("alert('")
+        assert html.contains("&lt;script&gt;alert(&#39;1&#39;)&lt;/script&gt;&amp;")
+    }
+}
+
+test "the period that is not over is drawn apart and named so" {
+    let p = days()
+    let html = p.draw()
+    assert html.count("class=\"l s1\"") == 1 && html.count("class=\"l s1 open\"") == 1
+    // The same days before end at the same time of day.
+    assert html.count("class=\"l s0 open\"") == 1
+    assert p.tip(3).contains("so far") && !p.tip(2).contains("so far")
+    assert p.table("Day").count("so far") == 1
+    let done = Plot { open: false, ..p }
+    assert !done.draw().contains(" open\"")
+}
+
+test "a missing value is a gap and not a zero" {
+    let p = Plot { labels: ["a", "b", "c", "d"], ticks: [], lines: [line("x", [.Some(4.0), .None, .Some(4.0), .Some(2.0)])] }
+    let html = p.draw()
+    assert html.count("M125 ") == 1 && html.count("M625 ") == 1
+    assert !html.contains("wash")
+    assert p.tip(1).contains("no data") && p.spoken(1) == "b: no data x"
+    assert !p.cursor(1).contains("<circle")
+}
+
+test "a pick beyond the end shows nothing, and nothing at all is empty" {
+    let p = days()
+    assert p.tip(4) == "" && p.cursor(4) == "" && p.spoken(99) == ""
+    assert !p.is_empty()
+    assert Plot { labels: [], ticks: [], lines: [] }.is_empty()
+    assert Plot { labels: ["a"], ticks: ["a"], lines: [line("x", some([0.0]))] }.is_empty()
+}
+
+test "a faint line takes no colour from the others" {
+    let p = days()
+    p.lines.push(line("Second", some([1.0, 1.0, 1.0, 1.0])))
+    assert [p.colour(i) for i in 0..3] == [1u64, 0, 2]
+    assert p.legend().contains("k0") && p.legend().contains("k2")
+}
+
+test "a funnel says what was lost, and nobody at the start divides by nothing" {
+    let html = funnel([Stage { name: "a", count: 200 }, Stage { name: "b", count: 50, time: "3m 05s" }], "people")
+    assert html.contains("25.0% of step 1, 150 people stopped, half within 3m 05s")
+    let none = funnel([Stage { name: "a", count: 0 }, Stage { name: "b", count: 0 }], "people")
+    assert !none.contains("NaN") && !none.contains("inf") && !none.contains("stopped")
+}
+
+test "a cell of the retention table is empty while its period runs" {
+    let html = heat("Started", ["Week 1", "Week 2"], [Cohort { label: "Dec 7", size: 12, kept: [.Some(0.0), .None] }])
+    assert html.count("not over yet") == 1 && html.contains("<td class=\"h0\">0%</td>")
+}

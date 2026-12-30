@@ -1,0 +1,105 @@
+/// Numbers as people read them, and the escape every text from outside goes through.
+namespace charts
+
+/// Appends `s` so that it is text, or part of a quoted attribute, whatever it holds.
+pub fn esc(mut out: str, s: str) {
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let r = match s.byte(i) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            _ => "",
+        }
+        if r.is_empty() { continue }
+        out.push(s[start..i])
+        out.push(r)
+        start = i + 1
+    }
+    out.push(s[start..s.len()])
+}
+
+/// What the numbers of a chart are.
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    Count
+    /// 0.123 is 12.3%.
+    Share
+    Seconds
+    /// Anything else, with up to two decimals.
+    Plain
+}
+
+/// `12,904`
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// A number with at most `decimals` places and no zeros at the end.
+pub fn trimmed(x: f64, decimals: u64) -> str {
+    if !x.is_finite() { return "" }
+    let s = std.text.fmt_f64_fixed(x, decimals)
+    if s.contains(".") {
+        while s.ends_with("0") { s = s[..s.len() - 1].clone() }
+        if s.ends_with(".") { s = s[..s.len() - 1].clone() }
+    }
+    if s == "-0" { "0" } else { s }
+}
+
+/// `950`, `12.9K` or `4.2M`, for places without room.
+pub fn compact(x: f64) -> str {
+    let size = if x < 0.0 { 0.0 - x } else { x }
+    if size >= 999_950_000.0 { return "${trimmed(x / 1_000_000_000.0, 1)}B" }
+    if size >= 999_950.0 { return "${trimmed(x / 1_000_000.0, 1)}M" }
+    if size >= 10_000.0 { return "${trimmed(x / 1_000.0, 1)}K" }
+    if size >= 1_000.0 { return if x < 0.0 { "-${grouped(size.to_u64())}" } else { grouped(size.to_u64()) } }
+    trimmed(x, if size < 10.0 { 2 } else { 1 })
+}
+
+/// `48s`, `3m 05s` or `2h 10m`
+pub fn duration(seconds: f64) -> str {
+    if !seconds.is_finite() || seconds < 0.0 { return "" }
+    let s = (seconds + 0.5).to_u64()
+    if s < 60 { return "${s}s" }
+    if s < 3_600 { return "${s / 60}m ${two(s % 60)}s" }
+    if s < 172_800 { return "${s / 3_600}h ${two(s % 3_600 / 60)}m" }
+    "${s / 86_400}d ${s % 86_400 / 3_600}h"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `7.0%`: always one decimal, so that a column of them can be compared, but `0%` and `100%`.
+priv fn percent(x: f64) -> str {
+    if !x.is_finite() { return "" }
+    if x == 0.0 || x == 1.0 { return "${trimmed(x * 100.0, 0)}%" }
+    "${std.text.fmt_f64_fixed(x * 100.0, 1)}%"
+}
+
+/// A value in full, as tooltips and tables show it.
+pub fn Unit.full(u: Unit, x: f64) -> str {
+    match u {
+        .Count => if x >= 0.0 && x < 1.0e15 { grouped((x + 0.5).to_u64()) } else { trimmed(x, 0) },
+        .Share => percent(x),
+        .Seconds => duration(x),
+        .Plain => trimmed(x, 2),
+    }
+}
+
+/// A value on an axis.
+pub fn Unit.short(u: Unit, x: f64) -> str {
+    match u {
+        .Count | .Plain => compact(x),
+        .Share => "${trimmed(x * 100.0, 1)}%",
+        .Seconds => duration(x),
+    }
+}
+
+priv fn put_num(mut out: str, x: f64, decimals: u8 = 1) { std.text.push_f64_trimmed(mut out, x, decimals) }
