@@ -69,6 +69,9 @@ priv fn refused(r: Reply) -> CliError {
     match said { .Some(e) => CliError { code: 1, why: e.error }, .None => failed(.Internal, "the server answered ${r.status}", "check the address") }
 }
 
+/// The name and value of the cookie an answer sets, or empty.
+priv fn cookie_of(r: Reply) -> str { r.cookie.split(";")[0].trim() }
+
 /// With a setup token it creates the first user on the way.
 priv fn sign_in(c: Remote, common: Common, email: str, password: str, setup: str) -> SignedIn needs { http.Client, std.sys.Process } fails { CliError } {
     let w = std.json.Writer.new()
@@ -80,7 +83,7 @@ priv fn sign_in(c: Remote, common: Common, email: str, password: str, setup: str
     let r = send(c, common.transport, Ask { path: if setup.is_empty() { "/api/v1/login" } else { "/api/v1/setup" }, body: .Some(w.finish()) })?
     if r.status != 200 { fail refused(r) }
     let me: Option<MeAnswer> = try std.json.decode<MeAnswer>(r.body)
-    let pair = r.cookie.split(";")[0].trim()
+    let pair = cookie_of(r)
     let .Some(m) = me else { fail failed(.Internal, "${c.url} is not a bloodhog server", "check the address") }
     if pair.is_empty() { fail failed(.Internal, "the server set no cookie", "update bloodhog") }
     SignedIn { cookie: pair, scopes: m.scopes }
@@ -132,7 +135,9 @@ priv fn as_user(common: Common, email: str, path: str, body: Option<str>, passwo
     let mine = if password.is_empty() { read_secrets(["Your password"])?[0].clone() } else { password[0].clone() }
     let me = sign_in(c, common, email, mine, "")?
     let r = send(c, common.transport, Ask { path: path.clone(), body: body.clone(), accept: accept_of(common), cookie: me.cookie.clone() })?
-    let _ = send(c, common.transport, Ask { path: "/api/v1/logout", body: .Some("{}"), cookie: me.cookie })?
+    // A change of the password ends the session it came with and gives a new one.
+    let renewed = cookie_of(r)
+    let _ = send(c, common.transport, Ask { path: "/api/v1/logout", body: .Some("{}"), cookie: if renewed.is_empty() { me.cookie } else { renewed } })?
     show(common, r)?
 }
 
@@ -157,8 +162,10 @@ pub struct MembersArgs {
     grant: Vec<str>
     @cli.Command(help: "Site ids, tag:NAME or *. Replaces the list", delimiter: ",")
     sites: Vec<str>
-    @cli.Command(help: "true signs the user out and keeps them out")
-    disabled: Option<bool>
+    @cli.Command(help: "Sign the user out and keep them out", conflicts: "enabled")
+    disabled: bool
+    @cli.Command(help: "Let a disabled user sign in again")
+    enabled: bool
 }
 
 priv fn list_or_none(xs: Vec<str>) -> Option<Vec<str>> { if xs.is_empty() { .None } else { .Some(xs.clone()) } }
@@ -170,6 +177,6 @@ priv fn members(common: Common, a: MembersArgs) -> u8
     if a.action is .List { return as_user(common, a.email, "/api/v1/members", .None, [])? }
     let .Some(member) = a.member else { fail CliError { code: 1, why: core.Error.bad("which user?", "write members set EMAIL") } }
     let typed = read_secrets(if a.password { ["Your password", "Password of $member"] } else { ["Your password"] })?
-    let args = ops.MemberArgs { email: member.clone(), password: if a.password { .Some(typed[1].clone()) } else { .None }, name: a.name.clone(), role: a.role, grant: list_or_none(a.grant), sites: list_or_none(a.sites), disabled: a.disabled, invite: a.invite }
+    let args = ops.MemberArgs { email: member.clone(), password: if a.password { .Some(typed[1].clone()) } else { .None }, name: a.name.clone(), role: a.role, grant: list_or_none(a.grant), sites: list_or_none(a.sites), disabled: if a.disabled { .Some(true) } else if a.enabled { .Some(false) } else { .None }, invite: a.invite }
     as_user(common, a.email, "/api/v1/members", .Some(std.json.encode(args)), [typed[0].clone()])?
 }
