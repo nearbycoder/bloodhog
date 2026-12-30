@@ -42,6 +42,15 @@ after(async () => {
 const clean = p => assert.deepEqual(p.problems.splice(0), [])
 const main = () => page.text('main')
 
+/** Until the server counts everything that happened so far. A slow machine needs a moment, and a page that is closed
+    before its event was sent takes the event with it. */
+async function arrived() {
+  const wants = sum(truth.views) + sum(truth.plays)
+  const ask = { kind: 'trend', sites: ['tiny-game'], measure: 'events', interval: 'total' }
+  await page.until(`fetch('/api/v1/query', { method: 'POST', headers: { 'content-type': 'application/json' }, body: ${JSON.stringify(JSON.stringify(ask))} })
+    .then(r => r.json()).then(a => a.rows?.[0]?.at(-1) >= ${wants})`, 15_000)
+}
+
 /** Somebody new, with an empty cache, who comes to the game from `from` and may play. */
 async function visit(from, plays) {
   const p = await b.page({ person: true })
@@ -59,6 +68,7 @@ async function visit(from, plays) {
     assert.equal(await p.run('localStorage.length + sessionStorage.length'), 0)
     p.problems = p.problems.filter(x => !x.includes('favicon.ico'))
     clean(p)
+    await arrived()
   } finally { p.close() }
 }
 
