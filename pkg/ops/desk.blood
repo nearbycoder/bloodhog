@@ -68,7 +68,9 @@ priv fn link_note(sites: Vec<core.Site>, events: Vec<core.EventRef>) -> Option<s
         }
     }
     if places.is_empty() { return .None }
-    .Some("${std.text.join(places, " ")}: links followed from pages with the counter, once for each view. People who got there any other way are not counted")
+    // Many sites have as many places, and a list of them all would bury the answer.
+    let which = if places.len() > 3 { "a goal that is a link counts" } else { "${std.text.join(places, " ")}:" }
+    .Some("$which links followed from pages with the counter, once for each view. People who got there any other way are not counted")
 }
 
 /// The sites of a call, with one dataset each.
