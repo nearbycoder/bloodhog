@@ -1,0 +1,150 @@
+/// Your own account, and people: what the pages show and what their forms do.
+namespace server
+
+priv fn account_view(app: view App, req: http.Request, user: store.User, move at: ui.At, note: Option<ui.Note>, fresh: str, fresh_name: str, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    let c = ops.mail_choice(app.store, user)?
+    let page = ui.Account {
+        email: user.email.clone(),
+        name: user.name.clone(),
+        role: core.wire_name(user.role),
+        sites: std.text.join([r.text() for r in user.sites], " "),
+        mine: who.scopes,
+        at: move at,
+        note: note.clone(),
+        tokens: ops.list_tokens(app.store, user)?,
+        origin: origin_of(app, req),
+        scope_hints: scope_hints(app, who),
+        fresh: fresh.clone(),
+        fresh_name: fresh_name.clone(),
+        weekly: c.weekly,
+        alerts: c.alerts,
+        zone: c.zone,
+        mail_on: app.desk.mail_setup().is_on(),
+        owner: who.scopes.has(.MembersWrite),
+    }
+    html(req, status, ui.account_page(frame(req, user.email, "settings"), rail_of(app, user, "account")?, page), !fresh.is_empty())
+}
+
+priv fn account_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let f = form_of(req)
+    match try { account_change(app, req, user, f)? } {
+        .Ok(r) => r,
+        .Err(e) => {
+            if e.code.status() >= 500 { fail e.clone() }
+            let what = field(f, "do")
+            let about = match what {
+                "password" => if e.code is .Unauthorized { "current" } else { "password" },
+                "token" => if field(f, "name").is_empty() { "name" } else { "" },
+                "tz" => "tz",
+                _ => "",
+            }
+            account_view(app, req, user, ui.At { open: field(f, "row"), note: .Some(ui.Note.of(e)), field: about, typed: move f, ..ui.At.new() }, if form_of(req).get("row") is .None { .Some(ui.Note.of(e)) } else { .None }, "", "", e.code.status())?
+        }
+    }
+}
+
+priv fn account_change(app: view App, req: http.Request, user: store.User, f: web.Form) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let to = "/settings/account"
+    let on = f.get("on") is .Some(_)
+    match field(f, "do") {
+        "password" => return enter(app, app.desk.change_password(app.store, user, f.get("current") ?? "", f.get("password") ?? "")?, "$to?ok=changed&row=password#password"),
+        "token" => {
+            let text = new_token(app, user, f)?
+            return account_view(app, req, user, ui.At.new(), .None, text, field(f, "name"), 200)?
+        }
+        "revoke" => {
+            let .Some(id) = number_in(f, "id", "the token")? else { fail core.Error.bad("no token was named", "reload the page and try again") }
+            let _ = ops.revoke_token(app.store, user, id)?
+            return see("$to?ok=revoked")
+        }
+        "weekly" => { let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { weekly: .Some(on) })? }
+        "alerts" => { let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { alerts: .Some(on) })? }
+        "tz" => {
+            let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { tz: .Some(field(f, "tz")) })?
+            return back_to(to, "zone", "tz")
+        }
+        _ => fail core.Error.bad("this form is not known", "reload the page and try again"),
+    }
+    back_to(to, if on { "mails-on" } else { "mails-off" }, field(f, "do"))
+}
+
+priv fn new_token(app: view App, user: store.User, f: web.Form) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if field(f, "name").is_empty() { fail core.Error.bad("the token has no name", "say what uses it, so that you know later what you revoke") }
+    let scopes = ui.token_scopes(field(f, "purpose"), f.all("scope"), user.access().scopes)
+    // An empty list would mean the usual ones, which is not what an empty form says.
+    if scopes.is_empty() { fail core.Error.bad("the token may do nothing", "tick at least one right") }
+    let a = ops.create_token(app.store, user, ops.TokenArgs { name: field(f, "name"), scopes, sites: words(field(f, "sites")), days: number_in(f, "days", "the number of days")? })?
+    a.rows[0][0].text()
+}
+
+// ── People ───────────────────────────────────────────────────────────────────────────────────────────
+
+priv fn people_view(app: view App, req: http.Request, user: store.User, move at: ui.At, note: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let table = ops.list_members(app.store, user)?
+    // A link that says how to see single events leads to one's own row.
+    if at.open == "me" { at.open = ui.person_id(user.email) }
+    let page = ui.People { table, me: user.email.clone(), mail_on: app.desk.mail_setup().is_on(), mails: app.desk.mail_status(app.store, user, 200)?, scope_hints: scope_hints(app, user.access()), at: move at, note: note.clone() }
+    html(req, status, ui.people_page(frame(req, user.email, "settings"), rail_of(app, user, "people")?, page))
+}
+
+priv fn people_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let f = form_of(req)
+    let row = ui.person_id(std.text.ascii_lower_str(field(f, "email")))
+    match try { person_change(app, user, f)? } {
+        .Ok(done) => back_to("/settings/people", done, row),
+        .Err(e) => {
+            if e.code.status() >= 500 || e.code is .Forbidden { fail e.clone() }
+            let about = match field(f, "do") {
+                "password" => "password",
+                "add" => if e.code is .Conflict { "email" } else if e.message.contains("password") { "password" } else if e.message.contains("site") || e.message.contains("tag") { "sites" } else { "email" },
+                _ => if e.code is .Conflict { "" } else { "sites" },
+            }
+            people_view(app, req, user, ui.At { open: if field(f, "row").is_empty() { row } else { field(f, "row") }, note: .Some(ui.Note.of(e)), field: about, typed: move f, ..ui.At.new() }, .None, e.code.status())?
+        }
+    }
+}
+
+/// Answers the word of `DONE` that says what happened.
+priv fn person_change(app: view App, user: store.User, f: web.Form) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    match field(f, "do") {
+        "again" => {
+            let _ = app.desk.set_member(app.store, user, ops.MemberArgs { email: field(f, "email"), invite: true })?
+            "invited"
+        }
+        "password" => {
+            // Here the present one is not asked for, so nobody changes their own like this.
+            if std.text.ascii_lower_str(field(f, "email")) == user.email { fail core.Error.new(.Forbidden, "this is your own password", "change it under Your account") }
+            let _ = app.desk.set_member(app.store, user, ops.MemberArgs { email: field(f, "email"), password: .Some(f.get("password") ?? "") })?
+            "their-password"
+        }
+        "add" => {
+            let invite = app.desk.mail_setup().is_on() && (f.get("password") ?? "").is_empty()
+            save_person(app, user, f, true, invite)?
+            if invite { "invited" } else { "added" }
+        }
+        _ => {
+            save_person(app, user, f, false, false)?
+            "person"
+        }
+    }
+}
+
+priv fn save_person(app: view App, user: store.User, f: web.Form, add: bool, invite: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let email = std.text.ascii_lower_str(field(f, "email"))
+    user.access().need(.MembersWrite)?
+    let known = app.store.users()?.find({ u => u.email == email })
+    if add && known is .Some(_) { fail core.Error.new(.Conflict, "$email is here already", "change them in the list") }
+    let role: Option<core.Role> = .Some(match field(f, "role") { "owner" => .Owner, "admin" => .Admin, "editor" => .Editor, _ => .Viewer })
+    // The field says "all" while it is empty.
+    let sites = words(field(f, "sites"))
+    let a = ops.MemberArgs { email: email.clone(), role, sites: .Some(if sites.is_empty() { ["*"] } else { sites }) }
+    if invite { a.invite = true } else if add { a.password = f.get("password") } else {
+        // Other scopes somebody was granted stay as they are.
+        let grant: Vec<str> = match known { .Some(u) => [x.clone() for x in u.extra.text().split(",") if !x.is_empty() && x != "persons:read"], .None => [] }
+        if f.get("persons") is .Some(_) { grant.push("persons:read") }
+        a.grant = .Some(grant)
+        if email != user.email { a.disabled = .Some(f.get("off") is .Some(_)) }
+    }
+    let _ = app.desk.set_member(app.store, user, a)?
+}

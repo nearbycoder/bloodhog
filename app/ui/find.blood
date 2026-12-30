@@ -1,4 +1,5 @@
-/// "Go to a site": a search field on every page that lists sites while somebody types. Without a script it is a form.
+/// "Go to a site": a search field on every page that lists sites and settings while somebody types. Without a script it
+/// is a form.
 ///
 /// The same part adds sites on the page that compares them. There Enter puts a site on the chart.
 namespace ui
@@ -26,8 +27,21 @@ pub struct FindProps {
     pub picked: Vec<FindPick> = []
     /// The address of the page with one more site, with `charts.PLACE` for its slug. Empty when no more fit.
     pub put: str = ""
-    /// What comes behind `/sites/SLUG`, such as `?from=7d`.
+    /// What comes behind `/sites/SLUG`, such as `?from=7d`, or `/settings`.
     pub tail: str = ""
+}
+
+/// Stands for the slug in the address of a setting that every site has.
+priv const EACH: str = "*"
+
+/// A setting that can be found by typing.
+@derive(Eq, Show, Default, web.Wire)
+pub struct FindSetting {
+    /// Its address, with `*` for the slug when every site has it.
+    pub to: str = ""
+    pub name: str = ""
+    /// Other words for it, in small letters.
+    pub words: str = ""
 }
 
 /// One site of `/ui/find`.
@@ -50,6 +64,7 @@ priv struct FindState {
     text: str = ""
     open: bool = false
     sites: Vec<FindSite> = []
+    settings: Vec<FindSetting> = []
     /// 0 nothing asked, 1 asked, 2 names are here, 3 no answer
     got: u8 = 0
     /// The row that Enter takes.
@@ -89,7 +104,7 @@ priv fn find_on(mut s: FindState, move m: FindMsg, mut c: web.Cmds<FindMsg>) {
             find_open(mut s, mut c)
         }
         .Move(by) => {
-            let n = std.num.min(find_sites(s.sites, s.text).len(), FOUND_ROWS)
+            let n = std.num.min(find_all(s).len(), FOUND_ROWS)
             if n > 0 { s.at = ((s.at + n).to_i64() + by).to_u64() % n }
             // Tab can have left the field for the box of the row that was chosen.
             c.focus(c.child_id("q"))
@@ -97,15 +112,16 @@ priv fn find_on(mut s: FindState, move m: FindMsg, mut c: web.Cmds<FindMsg>) {
         .Over(i) => { if s.at == i { c.skip_draw() } else { s.at = i } }
         .Names(text) => {
             s.sites = read_names(text)
+            s.settings = read_settings(text)
             s.got = 2
             c.fetch("numbers", "/ui/find?numbers=1")
         }
         .Numbers(text) => {
-            let chosen = find_sites(s.sites, s.text)
-            let slug = if s.at < chosen.len() { chosen[s.at].site.slug.clone() } else { "" }
+            let chosen = find_all(s)
+            let was = if s.at < chosen.len() { "${chosen[s.at].to}${chosen[s.at].site.slug}" } else { "" }
             add_numbers(mut s.sites, text)
             // The order can change now. The row that was chosen stays chosen.
-            s.at = if s.at == 0 { 0 } else { find_sites(s.sites, s.text).find_index({ f => f.site.slug == slug }) ?? 0 }
+            s.at = if s.at == 0 { 0 } else { find_all(s).find_index({ f => "${f.to}${f.site.slug}" == was }) ?? 0 }
         }
         .Lost => { if s.got == 1 { s.got = 3 } else { c.skip_draw() } }
     }
@@ -125,7 +141,17 @@ priv fn read_names(text: str) -> Vec<FindSite> {
     let out: Vec<FindSite> = []
     for line in text.lines() {
         let f = line.split("\t")
-        if f.len() >= 3 { out.push(FindSite { slug: f[0].clone(), name: f[1].clone(), words: f[2].clone() }) }
+        if f.len() >= 3 && !line.starts_with("/") { out.push(FindSite { slug: f[0].clone(), name: f[1].clone(), words: f[2].clone() }) }
+    }
+    out
+}
+
+/// Lines of address, name and other words. No slug begins with a slash, so they stand among the sites.
+priv fn read_settings(text: str) -> Vec<FindSetting> {
+    let out: Vec<FindSetting> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() >= 3 && line.starts_with("/") { out.push(FindSetting { to: f[0].clone(), name: f[1].clone(), words: f[2].clone() }) }
     }
     out
 }
@@ -148,7 +174,95 @@ priv fn add_numbers(mut sites: Vec<FindSite>, text: str) {
 
 /// A site that matches, with the letters of its name that did.
 @derive(Eq, Show)
-priv struct Found { site: FindSite, score: i64, hit: Vec<bool> }
+priv struct Found {
+    site: FindSite
+    score: i64
+    hit: Vec<bool>
+    /// Where a setting is. Empty for a site.
+    to: str = ""
+}
+
+/// What is listed: sites with a word that begins like this, then settings, then sites that fit in another way.
+priv fn find_all(s: FindState) -> Vec<Found> {
+    let sites = find_sites(s.sites, s.text)
+    let found = if s.p.adds { [] } else { find_settings(s.sites, s.settings, s.text, slug_at(s.p.at)) }
+    if found.is_empty() { return sites }
+    // Neither hides the other.
+    let first: u64 = 0
+    while first < sites.len() && first < 5 && sites[first].score >= 1_500 { first += 1 }
+    let out = [sites[i].clone() for i in 0..first]
+    for x in found { out.push(x.clone()) }
+    for i in first..sites.len() { out.push(sites[i].clone()) }
+    out
+}
+
+/// The site a page is about, by its address.
+priv fn slug_at(at: str) -> str {
+    let parts = at.split("?")[0].split("/")
+    if parts.len() > 2 && parts[1] == "sites" { parts[2].clone() } else { "" }
+}
+
+/// With this many sites or fewer, a setting is found without the name of a site.
+priv const FEW_SITES: u64 = 3
+
+/// Settings where every word begins one of their words, or one of their site's: `wiki zone` is the time zone of the wiki.
+/// Those of the site `here` come first and need no name.
+pub fn find_settings(sites: Vec<FindSite>, settings: Vec<FindSetting>, text: str, here: str) -> Vec<Found> {
+    let words = [w.clone() for w in std.text.ascii_lower_str(text).split(" ") if !w.is_empty()]
+    let out: Vec<Found> = []
+    // One letter begins too many of them.
+    if text.trim().len() < 2 { return out }
+    for x in settings {
+        let of = std.text.ascii_lower_str("${x.name} ${x.words}")
+        let all = words.all({ w => has_word(of, w) })
+        if !x.to.contains(EACH) {
+            if all { out.push(setting_found(x, .None, words, 0)) }
+            continue
+        }
+        if all && here.is_empty() && sites.len() > FEW_SITES { out.push(setting_found(x, .None, words, 1)) }
+        if !words.any({ w => has_word(of, w) }) { continue }
+        for site in sites {
+            let near = site.slug == here || sites.len() <= FEW_SITES
+            let name = std.text.ascii_lower_str("${site.name} ${site.slug}")
+            let named = words.any({ w => has_word(name, w) }) && words.all({ w => has_word(name, w) || has_word(of, w) })
+            if named || all && near { out.push(setting_found(x, .Some(site.clone()), words, if site.slug == here { 3 } else { 2 })) }
+        }
+    }
+    out.sort_by { a, b => b.score.cmp(a.score) }
+    out
+}
+
+/// `rank` orders kinds of hits. Among the same kind, those with the words in their name come first.
+priv fn setting_found(x: FindSetting, site: Option<FindSite>, words: Vec<str>, rank: i64) -> Found {
+    let (name, to): (str, str) = match site {
+        .Some(s) => ("${s.name} / ${x.name}", x.to.replace(EACH, s.slug)),
+        // The list of sites asks for which one.
+        .None => (x.name.clone(), if x.to.contains(EACH) { "/settings?to=${setting_word(x.to)}" } else { x.to.clone() }),
+    }
+    let low = std.text.ascii_lower_str(name)
+    let hit: Vec<bool> = [false for _ in 0..name.len()]
+    let score = rank * 100
+    for w in words {
+        for i in 0..low.len() {
+            if i + w.len() > low.len() || !starts_word(low, i) || !same_at(low, i, w) { continue }
+            for k in i..i + w.len() { hit[k] = true }
+            score += 10
+            break
+        }
+    }
+    Found { site: FindSite { name, ..FindSite {} }, score, hit, to }
+}
+
+/// `delete` of `/sites/*/settings?open=delete#delete`
+pub fn setting_word(to: str) -> str {
+    let parts = to.split("#")
+    if parts.len() > 1 { parts[parts.len() - 1].clone() } else { "" }
+}
+
+priv fn has_word(text: str, w: str) -> bool {
+    for i in 0..text.len() { if i + w.len() <= text.len() && starts_word(text, i) && same_at(text, i, w) { return true } }
+    false
+}
 
 /// Sites that match what was typed, the best first. Letters can be left out: `cmp` finds Campfire. Without any the
 /// largest sites come first.
@@ -251,7 +365,7 @@ priv const LENS: str = "<svg viewBox=\"0 0 16 16\" width=\"14\" height=\"14\" ar
 
 priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
     let p = s.p
-    let found = if s.open { find_sites(s.sites, s.text) } else { [] }
+    let found = if s.open { find_all(s) } else { [] }
     let rows = std.num.min(found.len(), FOUND_ROWS)
     if !p.adds { page_keys(mut v) }
     if s.open { list_keys(mut v) }
@@ -275,14 +389,14 @@ priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
             if rows > 0 { v.attr("aria-activedescendant", "$list-${s.at}") }
             v.value(s.text)
             v.on(web.INPUT) { e => if e.composing { .None } else { .Some(.Typed(e.value.clone())) } }
-            v.on(web.FOCUS_IN) { _ => .Some(.Open) }
+            // Not on focus: it would cover the page while somebody goes through it with Tab.
             v.on_click(.Open)
             // Tab goes on to the box of the chosen row when there is one.
             v.on(web.KEY_DOWN) { k => if k.key == "Tab" && (k.shift || rows == 0 || p.picks.is_empty()) { .Some(.Close) } else { .None } }
         }
         if !p.adds { v.el("kbd") { v => v.text("/") } }
-        let to = if s.at < rows { found[s.at].site.slug.clone() } else { "" }
-        for (name, value) in [("at", p.at.clone()), ("s", p.picks.clone()), ("to", to), ("put", if p.adds { "1" } else { "" })] {
+        let (to, open): (str, str) = if s.at < rows { (found[s.at].site.slug.clone(), found[s.at].to.clone()) } else { ("", "") }
+        for (name, value) in [("at", p.at.clone()), ("s", p.picks.clone()), ("to", to), ("open", open), ("put", if p.adds { "1" } else { "" })] {
             if value.is_empty() { continue }
             v.el("input", key: name) { v =>
                 v.attr("type", "hidden")
@@ -314,15 +428,15 @@ priv fn find_list(mut v: web.View<FindMsg>, s: FindState, found: Vec<Found>, row
     let p = s.p
     let list = "${p.name}-list"
     v.div(class: "jump-in") { v =>
-        v.ul(id: list, role: "listbox", label: "Sites") { v =>
+        v.ul(id: list, role: "listbox", label: if p.adds { "Sites" } else { "Sites and settings" }) { v =>
             for i in 0..rows { find_row(mut v, s, found[i], i) }
         }
         v.p(class: "jump-say", role: "status") { v =>
             let more = found.len() - rows
             v.text(match s.got {
-                1 => "Loading the sites",
+                1 => "Loading",
                 3 => "No answer from the server. Press Enter to search without the list.",
-                _ => if s.sites.is_empty() { "There are no sites yet." } else if rows == 0 { "No site matches. The search looks at names, ids, domains and tags." } else if more > 0 { "$more more. Type to find them." } else { "" },
+                _ => if s.sites.is_empty() { "There are no sites yet." } else if rows == 0 { if p.adds { "No site matches. The search looks at names, ids, domains and tags." } else { "Nothing matches. The search looks at names, ids, domains and tags of sites, and at settings." } } else if more > 0 { "$more more. Type to find them." } else { "" },
             })
         }
         v.p(class: "jump-keys") { v =>
@@ -340,6 +454,10 @@ priv fn find_list(mut v: web.View<FindMsg>, s: FindState, found: Vec<Found>, row
 }
 
 priv fn find_row(mut v: web.View<FindMsg>, s: FindState, f: Found, i: u64) {
+    if !f.to.is_empty() {
+        setting_row(mut v, s, f, i)
+        return
+    }
     let p = s.p
     let x = f.site
     let on = p.picked.find({ k => k.slug == x.slug })
@@ -358,15 +476,35 @@ priv fn find_row(mut v: web.View<FindMsg>, s: FindState, f: Found, i: u64) {
             }
         }
         let to = if p.adds && !put.is_empty() { put.clone() } else { "/sites/${x.slug}${p.tail}" }
-        v.el("a", key: "go", class: "to") { v =>
+        // On the pages of settings a site is its settings.
+        let sets = p.tail.starts_with("/")
+        v.el("a", key: "go", class: if sets { "to way" } else { "to" }) { v =>
             v.attr("tabindex", "-1")
             v.attr("href", to)
             v.span(class: "n") { v =>
                 for (hit, text) in name_pieces(x.name, f.hit) { if hit { v.el("u") { v => v.text(text) } } else { v.text(text) } }
             }
+            if sets {
+                say_in(mut v, "v", "Settings")
+                return
+            }
             markup(mut v, "spark", if x.line.is_empty() { "" } else { charts.mini([charts.Mini { slot: match on { .Some(k) => k.slot.to_u64(), .None => charts.INK }, values: read_values(x.line) }], false) })
             say_in(mut v, "v", x.value)
             say_in(mut v, if x.way > 0 { "chg up" } else if x.way < 0 { "chg down" } else { "chg" }, x.delta)
+        }
+    }
+}
+
+priv fn setting_row(mut v: web.View<FindMsg>, s: FindState, f: Found, i: u64) {
+    let id = "${s.p.name}-list-$i"
+    v.li(id: id, role: "option", class: if i == s.at { "at" } else { "" }) { v =>
+        v.attr("aria-selected", if i == s.at { "true" } else { "false" })
+        v.on(web.POINTER_MOVE) { _ => .Some(.Over(i)) }
+        v.el("a", key: "go", class: "to way") { v =>
+            v.attr("tabindex", "-1")
+            v.attr("href", f.to)
+            v.span(class: "n") { v => for (hit, text) in name_pieces(f.site.name, f.hit) { if hit { v.el("u") { v => v.text(text) } } else { v.text(text) } } }
+            say_in(mut v, "v", if f.to.starts_with("/settings?to=") { "Choose a site" } else { "Setting" })
         }
     }
 }

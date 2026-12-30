@@ -36,7 +36,7 @@ priv fn check_token(raw: str) -> str fails { CliError } {
         let b = token.byte(i)
         if b <= ' ' || b >= 127 || b == '"' || b == '\\' { ok = false }
     }
-    if !ok { fail failed(.BadArgument, "the token is empty or has characters a token cannot have", "copy it again from Settings, Tokens") }
+    if !ok { fail failed(.BadArgument, "the token is empty or has characters a token cannot have", "make a new one under Settings, Your account") }
     token.clone()
 }
 

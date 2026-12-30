@@ -103,7 +103,7 @@ pub struct Arrived {
     pub hidden: u64 = 0
 }
 
-/// One site with everything its settings and its install page show.
+/// One site with everything its settings show.
 @derive(Eq, Show)
 pub struct SiteFacts {
     pub site: core.Site

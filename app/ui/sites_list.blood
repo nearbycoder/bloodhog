@@ -1,0 +1,207 @@
+/// The first page of the settings: how the server is, and every site with how it is set.
+namespace ui
+
+/// A site of the list. Everything is about production.
+pub struct SiteItem {
+    pub site: core.Site
+    pub mode: core.IdMode
+    pub keep_days: u32
+    pub last: Option<i64>
+    pub stopped: bool = false
+}
+
+/// What the list is narrowed to.
+@derive(Eq, Show)
+pub struct Sift {
+    pub q: str = ""
+    pub tag: str = ""
+    pub mode: str = ""
+    pub state: str = ""
+    pub all: bool = false
+    /// The setting that somebody looks for, such as `delete`. The list leads to it.
+    pub to: str = ""
+}
+
+pub fn Sift.read(f: web.Form) -> Sift { Sift { q: given(f, "q", ""), tag: given(f, "tag", ""), mode: given(f, "mode", ""), state: given(f, "state", ""), all: f.get("all") is .Some(_), to: given(f, "to", "") } }
+
+priv fn Sift.is_on(s: Sift) -> bool { !s.q.is_empty() || !s.tag.is_empty() || !s.mode.is_empty() || !s.state.is_empty() }
+
+/// Stands for a site without any tag. No tag begins like this.
+priv const NO_TAG: str = "-"
+/// Sites at once. Everything is one click further.
+priv const LISTED: u64 = 40
+
+pub fn Sift.takes(s: Sift, x: SiteItem, now: i64) -> bool {
+    if x.site.archived != (s.state == "archived") { return false }
+    if s.tag == NO_TAG && !x.site.tags.is_empty() { return false }
+    let shelf = Shelf { q: s.q.clone(), tag: if s.tag == NO_TAG { "" } else { s.tag.clone() } }
+    if !shelf.takes(x.site) { return false }
+    if !s.mode.is_empty() && core.wire_name(x.mode) != s.mode { return false }
+    let old = match x.last { .Some(at) => now - at > 7 * 86_400_000, .None => false }
+    match s.state {
+        "sending" => x.last is .Some(_) && !old && !x.stopped,
+        "stopped" => x.stopped,
+        "waiting" => x.last is .None,
+        "quiet" => old,
+        "no-goal" => !x.site.goals.any({ g => g.name == core.MAIN_GOAL }),
+        _ => true,
+    }
+}
+
+pub struct SitesPage {
+    /// All that the reader may see, with the archived ones.
+    pub items: Vec<SiteItem>
+    pub sift: Sift
+    /// For owners.
+    pub glance: Option<ServerState> = .None
+    /// Whether the server looks for sites that stopped. It does so only while email is on.
+    pub knows_stopped: bool = false
+    pub may_add: bool = false
+    pub may_edit: bool = false
+    pub now: i64 = 0
+    pub note: Option<Note> = .None
+}
+
+pub fn sites_page(f: Frame, r: Rail, p: SitesPage) -> Vec<u8> {
+    settings_page(f, r, "Settings") { v =>
+        top(mut v, "Settings", false, { v => if !p.may_edit { v.text("You see how your sites are set. To change it, ask an owner for the role editor.") } }) { v => if p.may_add { go(mut v, "/new", "Add a site") } }
+        told(mut v, p.note)
+        if p.glance is .Some(g) { glance(mut v, g, p) }
+        if p.items.is_empty() {
+            v.div(class: "slab vacant") { v =>
+                v.p { v => v.el("strong") { v => v.text("No sites yet.") } }
+                say(mut v, "p", "", if p.may_add { "A site is one website, app or service, with its own key and its own numbers." } else { "Ask an owner to add one, or to let you see one." })
+                if p.may_add { go(mut v, "/new", "Add the first one") }
+            }
+            return
+        }
+        let wanted = setting_named(p.sift.to)
+        if !wanted.is_empty() { v.p(class: "tell") { v => v.text("Choose the site. Its name leads to “$wanted”.") } }
+        v.div(class: "slab", id: "list") { v => sites_table(mut v, p) }
+    }
+}
+
+/// A choice of the filters, with what is chosen now.
+priv fn filter_by(mut v: web.View<web.Empty>, name: str, label: str, value: str, options: Vec<(str, str)>) {
+    v.el("select", label: label) { v =>
+        v.attr("name", name)
+        for (key, text) in options {
+            v.el("option") { v =>
+                v.attr("value", key)
+                if key == value { v.attr("selected", "") }
+                v.text(text)
+            }
+        }
+    }
+}
+
+priv fn sites_table(mut v: web.View<web.Empty>, p: SitesPage) {
+    let s = p.sift
+    let found = [x.clone() for x in p.items if s.takes(x, p.now)]
+    // What needs a look comes first.
+    found.sort_by { a, b => if a.stopped != b.stopped { if a.stopped { .Less } else { .Greater } } else { std.text.ascii_lower_str(a.site.name).cmp(std.text.ascii_lower_str(b.site.name)) } }
+    let gone = [x.site.slug.clone() for x in p.items if x.site.archived].len()
+    let here = p.items.len() - gone
+    v.el("form", class: "sift", role: "search") { v =>
+        v.attr("method", "get")
+        v.attr("action", "/settings")
+        v.div(class: "count") { v =>
+            v.h2 { v => v.text(if s.is_on() { "${found.len()} of ${core.plural(if s.state == "archived" { gone } else { here }, if s.state == "archived" { "archived site" } else { "site" })}" } else { core.plural(here, "site") }) }
+            if s.is_on() { v.link("/settings", class: "textual") { v => v.text("Clear") } }
+        }
+        if !s.to.is_empty() { hidden(mut v, "to", s.to) }
+        v.el("input", label: "Find a site") { v =>
+            v.attr("type", "search")
+            v.attr("name", "q")
+            v.attr("placeholder", "Name, domain or tag")
+            v.attr("autocomplete", "off")
+            v.value(s.q)
+        }
+        let tags: Vec<(str, str)> = [("", "Any tag")]
+        for (t, n) in tag_counts(p.items) { tags.push((t.clone(), "$t ($n)")) }
+        if tags.len() > 1 { tags.push((NO_TAG.clone(), "No tag")) }
+        filter_by(mut v, "tag", "Tag", s.tag, tags)
+        let modes: Vec<(str, str)> = [("", "Any way of counting")]
+        for w in ways() { modes.push((core.wire_name(w.mode), w.short.clone())) }
+        filter_by(mut v, "mode", "Telling visitors apart", s.mode, modes)
+        let states: Vec<(str, str)> = [("", "Any state"), ("sending", "Sending")]
+        if p.knows_stopped { states.push(("stopped", "Stopped")) }
+        for (key, text) in [("waiting", "No event yet"), ("quiet", "No event for 7 days"), ("no-goal", "No goal “convert”"), ("archived", "Archived")] { states.push((key.clone(), text.clone())) }
+        filter_by(mut v, "state", "State", s.state, states)
+        v.submit("Show", class: "button quiet go")
+    }
+    v.div(class: "found") { v => found_sites(mut v, p, found, gone) }
+}
+
+priv fn found_sites(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem>, gone: u64) {
+    let s = p.sift
+    if found.is_empty() {
+        v.div(class: "vacant") { v =>
+            v.p { v => v.el("strong") { v => v.text(if s.state == "archived" && gone == 0 { "No site is archived." } else { "No site fits this." }) } }
+            v.p { v => v.link("/settings") { v => v.text("Show all sites") } }
+        }
+        return
+    }
+    let shown = if s.all || found.len() <= LISTED + 5 { found.len() } else { LISTED }
+    // A change of many sites at once gets a box in each row and a bar at the end.
+    v.el("table", class: "every") { v =>
+        v.el("thead") { v => v.el("tr") { v => for (text, class) in [("Site", ""), ("Tags", "xx"), ("Visitors told apart", ""), ("Old events", "xx"), ("Time zone", "xx wide"), ("Last event", "end")] { column(mut v, text, class) } } }
+        v.el("tbody") { v => for i in 0..shown { site_item(mut v, found[i], s.to, p.now) } }
+    }
+    if shown < found.len() {
+        v.p(class: "rest-of") { v => v.link(address("/settings", [("q", s.q.clone()), ("tag", s.tag.clone()), ("mode", s.mode.clone()), ("state", s.state.clone()), ("to", s.to.clone()), ("all", "1")])) { v => v.text("Show all ${found.len()} sites") } }
+    } else if gone > 0 && !s.is_on() {
+        v.p(class: "rest-of") { v => v.link("/settings?state=archived") { v => v.text("${core.plural(gone, "archived site")}") } }
+    }
+}
+
+priv fn site_item(mut v: web.View<web.Empty>, x: SiteItem, to: str, now: i64) {
+    v.el("tr") { v =>
+        v.el("th", class: "nm") { v =>
+            v.attr("scope", "row")
+            v.link(setting_at(to, x.site.slug), class: "n") { v => v.text(x.site.name) }
+            if !x.site.domains.is_empty() { say(mut v, "span", "d wide", x.site.domains[0].text()) }
+        }
+        v.el("td", class: "xx") { v => tag_list(mut v, x.site.tags) }
+        say(mut v, "td", "by", way_short(x.mode))
+        say(mut v, "td", if x.keep_days == 0 { "xx soft" } else { "xx" }, if x.keep_days == 0 { "Kept" } else { "Deleted after ${x.keep_days} days" })
+        say(mut v, "td", "xx wide soft", x.site.zone)
+        v.el("td", class: "end") { v =>
+            match x.last {
+                .Some(at) => say(mut v, "span", if x.stopped { "warn" } else { "soft" }, if x.stopped { "Stopped ${ago(at, now)}" } else { ago(at, now) }),
+                .None => say(mut v, "span", "soft", "None yet"),
+            }
+        }
+    }
+}
+
+/// Every tag with the number of its sites, the most used first.
+priv fn tag_counts(items: Vec<SiteItem>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for x in items {
+        if x.site.archived { continue }
+        for t in x.site.tags { match out.find_index({ o => o.0 == t }) { .Some(i) => out[i] = (t.clone(), out[i].1 + 1), .None => out.push((t.clone(), 1)) } }
+    }
+    out.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
+    out
+}
+
+/// The server in five words. Each one leads to more about it.
+priv fn glance(mut v: web.View<web.Empty>, g: ServerState, p: SitesPage) {
+    let live = [x.clone() for x in p.items if !x.site.archived]
+    let stopped = [x.site.slug.clone() for x in live if x.stopped].len()
+    let waiting = [x.site.slug.clone() for x in live if x.last is .None].len()
+    let sites = if stopped > 0 { Fact { dot: "look", text: if stopped == 1 { "1 has stopped" } else { "$stopped have stopped" }, more: "of ${live.len()}" } } else { Fact { dot: if live.is_empty() { "off" } else { "good" }, text: "${live.len()}", more: if waiting == 0 { "All have sent events" } else { "$waiting without an event yet" } } }
+    v.nav(class: "slab glance", label: "State of the server") { v =>
+        for (name, fact, to) in [("Events", g.events(), "/settings/server#events"), ("Sites", sites.clone(), if stopped > 0 { "/settings?state=stopped" } else { "/settings" }), ("Disk", g.disk(), "/settings/server#disk"), ("Backups", g.backups(), "/settings/server?open=backups#backups"), ("Email", g.email(), "/settings/server#email")] {
+            v.link(to) { v =>
+                say(mut v, "span", "gl", name)
+                v.el("strong") { v =>
+                    dot(mut v, fact.dot)
+                    v.text(fact.text)
+                }
+                say(mut v, "span", "gs", fact.more)
+            }
+        }
+    }
+}

@@ -218,7 +218,7 @@ priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, b: SiteBrief, cols: Ve
         }
         v.el("td", class: "soft c-last") { v => match b.last {
             .Some(at) => v.text(ago(at, p.now)),
-            .None => v.link("/sites/$slug/install") { v => v.text("never, install it") },
+            .None => v.link("/sites/$slug/settings?open=tag#install") { v => v.text("never, install it") },
         } }
     }
 }

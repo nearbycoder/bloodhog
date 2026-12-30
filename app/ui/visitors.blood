@@ -1,0 +1,98 @@
+/// The four ways to tell visitors apart, for a new site and for the settings of one.
+namespace ui
+
+/// A cell: the short answer, and more about it.
+priv struct Way { mode: core.IdMode, name: str, short: str, stored: (str, str), seen: (str, str), banner: (str, str), drawn: str }
+
+/// One visitor on three days. A thread joins the visits that the site knows to be from the same person.
+priv fn ways() -> Vec<Way> {
+    [
+        Way { mode: .Views, name: "Count views only", short: "Views only", stored: ("Nothing", "Nobody is told apart from anybody."), seen: ("3 views", "Also sources and goals. No visitors."), banner: ("Usually none", ""), drawn: visits("Three views, from nobody in particular", [("", 0), ("", 0), ("", 0)], false, "") },
+        Way { mode: .Cookieless, name: "Count visitors for one day", short: "One day", stored: ("Nothing", "The server makes an id and forgets it after the day."), seen: ("2 visitors, 3 views", "Who returns on another day counts as new."), banner: ("Usually none", ""), drawn: visits("The two visits of Monday are one visitor, the one of Thursday is another", [("1", 1), ("1", 1), ("2", 1)], true, "") },
+        Way { mode: .Consent, name: "Ask first, then remember", short: "After a yes", stored: ("An id, after they say yes", "Until then it works like one day."), seen: ("1 visitor, or 2 after a no", "Returning people, for those who said yes."), banner: ("You need one", "Your site asks, then passes the answer on."), drawn: visits("One visitor if she says yes, two if she says no", [("1", 1), ("1", 1), ("1", 2)], true, "maybe") },
+        Way { mode: .Persistent, name: "Remember visitors from the start", short: "From the start", stored: ("An id, at the first view", "It stays in their browser."), seen: ("1 visitor who came back", "Returning people, all of them."), banner: ("Usually needed", "Before the first view."), drawn: visits("All three visits are one visitor", [("1", 1), ("1", 1), ("1", 1)], true, "sure") },
+    ]
+}
+
+/// `day` joins the two visits of the first day, `back` the one days later.
+priv fn visits(name: str, dots: [(str, u64)], day: bool, back: str) -> str {
+    let at: [u64; 3] = [14, 66, 158]
+    let out = "<svg viewBox=\"0 0 172 30\" role=\"img\" aria-label=\"$name\">"
+    if day { out.push("<path class=\"tie\" d=\"M24 15C36 4 44 4 56 15\"/>") }
+    if !back.is_empty() { out.push("<path class=\"tie $back\" d=\"M76 15C100 2 124 2 148 15\"/>") }
+    for i in 0..dots.len() {
+        let (text, kind) = dots[i]
+        out.push("<circle class=\"o$kind\" cx=\"${at[i]}\" cy=\"16\" r=\"10\"/>")
+        if !text.is_empty() { out.push("<text x=\"${at[i]}\" y=\"20.5\">$text</text>") }
+    }
+    out.push("</svg>")
+    out
+}
+
+pub fn mode_of(text: str) -> core.IdMode {
+    for w in ways() { if core.wire_name(w.mode) == text { return w.mode } }
+    .Consent
+}
+
+priv fn way_name(m: core.IdMode) -> str { match ways().find({ w => w.mode == m }) { .Some(w) => w.name.clone(), .None => "" } }
+
+/// `One day`, for a column and for the navigation.
+priv fn way_short(m: core.IdMode) -> str { match ways().find({ w => w.mode == m }) { .Some(w) => w.short.clone(), .None => "" } }
+
+priv fn way_stores(m: core.IdMode) -> str {
+    match m {
+        .Views | .Cookieless => "Nothing is stored in the browser",
+        .Consent => "An id is stored in the browser once they agree",
+        .Persistent => "An id is stored in the browser at the first view",
+    }
+}
+
+/// `used` is what the site does now. A new site has none.
+priv fn visitor_choice(mut v: web.View<web.Empty>, chosen: core.IdMode, used: Option<core.IdMode>) {
+    aside(mut v, "Mia opens your site twice on Monday and once more on Thursday. How many people was that?")
+    v.el("fieldset", class: "ways") { v =>
+        v.el("legend", class: "sr") { v => v.text("Telling visitors apart") }
+        v.div(class: "wh") { v =>
+            v.attr("aria-hidden", "true")
+            for text in ["Choose one", "In your numbers", "Stored in the browser", "Consent banner"] { v.span { v => v.text(text) } }
+        }
+        for w in ways() {
+            let id = "way-${core.wire_name(w.mode)}"
+            let about = "$id-t"
+            v.div(class: "way") { v =>
+                v.el("input", id: id) { v =>
+                    v.attr("type", "radio")
+                    v.attr("name", "id_mode")
+                    v.attr("value", core.wire_name(w.mode))
+                    v.attr("aria-describedby", about)
+                    if w.mode == chosen { v.attr("checked", "") }
+                }
+                v.label { v =>
+                    v.attr("for", id)
+                    v.el("strong") { v => v.text(w.name) }
+                    if used == .Some(w.mode) { say(mut v, "em", "", "Used now") }
+                }
+                v.div(class: "cells", id: about) { v =>
+                    v.div { v =>
+                        say(mut v, "span", "w", "Numbers")
+                        drawing(mut v, w.drawn, "visits")
+                        say(mut v, "b", "", w.seen.0)
+                        say(mut v, "small", "", w.seen.1)
+                    }
+                    for (name, cell) in [("Browser", w.stored.clone()), ("Banner", w.banner.clone())] {
+                        v.div { v =>
+                            say(mut v, "span", "w", name)
+                            say(mut v, "b", "", cell.0)
+                            if !cell.1.is_empty() { say(mut v, "small", "", cell.1) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Shown for this choice only, where the browser can tell. Everywhere else it says itself what it is for.
+    v.div(class: "if-asked") { v =>
+        say(mut v, "p", "lab", "For “Ask first”: your banner runs this when somebody agrees, and with false when they do not")
+        copyable(mut v, "bloodhog.push(['consent', true])", "Line for your banner")
+    }
+}

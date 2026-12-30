@@ -1,4 +1,4 @@
-/// Adding a site, and what to put into it.
+/// Adding a site.
 namespace ui
 
 @derive(Eq, Show)
@@ -6,52 +6,15 @@ pub struct NewSite {
     pub name: str = ""
     pub slug: str = ""
     pub domain: str = ""
+    pub tags: str = ""
     pub mode: core.IdMode = .Consent
     pub preset: str = ""
     /// Names of all presets.
     pub presets: Vec<str> = []
+    pub known_tags: Vec<str> = []
     pub note: Option<Note> = .None
     /// Right after the first sign-in.
     pub first: bool = false
-}
-
-/// What each way of telling visitors apart means for the site and for its visitors.
-priv const MODES: [(core.IdMode, str, str, str); 4] = [
-    (.Views, "Count views only", "No visitor is told apart from another, and nothing is stored in the browser.", "You see views, their sources, and how many go on to a goal. No visitors, no returning people, no funnels."),
-    (.Cookieless, "Count visitors for one day", "The server makes an id that nobody can trace and forgets it at the end of the day. Nothing is stored in the browser.", "You see visitors and visits. Somebody who comes back tomorrow counts as a new visitor."),
-    (.Consent, "Ask first, then remember", "Works like the choice above until your site reports that a visitor agreed. From then on an id is kept in the browser.", "You see returning people and funnels over days for those who agreed. Your site has to ask and call the consent function."),
-    (.Persistent, "Remember visitors from the start", "An id is kept in the browser from the first view.", "You see everything. In many countries you need a legal basis or consent for this, so check before you choose it."),
-]
-
-/// A choice with its meaning, for a new site and for the settings of one.
-priv fn mode_choice(mut v: web.View<web.Empty>, chosen: core.IdMode) {
-    v.el("fieldset", class: "modes") { v =>
-        v.el("legend") { v => v.text("How visitors are counted") }
-        for i in 0..MODES.len() {
-            let (mode, name, does, shows) = MODES[i]
-            let id = "mode-$i"
-            v.div(class: "mode") { v =>
-                v.el("input", id: id) { v =>
-                    v.attr("type", "radio")
-                    v.attr("name", "id_mode")
-                    v.attr("value", core.wire_name(mode))
-                    v.attr("aria-describedby", "$id-t")
-                    if mode == chosen { v.attr("checked", "") }
-                }
-                v.label { v =>
-                    v.attr("for", id)
-                    v.el("strong") { v => v.text(name) }
-                    let about = "$id-t"
-                    v.span(id: about) { v => v.text("$does $shows") }
-                }
-            }
-        }
-    }
-}
-
-pub fn mode_of(text: str) -> core.IdMode {
-    for i in 0..MODES.len() { if core.wire_name(MODES[i].0) == text { return MODES[i].0 } }
-    .Consent
 }
 
 /// `My App!` as `my-app`: an id that works in addresses and on a command line.
@@ -85,94 +48,31 @@ priv fn preset_text(name: str) -> str {
     }
 }
 
-pub fn new_site_page(f: Frame, n: NewSite) -> Vec<u8> {
-    page(f, "Add a site") { v =>
-        v.div(class: "narrow") { v =>
-            heading(mut v, if n.first { "Add your first site" } else { "Add a site" }, "One website, app or service. You get the snippet for it next.") { _ => }
-            notice(mut v, n.note)
-            act(mut v, "/new", "", "form") { v =>
-                input(mut v, "name", "Name", n.name, needed: true, focus: true, place: "My app")
-                input(mut v, "domain", "Domain", n.domain, place: "example.com", help: "Without https://. Leave it out for an app or a backend. Several are separated by commas, and *.example.com takes every subdomain.")
-                mode_choice(mut v, n.mode)
-                let kinds: Vec<(str, str)> = [("", "Something else")]
+pub fn new_site_page(f: Frame, r: Rail, n: NewSite) -> Vec<u8> {
+    settings_page(f, r, "Add a site") { v =>
+        top(mut v, if n.first { "Add your first site" } else { "Add a site" }, !n.first, { v => v.text("One website, app or service. You get the script for it next.") }) { _ => }
+        told(mut v, n.note)
+        // Nothing here is a row, but the fields are the same.
+        let at = At.new()
+        act(mut v, "/new", "", "slab pad stack adds-one") { v =>
+            v.div(class: "fl") { v =>
+                entry(mut v, at, "new", "name", "Name", n.name, Entry { needed: true, place: "My app" })
+                entry(mut v, at, "new", "domain", "Domain", n.domain, Entry { more: "without https://", place: "example.com", list: "" })
+            }
+            aside(mut v, "Leave the domain out for an app or a backend. Several are separated by commas, and *.example.com takes every subdomain.")
+            v.div { v =>
+                say(mut v, "p", "lab", "Telling visitors apart")
+                visitor_choice(mut v, n.mode, .None)
+            }
+            v.div(class: "fl") { v =>
+                entry(mut v, at, "new", "tags", "Tags", n.tags, Entry { more: "optional", list: "known-tags", size: "m" })
+                let kinds: Vec<(str, str)> = [("", "None for now")]
                 for p in n.presets { kinds.push((p.clone(), preset_text(p))) }
-                select(mut v, "preset", "Kind of app", n.preset, kinds, "Names a few usual goals, such as signup. You can change them later.")
-                v.el("details", class: "more-fields") { v =>
-                    if !n.slug.is_empty() { v.attr("open", "") }
-                    v.el("summary") { v => v.text("Choose the id yourself") }
-                    input(mut v, "slug", "Id", n.slug, place: "my-app", help: "Used in addresses, in the API and on the command line. It cannot be changed later. Left empty, it is made from the name.")
-                }
-                v.submit("Add the site", class: "button")
+                entry(mut v, at, "new", "preset", "Usual goals", n.preset, Entry { pick: kinds })
             }
+            folded(mut v, "Choose the id yourself", !n.slug.is_empty() || n.note is .Some(_)) { v => entry(mut v, at, "new", "slug", "Id", n.slug, Entry { size: "m", place: "my-app", help: "Used in addresses, by agents and on the command line. It cannot be changed later. Left empty, it is made from the name." }) }
+            v.div(class: "btns") { v => v.submit("Add the site", class: "button") }
         }
-    }
-}
-
-// ── What to put into the site ────────────────────────────────────────────────────────────────────────
-
-pub struct Install {
-    pub site: core.Site
-    pub mode: core.IdMode
-    /// Of production.
-    pub key: str
-    /// Where the server is, such as `https://stats.example.com`.
-    pub origin: str
-    pub arrival: Arrival
-    pub added: bool = false
-    pub note: Option<Note> = .None
-}
-
-
-priv fn posthog_tag(origin: str, key: str) -> str {
-    "import posthog from 'posthog-js'\n\nposthog.init('$key', {\n  api_host: '$origin',\n  persistence: 'memory',\n})"
-}
-
-priv fn posthog_full(origin: str, key: str) -> str { "import posthog from 'posthog-js'\n\nposthog.init('$key', { api_host: '$origin' })" }
-
-priv fn curl_text(origin: str, key: str) -> str {
-    "curl $origin/i \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"api_key\":\"$key\",\"event\":\"job_finished\",\"distinct_id\":\"user-1\"}'"
-}
-
-pub fn install_page(f: Frame, i: Install) -> Vec<u8> {
-    page(f, "Install ${i.site.name}") { v =>
-        v.div(class: "narrow") { v =>
-            heading(mut v, if i.added { "${i.site.name} is ready for its first event" } else { "Install ${i.site.name}" }, "Its key is public: it can only send events, never read them.") { v =>
-                go(mut v, "/sites/${i.site.slug}", "Numbers", "plain")
-                go(mut v, "/sites/${i.site.slug}/settings", "Site settings", "plain")
-            }
-            notice(mut v, i.note)
-            if i.key.is_empty() {
-                nothing(mut v, "This site has no active public key.", "Make a new one in the site settings.")
-                return
-            }
-            let src = f.module()
-            v.island(live_part().with(LiveProps { url: "/ui/wait/${i.site.slug}", every_s: 4, html: arrival_html(i.arrival) }), src: src)
-            v.el("noscript") { v => go(mut v, "/sites/${i.site.slug}/install", "Check again", "button") }
-            v.section(class: "step") { v =>
-                v.h2 { v => v.text("Any website") }
-                v.p { v => v.text("Put this before </head> on every page. It counts views, also when a single-page app changes the page.") }
-                copyable(mut v, core.tracker_tag(i.origin, i.key), "Script tag")
-                v.el("details", class: "twin") { v =>
-                    v.el("summary") { v => v.text("If your site's security policy forbids inline scripts") }
-                    v.p(class: "hint") { v => v.text("Use this one. It counts the same, but while the server hangs, the page's load event waits for it.") }
-                    copyable(mut v, core.tracker_file_tag(i.origin, i.key), "Script tag without inline code")
-                }
-                v.p(class: "hint") { v =>
-                    v.text("To count who follows a link to your app or a shop, name its address as a goal. The place it leads to needs no tag. ")
-                    go(mut v, "/sites/${i.site.slug}/settings#goals", "Set a goal", "")
-                }
-            }
-            v.section(class: "step") { v =>
-                v.h2 { v => v.text("An app that uses posthog-js") }
-                v.p { v => v.text("Change its key and its host, and nothing else.${if i.mode is .Persistent { "" } else { " The memory setting keeps the library from storing an id in the browser, which it does by default." }}${if i.mode is .Views { " Ids that it sends anyway are dropped by the server." } else { "" }}") }
-                copyable(mut v, if i.mode is .Persistent { posthog_full(i.origin, i.key) } else { posthog_tag(i.origin, i.key) }, "posthog-js")
-                v.p(class: "hint") { v => v.text("Every other PostHog library works the same way: set the host to ${i.origin} and the key to the one above.") }
-            }
-            v.section(class: "step") { v =>
-                v.h2 { v => v.text("A backend, a script or anything else") }
-                v.p { v => v.text("Send JSON over HTTP. An answer of 200 means the event is stored.") }
-                copyable(mut v, curl_text(i.origin, i.key), "curl")
-            }
-        }
+        suggestions(mut v, "known-tags", n.known_tags)
     }
 }

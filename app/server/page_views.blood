@@ -139,11 +139,6 @@ priv fn live_view(app: view App, req: http.Request, user: store.User) -> http.Re
     html(req, 200, std.bytes.of_str(live_of(app, who, f.site, mode_in(f, env), env, core.Zone.named(f.site.zone)?)?))
 }
 
-priv fn new_view(req: http.Request, user: store.User) -> http.Response fails { core.Error } {
-    user.access().need(.SitesWrite)?
-    html(req, 200, ui.new_site_page(frame(req, user.email, "sites"), ui.NewSite { presets: ops.preset_names(), first: query_of(req).get("first") is .Some(_) }))
-}
-
 priv fn arrival_of(f: ops.SiteFacts) -> ui.Arrival needs { std.sys.Clock } {
     let out = ui.Arrival { slug: f.site.slug.clone(), now: now_ms() }
     for a in f.arrived {
@@ -154,41 +149,11 @@ priv fn arrival_of(f: ops.SiteFacts) -> ui.Arrival needs { std.sys.Clock } {
     out
 }
 
-priv fn public_key(f: ops.SiteFacts) -> str {
-    match f.keys.find({ k => k.env is .Prod && k.key.kind is .Public && k.key.state is .Active }) { .Some(k) => k.shown.clone(), .None => "" }
-}
-
-priv fn install_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let f = app.desk.site_facts(app.store, user.access(), slug_in(req))?
-    let added = query_of(req).get("ok") == .Some("site")
-    let i = ui.Install { site: f.site.clone(), mode: mode_in(f, .Prod), key: public_key(f), origin: origin_of(app, req), arrival: arrival_of(f), added, note: if added { .None } else { said(req) } }
-    html(req, 200, ui.install_page(frame(req, user.email, "sites"), i))
-}
-
 priv fn wait_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     html(req, 200, std.bytes.of_str(ui.arrival_html(arrival_of(app.desk.site_facts(app.store, user.access(), slug_in(req))?))))
 }
 
-priv fn site_settings_view(app: view App, req: http.Request, user: store.User, note: Option<ui.Note>, secret: str, confirm: Option<ui.Confirm>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let who = user.access()
-    let f = app.desk.site_facts(app.store, who, slug_in(req))?
-    let page = ui.SiteSettings {
-        site: f.site.clone(),
-        sets: f.sets.clone(),
-        keys: [ui.KeyLine { env: k.env, kind: k.key.kind, state: k.key.state, text: k.shown.clone() } for k in f.keys],
-        presets: ops.preset_names(),
-        linked: f.linked.clone(),
-        may_edit: who.scopes.has(.ConfigWrite),
-        may_keys: who.scopes.has(.KeysWrite),
-        may_delete: who.scopes.has(.SitesWrite),
-        note: note.clone(),
-        secret: secret.clone(),
-        confirm: confirm.clone(),
-    }
-    html(req, status, ui.site_settings_page(frame(req, user.email, "sites"), page), !secret.is_empty() || confirm is .Some(_))
-}
-
-// ── Reports, tokens and people ───────────────────────────────────────────────────────────────────────
+// ── Reports ──────────────────────────────────────────────────────────────────────────────────────────
 
 priv fn report_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let who = user.access()
@@ -214,21 +179,4 @@ priv fn report_view(app: view App, req: http.Request, user: store.User) -> http.
     }
     let status: u16 = match result { .Some(.Err(e)) => e.code.status(), _ => 200 }
     html(req, status, ui.report_page(frame(req, user.email, "reports"), ui.ReportPage { wish, sites: [(x.site.slug.clone(), x.site.name.clone()) for x in lines], mode, names, result: move result, query }))
-}
-
-priv fn tokens_view(app: view App, req: http.Request, user: store.User, note: Option<ui.Note>, fresh: str, fresh_name: str, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let page = ui.Tokens {
-        table: ops.list_tokens(app.store, user)?,
-        origin: origin_of(app, req),
-        mine: user.access().scopes,
-        sites: [x.site.slug.clone() for x in app.desk.site_lines(app.store, user.access(), false)?],
-        fresh: fresh.clone(),
-        fresh_name: fresh_name.clone(),
-        note: note.clone(),
-    }
-    html(req, status, ui.tokens_page(frame(req, user.email, "settings"), page), !fresh.is_empty())
-}
-
-priv fn people_view(app: view App, req: http.Request, user: store.User, note: Option<ui.Note>, status: u16) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    html(req, status, ui.people_page(frame(req, user.email, "settings"), ui.People { table: ops.list_members(app.store, user)?, me: user.email.clone(), mail_on: app.desk.mail_setup().is_on(), mail: app.desk.mail_setup().text(), note: note.clone() }))
 }

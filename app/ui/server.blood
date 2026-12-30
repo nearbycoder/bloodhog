@@ -1,0 +1,239 @@
+/// The server: whether events arrive, the disk, the copies and email. For owners.
+namespace ui
+
+/// What an owner may know about the server.
+pub struct ServerState {
+    pub ready: bool
+    /// Why it takes no events, or empty.
+    pub why: str = ""
+    /// The newest event of any site.
+    pub newest: Option<i64> = .None
+    /// Nobody knows on a system without `df`.
+    pub free: Option<u64> = .None
+    pub database: u64 = 0
+    /// Whether the copies could be listed, and the time of each with its file, the newest first.
+    pub copies: Vec<(i64, str)> = []
+    /// How many are kept. None are made when it is 0.
+    pub keep: u64 = 0
+    pub origin: str = ""
+    pub version: str = ""
+    pub mail_on: bool = false
+    pub mail_from: str = ""
+    /// The settings that email still needs.
+    pub mail_missing: Vec<str> = []
+    /// From the operation that lists mails.
+    pub mails: core.Answer
+    pub now: i64 = 0
+}
+
+/// A state in a few words: `good`, `look`, `bad` or `none`, what is so, and more about it.
+@derive(Eq, Show)
+pub struct Fact { dot: str, text: str, more: str = "" }
+
+priv const LITTLE: u64 = 1_073_741_824
+/// Copies are made once a day.
+priv const LATE_MS: i64 = 2 * 86_400_000
+
+/// `2.1 GB`
+pub fn size_text(n: u64) -> str {
+    for (unit, name) in [(1_000_000_000u64, "GB"), (1_000_000u64, "MB")] {
+        if n < unit { continue }
+        let tenths = n / (unit / 10)
+        return if tenths >= 100 { "${tenths / 10} $name" } else { "${tenths / 10}.${tenths % 10} $name" }
+    }
+    "${std.num.max(n / 1_000, 1)} kB"
+}
+
+pub fn ServerState.events(s: ServerState) -> Fact {
+    if !s.ready { return Fact { dot: "bad", text: "Not stored", more: sentence(s.why) } }
+    match s.newest { .Some(at) => Fact { dot: "good", text: "Taken", more: "The last one ${ago(at, s.now)}" }, .None => Fact { dot: "off", text: "None yet", more: "The server is ready for them" } }
+}
+
+pub fn ServerState.disk(s: ServerState) -> Fact {
+    let more = "The database has ${size_text(s.database)}"
+    let .Some(free) = s.free else { return Fact { dot: "off", text: size_text(s.database), more: "The database. What is free is not known" } }
+    if free < LITTLE || free < s.database { return Fact { dot: "look", text: "${size_text(free)} free", more } }
+    Fact { dot: "good", text: "${size_text(free)} free", more }
+}
+
+pub fn ServerState.backups(s: ServerState) -> Fact {
+    if s.keep == 0 { return Fact { dot: "off", text: "Turned off", more: "No copies are made" } }
+    if s.copies.is_empty() { return Fact { dot: "off", text: "None yet", more: if s.newest is .Some(_) { "The first one comes in a minute or two" } else { "One a day, once there is a site" } } }
+    let at = s.copies[0].0
+    let more = if s.copies.len() == 1 { "1 copy is there" } else { "${s.copies.len()} copies are there" }
+    if s.now - at > LATE_MS { Fact { dot: "look", text: "None since ${ago(at, s.now).replace(" ago", "")}", more } } else { Fact { dot: "good", text: capital(ago(at, s.now)), more } }
+}
+
+priv fn capital(s: str) -> str {
+    if s.is_empty() { return "" }
+    let (first, rest): (str, str) = (s[0..1].clone(), s[1..].clone())
+    "${std.text.ascii_upper_str(first)}$rest"
+}
+
+/// Mails that nobody will get any more.
+pub fn ServerState.lost(s: ServerState) -> u64 { [i for i in 0..s.mails.rows.len() if cell_at(s.mails, i, "state") == "given up"].len() }
+
+pub fn ServerState.email(s: ServerState) -> Fact {
+    if !s.mail_on { return Fact { dot: "off", text: "Off", more: "How to turn it on" } }
+    if !s.mails.rows.is_empty() && cell_at(s.mails, 0, "state") == "given up" { return Fact { dot: "look", text: "On", more: "The last mail could not be sent" } }
+    let n = s.lost()
+    Fact { dot: "good", text: "On", more: if n > 0 { "$n could not be sent in 30 days" } else { "From ${s.mail_from}" } }
+}
+
+/// Whether the navigation points at the server.
+pub fn ServerState.needs_look(s: ServerState) -> bool { [s.events(), s.disk(), s.backups(), s.email()].any({ f => f.dot == "look" || f.dot == "bad" }) }
+
+pub struct ServerPage {
+    pub state: ServerState
+    pub at: At
+    /// Where the test mail goes, and what became of it.
+    pub to: str = ""
+    pub sent: Option<Note> = .None
+}
+
+pub fn server_page(f: Frame, r: Rail, p: ServerPage) -> Vec<u8> {
+    let s = p.state
+    settings_page(f, r, "Server") { v =>
+        top(mut v, "Server", false, { _ => }) { _ => }
+        sec(mut v, "state", "State", "") { v =>
+            fact_row(mut v, "events", "Events", s.events())
+            fact_row(mut v, "disk", "Disk", s.disk())
+            backup_row(mut v, p)
+            fixed(mut v, "address", "Address") { v =>
+                or_none(mut v, s.origin, "Not set")
+                v.span(class: "soft too") { v => v.text("The server takes it from "); say(mut v, "code", "", "BLOODHOG_URL") }
+            }
+            fixed(mut v, "version", "Version") { v => v.text(s.version) }
+        }
+        sec(mut v, "email", "Email", "For invitations, new passwords, weekly summaries and alerts.") { v => if s.mail_on { mail_on(mut v, p) } else { mail_off(mut v, s) } }
+    }
+}
+
+priv fn fact_row(mut v: web.View<web.Empty>, id: str, name: str, x: Fact) { fixed(mut v, id, name) { v => fact(mut v, x) } }
+
+priv fn fact(mut v: web.View<web.Empty>, x: Fact) {
+    dot(mut v, x.dot)
+    v.text(x.text)
+    if !x.more.is_empty() { more_said(mut v, x.more) }
+}
+
+/// A button that makes a copy now belongs here.
+priv fn backup_row(mut v: web.View<web.Empty>, p: ServerPage) {
+    let s = p.state
+    let kept = if s.keep == 0 { "Copies are turned off." } else { "Once a day. The newest ${s.keep} are kept, and each is checked before it counts." }
+    row(mut v, p.at, Opt { id: "backups", name: "Backups", help: kept, verb: "Show" }, { v => fact(mut v, s.backups()) }) { v =>
+        if !s.copies.is_empty() {
+            v.ul(class: "copies") { v =>
+                for (at, file) in s.copies {
+                    v.li { v =>
+                        say(mut v, "span", "", "${core.clock_text(core.Zone.utc(), at)} UTC")
+                        say(mut v, "code", "", file)
+                    }
+                }
+            }
+        }
+        if s.free is .Some(free) && free + s.database > 0 { disk_bar(mut v, s.database, free) }
+        v.p { v => v.text("They are on the same disk as the database. That helps after a mistake, not when the disk is lost, so take them away now and then. With Docker Compose:") }
+        copyable(mut v, "docker compose cp bloodhog:/data/backups ./", "Command that takes the copies away")
+        v.p(class: "hlp") { v =>
+            v.text("How many are kept is set with ")
+            say(mut v, "code", "", "BLOODHOG_BACKUP_KEEP")
+            v.text(". docs/self-hosting.md says how to bring one back.")
+        }
+    }
+}
+
+/// The database beside what is free. What else is on the disk is not known.
+priv fn disk_bar(mut v: web.View<web.Empty>, used: u64, free: u64) {
+    let share = std.num.max(used * 1_000 / std.num.max(used + free, 1), 4)
+    let name = "The database has ${size_text(used)}, ${size_text(free)} are free"
+    v.div(class: "disk") { v =>
+        drawing(mut v, "<svg viewBox=\"0 0 1000 8\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"$name\"><rect class=\"room-left\" width=\"1000\" height=\"8\"/><rect class=\"taken\" width=\"$share\" height=\"8\"/></svg>", "disk-bar")
+        say(mut v, "span", "hlp", "$name.")
+    }
+}
+
+priv fn mail_on(mut v: web.View<web.Empty>, p: ServerPage) {
+    let s = p.state
+    fact_row(mut v, "mail-state", "State", Fact { dot: s.email().dot, text: "On", more: if s.email().dot == "look" { s.email().more } else { "" } })
+    fixed(mut v, "mail-from", "Sender") { v =>
+        v.text(s.mail_from)
+        v.span(class: "soft too") { v => v.text("Set with "); say(mut v, "code", "", "BLOODHOG_MAIL_FROM") }
+    }
+    row(mut v, p.at, Opt { id: "test", name: "Send a test", help: "It waits for the answer of the mail service, up to 15 seconds, and shows it here.", verb: "Open" }, { v => if p.sent is .None { v.text("To any address") } }) { v =>
+        if p.sent is .Some(n) { if n.good { v.p(class: "outcome") { v => saved_text(mut v, n.text); more_said(mut v, n.fix) } } }
+        row_form(mut v, p.at, "test", "/settings/server", "test") { v => line(mut v, "Send the test") { v => entry(mut v, p.at, "test", "to", "Address", p.to, Entry { kind: "email", needed: true, size: "m" }) } }
+    }
+    let lost = s.lost()
+    let count = s.mails.rows.len()
+    row(mut v, p.at, Opt { id: "mails", name: "Mails of 30 days", help: "“Handed over” means that the mail service took it. Whether it arrived, only the service knows.", verb: "Show", full: true }, { v => if count == 0 { v.text("None yet") } else { v.text("$count written"); if lost > 0 { say(mut v, "span", "warn", "$lost could not be sent") } } }) { v => mail_table(mut v, s.mails) }
+}
+
+priv fn mail_table(mut v: web.View<web.Empty>, a: core.Answer) {
+    if a.rows.is_empty() {
+        v.p { v => v.text("Nothing was written yet.") }
+        return
+    }
+    v.ul(class: "mails") { v =>
+        for i in 0..a.rows.len() {
+            let state = cell_at(a, i, "state")
+            let why = cell_at(a, i, "error")
+            v.li { v =>
+                say(mut v, "span", "soft when", "${cell_at(a, i, "created")} UTC")
+                say(mut v, "span", "", "${capital(cell_at(a, i, "mail"))} to ${cell_at(a, i, "to")}")
+                v.span(class: if state == "given up" { "bad" } else { "" }) { v => v.text(if state == "given up" { "Could not be sent" } else { capital(state) }) }
+                if !why.is_empty() { say(mut v, "span", "why", sentence(why)) }
+            }
+        }
+    }
+}
+
+priv fn mail_off(mut v: web.View<web.Empty>, s: ServerState) {
+    v.div(class: "pad") { v =>
+        v.p { v =>
+            dot(mut v, "off")
+            v.el("strong") { v => v.text("Off.") }
+            v.text(" Not set yet: ")
+            for i in 0..s.mail_missing.len() {
+                if i > 0 { v.text(if i + 1 == s.mail_missing.len() { " and " } else { ", " }) }
+                say(mut v, "code", "", s.mail_missing[i])
+            }
+        }
+        say(mut v, "p", "soft", "Without email nobody gets an invitation, a link for a new password, a weekly summary or an alert. Everything else works.")
+    }
+    v.div(class: "pad") { v =>
+        v.el("ol", class: "way-in") { v =>
+            v.li { v =>
+                v.el("strong") { v => v.text("Get an account at Nightmail") }
+                v.p(class: "soft") { v =>
+                    v.text("An outside service that delivers the mail, at ")
+                    v.el("a") { v =>
+                        v.attr("href", "https://nightmail.dev")
+                        v.attr("rel", "noreferrer")
+                        v.text("nightmail.dev")
+                    }
+                    v.text(". It sees the addresses and the texts of these mails.")
+                }
+            }
+            mail_step(mut v, "Add your domain there", "Put the DNS records it shows you where your domain is managed.")
+            mail_step(mut v, "Make a key there", "The permission to send is enough.")
+            v.li { v =>
+                v.el("strong") { v => v.text("Give these to the server, and start it again") }
+                let base = if s.origin.is_empty() { "https://stats.example.com" } else { s.origin }
+                copyable(mut v, "BLOODHOG_NIGHTMAIL_KEY=THE-KEY\nBLOODHOG_MAIL_FROM=bloodhog <hello@example.com>\nBLOODHOG_URL=$base", "Settings for email")
+                say(mut v, "p", "soft", "Then this page shows the sender, and a button that sends a test.")
+            }
+        }
+    }
+}
+
+priv fn mail_step(mut v: web.View<web.Empty>, what: str, more: str) {
+    v.li { v =>
+        v.el("strong") { v => v.text(what) }
+        say(mut v, "p", "soft", more)
+    }
+}
+
+test "sizes are read at a glance" {
+    assert [size_text(n) for n in [0u64, 40_000, 2_140_000_000, 61_000_000_000, 5_300_000]] == ["1 kB", "40 kB", "2.1 GB", "61 GB", "5.3 MB"]
+}

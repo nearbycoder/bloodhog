@@ -1,0 +1,160 @@
+/// The rows of the settings: where a form leads, what a refused one shows, and who sees what.
+namespace server
+
+test "a changed row says so and is the one the page goes back to" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let to = "/sites/shop/settings"
+        let res = play(app, [
+            page_post(to, "do=name&row=name&name=The+Shop", k.cookie),
+            page_post(to, "do=tags&row=tags&tags=trade%2C+shoes", k.cookie),
+            page_post(to, "do=dates&row=dates&tz=Asia%2FTokyo&week_start=sunday&currency=jpy", k.cookie),
+            page_post(to, "do=keep&row=keep&keep=400", k.cookie),
+            page_post(to, "do=controller&row=controller&controller=Trade+Ltd", k.cookie),
+            page_post(to, "do=mode&row=mode&id_mode=cookieless", k.cookie),
+            page_get("$to?ok=saved&row=name", k.cookie),
+        ])?
+        assert statuses(res) == [303, 303, 303, 303, 303, 303, 200]
+        assert where_to(res[2]) == "$to?ok=saved&row=dates#dates" && where_to(res[5]) == "$to?ok=mode&row=mode#mode"
+        let all = app.store.catalog()
+        let x = all.sites[0].clone()
+        assert x.name == "The Shop" && x.tags == ["trade", "shoes"] && x.zone == "Asia/Tokyo" && x.currency == "JPY" && x.controller == "Trade Ltd"
+        let set = all.datasets.find({ d => d.site == "shop" && d.env is .Prod }) ?? return assert false
+        assert set.keep_days == 400 && set.id_mode is .Cookieless
+        let page = body_of(res[6])
+        assert page.contains("Asia/Tokyo, weeks from Sunday, JPY") && page.contains("After 400 days") && page.contains("Count visitors for one day")
+        assert page.count("class=\"saved\"") == 1 && !page.contains("name=\"rows\" open")
+        // An empty field clears.
+        let _ = play(app, [page_post(to, "do=tags&row=tags&tags=", k.cookie), page_post(to, "do=keep&row=keep&keep=", k.cookie), page_post(to, "do=controller&row=controller&controller=", k.cookie)])?
+        let bare = app.store.catalog().sites[0].clone()
+        assert bare.tags.is_empty() && bare.controller.is_empty()
+    }
+}
+
+test "a refused form comes back open, with what was typed and the reason at the field" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [
+            page_post("/sites/shop/settings", "do=dates&row=dates&tz=Mars%2FBase&week_start=sunday&currency=EUR", k.cookie),
+            page_post("/sites/shop/settings", "do=dates&row=dates&tz=Europe%2FLondon&week_start=sunday&currency=gold", k.cookie),
+            page_post("/sites/shop/settings", "do=goal&row=goal-new&goal=signup&event=other", k.cookie),
+            page_post("/settings/account", "do=password&row=password&current=not+the+password&password=a+new+long+password", k.cookie),
+            page_post("/settings/account", "do=token&row=token&name=&purpose=own&scope=query%3Aread&days=30", k.cookie),
+            page_post("/settings/people", "do=add&row=add&email=ann%40example.com&role=editor&password=a+long+password", k.cookie),
+        ])?
+        for r in res { assert r.status >= 400 && r.status < 500 && body_of(r).count("aria-invalid=\"true\"") == 1 }
+        let zone = body_of(res[0])
+        assert zone.contains("id=\"f-dates-tz\"") && zone.contains("Mars/Base") && zone.contains("value=\"sunday\" selected") && zone.contains("id=\"e-dates\"")
+        assert body_of(res[1]).contains("value=\"gold\"") && body_of(res[2]).contains("there is a goal signup already") || body_of(res[2]).contains("There is a goal signup already")
+        assert !body_of(res[3]).contains("not the password") && !body_of(res[3]).contains("a new long password")
+        assert app.store.catalog().sites[0].zone != "Europe/London" && app.store.catalog().sites[0].goals[0].text() == "signup=joined"
+    }
+}
+
+priv fn goals_of(app: view App) -> Vec<str> { [g.text() for g in app.store.catalog().sites[0].goals] }
+
+test "a goal gets another name, goes, and is put back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let to = "/sites/shop/settings"
+        assert where_to(play(app, [page_post(to, "do=goal&row=goal-signup&old=signup&goal=joined&event=joined%7C%2Fwelcome", k.cookie)])?[0]) == "$to?ok=goal-link&row=goal-joined#goal-joined"
+        assert goals_of(app) == ["joined=joined|/welcome"]
+        let gone = play(app, [page_post(to, "do=goal-off&goal=joined", k.cookie)])?
+        assert goals_of(app).is_empty() && where_to(gone[0]).starts_with("$to?was=joined")
+        let page = body_of(play(app, [page_get(where_to(gone[0]).split("#")[0], k.cookie)])?[0])
+        assert page.contains("Put it back") && page.contains("value=\"joined|/welcome\"")
+        assert statuses(play(app, [page_post(to, "do=goal&goal=joined&event=joined%7C%2Fwelcome", k.cookie)])?) == [303] && goals_of(app) == ["joined=joined|/welcome"]
+    }
+}
+
+test "a new secret key is on one page only, and a public one asks before it is made" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let to = "/sites/shop/settings"
+        let ask = play(app, [page_post(to, "do=rotate&env=prod&key=public", k.cookie).header("Accept-Encoding", "gzip")])?
+        assert ask[0].status == 200 && ask[0].header("Content-Encoding") is .None && app.store.keys("shop")?.len() == 4
+        let token = ui.url_part(value_in(body_of(ask[0]), "confirm"))
+        let res = play(app, [
+            page_post(to, "do=rotate&env=prod&key=public&confirm=wrong", k.cookie),
+            page_post(to, "do=rotate&env=prod&key=public&confirm=$token", k.cookie),
+            page_post(to, "do=key-new&row=key-new&which=dev+secret", k.cookie).header("Accept-Encoding", "gzip"),
+            page_post(to, "do=key-new&row=key-new&which=dev+secret", k.cookie),
+            page_get(to, k.cookie),
+        ])?
+        assert statuses(res) == [409, 303, 200, 409, 200] && res[2].header("Content-Encoding") is .None
+        assert where_to(res[1]) == "$to?ok=key&row=key-prod-public#key-prod-public"
+        let made = body_of(res[2]).split("bhs_")
+        assert made.len() > 1
+        let secret = "bhs_${made[1].split("<")[0].split("\"")[0].split("&")[0]}"
+        assert secret.len() > 30 && !body_of(res[4]).contains(secret)
+        // The one that was replaced is still accepted, and listed as old.
+        assert body_of(res[4]).contains("Old, still accepted") && body_of(res[4]).contains(k.public)
+    }
+}
+
+test "old addresses lead to the new pages" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [page_get("/sites/shop/install", k.cookie), page_get("/sites/shop/install?ok=site", k.cookie), page_get("/settings/email", k.cookie), page_get("/settings/people?open=me", k.cookie)])?
+        assert [where_to(res[i]) for i in 0..3] == ["/sites/shop/settings?open=tag#install", "/sites/shop/settings?open=tag&first=1", "/settings/server#email"]
+        let mine = body_of(res[3])
+        assert mine.contains("<details id=\"person-ann_40example_com\" class=\"opt cols\" name=\"rows\" open")
+    }
+}
+
+test "who may only look sees plain values, and nothing that leads to a refusal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = ops.set_member(app.store, app.store.users()?[0], ops.MemberArgs { email: "bob@example.com", password: .Some("another password") })?
+        let bob = "__Host-bh_session=${app.store.login("bob@example.com", "another password")?.token}"
+        let res = play(app, [page_get("/settings", bob), page_get("/sites/shop/settings?open=name", bob), page_get("/settings/account", bob), page_get("/settings/people", bob), page_get("/settings/server", bob), page_get("/settings", k.cookie), page_get("/ui/find", bob), page_get("/settings/find?q=backups", bob)])?
+        assert statuses(res) == [200, 200, 200, 403, 403, 200, 200, 200]
+        for i in [0u64, 1, 2, 6, 7] {
+            let page = body_of(res[i])
+            for no in ["/settings/people", "/settings/server", "href=\"/new\""] { assert !page.contains(no) }
+        }
+        let site = body_of(res[1])
+        assert site.contains("You can look, but not change.") && !site.contains("value=\"archive\"") && !site.contains("value=\"rotate\"") && !site.contains("name=\"domains\"")
+        assert body_of(res[5]).contains("class=\"slab glance\"") && !body_of(res[0]).contains("class=\"slab glance\"")
+        assert body_of(res[7]).contains("Nothing is called")
+    }
+}
+
+test "a password set for somebody else signs them out, and nobody changes their own like this" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = ops.set_member(app.store, app.store.users()?[0], ops.MemberArgs { email: "bob@example.com", password: .Some("another password") })?
+        let bob = "__Host-bh_session=${app.store.login("bob@example.com", "another password")?.token}"
+        let res = play(app, [
+            page_post("/settings/people", "do=password&row=person-bob_40example_com-password&email=bob%40example.com&password=short", k.cookie),
+            page_post("/settings/people", "do=password&email=bob%40example.com&password=a+better+password", k.cookie),
+            page_post("/settings/people", "do=password&email=ann%40example.com&password=a+better+password", k.cookie),
+            page_get("/", bob),
+            page_post("/login", "email=bob%40example.com&password=a+better+password"),
+            page_post("/settings/people", "do=save&email=bob%40example.com&role=editor&sites=&persons=yes", k.cookie),
+        ])?
+        assert statuses(res) == [400, 303, 403, 303, 303, 303]
+        assert !body_of(res[0]).contains("value=\"short\"")
+        let now = app.store.users()?.find({ u => u.email == "bob@example.com" }) ?? return assert false
+        assert now.role is .Editor && now.sites == [core.SiteRef.All] && now.extra.has(.PersonsRead)
+    }
+}
+
+test "the time of a copy is in its name" {
+    assert core.clock_text(core.Zone.utc(), time_of_backup("bloodhog-20261230-031502.db")) == "2026-12-30 03:15"
+    assert time_of_backup("x") <= 0
+}

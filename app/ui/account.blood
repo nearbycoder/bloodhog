@@ -1,42 +1,84 @@
-/// API tokens and people: who may ask for what.
+/// Your own account: password, API tokens, and the mails you get.
 namespace ui
 
-pub struct Tokens {
-    /// From the operation that lists them.
-    pub table: core.Answer
-    pub origin: str
+pub struct Account {
+    pub email: str
+    pub name: str = ""
+    pub role: str
+    /// `*`, or ids and `tag:NAME`.
+    pub sites: str
     /// Scopes the reader has and may hand on.
     pub mine: core.Scopes
-    pub sites: Vec<str>
+    pub at: At
+    pub note: Option<Note> = .None
+    /// From the operation that lists tokens. An owner gets everybody's.
+    pub tokens: core.Answer
+    pub origin: str
+    /// Ids of sites and tags, to choose from while typing.
+    pub scope_hints: Vec<str> = []
     /// The new token, shown this once, and its name.
     pub fresh: str = ""
     pub fresh_name: str = ""
-    pub note: Option<Note> = .None
-}
-
-pub struct People {
-    /// From the operation that lists users.
-    pub table: core.Answer
-    /// The address of the reader.
-    pub me: str
-    /// Whether invitations can be sent, and one line that says so.
+    pub weekly: bool = false
+    pub alerts: bool = false
+    pub zone: str = "UTC"
     pub mail_on: bool = false
-    pub mail: str = ""
-    pub note: Option<Note> = .None
+    /// Whether the reader could turn email on.
+    pub owner: bool = false
 }
 
-priv fn settings_tabs(mut v: web.View<web.Empty>, here: str) {
-    v.nav(class: "seg", label: "Settings") { v =>
-        for (href, text) in [("/settings", "API tokens"), ("/settings/people", "People"), ("/settings/email", "Email"), ("/settings/account", "Your account")] {
-            let on = href == here
-            v.link(href, class: if on { "on" } else { "" }) { v =>
-                if on { v.attr("aria-current", "page") }
-                v.text(text)
+priv const ACCOUNT: str = "/settings/account"
+
+pub fn account_page(f: Frame, r: Rail, a: Account) -> Vec<u8> {
+    settings_page(f, r, "Your account") { v =>
+        top(mut v, "Your account", false, { _ => }) { v => act(mut v, "/logout", "", "") { v => v.submit("Sign out", class: "button quiet") } }
+        told(mut v, a.note)
+        if !a.fresh.is_empty() { fresh_token(mut v, a) }
+        sec(mut v, "account", "Account", "") { v => about_you(mut v, a) }
+        sec(mut v, "tokens", "API tokens", "For agents, scripts and the command line.") { v => token_rows(mut v, a) }
+        sec(mut v, "mails", "Mail to you", if a.mail_on { "To ${a.email}. Each has a link that ends it." } else { "" }) { v => mail_rows(mut v, a) }
+        suggestions(mut v, "scopes", a.scope_hints)
+        suggestions(mut v, "zones", core.zone_names())
+    }
+}
+
+/// `All sites`, or what the list says. Sites are named by their ids.
+priv fn sites_said(sites: str) -> str {
+    let all = [x.clone() for x in sites.replace(",", " ").split(" ") if !x.is_empty()]
+    if all.is_empty() || all.contains("*") { return "All sites" }
+    std.text.join([if x.starts_with("tag:") { "Tag ${x[4..]}" } else { x.clone() } for x in all], ", ")
+}
+
+/// A name of one's own and the list of sign-ins get their rows here, once there are operations for them.
+priv fn about_you(mut v: web.View<web.Empty>, a: Account) {
+    if !a.name.is_empty() { fixed(mut v, "name", "Name") { v => v.text(a.name) } }
+    fixed(mut v, "address", "Email address") { v =>
+        v.text(a.email)
+        more_said(mut v, "You sign in with it.")
+    }
+    fixed(mut v, "role", "Role") { v =>
+        let (name, does) = role_said(a.role)
+        v.text("$name, ${lower_first(sites_said(a.sites))}")
+        more_said(mut v, "$does${if a.mine.has(.PersonsRead) { " You also see single events and who sent them." } else { "" }}")
+    }
+    row(mut v, a.at, Opt { id: "password", name: "Password", help: "Everywhere else you are signed out. Tokens go on working." }, { v => say(mut v, "span", "soft", "At least 10 characters") }) { v =>
+        row_form(mut v, a.at, "password", ACCOUNT, "password") { v =>
+            // For password managers, which save the pair.
+            v.el("input") { v =>
+                v.attr("type", "hidden")
+                v.attr("name", "username")
+                v.attr("autocomplete", "username")
+                v.attr("value", a.email)
+            }
+            line(mut v, "Change it") { v =>
+                entry(mut v, a.at, "password", "current", "The one you have", "", Entry { kind: "password", size: "m", needed: true, fill: "current-password" })
+                entry(mut v, a.at, "password", "password", "The new one", "", Entry { kind: "password", size: "m", needed: true, fill: "new-password" })
             }
         }
     }
-    v.p(class: "hint") { v => v.text("The settings of a site are on its own page.") }
 }
+
+// ── Tokens ───────────────────────────────────────────────────────────────────────────────────────────
 
 /// Registers the MCP server of this bloodhog in Claude Code. The token is in it, so the line works as it is.
 pub fn mcp_command(origin: str, token: str) -> str { "claude mcp add --transport http bloodhog $origin/mcp --header \"Authorization: Bearer $token\"" }
@@ -46,117 +88,148 @@ pub fn mcp_command_env(origin: str) -> str { "claude mcp add --transport http bl
 
 /// Scopes a token can be made with, in the order they matter, and what each allows.
 priv const OFFERED: [(core.Scope, str); 10] = [
-    (.QueryRead, "read reports"),
-    (.ConfigRead, "read the settings of sites"),
-    (.AnnotationsWrite, "add annotations"),
-    (.ConfigWrite, "change goals and settings of sites"),
-    (.SitesWrite, "add, archive and delete sites"),
-    (.KeysWrite, "replace keys"),
-    (.LinksWrite, "link sites whose people count as one"),
-    (.FlagsWrite, "change feature flags, once there are any"),
-    (.Export, "make a backup"),
-    (.PersonsRead, "read single events and who sent them"),
+    (.QueryRead, "Read reports"),
+    (.ConfigRead, "Read the settings of sites"),
+    (.AnnotationsWrite, "Add annotations"),
+    (.ConfigWrite, "Change goals and settings of sites"),
+    (.SitesWrite, "Add, archive and delete sites"),
+    (.KeysWrite, "Replace keys"),
+    (.LinksWrite, "Link sites whose people count as one"),
+    (.FlagsWrite, "Change feature flags, once there are any"),
+    (.Export, "Make a backup"),
+    (.PersonsRead, "Read single events and who sent them"),
 ]
 
-pub fn tokens_page(f: Frame, t: Tokens) -> Vec<u8> {
-    page(f, "API tokens") { v =>
-        v.div(class: "narrow") { v =>
-            heading(mut v, "Settings", "") { _ => }
-            settings_tabs(mut v, "/settings")
-            notice(mut v, t.note)
-            if !t.fresh.is_empty() { fresh_token(mut v, t) }
-            v.section(class: "step") { v =>
-                v.h2 { v => v.text("New token") }
-                v.p { v => v.text("For agents, scripts and the command line. A token never gives more than you have yourself, and it cannot make other tokens.") }
-                act(mut v, "/settings", "token", "form") { v =>
-                    input(mut v, "name", "What uses it", "", needed: true, place: "Claude Code on my laptop")
-                    v.el("fieldset", class: "checks") { v =>
-                        v.el("legend") { v => v.text("What it may do") }
-                        for i in 0..OFFERED.len() {
-                            let (scope, text) = OFFERED[i]
-                            if !t.mine.has(scope) { continue }
-                            let id = "scope-$i"
-                            v.div { v =>
-                                v.el("input", id: id) { v =>
-                                    v.attr("type", "checkbox")
-                                    v.attr("name", "scope")
-                                    v.attr("value", scope.name())
-                                    if core.agent_scopes().has(scope) { v.attr("checked", "") }
-                                }
-                                v.label { v =>
-                                    v.attr("for", id)
-                                    v.text(sentence(text)[0..text.len()])
-                                    v.text(" ")
-                                    v.code { v => v.text(scope.name()) }
-                                }
-                            }
-                        }
-                    }
-                    v.div(class: "row") { v =>
-                        input(mut v, "sites", "Sites", "", place: "all", list: "site-ids", help: "Ids or tag:NAME, separated by commas. Left empty, every site you see.")
-                        v.el("datalist", id: "site-ids") { v => for s in t.sites { v.el("option") { v => v.attr("value", s) } } }
-                        input(mut v, "days", "Stops working after, in days", "", kind: "number", place: "never")
-                    }
-                    v.submit("Create the token", class: "button")
+/// What a token can be for, in the word of its form.
+priv const PURPOSES: [(str, str, str); 3] = [
+    ("ask", "Answer questions.", "Reads reports and settings, and adds notes to charts. Right for most agents."),
+    ("setup", "Answer questions and set up sites.", "Also adds sites and changes goals and settings. It could delete a site, too."),
+    ("own", "Let me choose.", ""),
+]
+
+/// The scopes of a purpose that the reader has. What was ticked counts only for `own`.
+pub fn token_scopes(purpose: str, ticked: Vec<str>, mine: core.Scopes) -> Vec<str> {
+    let wanted = match purpose {
+        "ask" => core.agent_scopes(),
+        "setup" => core.agent_scopes().union(core.Scopes.of([.ConfigWrite, .SitesWrite])),
+        _ => return ticked.clone(),
+    }
+    [OFFERED[i].0.name() for i in 0..OFFERED.len() if wanted.has(OFFERED[i].0) && mine.has(OFFERED[i].0)]
+}
+
+priv fn token_rows(mut v: web.View<web.Empty>, a: Account) {
+    let t = a.tokens
+    let live = [i for i in 0..t.rows.len() if cell_at(t, i, "revoked").is_empty()]
+    let own = [i for i in live if cell_at(t, i, "user") == a.email]
+    let others = [i for i in live if cell_at(t, i, "user") != a.email]
+    row(mut v, a.at, Opt { id: "token", name: "Make a token", help: "It never gives more than you may do yourself, and it cannot make other tokens.", verb: "Open", class: "plus", full: true }, { v => say(mut v, "span", "soft", "You get the finished command for Claude Code next") }) { v => token_form(mut v, a) }
+    if own.is_empty() {
+        v.div(class: "pad") { v =>
+            v.p { v => v.el("strong") { v => v.text("You have no tokens.") } }
+            say(mut v, "p", "soft", "With one, an agent can answer questions such as: which of my sites grew this week, and where did the visitors come from?")
+        }
+    }
+    for i in own { token_row(mut v, a, i) }
+    if !others.is_empty() {
+        say(mut v, "h3", "group", "Tokens of others")
+        for i in others { token_row(mut v, a, i) }
+    }
+}
+
+priv fn token_form(mut v: web.View<web.Empty>, a: Account) {
+    let at = a.at
+    row_form(mut v, at, "token", ACCOUNT, "token") { v =>
+        v.div(class: "fl") { v =>
+            entry(mut v, at, "token", "name", "What uses it", "", Entry { place: "Claude Code on my laptop", needed: true })
+            entry(mut v, at, "token", "sites", "Sites", "", Entry { more: "ids or tag:NAME", place: "all", list: "scopes", size: "m" })
+            entry(mut v, at, "token", "days", "Stops after", "", Entry { size: "s", pick: [("", "Never"), ("30", "30 days"), ("90", "90 days"), ("365", "One year")] })
+        }
+        let chosen = at.value("token", "purpose", "ask")
+        v.el("fieldset", class: "picks-one") { v =>
+            v.el("legend", class: "lab") { v => v.text("What it may do") }
+            for i in 0..PURPOSES.len() {
+                let (key, name, about) = PURPOSES[i]
+                if key == "setup" && !a.mine.has(.ConfigWrite) { continue }
+                tick(mut v, "for-$key", "radio", "purpose", key, chosen == key, name, if key == "setup" && !a.mine.has(.SitesWrite) { "Also changes goals and settings." } else { about })
+            }
+            v.div(class: "ticks if-own", role: "group", label: "Rights") { v =>
+                for i in 0..OFFERED.len() {
+                    let (scope, text) = OFFERED[i]
+                    if a.mine.has(scope) { tick(mut v, "scope-$i", "checkbox", "scope", scope.name(), at.ticked("token", "scope", scope.name(), core.agent_scopes().has(scope)), text, "", scope.name()) }
                 }
             }
-            if t.fresh.is_empty() {
-                v.section(class: "step") { v =>
-                    v.h2 { v => v.text("Connect Claude Code") }
-                    v.p { v => v.text("Create a token above and the finished command appears here. To keep the token out of it, put it into the variable BLOODHOG_TOKEN and use this one:") }
-                    copyable(mut v, mcp_command_env(t.origin), "Command for Claude Code")
-                    v.p(class: "hint") { v => v.text("Any other MCP client: address ${t.origin}/mcp, with the header Authorization: Bearer and the token.") }
+        }
+        v.div(class: "btns") { v => v.submit("Make the token", class: "button") }
+    }
+}
+
+/// What the scopes of a token add up to.
+priv fn may_said(scopes: str) -> str {
+    let have = scopes.split(",")
+    for i in 0..2 {
+        let wanted = if i == 0 { core.agent_scopes() } else { core.agent_scopes().union(core.Scopes.of([.ConfigWrite, .SitesWrite])) }
+        if have.len() == wanted.text().split(",").len() && have.all({ s => wanted.text().split(",").contains(s) }) { return if i == 0 { "Answers questions" } else { "Answers questions, sets up sites" } }
+    }
+    let names = [OFFERED[i].1.clone() for i in 0..OFFERED.len() if have.contains(OFFERED[i].0.name())]
+    if names.is_empty() { return scopes.replace(",", ", ") }
+    if names.len() > 2 { return "${names[0]}, and ${names.len() - 1} other things" }
+    if names.len() == 2 { "${names[0]} and ${lower_first(names[1])}" } else { names[0].clone() }
+}
+
+/// `30 Dec 2026` of `2026-12-30 08:15`
+priv fn date_said(text: str) -> str {
+    let d = text.split(" ")[0].split("T")[0].split("-")
+    let month = if d.len() == 3 { std.num.parse_u64(d[1]) ?? 0 } else { 0 }
+    if month == 0 || month > 12 { return text.clone() }
+    "${std.num.parse_u64(d[2]) ?? 0} ${MONTHS[month - 1]} ${d[0]}"
+}
+
+priv fn token_row(mut v: web.View<web.Empty>, a: Account, i: u64) {
+    let t = a.tokens
+    let id = "token-${cell_at(t, i, "id")}"
+    let owner = cell_at(t, i, "user")
+    let name = cell_at(t, i, "name")
+    let used = cell_at(t, i, "used")
+    let until = cell_at(t, i, "expires")
+    row(mut v, a.at, Opt { id: id.clone(), name: name.clone(), under: if owner == a.email || owner.is_empty() { "" } else { "of $owner" }, verb: "Open", class: "cols", full: true }, { v =>
+        say(mut v, "span", "", may_said(cell_at(t, i, "scopes")))
+        say(mut v, "span", "", sites_said(cell_at(t, i, "sites")))
+        say(mut v, "span", "soft", "${if used.is_empty() { "Never used" } else { "Used ${date_said(used)}" }}${if until.is_empty() { "" } else { ", until ${date_said(until)}" }}")
+    }) { v =>
+        v.el("dl", class: "facts-of") { v =>
+            for (key, value) in [("Owner", if owner == a.email { "" } else { owner.clone() }), ("Rights", cell_at(t, i, "scopes").replace(",", ", ")), ("Made", cell_at(t, i, "created")), ("Last used", or_text(used, "never")), ("Works until", or_text(until, "somebody revokes it"))] {
+                if value.is_empty() { continue }
+                v.div { v =>
+                    say(mut v, "dt", "", key)
+                    say(mut v, "dd", "", if key == "Made" || (key == "Last used" && !used.is_empty()) || (key == "Works until" && !until.is_empty()) { "$value UTC" } else { value })
                 }
             }
-            v.section(class: "step") { v =>
-                v.h2 { v => v.text("Tokens") }
-                token_table(mut v, t.table)
+        }
+        act(mut v, ACCOUNT, "revoke", "") { v =>
+            hidden(mut v, "id", cell_at(t, i, "id"))
+            quest(mut v, true, "Revoke this token?", ["Whatever uses it stops working at once. It cannot be brought back."]) { v =>
+                let label = "Revoke $name"
+                v.div(class: "btns") { v => v.submit("Revoke it", class: "button strong", label: label) }
             }
         }
     }
 }
 
-priv fn fresh_token(mut v: web.View<web.Empty>, t: Tokens) {
-    v.div(class: "note good", role: "status") { v =>
-        v.p { v =>
-            v.el("strong") { v => v.text("The token for ${t.fresh_name}.") }
-            v.text(" It is not stored and cannot be shown again, so copy it now.")
+priv fn fresh_token(mut v: web.View<web.Empty>, a: Account) {
+    v.section(class: "once new-token", id: "fresh", role: "status", label: "The new token") { v =>
+        v.h2 { v => v.text("The token for ${a.fresh_name}") }
+        v.p { v => v.text("It is shown this once and is not stored. Paste this into a terminal to connect Claude Code:") }
+        copyable(mut v, mcp_command(a.origin, a.fresh), "Command for Claude Code")
+        folded(mut v, "Only the token", false) { v => copyable(mut v, a.fresh, "New token") }
+        folded(mut v, "For the command line and scripts", false) { v => copyable(mut v, "export BLOODHOG_URL=${a.origin}\nexport BLOODHOG_TOKEN=${a.fresh}", "Environment") }
+        folded(mut v, "Claude Code, without the token in the command", false) { v =>
+            aside(mut v, "Put the token into the variable BLOODHOG_TOKEN first, for example with the lines above.")
+            copyable(mut v, mcp_command_env(a.origin), "Command without the token")
         }
-        copyable(mut v, t.fresh, "New token")
-        v.p { v => v.text("Paste this into a terminal to connect Claude Code:") }
-        copyable(mut v, mcp_command(t.origin, t.fresh), "Command for Claude Code")
-        v.p { v => v.text("Or put these into the environment for the command line, scripts and agents:") }
-        copyable(mut v, "export BLOODHOG_URL=${t.origin}\nexport BLOODHOG_TOKEN=${t.fresh}", "Environment")
-    }
-}
-
-priv fn token_table(mut v: web.View<web.Empty>, a: core.Answer) {
-    let live = [i for i in 0..a.rows.len() if cell_at(a, i, "revoked").is_empty()]
-    if live.is_empty() {
-        nothing(mut v, "No tokens yet.")
-        return
-    }
-    v.div(class: "scroll") { v =>
-        v.el("table", class: "nums texts tokens") { v =>
-            v.el("thead") { v => v.el("tr") { v => for c in ["Name", "Owner", "May do", "Sites", "Last used, UTC", "Until, UTC", ""] { column(mut v, c) } } }
-            v.el("tbody") { v =>
-                for i in live {
-                    v.el("tr") { v =>
-                        for c in ["name", "user", "scopes"] { say(mut v, "td", "left", cell_at(a, i, c).replace(",", ", ")) }
-                        let sites = cell_at(a, i, "sites")
-                        say(mut v, "td", "left", if sites == "*" { "all" } else { sites.replace(",", ", ") })
-                        say(mut v, "td", "left", or_text(cell_at(a, i, "used"), "never"))
-                        say(mut v, "td", "left", or_text(cell_at(a, i, "expires"), "never"))
-                        v.el("td") { v =>
-                            act(mut v, "/settings", "revoke", "inline") { v =>
-                                hidden(mut v, "id", cell_at(a, i, "id"))
-                                let label = "Revoke ${cell_at(a, i, "name")}"
-                                v.submit("Revoke", class: "small", label: label)
-                            }
-                        }
-                    }
-                }
-            }
+        folded(mut v, "Another program that speaks MCP", false) { v =>
+            aside(mut v, "Give it this address, and the header below it.")
+            copyable(mut v, "${a.origin}/mcp", "Address for MCP")
+            copyable(mut v, "Authorization: Bearer ${a.fresh}", "Header for MCP")
         }
     }
 }
@@ -168,84 +241,63 @@ priv fn cell_at(a: core.Answer, row: u64, col: str) -> str {
     a.rows[row][at].text()
 }
 
-priv const ROLES: [(str, str); 4] = [
-    ("viewer", "Viewer: reads reports and settings"),
-    ("editor", "Editor: also changes goals and settings"),
-    ("admin", "Admin: also adds and deletes sites, and replaces keys"),
-    ("owner", "Owner: also manages people and links sites"),
-]
+// ── Mails ────────────────────────────────────────────────────────────────────────────────────────────
 
-pub fn people_page(f: Frame, p: People) -> Vec<u8> {
-    page(f, "People") { v =>
-        v.div(class: "narrow") { v =>
-            heading(mut v, "Settings", "") { _ => }
-            settings_tabs(mut v, "/settings/people")
-            notice(mut v, p.note)
-            v.section(class: "step") { v =>
-                v.h2 { v => v.text("People") }
-                for i in 0..p.table.rows.len() { member(mut v, p, i) }
+/// One choice with its form. The other one and the time zone go along unchanged, because they are kept together.
+priv fn mail_rows(mut v: web.View<web.Empty>, a: Account) {
+    if !a.mail_on {
+        v.div(class: "pad") { v =>
+            v.p { v => v.el("strong") { v => v.text("Email is off on this server, so no mail goes out.") } }
+            v.p(class: "soft") { v => if a.owner { v.link("/settings/server#email") { v => v.text("How to turn it on") } } else { v.text("An owner can turn it on.") } }
+        }
+        return
+    }
+    mail_row(mut v, a, "weekly", "Weekly summary", "Every Monday morning: visitors of each site you can see, against the week before, what moved most, and where people came from.", if a.weekly { "Every Monday morning, all sites you see" } else { "Off" }, "Send me the summary", a.weekly)
+    mail_row(mut v, a, "alerts", "When a site stops", "One mail when a site that sends events steadily stops, and one when it is back. Small sites that are often quiet cause none.", if a.alerts { "On, for all sites you see" } else { "Off" }, "Tell me when a site stops", a.alerts)
+    row(mut v, a.at, Opt { id: "tz", name: "Time zone", help: "Both mails follow it." }, { v => v.text(a.zone) }) { v =>
+        row_form(mut v, a.at, "tz", ACCOUNT, "tz") { v => line(mut v, "Save") { v => entry(mut v, a.at, "tz", "tz", "Time zone", a.zone, Entry { quiet: true, list: "zones", needed: true, place: "Europe/London" }) } }
+    }
+}
+
+priv fn mail_row(mut v: web.View<web.Empty>, a: Account, id: str, name: str, help: str, now: str, text: str, on: bool) {
+    row(mut v, a.at, Opt { id: id.clone(), name: name.clone(), help: help.clone() }, { v => v.text(now) }) { v =>
+        v.div(class: "beside") { v =>
+            row_form(mut v, a.at, id, ACCOUNT, id) { v =>
+                tick(mut v, "f-$id", "checkbox", "on", "yes", on, text)
+                v.div(class: "btns") { v => v.submit("Save", class: "button") }
             }
-            v.section(class: "step") { v =>
-                v.h2 { v => v.text("Add somebody") }
-                act(mut v, "/settings/people", "add", "form") { v =>
-                    v.div(class: "row") { v =>
-                        input(mut v, "email", "Email address", "", kind: "email", needed: true)
-                        input(mut v, "password", if p.mail_on { "First password, if you want to set it yourself" } else { "First password" }, "", kind: "password", needed: !p.mail_on, fill: "new-password", help: if p.mail_on { "Left empty, they get an email with a link to choose one." } else { MIN_PASSWORD_TEXT })
-                    }
-                    select(mut v, "role", "Role", "viewer", ROLES)
-                    input(mut v, "sites", "Sites", "*", needed: true, help: "* for all, or ids and tag:NAME separated by commas.")
-                    v.submit("Add", class: "button")
+            folded(mut v, "What it looks like", true) { v => if id == "weekly" { weekly_sample(mut v) } else { alert_sample(mut v) } }
+        }
+    }
+}
+
+priv fn weekly_sample(mut v: web.View<web.Empty>) {
+    v.div(class: "letter") { v =>
+        v.p { v => v.el("strong") { v => v.text("Your sites, 14 to 20 December") } }
+        v.ul { v =>
+            for (site, n, change) in [("Shop", "4,120", "+12%"), ("Blog", "1,866", "+3%"), ("Docs", "902", "-8%")] {
+                v.li { v =>
+                    say(mut v, "span", "", site)
+                    say(mut v, "b", "", n)
+                    say(mut v, "span", "soft", change)
                 }
-                v.p(class: "hint") { v => v.text(if p.mail_on { "With a password no email is sent: tell them the address of this server and the password yourself." } else { "Tell them the address of this server and the password yourself. ${p.mail}" }) }
             }
         }
+        say(mut v, "p", "soft", "Invented numbers.")
     }
 }
 
-priv fn member(mut v: web.View<web.Empty>, p: People, i: u64) {
-    let email = cell_at(p.table, i, "email")
-    let off = !cell_at(p.table, i, "disabled").is_empty()
-    let waits = !cell_at(p.table, i, "invited").is_empty()
-    let grant = cell_at(p.table, i, "grant")
-    v.el("details", class: "member") { v =>
-        if email == p.me { v.attr("open", "") }
-        v.el("summary") { v =>
-            v.el("strong") { v => v.text(email) }
-            say(mut v, "span", "tag", cell_at(p.table, i, "role"))
-            if off { say(mut v, "span", "tag", "cannot sign in") }
-            if waits { say(mut v, "span", "tag", "invited, no password yet") }
-            if grant.contains("persons:read") { say(mut v, "span", "tag", "sees single events") }
-        }
-        act(mut v, "/settings/people", "save", "form") { v =>
-            hidden(mut v, "email", email)
-            v.div(class: "row") { v =>
-                select(mut v, "role", "Role", cell_at(p.table, i, "role"), ROLES)
-                input(mut v, "sites", "Sites", cell_at(p.table, i, "sites").replace(" ", ", "), needed: true)
-            }
-            check(mut v, "persons-$i", "persons", "May see single events and who sent them (persons:read). No role includes this, not even owner.", grant.contains("persons:read"))
-            if email != p.me { check(mut v, "off-$i", "off", "Cannot sign in any more", off) }
-            v.submit("Save", class: "button quiet")
-        }
-        if waits && !off && p.mail_on {
-            act(mut v, "/settings/people", "again", "form") { v =>
-                hidden(mut v, "email", email)
-                v.submit("Send the invitation again", class: "button quiet")
-            }
-        }
+priv fn alert_sample(mut v: web.View<web.Empty>) {
+    v.div(class: "letter") { v =>
+        v.p { v => v.el("strong") { v => v.text("Shop has stopped sending events") } }
+        say(mut v, "p", "", "The last one came on 2026-12-20 at 14:05. At this time of day it always had some.")
+        say(mut v, "p", "soft", "An invented example.")
     }
 }
 
-priv fn check(mut v: web.View<web.Empty>, id: str, name: str, text: str, on: bool) {
-    v.div(class: "check") { v =>
-        v.el("input", id: id) { v =>
-            v.attr("type", "checkbox")
-            v.attr("name", name)
-            v.attr("value", "yes")
-            if on { v.attr("checked", "") }
-        }
-        v.label { v =>
-            v.attr("for", id)
-            v.text(text)
-        }
-    }
+test "a purpose gives only what the reader has, and ticks count for nobody else's choice" {
+    let editor = core.Role.Editor.scopes()
+    assert token_scopes("ask", ["members:write"], editor) == ["query:read", "config:read", "annotations:write"]
+    assert token_scopes("setup", [], editor) == ["query:read", "config:read", "annotations:write", "config:write"]
+    assert token_scopes("own", ["query:read"], editor) == ["query:read"]
 }

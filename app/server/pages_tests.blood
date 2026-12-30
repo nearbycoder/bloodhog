@@ -11,6 +11,12 @@ priv fn page_post(path: str, body: str, cookie: str = "", from: str = "https://s
     if cookie.is_empty() { r } else { r.header("Cookie", cookie) }
 }
 
+/// The value of the first hidden field with this name.
+priv fn value_in(page: str, name: str) -> str {
+    let parts = page.split("name=\"$name\" value=\"")
+    if parts.len() > 1 { parts[1].split("\"")[0].clone() } else { "" }
+}
+
 priv fn where_to(r: http.TestRes) -> str { r.header("Location") ?? "" }
 
 test "before anybody signed up every page leads to the setup, which works once" {
@@ -73,7 +79,7 @@ test "a form from another site changes nothing" {
         defer App.close(move app)
         let k = furnish(app)?
         let bare = http.TestReq.post("/sites/shop/settings").host(HOST).header("Cookie", k.cookie).body_text("do=archive")
-        let res = play(app, [page_post("/sites/shop/settings", "do=archive", k.cookie, "https://evil.example"), bare, page_post("/logout", "", k.cookie, "null"), page_post("/settings", "do=token&name=x&scope=query%3Aread", k.cookie, "https://evil.example")])?
+        let res = play(app, [page_post("/sites/shop/settings", "do=archive", k.cookie, "https://evil.example"), bare, page_post("/logout", "", k.cookie, "null"), page_post("/settings/account", "do=token&name=x&purpose=ask", k.cookie, "https://evil.example")])?
         assert statuses(res) == [403, 403, 403, 403]
         assert !app.store.catalog().sites[0].archived
         assert statuses(play(app, [page_get("/", k.cookie)])?) == [200]
@@ -86,29 +92,32 @@ test "a site is added, set up, and deleted only after one more question" {
         defer App.close(move app)
         let k = furnish(app)?
         let res = play(app, [
-            page_post("/new", "name=My+App&domain=my.example%2C+*.my.example&id_mode=views&preset=", k.cookie),
+            page_post("/new", "name=My+App&domain=my.example%2C+*.my.example&tags=shop%2C+tools&id_mode=views&preset=", k.cookie),
             page_post("/new", "name=My+App&domain=&id_mode=views&preset=", k.cookie),
             page_post("/new", "name=%E6%9D%B1&id_mode=views", k.cookie),
             page_get("/sites/my-app/install", k.cookie),
-            page_post("/sites/my-app/settings", "do=goal&goal=play&event=play_click%7Cstart", k.cookie),
-            page_post("/sites/my-app/settings", "do=goal&goal=play&event=", k.cookie),
-            page_post("/sites/my-app/settings", "do=privacy&id_mode=cookieless&keep_days=abc", k.cookie),
+            page_post("/sites/my-app/settings", "do=goal&row=goal-new&goal=play&event=play_click%7Cstart", k.cookie),
+            page_post("/sites/my-app/settings", "do=goal&row=goal-new&goal=other&event=", k.cookie),
+            page_post("/sites/my-app/settings", "do=keep&row=keep&keep=abc", k.cookie),
             page_post("/sites/my-app/settings", "do=something", k.cookie),
             page_post("/sites/my-app/settings", "do=delete", k.cookie),
-            page_post("/sites/my-app/settings", "do=delete&confirm=wrong", k.cookie),
+            page_post("/sites/my-app/settings", "do=delete&id=my-app&confirm=wrong", k.cookie),
         ])?
-        assert statuses(res) == [303, 409, 400, 200, 303, 400, 400, 400, 200, 409]
-        assert where_to(res[0]) == "/sites/my-app/install?ok=site"
+        assert statuses(res) == [303, 409, 400, 303, 303, 400, 400, 400, 200, 409]
+        assert where_to(res[0]) == "/sites/my-app/settings?open=tag&first=1" && where_to(res[3]) == "/sites/my-app/settings?open=tag#install"
         assert body_of(res[1]).contains("value=\"my-app\"")
-        assert body_of(res[3]).contains("api_host: &#39;https://stats.example&#39;") || body_of(res[3]).contains("api_host: 'https://stats.example'")
+        let first = body_of(play(app, [page_get(where_to(res[0]), k.cookie)])?[0])
+        assert first.contains("api_host: &#39;https://stats.example&#39;") || first.contains("api_host: 'https://stats.example'")
+        assert (first.find("id=\"install\"")?) < (first.find("id=\"general\"")?)
+        assert where_to(res[4]) == "/sites/my-app/settings?ok=goal&row=goal-play#goal-play"
         let all = app.store.catalog()
         let site = all.sites.find({ x => x.slug == "my-app" }) ?? return assert false
-        assert site.name == "My App" && site.domains.len() == 2 && [g.text() for g in site.goals] == ["play=play_click|start"]
-        let page = body_of(res[8])
-        let at: u64 = page.find("name=\"confirm\" value=\"")? + 22
-        let rest: str = page[at..].clone()
-        let done = play(app, [page_post("/sites/my-app/settings", "do=delete&confirm=${ui.url_part(rest.split("\"")[0])}", k.cookie)])?
-        assert statuses(done) == [303]
+        assert site.name == "My App" && site.domains.len() == 2 && site.tags == ["shop", "tools"] && [g.text() for g in site.goals] == ["play=play_click|start"]
+        // The token alone is not enough: the id has to be typed, and a wrong one leads to the same question.
+        let token = ui.url_part(value_in(body_of(res[8]), "confirm"))
+        let done = play(app, [page_post("/sites/my-app/settings", "do=delete&id=my-ap&confirm=$token", k.cookie), page_post("/sites/my-app/settings", "do=delete&id=my-app&confirm=$token", k.cookie)])?
+        assert statuses(done) == [409, 303] && where_to(done[1]) == "/settings?ok=deleted"
+        assert body_of(done[0]).contains("That is not the id.") && body_of(done[0]).contains("name=\"confirm\"")
         assert app.store.catalog().sites.len() == 1
     }
 }
@@ -119,11 +128,11 @@ test "a new token is on one page only, unpacked, and does what it says" {
         defer App.close(move app)
         let k = furnish(app)?
         let res = play(app, [
-            page_post("/settings", "do=token&name=agent&scope=query%3Aread&sites=&days=", k.cookie).header("Accept-Encoding", "gzip"),
-            page_get("/settings", k.cookie),
-            page_post("/settings", "do=token&name=agent&sites=&days=", k.cookie),
-            page_post("/settings", "do=token&name=agent&scope=query%3Aread&days=soon", k.cookie),
-            page_get("/settings", k.cookie).header("Accept-Encoding", "gzip"),
+            page_post("/settings/account", "do=token&row=token&name=agent&purpose=own&scope=query%3Aread&sites=&days=", k.cookie).header("Accept-Encoding", "gzip"),
+            page_get("/settings/account", k.cookie),
+            page_post("/settings/account", "do=token&row=token&name=agent&purpose=own&sites=&days=", k.cookie),
+            page_post("/settings/account", "do=token&row=token&name=agent&purpose=ask&days=soon", k.cookie),
+            page_get("/settings/account", k.cookie).header("Accept-Encoding", "gzip"),
         ])?
         assert statuses(res) == [200, 200, 400, 400, 200]
         assert res[0].header("Content-Encoding") is .None && res[4].header("Content-Encoding") == .Some("gzip")

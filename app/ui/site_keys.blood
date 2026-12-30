@@ -1,0 +1,167 @@
+/// The keys of a site, and what to put into it.
+namespace ui
+
+priv fn key_id(env: core.Env, kind: core.KeyKind) -> str { "key-${core.wire_name(env)}-${core.wire_name(kind)}" }
+
+/// Such as `3 Mar 2026`.
+priv fn day_text(ms: i64, zone: str) -> str {
+    let z = core.Zone.named(zone) ?? core.Zone.utc()
+    let d = z.date(ms)
+    "${d.day.to_u64()} ${MONTHS[d.month.to_u64() - 1]} ${d.year}"
+}
+
+priv fn key_rows(mut v: web.View<web.Empty>, s: SiteRows) {
+    sec(mut v, "keys", "Keys", "A public key is in the code of your site and can only send events. A secret key is for your servers, and what it sends is trusted.") { v =>
+        if !s.secret.is_empty() {
+            v.div(class: "pad once", role: "status") { v =>
+                v.p { v => v.el("strong") { v => v.text("The new secret key") } }
+                v.p { v => v.text("It is shown this once and is not stored. Copy it now, and keep it on your servers: in a page everybody could read it.") }
+                copyable(mut v, s.secret, "New secret key")
+            }
+        }
+        for env in [core.Env.Prod, .Staging, .Dev] {
+            for k in s.keys { if k.env == env && k.state is .Active { key_row(mut v, s, k) } }
+            // Blocking one gets its button here.
+            for k in s.keys { if k.env == env && !(k.state is .Active) { old_key(mut v, s, k) } }
+        }
+        if s.may_keys { new_key(mut v, s) }
+    }
+}
+
+priv fn key_name(mut v: web.View<web.Empty>, k: KeyLine) {
+    v.span(class: "l") { v =>
+        v.text("${env_name(k.env)} ")
+        say(mut v, "span", "soft", core.wire_name(k.kind))
+    }
+}
+
+priv fn key_row(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
+    let id = key_id(k.env, k.kind)
+    let public = k.kind is .Public
+    let made = s.at.done == id
+    v.div(class: if made { "opt fix act lit" } else { "opt fix act" }, id: id) { v =>
+        key_name(mut v, k)
+        v.span(class: "v") { v =>
+            say(mut v, "code", "whole", k.text)
+            if made { saved_text(mut v, s.at.said) } else if k.made > 0 { more_said(mut v, "Since ${day_text(k.made, s.site.zone)}") }
+        }
+        v.div(class: "do") { v =>
+            if s.may_keys {
+                act(mut v, s.to(), "rotate", "") { v =>
+                    hidden(mut v, "env", core.wire_name(k.env))
+                    hidden(mut v, "key", core.wire_name(k.kind))
+                    let label = "Replace the ${core.wire_name(k.kind)} key of ${env_name(k.env)}"
+                    v.submit("Replace", class: "textual", label: label)
+                }
+            }
+            if public {
+                v.el("button", class: "small") { v =>
+                    v.attr("type", "button")
+                    v.tap(.Copy { text: k.text.clone(), done: "Copied" })
+                    v.text("Copy")
+                }
+            }
+        }
+        if s.asks(id) is .Some(c) {
+            v.div(class: "under") { v =>
+                act(mut v, s.to(), "rotate", "") { v =>
+                    let points: Vec<str> = ["The one you have is still accepted until it is blocked, so nothing breaks.", if public { "Put the new one into your site when it suits you." } else { "The new one is shown once, right after this." }]
+                    quest(mut v, false, "Make a new ${core.wire_name(k.kind)} key for ${env_name(k.env)}?", points) { v =>
+                        hidden(mut v, "env", core.wire_name(k.env))
+                        hidden(mut v, "key", core.wire_name(k.kind))
+                        hidden(mut v, "confirm", c.token)
+                        v.div(class: "btns") { v =>
+                            v.submit("Make the new key", class: "button")
+                            v.link("${s.to()}#$id", class: "textual") { v => v.text("Cancel") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn old_key(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
+    let blocked = k.state is .Blocked
+    v.div(class: "opt fix past") { v =>
+        key_name(mut v, k)
+        v.span(class: "v") { v =>
+            say(mut v, "code", "whole", k.text)
+            say(mut v, "span", if blocked { "soft" } else { "warn" }, if blocked { "Blocked" } else { "Old, still accepted" })
+            let n: u64 = match s.old_keys.find({ o => o.0 == k.env }) { .Some(o) => o.1, .None => 0 }
+            if !blocked && n > 0 { more_said(mut v, "${charts.grouped(n)} ${core.noun(n, "event")} came with an old key in the last 7 days.") }
+        }
+    }
+}
+
+/// For an environment and a kind that has none. The others are replaced where they are.
+priv fn new_key(mut v: web.View<web.Empty>, s: SiteRows) {
+    let lacking: Vec<(str, str)> = []
+    for env in [core.Env.Prod, .Staging, .Dev] {
+        for kind in [core.KeyKind.Public, .Secret] {
+            if s.keys.any({ k => k.env == env && k.kind == kind && k.state is .Active }) { continue }
+            lacking.push(("${core.wire_name(env)} ${core.wire_name(kind)}", "${env_name(env)}, ${core.wire_name(kind)}"))
+        }
+    }
+    if lacking.is_empty() { return }
+    row(mut v, s.at, Opt { id: "key-new", name: "Make a key", help: "One that is missing. A secret key is needed only when a server of yours sends events.", verb: "Open", class: "plus" }, { _ => }) { v =>
+        row_form(mut v, s.at, "key-new", s.to(), "key-new") { v => line(mut v, "Make the key") { v => entry(mut v, s.at, "key-new", "which", "For", "", Entry { size: "m", pick: lacking.clone() }) } }
+    }
+}
+
+// ── What to put into the site ────────────────────────────────────────────────────────────────────────
+
+priv fn posthog_text(origin: str, key: str, mode: core.IdMode) -> str {
+    let memory = if mode is .Persistent { "" } else { "  persistence: 'memory',\n" }
+    "import posthog from 'posthog-js'\n\nposthog.init('$key', {\n  api_host: '$origin',\n$memory})"
+}
+
+priv fn curl_text(origin: str, key: str) -> str {
+    "curl $origin/i \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"api_key\":\"$key\",\"event\":\"job_finished\",\"distinct_id\":\"user-1\"}'"
+}
+
+priv fn install(mut v: web.View<web.Empty>, s: SiteRows) {
+    sec(mut v, "install", "Install", "Its key is public: it can only send events, never read them.") { v =>
+        let key = match s.keys.find({ k => k.env is .Prod && k.kind is .Public && k.state is .Active }) { .Some(k) => k.text.clone(), .None => "" }
+        if key.is_empty() {
+            v.div(class: "pad") { v =>
+                v.p { v => v.el("strong") { v => v.text("This site has no active public key.") } }
+                say(mut v, "p", "soft", "Without one, no page can send events.")
+                if s.may_keys {
+                    act(mut v, s.to(), "key-new", "btns") { v =>
+                        hidden(mut v, "row", "key-new")
+                        hidden(mut v, "which", "prod public")
+                        v.submit("Make a key", class: "button")
+                    }
+                }
+            }
+            return
+        }
+        // The first event shows up by itself. The page then says so, also when it was open all the time.
+        v.div(class: "arrival") { v =>
+            let src = s.module
+            v.island(live_part().with(LiveProps { url: "/ui/wait/${s.site.slug}", every_s: 4, html: arrival_html(s.arrival) }), src: src)
+            if s.arrival.seen.is_empty() { v.el("noscript") { v => go(mut v, "${s.to()}?open=tag${if s.first { "&first=1" } else { "" }}#install", "Check again", "button quiet low") } }
+        }
+        row(mut v, s.at, Opt { id: "tag", name: "Any website", help: "Put this before </head> on every page. It counts views, also when a single-page app changes the page.", verb: "Show", full: true }, { v => v.text("A script before </head> on every page") }) { v =>
+            copyable(mut v, core.tracker_tag(s.origin, key), "Script tag")
+            folded(mut v, "If your site forbids inline scripts", false) { v =>
+                aside(mut v, "This one counts the same, but while the server hangs, the page’s load event waits for it.")
+                copyable(mut v, core.tracker_file_tag(s.origin, key), "Script tag without inline code")
+            }
+            v.p(class: "hlp") { v =>
+                v.text("To count who follows a link to your app or a shop, ")
+                v.link("${s.to()}?open=goal-new#goals") { v => v.text("set a goal") }
+                v.text(" for its address. The place it leads to needs no tag.")
+            }
+        }
+        let mode = s.mode(.Prod)
+        let memory = if mode is .Persistent { "" } else { " The memory setting keeps the library from storing an id in the browser, which it does by default." }
+        let dropped = if mode is .Views { " Ids that it sends anyway are dropped by the server." } else { "" }
+        row(mut v, s.at, Opt { id: "posthog", name: "An app with posthog-js", help: "Change its key and its host, and nothing else.$memory$dropped", verb: "Show", full: true }, { v => v.text("Change its key and its host") }) { v =>
+            copyable(mut v, posthog_text(s.origin, key, mode), "posthog-js")
+            aside(mut v, "Every other PostHog library works the same way: set the host to ${s.origin} and the key to the one above.")
+        }
+        row(mut v, s.at, Opt { id: "http", name: "A backend or a script", help: "Send JSON over HTTP. An answer of 200 means that the event is stored.", verb: "Show", full: true }, { v => v.text("Send JSON over HTTP") }) { v => copyable(mut v, curl_text(s.origin, key), "curl") }
+    }
+}
