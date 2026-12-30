@@ -42,9 +42,9 @@ priv fn open(ask: Ask) -> (Axis, Reader) fails { core.Error } {
 }
 
 priv fn about_of(ask: Ask, axis: Axis, r: Reader, notes: Vec<str>) -> core.About {
-    let zone = ask.parts[0].zone
+    let zone = ask.parts[axis.clock].zone
     let mixed = ask.parts.any({ p => p.zone.name != zone.name })
-    let about = core.About.new([p.site.slug.clone() for p in ask.parts], zone, mixed, axis.frames[0])
+    let about = core.About.new([p.site.slug.clone() for p in ask.parts], zone, mixed, axis.frames[axis.clock])
     about.excluded = r.excluded
     about.notes = notes.clone()
     if r.daily && daily_note(ask.plan, axis) is .Some(n) { about.notes.push(n) }

@@ -5,13 +5,13 @@ import path from 'node:path'
 import { OWNER, PASSWORD, Server, wait } from '../e2e/lib/server.mjs'
 import { Browser } from './browser.mjs'
 import { PAGES, signIn, STICKS_OUT } from './pages.mjs'
-import { seed } from './seed.mjs'
+import { COUNTRY, seed } from './seed.mjs'
 
 const folder = process.argv[2]
 if (!folder) throw new Error('name the folder for the pictures')
 fs.mkdirSync(folder, { recursive: true })
 const fresh = await Server.start()
-const s = await Server.start()
+const s = await Server.start({ env: COUNTRY })
 const b = await Browser.start()
 try {
   await s.login()

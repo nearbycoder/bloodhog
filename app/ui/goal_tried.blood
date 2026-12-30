@@ -81,7 +81,7 @@ priv fn tried_part(mut v: web.View<web.Empty>, t: GoalTried, p: TriedPart, days:
         v.p { v =>
             if !p.similar.is_empty() { v.text(if p.similar.len() == 1 { "Did you mean this one? " } else { "Did you mean one of these? " }) } else if !t.known.is_empty() {
                 v.text("This site sends ")
-                names_in(mut v, t.known, if t.others == 0 { " and " } else { ", " })
+                codes_in(mut v, t.known, if t.others == 0 { " and " } else { ", " })
                 v.text(if t.others > 0 { " and ${core.plural(t.others, "other name")}. " } else { ". " })
             }
             v.text("If your app will send it later, save it as it is.")
@@ -132,7 +132,7 @@ priv fn tried_values(mut v: web.View<web.Empty>, p: TriedPart) {
     }
 }
 
-priv fn names_in(mut v: web.View<web.Empty>, names: Vec<str>, last: str) {
+priv fn codes_in(mut v: web.View<web.Empty>, names: Vec<str>, last: str) {
     for i in 0..names.len() {
         if i > 0 { v.text(if i + 1 == names.len() { last } else { ", " }) }
         say(mut v, "code", "", names[i])

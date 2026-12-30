@@ -45,7 +45,7 @@
   addEventListener('hashchange', arrive)
 
   // The bar on top of a phone closes after a choice, which can be a part of the same page.
-  document.addEventListener('click', (e) => { if (e.target.closest?.('.where a')) e.target.closest('.where').open = false })
+  document.addEventListener('click', (e) => { if (e.target.closest?.('.whereto a')) e.target.closest('.whereto').open = false })
 
   // The one search of the page is in the bar above.
   document.addEventListener('click', (e) => {
@@ -67,7 +67,7 @@
       const next = r.ok && !r.redirected && new DOMParser().parseFromString(await r.text(), 'text/html').getElementById('list')
       if (mine !== turn) return
       if (!next) return location.assign(to)
-      for (const part of ['.found', '.count']) {
+      for (const part of ['.found', '.counted']) {
         const [a, b] = [document.querySelector(`#list ${part}`), next.querySelector(part)]
         if (a && b) a.replaceWith(b)
       }

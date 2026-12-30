@@ -1,0 +1,108 @@
+/// The website in memory. It is read once, at the start, so no request ever reaches the file system.
+namespace site_app
+
+/// One file, ready to send.
+pub struct File {
+    kind: str
+    cache: str
+    plain: Vec<u8>
+    /// Empty when gzip does not make it smaller.
+    gz: Vec<u8>
+    /// Names the content. The packed form has a tag of its own, because its bytes are others.
+    tag: str
+    gz_tag: str
+}
+
+pub struct Site {
+    /// By the path of the request, such as `/css/site.css`. The start page is `/`.
+    files: Map<str, File>
+    /// What an unknown path gets.
+    lost: File
+}
+
+/// Why the website cannot be served.
+@derive(Eq, Show)
+pub struct BadSite { pub why: str }
+
+priv const START: str = "/index.html"
+priv const LOST: str = "/404.html"
+/// What the pages are made from. The image does not have it, and a checkout must not serve it either.
+priv const SOURCES: str = "/make"
+
+/// Ending, content type, and whether gzip can help.
+priv const KINDS: [(str, str, bool); 8] = [
+    ("html", "text/html; charset=utf-8", true),
+    ("css", "text/css; charset=utf-8", true),
+    ("js", "text/javascript; charset=utf-8", true),
+    ("svg", "image/svg+xml", true),
+    ("txt", "text/plain; charset=utf-8", true),
+    ("xml", "application/xml; charset=utf-8", true),
+    ("png", "image/png", false),
+    ("woff2", "font/woff2", false),
+]
+
+/// Names carry no hash, so a browser asks each time whether its copy is still good. That costs one short 304.
+priv const ASK_AGAIN: str = "public, no-cache"
+/// A changed font gets a new name.
+priv const KEEP: str = "public, max-age=31536000, immutable"
+
+/// Reads every file below `root`. Hidden files, links and the sources of the pages are left out.
+pub fn Site.load(root: str) -> Site needs { std.sys.Fs } fails { BadSite } {
+    let files: Map<str, File> = Map.new()
+    try { read_folder(root, "", mut files)? } catch {
+        std.sys.IoError { path, .. } => fail BadSite { why: "cannot read $path: set BLOODHOG_SITE_DIR to the folder of the website" },
+        BadSite { why } => fail BadSite { why },
+    }
+    let .Some(start) = files.remove(START) else { fail BadSite { why: "$root has no index.html: set BLOODHOG_SITE_DIR to the folder of the website" } }
+    let .Some(lost) = files.remove(LOST) else { fail BadSite { why: "$root has no 404.html" } }
+    files.insert("/", move start)
+    Site { files: move files, lost: move lost }
+}
+
+priv fn read_folder(root: str, at: str, mut files: Map<str, File>) needs { std.sys.Fs } fails { std.sys.IoError, BadSite } {
+    for entry in std.sys.Fs.list("$root$at")? {
+        let path = "$at/${entry.name}"
+        if entry.name.starts_with(".") || path == SOURCES { continue }
+        match entry.kind {
+            .Dir => read_folder(root, path, mut files)?,
+            .File => {
+                let file = File.new(path, std.sys.Fs.read("$root$path")?)?
+                files.insert(path, move file)
+            }
+            _ => {},
+        }
+    }
+}
+
+/// Makes a file ready. A name that a browser would write in another way could never be asked for.
+priv fn File.new(path: str, move plain: Vec<u8>) -> File fails { BadSite } {
+    if !is_plain(path) { fail BadSite { why: "rename $path: use only letters, digits, '-', '_' and '.'" } }
+    let dot = path.rfind(".") catch { _ => fail BadSite { why: "$path has no ending, so its type is unknown" } }
+    let ending = path[dot + 1..].clone()
+    let .Some((kind, packs)) = kind_of(ending) else { fail BadSite { why: "$path: the type of .$ending is unknown, add it to KINDS in app/site/files.blood" } }
+    let gz: Vec<u8> = if packs { std.compress.gzip.compress_level(plain, 9) } else { [] }
+    if gz.len() >= plain.len() { gz = [] }
+    let sum = std.enc.hex_32(std.crypto.sha256(plain))[..32].clone()
+    File {
+        kind,
+        cache: if ending == "woff2" { KEEP.clone() } else { ASK_AGAIN.clone() },
+        plain: move plain,
+        gz: move gz,
+        tag: "\"$sum\"",
+        gz_tag: "\"$sum-gz\"",
+    }
+}
+
+priv fn kind_of(ending: str) -> Option<(str, bool)> {
+    for (name, kind, packs) in KINDS { if name == ending { return .Some((kind.clone(), packs)) } }
+    .None
+}
+
+priv fn is_plain(path: str) -> bool {
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        let ok = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '/'
+        if !ok { return false }
+    }
+    true
+}

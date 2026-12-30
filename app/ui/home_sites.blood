@@ -1,0 +1,236 @@
+/// Every site of the overview as small charts, those without numbers as names, and what is on the chart in a bar that
+/// stays in view.
+namespace ui
+
+/// Sites shown at first. The others are one click away, and a search looks at all of them.
+priv const FIRST_SITES: u64 = 30
+priv const FIRST_NAMES: u64 = 60
+
+/// How the small charts can be ordered: name in the address, and in words. The table has more in its headings.
+priv const ORDERS: [(str, str); 4] = [("", "Largest first"), ("rising", "Rising first"), ("falling", "Falling first"), ("name", "By name")]
+
+pub fn HomePage.is_table(p: HomePage) -> bool { p.scene.lens.view.starts_with("table") }
+
+priv fn is_whole(l: Lens) -> bool { l.view.ends_with("all") || !l.q.is_empty() }
+
+/// The part with every site. Its links lead back to it, also without a script that keeps the place.
+priv fn here(l: Lens) -> str { "${l.href("/")}#every" }
+
+priv fn every_site(mut v: web.View<web.Empty>, f: Frame, p: HomePage) {
+    let l = p.scene.lens
+    // One site needs no search, no order and nothing to be picked for.
+    let alone = p.all < 2
+    v.section(class: if alone { "every alone" } else { "every" }, id: "every", label: "Every site") { v =>
+        v.div(class: "controls") { v =>
+            v.h2 { v => v.text("Every site") }
+            let src = f.module()
+            if !alone { ask(mut v, "/#every", "find") { v =>
+                keep_lens(mut v, l, "q")
+                let url = Lens { q: "", ..l.clone() }.href("/ui/sites")
+                v.island(finder_part().with(FinderProps { url: "$url${if url.contains("?") { "&" } else { "?" }}", text: l.q.clone() }), src: src, class: "finder-box")
+            } }
+            if !alone && !p.is_table() { order_menu(mut v, l) }
+            segments(mut v, f, "Show as", [
+                Choice { text: "Charts", href: here(Lens { view: "", sort: if l.sort == "name" { "name" } else { "" }, ..l.clone() }), on: !p.is_table() },
+                Choice { text: "Table", href: here(Lens { view: "table", sort: if l.sort == "name" { "name" } else { "" }, ..l.clone() }), on: p.is_table() },
+            ])
+        }
+        v.div(id: "sites") { v => site_list(mut v, p) }
+        if !alone { dock(mut v, p.scene) }
+    }
+}
+
+priv fn order_menu(mut v: web.View<web.Empty>, l: Lens) {
+    let at: u64 = 0
+    for i in 0..ORDERS.len() { if ORDERS[i].0 == l.sort { at = i } }
+    v.el("details", class: "pop order") { v =>
+        let label = "Order: ${ORDERS[at].1}"
+        v.el("summary", label: label) { v => v.text(ORDERS[at].1) }
+        v.ul(class: "pop-in") { v =>
+            for i in 0..ORDERS.len() {
+                v.li { v => v.link(here(Lens { sort: ORDERS[i].0.clone(), ..l.clone() }), class: if i == at { "on" } else { "" }) { v =>
+                    if i == at { v.attr("aria-current", "true") }
+                    v.text(ORDERS[i].1)
+                } }
+            }
+        }
+    }
+}
+
+/// The list alone, for the search that runs while typing.
+pub fn home_rows(p: HomePage) -> str { web.render_html { v => site_list(mut v, p) } }
+
+priv fn site_list(mut v: web.View<web.Empty>, p: HomePage) {
+    let s = p.scene
+    let shelf = Shelf { q: s.lens.q.clone() }
+    let hits = [i for i in s.board.ranked(s.metric) if shelf.takes(s.board.sites[i].site)]
+    if hits.is_empty() {
+        nothing(mut v, "No site matches.", "The search looks at names, ids, domains and tags.")
+        return
+    }
+    if p.is_table() { site_table(mut v, p, hits) } else { site_tiles(mut v, p, hits) }
+}
+
+// ── Small charts ─────────────────────────────────────────────────────────────────────────────────────
+
+/// The number a site is shown with. Where views are counted and not people, those stand for them.
+priv fn shown_as(s: Scene, i: u64) -> core.Metric { if s.metric is .Visitors && s.board.sites[i].counts_views { .Views } else { s.metric } }
+
+/// Whether the site has something to draw. A rate needs somebody it is a share of.
+priv fn has_number(s: Scene, i: u64) -> bool {
+    let x = s.board.sites[i]
+    if s.metric is .Rate { x.of_range(.Rate) is .Some(_) } else { (x.of_range(shown_as(s, i)) ?? 0.0) > 0.0 }
+}
+
+/// What a list is ordered by, the largest first. A rate of a handful comes behind all others.
+priv fn weight(s: Scene, i: u64, sort: str) -> f64 {
+    let x = s.board.sites[i]
+    let m = shown_as(s, i)
+    let now = x.of_range(m) ?? 0.0
+    let few = m is .Rate && (x.rate_base(x.total) < FEW || (!sort.is_empty() && x.rate_base(x.total_before) < FEW))
+    if few { return -1_000_000_000.0 + now }
+    let by = now - (x.of_range(m, true) ?? 0.0)
+    match sort { "rising" => by, "falling" => 0.0 - by, _ => now }
+}
+
+/// `hits` in the order that was asked for.
+pub fn ordered(s: Scene, hits: Vec<u64>) -> Vec<u64> {
+    let out = hits.clone()
+    let sort = s.lens.sort
+    if sort == "name" {
+        let names = [std.text.ascii_lower_str(x.site.name) for x in s.board.sites]
+        out.sort_by { a, b => if names[a] == names[b] { a.cmp(b) } else { names[a].cmp(names[b]) } }
+        return out
+    }
+    let size = [weight(s, i, sort) for i in 0..s.board.sites.len()]
+    // The place in `hits` decides between equals, so that the order is the same every time.
+    let place: Vec<u64> = [0u64 for _ in s.board.sites]
+    for k in 0..hits.len() { place[hits[k]] = k }
+    out.sort_by { a, b => if size[a] == size[b] { place[a].cmp(place[b]) } else if size[a] > size[b] { .Less } else { .Greater } }
+    out
+}
+
+priv fn site_tiles(mut v: web.View<web.Empty>, p: HomePage, hits: Vec<u64>) {
+    let s = p.scene
+    let some = ordered(s, [i for i in hits if has_number(s, i)])
+    let quiet = [i for i in hits if !has_number(s, i)]
+    let whole = is_whole(s.lens)
+    // Single days show the rhythm of a site, which averages take away.
+    let days = Scene { weeks: false, ..s.clone() }
+    let views = Scene { metric: .Views, ..days.clone() }
+    if !some.is_empty() {
+        v.ul(class: "tiles") { v =>
+            for k in 0..(if whole { some.len() } else { std.num.min(FIRST_SITES, some.len()) }) {
+                let i = some[k]
+                site_tile(mut v, if shown_as(s, i) == s.metric { days } else { views }, i, shown_as(s, i) != s.metric)
+            }
+        }
+    }
+    let more = some.len() > FIRST_SITES || quiet.len() > FIRST_NAMES
+    if !whole && some.len() > FIRST_SITES { v.link(here(Lens { view: "all", ..s.lens.clone() }), class: "button quiet all") { v => v.text("Show all ${some.len()}") } }
+    if whole && more && s.lens.q.is_empty() { v.link(here(Lens { view: "", ..s.lens.clone() }), class: "button quiet all") { v => v.text("Show the first $FIRST_SITES") } }
+    quiet_sites(mut v, p, quiet, whole)
+}
+
+priv fn site_tile(mut v: web.View<web.Empty>, s: Scene, i: u64, other: bool) {
+    let class = "tile ${s.mark(i)}${match s.slot(i) { .Some(n) => " put c$n", .None => "" }}"
+    v.li(class: class) { v =>
+        v.link(s.lens.site_href(s.board.sites[i].site.slug), class: "n") { v => v.text(s.board.sites[i].site.name) }
+        pick_box(mut v, s, i)
+        markup(mut v, "spark", s.mini(i))
+        v.p { v =>
+            v.el("b") { v =>
+                v.text(s.value(i, s.metric))
+                if other { say(mut v, "small", "", " views") }
+            }
+            delta(mut v, s.delta(i, s.metric))
+        }
+    }
+}
+
+// ── Sites without a number ───────────────────────────────────────────────────────────────────────────
+
+/// A chart of nothing says nothing, so these are names. Those that send events all the same, and those that never sent
+/// one, are told apart: only the last need work.
+priv fn quiet_sites(mut v: web.View<web.Empty>, p: HomePage, all: Vec<u64>, whole: bool) {
+    let s = p.scene
+    let start = if s.board.buckets.is_empty() { 0 } else { s.board.buckets[0].from }
+    let (never, busy, rest): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for i in all {
+        let x = s.board.sites[i]
+        let none = x.total.visitors == 0 && x.total.views == 0
+        match x.last { .None => never.push(i), .Some(at) if none && at >= start => busy.push(i), .Some(_) => rest.push(i) }
+    }
+    let what = std.text.ascii_lower_str(s.label(if s.metric is .Rate { .Conversions } else { s.metric }))
+    name_list(mut v, p, rest, "${core.plural(rest.len(), "site")} without $what ${range_words(s.lens)}", whole)
+    name_list(mut v, p, busy, "${core.plural(busy.len(), "site")} with events but no page views ${range_words(s.lens)}", whole)
+    name_list(mut v, p, never, "${core.plural(never.len(), "site")} that never sent anything", whole)
+}
+
+priv fn name_list(mut v: web.View<web.Empty>, p: HomePage, list: Vec<u64>, title: str, whole: bool) {
+    if list.is_empty() { return }
+    let s = p.scene
+    v.h3 { v => v.text(title) }
+    v.ul(class: "quiet-sites") { v =>
+        for k in 0..(if whole { list.len() } else { std.num.min(FIRST_NAMES, list.len()) }) {
+            let i = list[k]
+            let x = s.board.sites[i]
+            let class = "${s.mark(i)}"
+            let when = match x.last { .Some(at) => "Last event ${ago(at, p.now)}", .None => "" }
+            v.li(class: class, title: when) { v =>
+                pick_box(mut v, s, i)
+                v.link(s.lens.site_href(x.site.slug), class: "n") { v => v.text(x.site.name) }
+                if x.last is .None {
+                    let label = "Install ${x.site.name}"
+                    v.link("/sites/${x.site.slug}/settings?open=tag#install", class: "soft", label: label) { v => v.text("install it") }
+                }
+            }
+        }
+    }
+    if !whole && list.len() > FIRST_NAMES { v.link(here(Lens { view: "all", ..s.lens.clone() }), class: "more") { v => v.text("and ${list.len() - FIRST_NAMES} more") } }
+}
+
+// ── What is on the chart ─────────────────────────────────────────────────────────────────────────────
+
+/// Up to this many sites are shown with their numbers.
+priv const DOCK_ROWS: u64 = 3
+
+/// The list is far below the chart, so the picks come along at the edge of the window.
+priv fn dock(mut v: web.View<web.Empty>, s: Scene) {
+    let all = s.picked()
+    if all.is_empty() { return }
+    let rich = all.len() <= DOCK_ROWS
+    v.div(class: if rich { "dock rich" } else { "dock" }, role: "region", label: "On the chart") { v =>
+        if rich { dock_rows(mut v, s, all) } else { pick_chips(mut v, s) }
+        if rich {
+            let lines = [charts.Mini { slot: s.slot(i) ?? charts.INK, values: s.points(i), end: if s.weeks { .None } else { s.end_of(i) } } for i in all]
+            markup(mut v, "spark", charts.mini(lines, false, if s.metric is .Rate { 0.0 } else { charts.FLOOR }))
+        }
+        v.div(class: "dock-do") { v =>
+            v.link(s.with(Picks {}), class: "clear") { v => v.text("Clear") }
+            v.link(s.with(s.picks, "/compare"), class: "button") { v => v.text(if all.len() == 1 { "Compare with others" } else { "Compare ${all.len()} sites" }) }
+        }
+        v.p(class: "keys") { v =>
+            for (key, does) in [("X", "picks"), ("C", "compares"), ("arrows", "move")] {
+                v.el("kbd") { v => v.text(key) }
+                v.text(" $does ")
+            }
+        }
+    }
+}
+
+priv fn dock_rows(mut v: web.View<web.Empty>, s: Scene, all: Vec<u64>) {
+    v.ul(class: "dock-in") { v =>
+        for i in all {
+            let x = s.board.sites[i].site
+            let class = "pick c${s.slot(i) ?? 1} ${s.mark(i)}"
+            v.li(class: class) { v =>
+                site_name(mut v, s, i)
+                say(mut v, "b", "", s.value(i, s.metric))
+                delta(mut v, s.delta(i, s.metric))
+                let label = "Take ${x.name} off the chart"
+                v.link(s.with(s.picks.drop(x.slug)), class: "off", label: label) { v => markup(mut v, "cross-in", charts.CROSS) }
+            }
+        }
+    }
+}

@@ -1,0 +1,97 @@
+/// The table in memory and the search in it. `scripts/build-geo.mjs` writes the packed table into `table.blood`.
+namespace geo
+
+/// The table cannot be read, so nobody has a country.
+@derive(Eq, Show)
+pub struct Damaged {}
+
+/// For each kind of address the first one of every stretch that belongs to one country, in order, and the place of
+/// that country in `codes`. 0 is nobody. IPv6 has only its upper half here: a network is a /64.
+pub struct Table {
+    codes: Vec<str>
+    v4: Vec<u32>
+    v4_code: Vec<u8>
+    v6: Vec<u64>
+    v6_code: Vec<u8>
+}
+
+/// Room for a table three times as large as that of 2026.
+priv const LARGEST: u64 = 8_388_608
+
+/// The table inside the program.
+pub fn Table.built_in() -> Table fails { Damaged } {
+    let text = std.text.with_capacity(LINES.len() * LINES[0].len())
+    for i in 0..LINES.len() { text.push(LINES[i]) }
+    let packed = std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) catch { _ => fail Damaged {} }
+    let raw = std.compress.gzip.decompress(packed, LARGEST) catch { _ => fail Damaged {} }
+    table_of(raw)?
+}
+
+/// Reads what the script packed: the number of codes and the codes, then for each kind of address the number of
+/// stretches, how far each begins after the last one as LEB128, and their codes.
+priv fn table_of(raw: [u8]) -> Table fails { Damaged } {
+    let r = std.bytes.Reader.new(raw)
+    let codes: Vec<str> = [""]
+    for _ in 0..(r.u8() ?? fail Damaged {}) {
+        let code = r.take(2) ?? fail Damaged {}
+        if !std.text.is_ascii_upper(code[0]) || !std.text.is_ascii_upper(code[1]) { fail Damaged {} }
+        codes.push(std.text.from_utf8_lossy(code))
+    }
+    let (v4, v4_code) = read_list(mut r, codes.len(), std.u32.MAX.to_u64())?
+    let (v6, v6_code) = read_list(mut r, codes.len(), std.u64.MAX)?
+    if r.remaining() != 0 { fail Damaged {} }
+    Table { codes, v4: [x.to_u32() for x in v4], v4_code, v6, v6_code }
+}
+
+priv fn read_list(mut r: std.bytes.Reader, codes: u64, largest: u64) -> (Vec<u64>, Vec<u8>) fails { Damaged } {
+    let count = (r.u32_le() ?? fail Damaged {}).to_u64()
+    // Each takes at least two bytes, so a wrong number cannot ask for much memory.
+    if count > r.remaining() / 2 { fail Damaged {} }
+    let starts = std.Vec.with_capacity<u64>(count)
+    let last: u64 = 0
+    for i in 0..count {
+        let step = read_step(mut r)?
+        if step > largest - last || (step == 0 && i > 0) { fail Damaged {} }
+        last += step
+        starts.push(last)
+    }
+    let list = r.take(count) ?? fail Damaged {}
+    for c in list { if c.to_u64() >= codes { fail Damaged {} } }
+    (starts, list.to_vec())
+}
+
+priv fn read_step(mut r: std.bytes.Reader) -> u64 fails { Damaged } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = (r.u8() ?? fail Damaged {}).to_u64()
+        if shift == 63 && b > 1 { fail Damaged {} }
+        out |= (b & 0x7f) << shift
+        if b < 0x80 { return out }
+        shift += 7
+    }
+}
+
+/// The country of `ip` as two letters, or nothing for an address that nobody on the internet has. It takes at most
+/// 20 steps, whatever the address.
+pub fn Table.country(t: view Table, ip: std.sys.IpAddr) -> str {
+    let code = match ip {
+        .V4(v4) => t.code_v4(v4.bits()),
+        // An IPv4 address that a proxy wrote as IPv6.
+        .V6(v6) => if v6.hi == 0 && v6.lo >> 32 == 0xffff { t.code_v4((v6.lo & 0xffff_ffff).to_u32()) } else { code_at<u64>(t.v6, t.v6_code, v6.hi) },
+    }
+    t.codes[code.to_u64()].clone()
+}
+
+priv fn Table.code_v4(t: view Table, ip: u32) -> u8 { code_at<u32>(t.v4, t.v4_code, ip) }
+
+/// The code of the last stretch that begins at `at` or before.
+priv fn code_at<T: Ord + Copy>(starts: [T], codes: [u8], at: T) -> u8 {
+    let from: u64 = 0
+    let to = starts.len()
+    while from < to {
+        let middle = (from + to) / 2
+        if starts[middle] <= at { from = middle + 1 } else { to = middle }
+    }
+    if from == 0 { 0 } else { codes[from - 1] }
+}

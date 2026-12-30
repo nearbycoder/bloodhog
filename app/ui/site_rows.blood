@@ -116,7 +116,7 @@ pub fn site_rows_page(f: Frame, r: Rail, s: SiteRows) -> Vec<u8> {
 
 /// Its address, and the newest event or what is wrong with it.
 priv fn site_facts_line(mut v: web.View<web.Empty>, s: SiteRows) {
-    if !s.site.domains.is_empty() { say(mut v, "span", "", s.site.domains[0].text()) }
+    if !s.site.domains.is_empty() { v.span { v => domains(mut v, [s.site.domains[0].clone()]) } }
     v.span(class: "state") { v =>
         if s.site.archived {
             dot(mut v, "off")

@@ -3,21 +3,19 @@ namespace ui
 
 /// Asks for the address of somebody who forgot the password.
 pub fn forgot_page(f: Frame, mail_on: bool, note: Option<Note>) -> Vec<u8> {
-    page(f, "Forgot your password?") { v =>
-        v.div(class: "gate") { v =>
-            v.h1 { v => v.text("Forgot your password?") }
-            notice(mut v, note)
-            if mail_on {
-                v.p(class: "sub") { v => v.text("You get an email with a link to choose a new one. It works once, for one hour.") }
-                act(mut v, "/forgot", "", "form") { v =>
-                    input(mut v, "email", "Email address", "", kind: "email", needed: true, fill: "username", focus: true)
-                    v.submit("Send the link", class: "button")
-                }
-            } else {
-                v.p(class: "sub") { v => v.text("This server sends no email, so it cannot send you a link. Ask an owner to set a new password for you.") }
+    gate(f, "Forgot your password?") { v =>
+        v.h1 { v => v.text("Forgot your password?") }
+        notice(mut v, note)
+        if mail_on {
+            v.p(class: "sub") { v => v.text("You get an email with a link to choose a new one. It works once, for one hour.") }
+            act(mut v, "/forgot", "", "form") { v =>
+                input(mut v, "email", "Email address", "", kind: "email", needed: true, fill: "username", focus: true)
+                v.submit("Send the link", class: "button")
             }
-            v.p { v => v.link("/login") { v => v.text("Back to the sign-in") } }
+        } else {
+            v.p(class: "sub") { v => v.text("This server sends no email, so it cannot send you a link. Ask an owner to set a new password for you.") }
         }
+        v.p { v => v.link("/login") { v => v.text("Back to the sign-in") } }
     }
 }
 
@@ -34,39 +32,35 @@ pub struct NewPassword {
 
 pub fn password_page(f: Frame, c: NewPassword) -> Vec<u8> {
     let title = if c.first { "Choose a password" } else { "Choose a new password" }
-    page(f, title) { v =>
-        v.div(class: "gate") { v =>
-            v.h1 { v => v.text(title) }
-            v.p(class: "sub") { v => v.text(if c.first { "You sign in with ${c.email} and this password." } else { "For ${c.email}. You are signed out everywhere, and sign in again with it. API tokens go on working: revoke those you do not know, under Settings." }) }
-            notice(mut v, c.note)
-            act(mut v, "/password", "", "form") { v =>
-                hidden(mut v, "t", c.secret)
-                // For password managers, which save the pair.
-                v.el("input") { v =>
-                    v.attr("type", "hidden")
-                    v.attr("name", "username")
-                    v.attr("autocomplete", "username")
-                    v.attr("value", c.email)
-                }
-                input(mut v, "password", "New password", "", kind: "password", needed: true, fill: "new-password", focus: true, help: MIN_PASSWORD_TEXT)
-                v.submit("Save the password", class: "button")
+    gate(f, title) { v =>
+        v.h1 { v => v.text(title) }
+        v.p(class: "sub") { v => v.text(if c.first { "You sign in with ${c.email} and this password." } else { "For ${c.email}. You are signed out everywhere, and sign in again with it. API tokens go on working: revoke those you do not know, under Settings." }) }
+        notice(mut v, c.note)
+        act(mut v, "/password", "", "form") { v =>
+            hidden(mut v, "t", c.secret)
+            // For password managers, which save the pair.
+            v.el("input") { v =>
+                v.attr("type", "hidden")
+                v.attr("name", "username")
+                v.attr("autocomplete", "username")
+                v.attr("value", c.email)
             }
+            input(mut v, "password", "New password", "", kind: "password", needed: true, fill: "new-password", focus: true, help: MIN_PASSWORD_TEXT)
+            v.submit("Save the password", class: "button")
         }
     }
 }
 
 /// `what` are the mails, such as `the weekly summary`. `code` is empty once they have ended.
 pub fn stop_page(f: Frame, what: str, code: str) -> Vec<u8> {
-    page(f, "Stop these mails") { v =>
-        v.div(class: "gate") { v =>
-            if code.is_empty() {
-                v.h1 { v => v.text("You get no more of these mails") }
-                v.p(class: "sub") { v => v.text("This was about $what. You can turn it on again under Settings, Your account.") }
-            } else {
-                v.h1 { v => v.text("Stop these mails?") }
-                v.p(class: "sub") { v => v.text("This is about $what. Other mails go on.") }
-                act(mut v, address("/unsubscribe", [("u", code.clone())]), "", "form") { v => v.submit("Stop them", class: "button") }
-            }
+    gate(f, "Stop these mails") { v =>
+        if code.is_empty() {
+            v.h1 { v => v.text("You get no more of these mails") }
+            v.p(class: "sub") { v => v.text("This was about $what. You can turn it on again under Settings, Your account.") }
+        } else {
+            v.h1 { v => v.text("Stop these mails?") }
+            v.p(class: "sub") { v => v.text("This is about $what. Other mails go on.") }
+            act(mut v, address("/unsubscribe", [("u", code.clone())]), "", "form") { v => v.submit("Stop them", class: "button") }
         }
     }
 }

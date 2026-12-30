@@ -209,7 +209,7 @@ priv fn token_form(mut v: web.View<web.Empty>, a: Account) {
                 if key == "setup" && !a.mine.has(.ConfigWrite) { continue }
                 tick(mut v, "for-$key", "radio", "purpose", key, chosen == key, name, if key == "setup" && !a.mine.has(.SitesWrite) { "Also changes goals and settings." } else { about })
             }
-            v.div(class: "ticks if-own", role: "group", label: "Rights") { v =>
+            v.div(class: "tick-list if-own", role: "group", label: "Rights") { v =>
                 for i in 0..OFFERED.len() {
                     let (scope, text) = OFFERED[i]
                     if a.mine.has(scope) { tick(mut v, "scope-$i", "checkbox", "scope", scope.name(), at.ticked("token", "scope", scope.name(), core.agent_scopes().has(scope)), text, "", scope.name()) }

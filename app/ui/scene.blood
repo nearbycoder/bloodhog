@@ -93,6 +93,12 @@ pub fn Scene.about(s: Scene) -> str {
     "${s.label(s.metric)}${if s.metric is .Rate { "" } else { each }}${if s.weeks { ", average of 7 days" } else { "" }}"
 }
 
+/// Whose clock names the hours, and why some sites are not in all of them. Empty when all sites have one time.
+pub fn Scene.hours(s: Scene) -> str {
+    if s.board.clock.is_empty() { return "" }
+    "Hours are in ${s.board.clock} time.${if s.board.has_gaps() { " Each site counts from its own midnight, so not every hour has all sites." } else { "" }}"
+}
+
 pub fn metric_unit(m: core.Metric) -> charts.Unit { if m is .Rate { .Share } else { .Count } }
 
 /// The number of site `i` over the range. A rate of fewer than `FEW` visitors is told as `2 of 3`, and nothing as `none`.
@@ -151,11 +157,9 @@ pub fn Scene.delta_of_all(s: Scene, m: core.Metric) -> Delta {
 /// A plot of this board without lines.
 pub fn Scene.plot(s: Scene, size: charts.Size) -> charts.Many {
     let weeks = are_weeks(s.board.buckets)
-    let ticks = [tick_of(b) for b in s.board.buckets]
-    if s.board.is_open() && s.board.interval is .Day { ticks[ticks.len() - 1] = "Today" }
     charts.Many {
         labels: [name_of(b, weeks) for b in s.board.buckets],
-        ticks,
+        ticks: [tick_of(b) for b in s.board.buckets],
         tracks: [],
         unit: metric_unit(s.metric),
         open: s.board.is_open(),
@@ -164,15 +168,37 @@ pub fn Scene.plot(s: Scene, size: charts.Size) -> charts.Many {
     }
 }
 
+/// Where a line of site `i` ends.
+pub fn Scene.end_of(s: Scene, i: u64) -> Option<charts.End> { chart_end(s.board.sites[i].end()) }
+
+priv fn chart_end(e: Option<core.End>) -> Option<charts.End> { match e { .Some(x) => .Some(charts.End { at: x.at, open: x.open }), .None => .None } }
+
+/// The plot from the first to the last period that one of these sites has. Where others are, it can be another day already.
+pub fn Scene.fit(s: Scene, m: charts.Many, sites: Vec<u64>) -> charts.Many {
+    let (from, to) = (m.labels.len(), 0u64)
+    for i in sites {
+        if s.board.sites[i].start() is .Some(at) { from = std.num.min(from, at) }
+        if s.board.sites[i].end() is .Some(e) { to = std.num.max(to, e.at + 1) }
+    }
+    s.cut(m, from, to)
+}
+
+priv fn Scene.cut(s: Scene, m: charts.Many, from: u64, to: u64) -> charts.Many {
+    let out = if from < to { m.cut(from, to) } else { m.clone() }
+    if out.open && s.board.interval is .Day && !out.ticks.is_empty() { out.ticks[out.ticks.len() - 1] = "Today" }
+    out
+}
+
 /// All sites together in crimson, and the same time before in grey.
 pub fn Scene.all_lines(s: Scene, size: charts.Size) -> charts.Many {
     let b = s.board
     let name = if s.lens.tag.is_empty() { "All sites" } else { "All with ${s.lens.tag}" }
     let out = s.plot(size)
-    out.tracks.push(charts.Track { name, slot: charts.ALL, values: s.all_points() })
-    if (b.of_range(s.metric, true) ?? 0.0) > 0.0 { out.tracks.push(charts.Track { name: "Before", slot: charts.BEFORE, values: s.all_points(true) }) }
+    let end = b.end(s.metric)
+    out.tracks.push(charts.Track { name, slot: charts.ALL, values: s.all_points(), end: chart_end(end) })
+    if (b.of_range(s.metric, true) ?? 0.0) > 0.0 { out.tracks.push(charts.Track { name: "Before", slot: charts.BEFORE, values: s.all_points(true), end: chart_end(end) }) }
     out.since = b.since()
-    out
+    s.cut(out, b.start(s.metric) ?? 0, match end { .Some(e) => e.at + 1, .None => 0 })
 }
 
 /// The values of all sites together as the page shows them.
@@ -186,17 +212,27 @@ pub fn Scene.points(s: Scene, i: u64, before: bool = false) -> Vec<Option<f64>> 
 
 /// The picked sites in their colours. With `crowd` all others that have data are grey behind them.
 pub fn Scene.site_lines(s: Scene, size: charts.Size, crowd: bool = false) -> charts.Many {
+    let shown = s.picked()
+    if crowd { for i in 0..s.board.sites.len() { if s.is_grey(i) { shown.push(i) } } }
+    s.fit(s.whole_lines(size, crowd), shown)
+}
+
+/// Whether site `i` is one of the grey lines.
+priv fn Scene.is_grey(s: Scene, i: u64) -> bool { s.slot(i) is .None && (s.board.sites[i].of_range(s.metric) ?? 0.0) != 0.0 }
+
+/// The same with every period of the board, for lines that still change. Give the result to `fit`.
+priv fn Scene.whole_lines(s: Scene, size: charts.Size, crowd: bool = false) -> charts.Many {
     let out = s.plot(size)
     let shown = s.picked()
     for i in shown {
         let x = s.board.sites[i].site
-        out.tracks.push(charts.Track { name: x.name.clone(), slot: s.slot(i) ?? 1, values: s.points(i), href: s.lens.site_href(x.slug), off: s.with(s.picks.drop(x.slug)), mark: .Some(s.ranks[i]) })
+        out.tracks.push(charts.Track { name: x.name.clone(), slot: s.slot(i) ?? 1, values: s.points(i), href: s.lens.site_href(x.slug), off: s.with(s.picks.drop(x.slug)), mark: .Some(s.ranks[i]), end: s.end_of(i) })
     }
     out.since = if shown.is_empty() { s.board.since() } else { core.earliest([s.board.sites[i].clone() for i in shown]) }
     if !crowd { return out }
     for i in 0..s.board.sites.len() {
         let x = s.board.sites[i]
-        if s.slot(i) is .Some(_) || (x.of_range(s.metric) ?? 0.0) == 0.0 { continue }
+        if !s.is_grey(i) { continue }
         out.crowd.push(charts.Ghost { name: x.site.name.clone(), values: s.points(i), slug: x.site.slug.clone(), mark: .Some(s.ranks[i]) })
     }
     if !s.picks.is_full() { out.put = s.with(s.picks.add(charts.PLACE)) }
@@ -206,9 +242,10 @@ pub fn Scene.site_lines(s: Scene, size: charts.Size, crowd: bool = false) -> cha
 /// The picked sites for `charts.Many.strips`: single days, also where the lines are averages.
 pub fn Scene.day_strips(s: Scene) -> charts.Many { Scene { weeks: false, ..s.clone() }.site_lines(.Low) }
 
-/// How far the picked sites are from their first week. The second part names those with too few visitors in it to say.
+/// How far the picked sites are from their first week, with every period of the board. The second part names those with too
+/// few visitors in it to say.
 pub fn Scene.growth_lines(s: Scene, size: charts.Size) -> (charts.Many, Vec<str>) {
-    let out = s.site_lines(size)
+    let out = s.whole_lines(size)
     out.growth = true
     out.title = "Growth since the first week: ${s.label(s.metric)}"
     let left: Vec<str> = []
@@ -224,11 +261,17 @@ pub fn Scene.growth_lines(s: Scene, size: charts.Size) -> (charts.Many, Vec<str>
     (out, left)
 }
 
+/// The values of the periods that site `i` has.
+pub fn Scene.own(s: Scene, i: u64, values: Vec<Option<f64>>) -> Vec<Option<f64>> { [values[k] for k in 0..values.len() if !(s.board.sites[i].covers[k] is .Outside)] }
+
+/// Whether the last of them is not over.
+pub fn Scene.is_open(s: Scene, i: u64) -> bool { s.board.sites[i].end() is .Some(e) && e.open }
+
 /// A small line of site `i`, over the same time before when `both`.
 pub fn Scene.mini(s: Scene, i: u64, both: bool = false) -> str {
-    let lines: Vec<charts.Mini> = [charts.Mini { slot: s.slot(i) ?? charts.INK, values: s.points(i) }]
-    if both { lines.push(charts.Mini { slot: charts.BEFORE, values: s.points(i, true) }) }
-    charts.mini(lines, s.board.is_open() && !s.weeks, if s.metric is .Rate { 0.0 } else { charts.FLOOR }, !both)
+    let lines: Vec<charts.Mini> = [charts.Mini { slot: s.slot(i) ?? charts.INK, values: s.own(i, s.points(i)) }]
+    if both { lines.push(charts.Mini { slot: charts.BEFORE, values: s.own(i, s.points(i, true)) }) }
+    charts.mini(lines, s.is_open(i) && !s.weeks, if s.metric is .Rate { 0.0 } else { charts.FLOOR }, !both)
 }
 
 /// The mark of site `i` as classes for whatever stands for it on the page: a row, a tile, a chip. See `charts.mark_class`.

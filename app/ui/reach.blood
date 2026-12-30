@@ -26,7 +26,7 @@ priv fn reach(mut v: web.View<web.Empty>, at: At, id: str, now: str, known: Vec<
             v.div(class: "if-some") { v => entry(mut v, at, id, "sites", "Ids or tags", std.text.join(set, ", "), Entry { more: "separated by commas, a tag as tag:NAME", list: "scopes" }) }
             return
         }
-        v.div(class: "ticks if-some", role: "group", label: "Sites") { v =>
+        v.div(class: "tick-list if-some", role: "group", label: "Sites") { v =>
             for i in 0..known.len() {
                 let (word, name) = known[i]
                 let is_tag = word.starts_with("tag:")

@@ -222,7 +222,9 @@ test('a click right before the page goes away is not lost, also on a slow networ
     await wait(450)
     await person.close()
   }
-  assert.ok(web.calls.filter(c => c.path === '/i').every(c => c.status === 200))
+  const answers = () => web.calls.filter(c => c.path === '/i').map(c => c.status)
+  for (const end = Date.now() + 5_000; answers().includes(0) && Date.now() < end;) await wait(20)
+  assert.ok(answers().every(status => status === 200), answers().join())
 })
 
 test('a view that did not come from the source again does not count for it', async () => {

@@ -34,11 +34,30 @@ priv fn source_of(f: Facts, url: Option<Url>, origin: str, agent: str) -> core.S
         .None => false,
     }
     if in_shell || agent.contains("Electron/") { return .Desktop }
-    if url is .Some(_) || !origin.is_empty() || f.lib == "web" || f.lib == "js" || f.lib == "posthog-js-lite" || f.lib == "@posthog/browser" { return .Web }
+    if url is .Some(_) || !origin.is_empty() || is_browser_lib(f.lib) { return .Web }
     if os == "iOS" { return .Ios }
     if os == "Android" { return .Android }
     .Other
 }
+
+/// Whether the person's own device sent the event, so that the address it came from says where they are. An event that
+/// names a page can come from a backend that passes on what a browser did, so it has to say who sends it: by its source,
+/// by a library that runs on the device, or by what only a browser or an app puts into a request. `is_client` is whether
+/// its source is taken for one.
+priv fn is_own_device(f: Facts, q: Request, is_client: bool) -> bool {
+    match std.text.ascii_lower_str(f.source) {
+        "web" | "ios" | "android" | "desktop" | "cli" => return true,
+        "server" | "backend" | "import" | "other" => return false,
+        _ => {},
+    }
+    if f.server || is_server_lib(f.lib) { return false }
+    // A game on Roblox runs on the servers of Roblox.
+    if is_app_lib(f.lib) { return f.lib != "posthog-roblox" }
+    if is_browser_lib(f.lib) || f.lib == TRACKER_LIB { return true }
+    is_client && (!q.origin.is_empty() || q.user_agent.starts_with("Mozilla/") || q.user_agent.contains("CFNetwork/") || q.user_agent.contains("Dalvik/"))
+}
+
+priv fn is_browser_lib(lib: str) -> bool { lib == "web" || lib == "js" || lib == "posthog-js-lite" || lib == "@posthog/browser" }
 
 priv fn is_server_lib(lib: str) -> bool {
     match lib {

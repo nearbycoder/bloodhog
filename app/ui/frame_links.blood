@@ -78,8 +78,25 @@ pub struct Choose {
     pub put: bool
 }
 
-/// More than one site fits, or none.
+/// The sites on the chart that another one is put on.
+priv fn Choose.picks(c: Choose) -> Picks { Picks.read(c.s) ?? (Frame { assets: "", at: safe_next(c.at) }.lens().picks ?? Picks {}) }
+
+/// Whether site `slug` can go where it was asked for.
+pub fn Choose.has_room(c: Choose, slug: str) -> bool { !c.put || !c.picks().is_full() || c.picks().has(slug) }
+
+/// Why a site cannot be put on a full chart.
+priv fn full_text() -> str { "$MAX_PICKS sites are on the chart. Take one off first." }
+
+/// More than one site fits, or none, or there is no room for one.
 pub fn choose_page(f: Frame, c: Choose) -> Vec<u8> {
+    if c.put && c.picks().is_full() {
+        let back = go_to(c.at, c.s, "", true)
+        return page(f, "The chart is full") { v =>
+            heading(mut v, "The chart is full", "") { _ => }
+            notice(mut v, .Some(Note { text: full_text() }))
+            go(mut v, back, "Back to the chart")
+        }
+    }
     page(f, "Find a site") { v =>
         heading(mut v, "Find a site", if c.sites.is_empty() { "" } else { "${core.plural(c.sites.len(), "site")} with ${c.q}" }) { _ => }
         ask(mut v, "/go", "ask row") { v =>
@@ -125,9 +142,9 @@ pub fn find_numbers(move b: core.Board) -> str {
         let n = x.of_range(m) ?? 0.0
         if n == 0.0 { continue }
         let d = s.delta(i, m)
-        let points = x.points(m)
+        let points = s.own(i, x.points(m))
         // Without the day that is not over: there is no room to draw it as such.
-        points.truncate(s.board.last_full() + 1)
+        if s.is_open(i) && points.len() > 1 { points.truncate(points.len() - 1) }
         out.push("${x.site.slug}\t${n.to_u64()}\t${charts.Unit.Count.full(n)}${if x.counts_views { " views" } else { "" }}\t${d.text}\t${d.way}\t${values_text(points)}\n")
     }
     out

@@ -23,6 +23,7 @@ Anything that breaks one of these promises:
 
 - Anybody with the public key can send made-up events, as with every analytics tool that works in a browser. Limits by address and key slow that down.
 - The server believes the proxy about visitors' addresses. With a wrong `BLOODHOG_PROXY_HOPS`, visitors can invent theirs.
+- An event in `views` mode has no id, but it has the names of country, browser, system and kind of device. On a site with few visitors a rare combination can belong to one person. `BLOODHOG_COUNTRY=off` leaves the country out.
 - The server speaks plain HTTP and needs a proxy for TLS.
 - With email turned on, the mail service sees the addresses and texts of the mails, links included. The TLS code that talks to it is part of Blood and has not been audited.
 - The database and its copies are not encrypted. Protect the volume and wherever you put the copies.

@@ -10,10 +10,12 @@ priv fn board_ask(c: Case, q: core.Query, views: Vec<u64>, earlier: bool, batch:
     ask
 }
 
-/// The same question to site `i` alone.
+/// The same question to site `i` alone. Its hours are those of the board's clock.
 priv fn one_site(c: Case, whole: Ask, i: u64, q: core.Query) -> core.Report fails { core.Error } {
     let plan = core.Query { events: if i == 2 || q.kind is .Trend { [] } else { q.events.clone() }, ..q.clone() }.check(whole.now)?
-    ask_engine(c, Ask { plan, parts: [whole.parts[i].clone()], ..whole.clone() })?
+    let part = whole.parts[i].clone()
+    if whole.plan.interval is .Hour { part.zone = whole.parts[common_zone(whole)].zone.clone() }
+    ask_engine(c, Ask { plan, parts: [part], ..whole.clone() })?
 }
 
 priv fn cut_text(rows: Vec<(core.Slice, core.Visit)>) -> Vec<str> {
@@ -21,9 +23,6 @@ priv fn cut_text(rows: Vec<(core.Slice, core.Visit)>) -> Vec<str> {
     out.sort()
     out
 }
-
-/// Hours are the same when they are the same moment, and days when they have the same date.
-priv fn has_period(own: Vec<core.Bucket>, b: core.Bucket, from: str) -> bool { own.any({ x => if from == "24h" { x.from == b.from } else { x.label == b.label } }) }
 
 test "each site of a board has the numbers of its own reports, now and before" {
     for seed in 41..45 {
@@ -44,9 +43,10 @@ test "each site of a board has the numbers of its own reports, now and before" {
             for i in 0..3 {
                 let .Visits(alone) = one_site(c, ask, i, core.Query { compare: .Previous, ..q.clone() })?.data else { assert false; return }
                 assert now.sites[i].all == alone.total.now && before.sites[i].all == (alone.total.before ?? core.Visit {})
-                // Sites in other zones can have days this one does not.
-                let own = [now.sites[i].points[b] for b in 0..now.buckets.len() if has_period(alone.buckets, now.buckets[b], from)]
-                assert own == [x.now for x in alone.rows]
+                // Sites in other zones can have days this one does not. Both ranges have the same places.
+                assert now.sites[i].own == alone.buckets && now.sites[i].places == before.sites[i].places
+                assert [now.sites[i].points[b.to_u64()] for b in now.sites[i].places] == [x.now for x in alone.rows]
+                for b in 0..now.buckets.len() { if !now.sites[i].places.contains(b.to_u32()) { assert now.sites[i].points[b] == core.Visit {} && now.buckets[b].partial } }
                 for k in 0..2 {
                     let .Visits(split) = one_site(c, ask, i, core.Query { by: .Some(["referrer", "country"][k].clone()), interval: .Auto, ..q.clone() })?.data else { assert false; return }
                     assert cut_text(now.sites[i].splits[k]) == cut_text([(x.key.clone(), x.now) for x in split.rows])
@@ -57,7 +57,7 @@ test "each site of a board has the numbers of its own reports, now and before" {
                 }
                 let .Trend(t) = one_site(c, ask, i, core.Query { kind: .Trend, compare: .Previous, ..q.clone() })?.data else { assert false; return }
                 assert core.Cell.count(now.sites[i].people) == t.series[0].total && t.series[0].before == .Some(core.Cell.count(before.sites[i].people))
-                assert [core.Cell.count(now.sites[i].active[b]) for b in 0..now.buckets.len() if has_period(t.buckets, now.buckets[b], from)] == t.series[0].points
+                assert [core.Cell.count(now.sites[i].active[b.to_u64()]) for b in now.sites[i].places] == t.series[0].points
             }
         }
     }
@@ -68,4 +68,26 @@ test "a board is split only by what a visit has one value of" {
     let ask = board_ask(c, core.Query { kind: .Web, from: "7d" }, [], false, 400_000)?
     let r = provide { Shelf.Memory(c.stored.blobs) } { try { board(ask, [core.Field.parse("page")?])? } }
     assert r is .Err(e) && e.code is .BadArgument
+}
+
+test "sites of several zones have the hours of one clock, and what only some sites have is not complete" {
+    let c = new_case(47, 100, 3, 10)?
+    let two: Ask = board_ask(c, core.Query { kind: .Sessions, from: "24h", interval: .Hour }, [], false, 400_000)?
+    // London and Kolkata.
+    let ask = Ask { parts: [two.parts[1].clone(), two.parts[2].clone()], ..two.clone() }
+    let a = new_axis(ask)?
+    assert a.buckets.len() <= 25 && a.places[0] == a.places[1] && [b.partial for b in a.buckets.slice(1, 24)] == [false for _ in 1..24]
+    // The clock is that of the first site, or of most of them.
+    assert a.buckets.all({ b => b.label.ends_with(":00+01:00") }) && has_other_clock(ask, a)
+    let more = Ask { parts: [ask.parts[0].clone(), ask.parts[1].clone(), ask.parts[1].clone()], ..ask.clone() }
+    assert new_axis(more)?.buckets.all({ b => b.label.ends_with(":00+05:30") }) && !has_other_clock(Ask { parts: [ask.parts[1].clone()], ..ask.clone() }, a)
+    // Midnight in Kolkata is half past seven in the evening in London.
+    let today = new_axis(Ask { plan: core.Query { kind: .Trend, from: "today", interval: .Hour }.check(ask.now)?, now: c.now - c.now % core.DAY_MS + 20 * core.HOUR_MS + 1, ..ask.clone() })?
+    assert today.buckets.len() == 22 && today.places[1] == [19, 20, 21] && today.frames[1].buckets[0].partial
+    assert [b.label[11..13].clone() for b in today.buckets.slice(18, 22)] == ["18", "19", "20", "21"]
+    let days = Ask { plan: core.Query { kind: .Trend, from: "7d", interval: .Day }.check(ask.now)?, now: c.now - c.now % core.DAY_MS + 20 * core.HOUR_MS, ..ask.clone() }
+    // At 20:00 it is the next day in Kolkata.
+    let b = new_axis(days)?
+    assert b.buckets.len() == 8 && b.places == [[0, 1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7]]
+    assert [x.partial for x in b.buckets] == [true, false, false, false, false, false, true, true]
 }

@@ -10,7 +10,10 @@ pub struct BoardSite {
     pub slug: str
     /// Visits of the whole range. A visitor counts once here, so it is less than the sum of `points`.
     pub all: core.Visit
-    /// One for each bucket.
+    /// The periods of this site alone, and the bucket of the board that each belongs to.
+    pub own: Vec<core.Bucket>
+    pub places: Vec<u32>
+    /// One for each bucket of the board.
     pub points: Vec<core.Visit>
     /// Everybody who was active, over the whole range and in each bucket. 0 on sites that count views only.
     pub people: u64
@@ -22,6 +25,8 @@ pub struct BoardSite {
 pub struct Board {
     pub about: core.About
     pub buckets: Vec<core.Bucket>
+    /// The time zone of the hours, when some site has another time. Else empty.
+    pub clock: str
     /// In the order of `Ask.parts`.
     pub sites: Vec<BoardSite>
 }
@@ -42,6 +47,8 @@ pub fn board(ask: Ask, by: Vec<core.Field>) -> Board needs { Shelf } fails { cor
         sites.push(BoardSite {
             slug: ask.parts[i].site.slug.clone(),
             all: sums.all,
+            own: axis.frames[i].buckets.clone(),
+            places: axis.places[i].clone(),
             points: [row_at(cuts[0].sums.list, b) for b in 0..axis.buckets.len()],
             people: 0,
             active: Vec.filled<u64>(axis.buckets.len(), 0),
@@ -51,7 +58,7 @@ pub fn board(ask: Ask, by: Vec<core.Field>) -> Board needs { Shelf } fails { cor
     }
     if ask.parts.any({ p => !(p.dataset.id_mode is .Views) }) { add_active(mut r, ask, axis, mut sites)? }
     let about = about_of(ask, axis, r, notes)
-    Board { about, buckets: axis.buckets.clone(), sites }
+    Board { about, buckets: axis.buckets.clone(), clock: if has_other_clock(ask, axis) { ask.parts[axis.clock].zone.name.clone() } else { "" }, sites }
 }
 
 priv fn values_of(c: Cut) -> Vec<(core.Slice, core.Visit)> {

@@ -37,7 +37,7 @@ pub fn settings_page(f: Frame, r: Rail, title: str, body: (mut web.View<web.Empt
         }
         v.div(class: "set") { v =>
             // One of the two is shown: the bar on a phone, the rail everywhere else.
-            v.el("details", class: "where") { v =>
+            v.el("details", class: "whereto") { v =>
                 v.el("summary") { v =>
                     v.span(class: "at") { v =>
                         say(mut v, "span", "soft", if r.here == "trouble" { "Settings" } else { "Settings / " })

@@ -90,6 +90,7 @@ priv fn visitor_choice(mut v: web.View<web.Empty>, chosen: Option<core.IdMode>, 
             }
         }
     }
+    say(mut v, "p", "soft", "Every choice also stores the visitor's country, unless BLOODHOG_COUNTRY is off. The address is never kept.")
     // Shown for this choice only, where the browser can tell. Everywhere else it says itself what it is for.
     v.div(class: "if-asked") { v =>
         say(mut v, "p", "lab", "For “Ask first”: your banner runs this when somebody agrees, and with false when they do not")

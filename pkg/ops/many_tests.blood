@@ -98,7 +98,7 @@ test "the text answer about many sites is short and names who cannot be changed"
         // Each action keeps its own scope, and sites out of sight stay so.
         assert code_of(try d.sites_write(s, apps, act(.Archive, "*"))) == "forbidden"
         let docs = core.Access { sites: [.Slug("blog")], ..apps }
-        assert d.change_sites(s, docs, core.SitesWriteArgs { tz: .Some("Asia/Tokyo"), ..update("*") })?.hidden == 2
+        assert d.change_sites(s, docs, core.SitesWriteArgs { tz: .Some("Asia/Tokyo"), ..update("*") })?.partial
         assert code_of(try d.sites_write(s, docs, core.SitesWriteArgs { tz: .Some("Asia/Tokyo"), ..update("blog,shop") })) == "not_found"
         for bad in [core.SitesWriteArgs { name: .Some("x"), ..update("*") }, act(.Delete, "shop,blog"), act(.RotateKey, "tag:apps"), act(.Create, "a,b"), core.SitesWriteArgs { add_tags: ["x"], tags: ["y"], ..update("shop") }, core.SitesWriteArgs { add_tags: ["x"], ..act(.Archive, "shop") }] {
             assert code_of(try d.sites_write(s, admin(), bad)) == "bad_argument"

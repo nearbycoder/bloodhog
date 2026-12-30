@@ -77,7 +77,7 @@ const boxes = selector => page.run(`[...document.querySelectorAll(${JSON.stringi
 
 test('the list of all sites keeps its charts beside large sums in two currencies', async () => {
   // Also where the list is about to give up a column.
-  await atEach([...WIDTHS, 1380, 1379, 1279, 1100, 1099, 820, 819, 761, 760, 621, 620, 320], '/', async (width, at) => {
+  await atEach([...WIDTHS, 1380, 1379, 1279, 1100, 1099, 820, 819, 761, 760, 621, 620, 320], '/?view=table', async (width, at) => {
     const charts = await boxes('.sites .line .spark')
     assert.equal(charts.length, 2)
     for (const c of charts) assert.ok(c.width >= (width < 621 ? 50 : width < 761 ? 86 : 98), `a chart of ${c.width} px at ${at}`)
@@ -101,10 +101,21 @@ test('the list of all sites is never wider than the page, with large numbers', a
     }
     return { page: document.documentElement.scrollWidth - innerWidth, table: Math.round(table.getBoundingClientRect().right - box.right) }
   })()`
-  await atEach([...WIDTHS, 1400, 1380, 1379, 1366, 1279, 1100, 1099, 820, 819, 761, 760, 621, 620, 360, 320], '/', async (width, at) => {
+  await atEach([...WIDTHS, 1400, 1380, 1379, 1366, 1279, 1100, 1099, 820, 819, 761, 760, 621, 620, 360, 320], '/?view=table', async (width, at) => {
     const over = await page.run(grow)
     assert.ok(over.page <= 0 && over.table <= 0, `${JSON.stringify(over)} px too wide at ${at}`)
   })
+})
+
+test('boxes in one row of a page begin at the same height', async () => {
+  // Rules for the panels of one page once moved those of another.
+  for (const where of ['/', '/sites/big-shop']) {
+    await atEach([1440, 1024], where, async (_, at) => {
+      const rows = await page.run(`[...document.querySelectorAll('.grid, .home-cards')].map(g => [...g.children].filter(e => e.getClientRects().length).map(e => parseFloat(getComputedStyle(e).marginTop)))`)
+      assert.ok(rows.flat().length > 1, where)
+      for (const row of rows) for (const margin of row) assert.equal(margin, 0, `a panel is lower than its row on ${where} at ${at}`)
+    })
+  }
 })
 
 test('a sum of millions stays within its box, and no box is cut', async () => {

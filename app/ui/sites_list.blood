@@ -105,7 +105,7 @@ priv fn sites_table(mut v: web.View<web.Empty>, p: SitesPage) {
     v.el("form", class: "sift", role: "search") { v =>
         v.attr("method", "get")
         v.attr("action", "/settings")
-        v.div(class: "count") { v =>
+        v.div(class: "counted") { v =>
             v.h2 { v => v.text(if s.state == "archived" && gone == 0 { "Archived sites" } else if s.is_on() { "${found.len()} of ${core.plural(if s.state == "archived" { gone } else { here }, if s.state == "archived" { "archived site" } else { "site" })}" } else { core.plural(here, "site") }) }
             if s.is_on() { v.link("/settings", class: "textual") { v => v.text("Clear") } }
         }
@@ -172,7 +172,7 @@ priv fn rest_of(mut v: web.View<web.Empty>, s: Sift, found: u64, shown: u64, gon
 priv fn sites_rows(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem>, shown: u64) {
     let picked: Set<str> = Set.new()
     for slug in p.picked { let _ = picked.insert(slug.clone()) }
-    v.el("table", class: if p.picks() { "every ticked" } else { "every" }) { v =>
+    v.el("table", class: if p.picks() { "listed ticked" } else { "listed" }) { v =>
         v.el("thead") { v => v.el("tr") { v =>
             if p.picks() { v.el("td", class: "bx") { _ => } }
             for (text, class) in [("Site", ""), ("Tags", "xx"), ("Visitors told apart", ""), ("Old events", "xx old"), ("Time zone", "xx wide"), ("Last event", "end")] { column(mut v, text, class) }

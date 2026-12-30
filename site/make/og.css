@@ -1,0 +1,10 @@
+/* The picture for links, 1200 by 630. Opened in a browser and saved as assets/og.png. */
+body { width: 1200px; height: 630px; overflow: hidden; background: var(--paper); position: relative; }
+.og-minis { position: absolute; left: 60px; right: 60px; top: 0; display: flex; justify-content: space-between; }
+.og-minis .mini { width: 128px; }
+.og-words { position: absolute; left: 60px; top: 196px; z-index: 2; }
+.og-words h1 { font-size: 106px; }
+.og-words .loud { font-size: 36px; margin-top: 22px; }
+.og-words p:last-child { font-size: 25px; margin-top: 16px; font-weight: 500; }
+.og-hog { position: absolute; width: 440px; right: 36px; top: 178px; }
+.og-drops { position: absolute; inset: 0; width: 1200px; height: 630px; fill: var(--blood); }

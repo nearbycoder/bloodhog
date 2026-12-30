@@ -123,6 +123,8 @@ test "what somebody typed comes back as text and never the password" {
 
 test "no page has a style or a script of its own" {
     let html = text_of(new_site_page(frame(), rail(), NewSite { presets: ["saas"] }))
+    // Whoever chooses how visitors are told apart has a privacy text to write.
+    assert html.count("also stores the visitor&#39;s country") == 1
     assert !html.contains("style=") && !html.contains("<style") && !html.contains(" onclick")
     assert html.count("<script") == html.count("<script type=\"module\" src=\"/assets/x/") + html.count("<script src=\"/assets/x/rows.js\"")
 }

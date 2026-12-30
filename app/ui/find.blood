@@ -85,6 +85,12 @@ priv enum FindMsg {
     Lost
 }
 
+/// Whether nothing more fits on the chart of the page.
+priv fn FindProps.is_full(p: FindProps) -> bool { !p.picks.is_empty() && p.put.is_empty() }
+
+/// Whether the box of site `slug` does something: it takes the site off the chart, or puts it on.
+priv fn FindProps.may_pick(p: FindProps, slug: str) -> bool { !p.picks.is_empty() && (!p.put.is_empty() || p.picked.any({ k => k.slug == slug })) }
+
 pub fn find_part() -> web.Part<FindState, FindMsg, FindProps> { web.Part.from("find", find_init, find_draw, find_on) }
 
 priv fn find_init(move p: FindProps) -> FindState { FindState { p: move p } }
@@ -379,6 +385,7 @@ priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
         v.attr("action", "/go")
         markup(mut v, "lens", LENS)
         let list = "${p.name}-list"
+        let boxed = s.at < rows && p.may_pick(found[s.at].site.slug)
         v.el("input", key: "q", label: p.label) { v =>
             v.attr("type", "search")
             v.attr("name", "q")
@@ -394,7 +401,7 @@ priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
             // Not on focus: it would cover the page while somebody goes through it with Tab.
             v.on_click(.Open)
             // Tab goes on to the box of the chosen row when there is one.
-            v.on(web.KEY_DOWN) { k => if k.key == "Tab" && (k.shift || rows == 0 || p.picks.is_empty()) { .Some(.Close) } else { .None } }
+            v.on(web.KEY_DOWN) { k => if k.key == "Tab" && (k.shift || !boxed) { .Some(.Close) } else { .None } }
         }
         if !p.adds { v.el("kbd") { v => v.text("/") } }
         let (to, open): (str, str) = if s.at < rows { (found[s.at].site.slug.clone(), found[s.at].to.clone()) } else { ("", "") }
@@ -438,16 +445,21 @@ priv fn find_list(mut v: web.View<FindMsg>, s: FindState, found: Vec<Found>, row
             v.text(match s.got {
                 1 => "Loading",
                 3 => "No answer from the server. Press Enter to search without the list.",
-                _ => if s.sites.is_empty() { "There are no sites yet." } else if rows == 0 { if p.adds { "No site matches. The search looks at names, ids, domains and tags." } else { "Nothing matches. The search looks at names, ids, domains and tags of sites, and at settings." } } else if more > 0 { "$more more. Type to find them." } else { "" },
+                _ => if p.adds && p.is_full() { full_text() } else if s.sites.is_empty() { "There are no sites yet." } else if rows == 0 { if p.adds { "No site matches. The search looks at names, ids, domains and tags." } else { "Nothing matches. The search looks at names, ids, domains and tags of sites, and at settings." } } else if more > 0 { "$more more. Type to find them." } else { "" },
             })
         }
         v.p(class: "jump-keys") { v =>
-            v.el("kbd") { v => v.text("Enter") }
-            v.text(if p.adds { " adds it " } else { " opens it " })
-            if !p.adds && !p.picks.is_empty() {
+            // Enter would do nothing for a site that is on the chart already, or when the chart is full.
+            let slug = if s.at < rows { found[s.at].site.slug.clone() } else { "" }
+            let on = p.picked.any({ k => k.slug == slug })
+            if !p.adds || (!on && !p.is_full()) {
+                v.el("kbd") { v => v.text("Enter") }
+                v.text(if p.adds { " adds it " } else { " opens it " })
+            }
+            if !p.adds && p.may_pick(slug) {
                 v.el("kbd") { v => v.text("Tab") }
                 v.el("kbd") { v => v.text("Enter") }
-                v.text(" puts it on the chart ")
+                v.text(if on { " takes it off the chart " } else { " puts it on the chart " })
             }
             v.el("kbd") { v => v.text("Esc") }
             v.text(" closes")
@@ -470,19 +482,20 @@ priv fn find_row(mut v: web.View<FindMsg>, s: FindState, f: Found, i: u64) {
         v.on(web.POINTER_MOVE) { _ => .Some(.Over(i)) }
         if !p.picks.is_empty() {
             let box = match on { .Some(k) => "box on c${k.slot}", .None => if put.is_empty() { "box full" } else { "box" } }
-            let label = if on is .Some(_) { "Take ${x.name} off the chart" } else { "Put ${x.name} on the chart" }
+            let label = if on is .Some(_) { "Take ${x.name} off the chart" } else if put.is_empty() { full_text() } else { "Put ${x.name} on the chart" }
             v.el(if put.is_empty() { "span" } else { "a" }, key: "box", class: box, label: label) { v =>
-                v.attr("tabindex", if i == s.at { "0" } else { "-1" })
+                v.attr("tabindex", if i == s.at && !put.is_empty() { "0" } else { "-1" })
                 if !put.is_empty() { v.attr("href", put) }
                 v.on(web.KEY_DOWN) { k => if k.key == "Tab" && !k.shift { .Some(.Close) } else { .None } }
             }
         }
-        let to = if p.adds && !put.is_empty() { put.clone() } else { "/sites/${x.slug}${p.tail}" }
+        // This field only adds. When nothing more fits, a name leads nowhere rather than away from the chart.
+        let to = if p.adds { put.clone() } else { "/sites/${x.slug}${p.tail}" }
         // On the pages of settings a site is its settings.
         let sets = p.tail.starts_with("/")
-        v.el("a", key: "go", class: if sets { "to way" } else { "to" }) { v =>
+        v.el(if to.is_empty() { "span" } else { "a" }, key: "go", class: if sets { "to way" } else { "to" }) { v =>
             v.attr("tabindex", "-1")
-            v.attr("href", to)
+            if !to.is_empty() { v.attr("href", to) }
             v.span(class: "n") { v =>
                 for (hit, text) in name_pieces(x.name, f.hit) { if hit { v.el("u") { v => v.text(text) } } else { v.text(text) } }
             }

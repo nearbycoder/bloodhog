@@ -81,7 +81,7 @@ pub struct Member {
     pub disabled: bool = false
 }
 
-pub fn User.access(u: User) -> core.Access { core.Access { who: u.email.clone(), scopes: u.role.scopes().union(u.extra), sites: u.sites.clone() } }
+pub fn User.access(u: User) -> core.Access { core.Access { who: u.email.clone(), scopes: u.role.scopes().union(u.extra), sites: u.sites.clone(), person: true } }
 
 priv fn hash_password(password: str) -> str needs { std.sys.Random } fails { core.Error } {
     if password.len() < MIN_PASSWORD || password.len() > MAX_PASSWORD { fail core.Error.bad("the password has ${password.len()} bytes", "choose one with $MIN_PASSWORD to $MAX_PASSWORD") }

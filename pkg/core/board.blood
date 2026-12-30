@@ -36,6 +36,21 @@ pub struct Origin {
     pub visitors: u64
 }
 
+/// How much of a period is in the range of one site. A day of one time zone begins and ends at other moments than the same
+/// day of another, so a board can have a day that is over for some sites, not over for others, and still to come for the rest.
+@derive(Copy, Eq, Show)
+pub enum Cover {
+    /// Not in the range of the site. It has no number there, which is not 0.
+    Outside
+    /// Not over, or cut off by an end of the range
+    Part
+    Whole
+}
+
+/// The last period of a line, and whether it is one that is not over.
+@derive(Copy, Eq, Show)
+pub struct End { pub at: u64, pub open: bool }
+
 @derive(Eq, Show)
 pub struct BoardSite {
     pub site: Site
@@ -47,17 +62,24 @@ pub struct BoardSite {
     /// Views are counted here and not people: always, or because nobody could be told apart.
     pub counts_views: bool
     pub has_goal: bool
-    /// One for each of `Board.buckets`, and the same of the range before.
+    /// One for each of `Board.buckets`. The range before has a period for each one of the range, at the same place.
     pub now: Vec<Tile>
     pub before: Vec<Tile>
+    /// What the site has of each period, in both ranges.
+    pub covers: Vec<Cover>
     /// Over the whole range. A visitor counts once here, so it is less than the sum of `now`.
     pub total: Tile
     pub total_before: Tile
     /// The first period with an event, when the site is newer than the range. Nothing before it is a zero.
     pub since: Option<u64>
     pub since_before: Option<u64>
-    /// Largest first. Page loads instead of visitors on a site that counts views.
+    /// Everybody whom `origins` and `countries` split: visitors and page loads without one, or views on a site that counts
+    /// those. It can be less than their sum, because who came from two places counts in both.
+    pub crowd: u64
+    /// Largest first. Views instead of visitors on a site that counts views.
     pub origins: Vec<Origin>
+    /// Codes such as `DE`, counted in the same way. `.Missing` is a visitor without a known country.
+    pub countries: Vec<Origin> = []
 }
 
 @derive(Eq, Show)
@@ -65,12 +87,12 @@ pub struct Board {
     pub buckets: Vec<Bucket>
     /// Hours, days or weeks.
     pub interval: Interval
+    /// The time zone that names the hours, when some site has another time. Else empty.
+    pub clock: str = ""
     /// `2026-12-02 to 2026-12-29`, and the range before up to the same hour of its last day.
     pub dates: str
     pub before_dates: str
     pub sites: Vec<BoardSite>
-    /// Visitors by country, added up over the sites that count visitors. Largest first.
-    pub countries: Vec<Origin>
     /// What a reader has to know about the numbers.
     pub notes: Vec<str>
 }
@@ -101,10 +123,35 @@ pub fn Board.rate_base(b: Board, before: bool = false) -> u64 {
     out
 }
 
-/// One for each period. Nothing before the first event of the site.
+/// Whether the site has the number `m` at all, however large it is.
+pub fn BoardSite.has(x: BoardSite, m: Metric) -> bool { match m { .Visitors => !x.counts_views, .Views => true, .Conversions | .Rate => x.has_goal } }
+
+/// Whether period `i` is before the first event of the site. Then it is known that nothing happened.
+fn BoardSite.is_early(x: BoardSite, i: u64, before: bool) -> bool { (if before { x.since_before } else { x.since }) is .Some(at) && i < at }
+
+/// One for each period. Nothing before the first event of the site and outside of its range.
 pub fn BoardSite.points(x: BoardSite, m: Metric, before: bool = false) -> Vec<Option<f64>> {
-    let (list, since) = if before { (x.before.view_of(), x.since_before) } else { (x.now.view_of(), x.since) }
-    [if since is .Some(at) && i < at { .None } else { x.value(list[i], m) } for i in 0..list.len]
+    let list = if before { x.before.view_of() } else { x.now.view_of() }
+    [if x.is_early(i, before) || x.covers[i] is .Outside { .None } else { x.value(list[i], m) } for i in 0..list.len]
+}
+
+/// The first period in the range of the site.
+pub fn BoardSite.start(x: BoardSite) -> Option<u64> { x.covers.find_index({ c => !(c is .Outside) }) }
+
+/// Where the range of the site ends.
+pub fn BoardSite.end(x: BoardSite) -> Option<End> {
+    for i in 0..x.covers.len() {
+        let at = x.covers.len() - 1 - i
+        if !(x.covers[at] is .Outside) { return .Some(End { at, open: x.covers[at] is .Part }) }
+    }
+    .None
+}
+
+/// The first period that says how a usual one is: the day of the first event is no full day.
+pub fn BoardSite.first_full(x: BoardSite) -> Option<u64> {
+    let from = match x.since { .Some(i) => i + 1, .None => 0 }
+    for i in from..x.covers.len() { if x.covers[i] is .Whole { return .Some(i) } }
+    .None
 }
 
 /// The whole range. Before the first event there is no number to compare with.
@@ -121,20 +168,43 @@ pub fn BoardSite.change(x: BoardSite, m: Metric) -> Option<f64> {
 
 /// The share of this site's visitors that `origin` sent, or nothing when it had none.
 pub fn BoardSite.share_from(x: BoardSite, origin: Slice) -> Option<f64> {
-    let all: u64 = 0
-    let some: u64 = 0
-    for o in x.origins {
-        all += o.visitors
-        if o.name == origin { some = o.visitors }
-    }
-    if all == 0 { .None } else { .Some(some.to_f64() / all.to_f64()) }
+    if x.crowd == 0 { return .None }
+    let some: u64 = match x.origins.find({ o => o.name == origin }) { .Some(o) => o.visitors, .None => 0 }
+    .Some(some.to_f64() / x.crowd.to_f64())
 }
 
 /// All sites together. Visitors are counted per site: who was on two sites counts on both. Sites without a number for `m`
-/// are not in it, and a rate is that of all sites with a goal together.
+/// are not in it, and a rate is that of all sites with a goal together. A sum of some sites would look like a loss, so a
+/// day that is outside the range of one of them has none. Hours are the sum of the sites that have them: midnight comes at
+/// another hour for each, and "today" could have no hour in common.
 pub fn Board.points(b: Board, m: Metric, before: bool = false) -> Vec<Option<f64>> {
     let since = earliest(b.sites, before) ?? 0
-    [if i < since { .None } else { sum_of(b.sites, m, { x => if before { x.before[i] } else { x.now[i] } }) } for i in 0..b.buckets.len()]
+    [if i < since || !b.is_shared(i, m, before) { .None } else { sum_of(b.sites, m, { x => if before { x.before[i] } else { x.now[i] } }) } for i in 0..b.buckets.len()]
+}
+
+/// Whether all sites together have period `i`: a day when it is in the range of every site that has `m`, as far as it had
+/// begun, and an hour when it is in that of one.
+fn Board.is_shared(b: Board, i: u64, m: Metric, before: bool = false) -> bool {
+    if b.interval is .Hour { return b.sites.any({ x => x.has(m) && !(x.covers[i] is .Outside) }) }
+    b.sites.all({ x => !x.has(m) || x.is_early(i, before) || !(x.covers[i] is .Outside) })
+}
+
+/// Whether the hours of the range are not the same for all sites, because midnight is not.
+pub fn Board.has_gaps(b: Board) -> bool { b.interval is .Hour && b.sites.any({ x => x.covers.any({ c => c is .Outside }) }) }
+
+/// The first period of all sites together.
+pub fn Board.start(b: Board, m: Metric) -> Option<u64> {
+    for i in 0..b.buckets.len() { if b.is_shared(i, m) { return .Some(i) } }
+    .None
+}
+
+/// The last period of all sites together. It is not over as long as it is not over for one of them.
+pub fn Board.end(b: Board, m: Metric) -> Option<End> {
+    for i in 0..b.buckets.len() {
+        let at = b.buckets.len() - 1 - i
+        if b.is_shared(at, m) { return .Some(End { at, open: b.sites.any({ x => x.has(m) && !x.is_early(at, false) && x.covers[at] is .Part }) }) }
+    }
+    .None
 }
 
 pub fn Board.of_range(b: Board, m: Metric, before: bool = false) -> Option<f64> { sum_of(b.sites, m, { x => if before { x.total_before } else { x.total } }) }
@@ -163,12 +233,36 @@ pub fn earliest(sites: Vec<BoardSite>, before: bool = false) -> Option<u64> {
     out
 }
 
-/// The last period that is over, or the last one when none is.
-pub fn Board.last_full(b: Board) -> u64 {
-    let n = b.buckets.len()
-    for i in 0..n { if !b.buckets[n - 1 - i].partial { return n - 1 - i } }
-    if n == 0 { 0 } else { n - 1 }
+/// Whether a site has a period that is not over.
+pub fn Board.is_open(b: Board) -> bool { b.sites.any({ x => x.end() is .Some(e) && e.open }) }
+
+/// Whether sources and countries of all sites together are those of visitors. Where nobody was told apart, they are those
+/// of views.
+pub fn Board.counts_people(b: Board) -> bool { b.sites.any({ x => !x.counts_views && x.crowd > 0 }) || !b.sites.any({ x => x.counts_views && x.crowd > 0 }) }
+
+/// What brought the visitors of all sites together, the largest first, and how many they are. Visitors and views are never
+/// added up.
+pub fn Board.sources(b: Board) -> (Vec<Origin>, u64) { b.added_up(false) }
+
+/// The same for the countries they are in.
+pub fn Board.countries(b: Board) -> (Vec<Origin>, u64) { b.added_up(true) }
+
+priv fn Board.added_up(b: Board, countries: bool) -> (Vec<Origin>, u64) {
+    let people = b.counts_people()
+    let sums: Map<str, u64> = Map.new()
+    let (missing, crowd) = (0u64, 0u64)
+    for x in b.sites {
+        if x.counts_views == people { continue }
+        crowd += x.crowd
+        for o in (if countries { x.countries.view_of() } else { x.origins.view_of() }) { if o.name is .Is(name) { sums.insert(name.clone(), (sums.lookup(name) ?? 0) + o.visitors) } else { missing += o.visitors } }
+    }
+    let out = [Origin { name: .Is(name.clone()), visitors: n } for (name, n) in sums.entries()]
+    if missing > 0 { out.push(Origin { name: .Missing, visitors: missing }) }
+    out.sort_by { x, y => if x.visitors != y.visitors { y.visitors.cmp(x.visitors) } else { origin_text(x.name).cmp(origin_text(y.name)) } }
+    (out, crowd)
 }
+
+priv fn origin_text(x: Slice) -> str { if x is .Is(t) { t.clone() } else { "" } }
 
 /// Places in `sites` by `m`, the largest first and then by name. Sites that have no such number come last.
 pub fn Board.ranked(b: Board, m: Metric) -> Vec<u64> {

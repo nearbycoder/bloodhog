@@ -59,55 +59,60 @@ priv fn join_halves(at: Picked, interval: core.Interval, now: Half, before: Half
         let x = now.all.sites.view_of()[i]
         let y = before.all.sites.view_of()[i]
         let total = tile_of(x.all, x.people)
+        let blind = at.datasets[i].id_mode is .Views || (total.visitors == 0 && total.views > 0)
         sites.push(core.BoardSite {
             site: at.sites[i].clone(),
             mode: at.datasets[i].id_mode,
             last: last[i],
             first: now.first[i],
-            counts_views: at.datasets[i].id_mode is .Views || (total.visitors == 0 && total.views > 0),
+            counts_views: blind,
             has_goal: has_main_goal(at.sites[i]),
             now: [tile_of(x.points[b], x.active[b]) for b in 0..x.points.len()],
-            before: [if b < y.points.len() { tile_of(y.points[b], y.active[b]) } else { core.Tile {} } for b in 0..x.points.len()],
+            before: [tile_of(y.points[b], y.active[b]) for b in 0..y.points.len()],
+            covers: covers_of(x, now.all.buckets.len()),
             total,
             total_before: tile_of(y.all, y.people),
-            since: since_of(now.all.buckets, now.first[i]),
-            since_before: since_of(before.all.buckets, now.first[i]),
-            origins: origins_of(x.splits[0]),
+            since: since_of(x, now.first[i]),
+            since_before: since_of(y, now.first[i]),
+            crowd: crowd_of(x.all, blind),
+            origins: origins_of(x.splits[0], blind),
+            countries: origins_of(x.splits[1], blind),
         })
     }
-    let countries: Vec<(core.Slice, core.Visit)> = []
-    for i in 0..sites.len() { if !sites[i].counts_views { add_values(mut countries, now.all.sites[i].splits[1]) } }
     let notes = at.notes.clone()
     for n in now.all.about.notes { notes.push(n.clone()) }
-    if now.all.about.mixed_zones { notes.push("each site uses its own days") }
+    if now.all.about.mixed_zones && !(interval is .Hour) { notes.push("each site uses its own days. All sites together have the days that every one of them has") }
     if now.all.about.excluded.note() is .Some(n) { notes.push(n) }
     if link_note(at.sites, [.Goal(core.MAIN_GOAL.clone())]) is .Some(n) { notes.push(n) }
-    core.Board { buckets: now.all.buckets.clone(), interval, dates: now.all.about.dates.clone(), before_dates: before.all.about.dates.clone(), sites, countries: origins_of(countries), notes }
+    core.Board { buckets: now.all.buckets.clone(), interval, clock: now.all.clock.clone(), dates: now.all.about.dates.clone(), before_dates: before.all.about.dates.clone(), sites, notes }
 }
 
 priv fn tile_of(v: core.Visit, people: u64) -> core.Tile { core.Tile { visitors: people, views: v.views, loads: v.loads, conversions: v.converted } }
 
-/// The period of the first event, when it is not in the first one of the range or before it.
-priv fn since_of(buckets: Vec<core.Bucket>, first: Option<i64>) -> Option<u64> {
-    let .Some(ts) = first else { return .Some(buckets.len()) }
-    if buckets.is_empty() || ts < buckets[0].to { return .None }
-    .Some(buckets.find_index({ b => ts < b.to }) ?? buckets.len())
+/// What the site has of each period of the board.
+priv fn covers_of(x: engine.BoardSite, buckets: u64) -> Vec<core.Cover> {
+    let out = Vec.filled<core.Cover>(buckets, .Outside)
+    for k in 0..x.own.len() {
+        let at = x.places[k].to_u64()
+        out[at] = if x.own[k].partial || out[at] is .Part { .Part } else { .Whole }
+    }
+    out
 }
 
-priv fn origins_of(list: Vec<(core.Slice, core.Visit)>) -> Vec<core.Origin> {
-    let out = [core.Origin { name: k.clone(), visitors: v.visitors + v.loads } for (k, v) in list if v.visitors + v.loads > 0]
+/// The period of the first event, when it is not in the first one of the range or before it.
+priv fn since_of(x: engine.BoardSite, first: Option<i64>) -> Option<u64> {
+    let .Some(ts) = first else { return .Some(x.points.len()) }
+    if x.own.is_empty() || ts < x.own[0].to { return .None }
+    match x.own.find_index({ b => ts < b.to }) { .Some(k) => .Some(x.places[k].to_u64()), .None => .Some(x.points.len()) }
+}
+
+/// What the page of a site counts in its lists.
+priv fn crowd_of(v: core.Visit, blind: bool) -> u64 { if blind { v.views } else { v.visitors + v.loads } }
+
+priv fn origins_of(list: Vec<(core.Slice, core.Visit)>, blind: bool) -> Vec<core.Origin> {
+    let out = [core.Origin { name: k.clone(), visitors: crowd_of(v, blind) } for (k, v) in list if crowd_of(v, blind) > 0]
     out.sort_by { a, b => if a.visitors != b.visitors { b.visitors.cmp(a.visitors) } else { slice_text(a.name).cmp(slice_text(b.name)) } }
     out
 }
 
 priv fn slice_text(x: core.Slice) -> str { if x is .Is(t) { t.clone() } else { "" } }
-
-priv fn add_values(mut out: Vec<(core.Slice, core.Visit)>, more: Vec<(core.Slice, core.Visit)>) {
-    for (k, v) in more {
-        match out.find_index({ x => x.0 == k }) {
-            .Some(i) => { out[i].1.visitors += v.visitors },
-            // Their page loads without a visitor are no people of that country.
-            .None => out.push((k.clone(), core.Visit { visitors: v.visitors })),
-        }
-    }
-}

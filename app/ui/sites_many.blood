@@ -221,7 +221,7 @@ priv fn many_table(mut v: web.View<web.Empty>, p: ManyPage) {
     let refused = [x.clone() for x in p.sites if !x.refused.is_empty()]
     let gone = p.sites.any({ x => x.deletes > 0 })
     if !moved.is_empty() || !refused.is_empty() {
-        v.el("table", class: "every both") { v =>
+        v.el("table", class: "listed both") { v =>
             v.el("thead") { v => v.el("tr") { v =>
                 column(mut v, "Site", "")
                 column(mut v, "Now", "")

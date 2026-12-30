@@ -84,6 +84,12 @@ test "growth goes below zero and says what it is" {
     assert axis_of(Many { tracks: [track("flat", 1, [0.0, 0.0, 0.0, 0.0])], ..p }).top >= 0.2
 }
 
+test "no growth at all is a line at 0%, and not nothing" {
+    let flat = Many { growth: true, tracks: [track("shop", 1, [0.0, 0.0, 0.0, 0.0])], crowd: [], ..board() }
+    assert !flat.is_empty() && flat.draw().contains(">shop</a><b>0%</b>") && !flat.draw().contains("NaN")
+    assert Many { growth: false, ..flat.clone() }.is_empty() && Many { tracks: [], ..flat.clone() }.is_empty()
+}
+
 test "the nearest line is found, and a coloured one before a grey one" {
     let p = board()
     let top = axis_of(p).top
@@ -104,4 +110,20 @@ test "text from outside stays text on the plot of many" {
     for html in [p.draw(), p.tip(0, .Some(.Ghost(0))), p.legend(), p.table(evil), p.strips()] {
         assert !html.contains("<script") && !html.contains("alert('") && html.contains("&lt;script&gt;")
     }
+}
+
+test "each line ends on its own last day, and only what is not over is said to be so far" {
+    // Over for the shop on Thursday, for the blog on Wednesday, and docs has no Monday.
+    let shop = Track { end: .Some(End { at: 2, open: true }), ..track("shop", 1, [100.0, 80.0, 30.0]) }
+    shop.values.push(.None)
+    let docs = Track { end: .Some(End { at: 3, open: true }), ..track("docs", 2, [0.0, 70.0, 75.0, 5.0]) }
+    docs.values[0] = .None
+    let p = Many { tracks: [shop, docs], crowd: [], ..board() }
+    let html = p.draw()
+    // A name stands at the last full day of its own line.
+    assert html.contains(">shop</a><b>80</b>") && html.contains(">docs</a><b>75</b>") && !html.contains(">0</b>")
+    // On Wednesday the shop is not over, but docs is. On Thursday the shop has no day.
+    let (wed, thu) = (p.tip(2), p.tip(3))
+    assert wed.count("so far") == 1 && thu.count("so far") == 1 && !thu.contains(">0<")
+    assert p.tip(1).count("so far") == 0
 }

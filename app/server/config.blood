@@ -15,7 +15,9 @@ pub struct Config {
     /// Proxies in front of this process that append to `X-Forwarded-For`. 0 ignores the header, and
     /// then there is no address for limits and daily ids.
     pub proxy_hops: u64 = 1
-    /// A header in which the proxy puts the visitor's country, such as `CF-IPCountry`.
+    /// Whether the table inside the program says in which country an address is.
+    pub country_table: bool = true
+    /// A header in which the proxy puts the visitor's country, such as `CF-IPCountry`. It wins over the table.
     pub country_header: str = ""
     /// Off only to try the UI over plain HTTP.
     pub secure_cookies: bool = true
@@ -67,6 +69,16 @@ priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { B
     std.num.parse_u64(raw) catch { _ => fail BadConfig { name: name.clone(), value: raw } }
 }
 
+/// `on` or `off`, and what people write instead of them.
+priv fn env_switch(name: str, fallback: bool) -> bool needs { std.sys.Env } fails { BadConfig } {
+    let .Some(raw) = env_text(name) else { return fallback }
+    match std.text.ascii_lower_str(raw) {
+        "on" | "1" | "true" | "yes" => true,
+        "off" | "0" | "false" | "no" => false,
+        _ => fail BadConfig { name: name.clone(), value: raw },
+    }
+}
+
 /// A number that must not be 0, because nothing would ever be let through.
 priv fn env_some(name: str, fallback: u64) -> u64 needs { std.sys.Env } fails { BadConfig } {
     let n = env_u64(name, fallback)?
@@ -86,6 +98,7 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { BadConfig } {
         origin: env_text("BLOODHOG_URL") ?? "",
         lock_wait_ms: std.num.min(env_u64("BLOODHOG_LOCK_WAIT_S", 60)?, 86_400).to_i64() * 1_000,
         proxy_hops: env_u64("BLOODHOG_PROXY_HOPS", d.proxy_hops)?,
+        country_table: env_switch("BLOODHOG_COUNTRY", d.country_table)?,
         country_header: env_text("BLOODHOG_COUNTRY_HEADER") ?? "",
         secure_cookies: env_u64("BLOODHOG_SECURE_COOKIES", 1)? != 0,
         setup_token: env_text("BLOODHOG_SETUP_TOKEN"),

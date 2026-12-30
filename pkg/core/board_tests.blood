@@ -8,6 +8,7 @@ priv fn curve(now: Vec<u64>, before: Vec<u64>, since: Option<u64> = .None) -> Bo
     BoardSite {
         site: goal_site("order"), mode: .Consent, last: .None, first: .None, counts_views: false, has_goal: true,
         now: [tile(n) for n in now], before: [tile(n) for n in before], total: Tile {}, total_before: Tile {},
+        covers: [if i + 1 == now.len() { Cover.Part } else { Cover.Whole } for i in 0..now.len()], crowd: 0,
         since, since_before: if since is .Some(_) { .Some(before.len()) } else { .None }, origins: [],
     }
 }
@@ -17,7 +18,7 @@ priv fn tile(n: u64) -> Tile { Tile { visitors: n, views: n * 2, conversions: n 
 priv fn board_of(sites: Vec<BoardSite>, interval: Interval = .Day) -> Board {
     let n = sites[0].now.len()
     let buckets = [Bucket { from: i.to_i64(), to: i.to_i64() + 1, label: "$i", partial: i + 1 == n } for i in 0..n]
-    Board { buckets, interval, dates: "", before_dates: "", sites: sites.clone(), countries: [], notes: [] }
+    Board { buckets, interval, dates: "", before_dates: "", sites: sites.clone(), notes: [] }
 }
 
 priv fn level(n: u64, count: u64) -> Vec<u64> { [n for _ in 0..count] }
@@ -64,6 +65,102 @@ test "growth is measured from the first week, and only when enough people came i
     assert calm[12] == .Some((6.0 * 6.0 + 3.0) / 7.0 / 3.0 - 1.0)
     // 14 visitors in the first week, and a site with four full days.
     assert b.growth(b.sites[1], .Visitors, false) is .None && b.growth(b.sites[2], .Visitors, false) is .None
+}
+
+/// The same site in the range of another zone, one day later or not: nothing on the days that are not its own.
+priv fn on_days(x: BoardSite, first: u64, days: u64) -> BoardSite {
+    let out = x.clone()
+    let whole = first + x.now.len()
+    out.now = [if i < first || i >= whole { Tile {} } else { x.now[i - first] } for i in 0..days]
+    out.before = [if i < first || i >= whole { Tile {} } else { x.before[i - first] } for i in 0..days]
+    out.covers = [if i < first || i >= whole { Cover.Outside } else { x.covers[i - first] } for i in 0..days]
+    out.since = match x.since { .Some(i) if i < x.now.len() => .Some(i + first), .Some(_) => .Some(days), .None => .None }
+    out.since_before = match x.since_before { .Some(_) => .Some(days), .None => .None }
+    out
+}
+
+/// 24 visitors on each of 14 days, and `today` so far. The last day before is cut at the same hour.
+priv fn steady(today: u64) -> BoardSite {
+    let (now, before) = (level(24, 14), level(24, 14))
+    now[13] = today
+    before[13] = today
+    curve(now, before)
+}
+
+/// Berlin and Los Angeles have the days 0 to 13. In Auckland it is a day later.
+priv fn three_zones() -> Board { board_of([on_days(steady(20), 0, 15), on_days(steady(11), 0, 15), on_days(steady(7), 1, 15)]) }
+
+test "a day outside of a site's own range is no zero, in no line, average or growth" {
+    let b = three_zones()
+    let (la, auckland) = (b.sites[1].clone(), b.sites[2].clone())
+    assert line(auckland.points(.Visitors)) == "- 24 24 24 24 24 24 24 24 24 24 24 24 24 7"
+    assert line(la.points(.Visitors)) == "24 24 24 24 24 24 24 24 24 24 24 24 24 11 -" && line(la.points(.Visitors, true)) == line(la.points(.Visitors))
+    assert auckland.end() == .Some(End { at: 14, open: true }) && la.end() == .Some(End { at: 13, open: true })
+    // Every full day is 24, so every average is, and nobody grows. A day that is not over is in none.
+    assert line(b.site_weeks(auckland, .Visitors)) == "- 24 24 24 24 24 24 24 24 24 24 24 24 24 -"
+    assert line(b.site_weeks(la, .Visitors)) == "24 24 24 24 24 24 24 24 24 24 24 24 24 - -"
+    for x in b.sites { for weeks in [true, false] { for v in (b.growth(x, .Visitors, weeks) ?? [.Some(9.0)]).slice(1, 13) { assert v == .Some(0.0) } } }
+}
+
+test "all sites together have the days of every site, and such a day is over when it is over everywhere" {
+    let b = three_zones()
+    // Neither the first day, which is not Auckland's, nor the last, which has begun only there.
+    assert line(b.points(.Visitors)) == "- 72 72 72 72 72 72 72 72 72 72 72 72 55 -"
+    assert b.start(.Visitors) == .Some(1) && b.end(.Visitors) == .Some(End { at: 13, open: true })
+    assert line(b.weeks(.Visitors)) == "- 72 72 72 72 72 72 72 72 72 72 72 72 - -" && b.weeks(.Rate)[5] == .Some(0.5)
+    assert line(b.points(.Visitors, true)) == line(b.points(.Visitors)) && line(b.weeks(.Visitors, true))[..15] == "- - - - 72 72 7"
+    // A site that never had an event and one without the number hold nobody back.
+    let new = on_days(curve(level(0, 14), level(0, 14), Option<u64>.Some(14)), 1, 15)
+    let blind = on_days(BoardSite { counts_views: true, ..steady(7) }, 1, 15)
+    let two = board_of([b.sites[0].clone(), b.sites[1].clone(), new, blind])
+    assert line(two.points(.Visitors)) == "48 48 48 48 48 48 48 48 48 48 48 48 48 31 -" && two.end(.Visitors) == .Some(End { at: 13, open: true })
+    assert line(two.weeks(.Visitors)) == "48 48 48 48 48 48 48 48 48 48 48 48 48 - -"
+    assert two.start(.Views) == .Some(1)
+}
+
+test "an average is not shown on a day outside of the site's range, also when the days before are known" {
+    // A range up to yesterday: all days are over, and so are those before it.
+    let whole = steady(24)
+    whole.covers = [.Whole for _ in 0..14]
+    let b = board_of([on_days(whole, 0, 15), on_days(whole, 1, 15)])
+    assert b.site_weeks(b.sites[1], .Visitors)[0] is .None && b.weeks(.Visitors)[0] is .None && b.weeks(.Visitors)[1] == .Some(48.0)
+}
+
+test "an hour of all sites is the sum of those that have it, for midnight is not the same for all" {
+    // The first has begun its day nine hours earlier. The last has no visitors to count.
+    let early = curve(level(2, 12), level(1, 12))
+    let late = on_days(curve(level(5, 3), level(4, 3)), 9, 12)
+    let b = board_of([early.clone(), late, BoardSite { counts_views: true, ..early.clone() }], .Hour)
+    assert line(b.points(.Visitors)) == "2 2 2 2 2 2 2 2 2 7 7 7" && line(b.points(.Visitors, true)) == "1 1 1 1 1 1 1 1 1 5 5 5"
+    assert b.has_gaps() && b.start(.Visitors) == .Some(0) && b.end(.Visitors) == .Some(End { at: 11, open: true })
+    assert !board_of([early], .Hour).has_gaps() && !three_zones().has_gaps()
+}
+
+test "a week that is not over is no loss" {
+    let b = board_of([curve([40, 40, 40, 40, 10], level(40, 5))], .Week)
+    assert line(b.growth(b.sites[0], .Visitors, false) ?? []) == "0 0 0 0 -"
+    // Nor is the week in which a site began.
+    let new = board_of([curve([0, 9, 40, 80, 5], level(0, 5), Option<u64>.Some(1))], .Week)
+    assert line(new.growth(new.sites[0], .Visitors, false) ?? []) == "- - 0 1 -"
+    let days = board_of([steady(3)])
+    assert (days.growth(days.sites[0], .Visitors, false) ?? [])[13] is .None
+}
+
+test "a period cut by the start of the range is no first week" {
+    let x = curve([3, 40, 40, 40, 5], [40, 40, 40, 40, 40])
+    x.covers[0] = .Part
+    let b = board_of([x], .Week)
+    assert b.sites[0].first_full() == .Some(1) && (b.growth(b.sites[0], .Visitors, false) ?? [])[3] == .Some(0.0)
+}
+
+priv fn split_by(n: u64, crowd: u64, views: bool) -> BoardSite { BoardSite { counts_views: views, crowd, countries: [Origin { name: .Is("DE"), visitors: n }, Origin { name: .Missing, visitors: 1 }], ..curve([1], [1]) } }
+
+test "origins of all sites are shares of everybody once, and views are never added to visitors" {
+    assert board_of([split_by(30, 30, false), split_by(10, 20, false), split_by(500, 600, true)]).countries() == ([Origin { name: .Is("DE"), visitors: 40 }, Origin { name: .Missing, visitors: 2 }], 50)
+    // Where nobody is told apart, or nobody came to the sites that do it, there are views.
+    let blind = board_of([split_by(500, 600, true), split_by(0, 0, false)])
+    assert !blind.counts_people() && blind.countries().1 == 600
+    assert board_of([split_by(0, 0, false)]).counts_people() && !board_of([split_by(5, 9, true)]).counts_people()
 }
 
 priv fn goal_site(goal: str) -> Site { Site { slug: "a", name: "", goals: [Goal { name: MAIN_GOAL, any: [Match { event: e.clone() } for e in std.text.split(goal, "|")] }] } }

@@ -1,33 +1,74 @@
 /// The pages about many sites, and the field that leads to one of them.
 namespace server
 
-/// The sites of a page, with their numbers, and what of the address was used. With a range that makes no sense or a tag
-/// that no site has, the page says so and shows the usual.
-priv fn board_or_usual(app: view App, who: core.Access, l: ui.Lens) -> (core.Board, ui.Lens, Option<ui.Note>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let got = try { board_for(app, who, l)? }
+/// The numbers of a page, and what of the address was used for them.
+priv struct Shown {
+    board: core.Board
+    lens: ui.Lens
+    /// What of the address could not be shown
+    wrong: Option<ui.Note> = .None
+    /// That some sites are left out
+    cut: Option<ui.Note> = .None
+}
+
+/// The sites of a page. With a range that makes no sense or is too much for this server, or a tag that no site has, the
+/// page says so and shows the usual. `all` are the sites that the reader may see.
+priv fn board_or_usual(app: view App, who: core.Access, l: ui.Lens, all: Vec<ops.SiteLine>) -> Shown needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let got = try { board_for(app, who, l, all)? }
     match move got {
-        .Ok(b) => (move b, l.clone(), .None),
+        .Ok((board, cut)) => Shown { board: move board, lens: l.clone(), cut: move cut },
         .Err(e) => {
-            if e.code != core.Code.BadArgument && e.code != core.Code.NotFound { fail e }
             let plain = ui.Lens { from: ui.USUAL_RANGE, to: "now", tag: "", ..l.clone() }
-            (board_for(app, who, plain)?, plain, .Some(ui.Note.of(e)))
+            if plain == l { fail e }
+            let wrong = wrong_address(e)?
+            let (board, cut) = board_for(app, who, plain, all)?
+            Shown { board: move board, lens: plain, wrong: .Some(wrong), cut: move cut }
         }
     }
 }
 
-priv fn board_for(app: view App, who: core.Access, l: ui.Lens) -> core.Board needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+/// What a page says about an address that it cannot show, when the usual page can take its place. Else fails with `e`.
+priv fn wrong_address(e: core.Error) -> ui.Note fails { core.Error } {
+    match e.code {
+        .BadArgument | .NotFound => ui.Note.of(e),
+        // Its advice is for somebody who writes a query. A page has only the range.
+        .TooExpensive | .Timeout => ui.Note { fix: "Choose a shorter range.", ..ui.Note.of(e) },
+        _ => fail e.clone(),
+    }
+}
+
+priv fn board_for(app: view App, who: core.Access, l: ui.Lens, all: Vec<ops.SiteLine>) -> (core.Board, Option<ui.Note>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let (some, cut) = busiest(all, l)
+    // A tag that no site has is told by the board.
+    let sites = some.clone()
+    if some.is_empty() && !l.tag.is_empty() { sites.push("tag:${l.tag}") }
     // Several sites are never compared in development.
-    app.boards.read(app.desk, app.store, who, ops.BoardArgs { sites: if l.tag.is_empty() { [] } else { ["tag:${l.tag}"] }, from: l.from.clone(), to: l.to.clone() })?
+    (app.boards.read(app.desk, app.store, who, ops.BoardArgs { sites, from: l.from.clone(), to: l.to.clone() })?, cut)
+}
+
+/// With more sites than a page can hold, the picked ones and those with the newest events, and a word about it.
+priv fn busiest(all: Vec<ops.SiteLine>, l: ui.Lens) -> (Vec<str>, Option<ui.Note>) {
+    let list = [(match l.picks { .Some(p) => p.has(x.site.slug), .None => false }, x.last ?? 0, x.site.slug.clone()) for x in all if l.tag.is_empty() || x.site.tags.contains(l.tag)]
+    let n = list.len()
+    if n <= ops.MAX_BOARD_SITES { return ([], .None) }
+    list.sort_by { a, b => if a.0 != b.0 { if a.0 { .Less } else { .Greater } } else { b.1.cmp(a.1) } }
+    list.truncate(ops.MAX_BOARD_SITES)
+    ([x.2.clone() for x in list], .Some(ui.Note { good: true, text: "This page shows ${ops.MAX_BOARD_SITES} of $n sites, those with the newest events.", fix: "The field above finds the others." }))
 }
 
 priv fn compare_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     // All sites can be compared, whatever the overview was limited to.
-    let (b, l, note) = board_or_usual(app, user.access(), ui.Lens { tag: "", ..ui.Lens.read(query_of(req)) })?
-    let order = b.ranked(ui.metric_named(l.metric))
-    let top = [b.sites[order[i]].site.slug.clone() for i in 0..std.num.min(5, order.len()) if b.sites[order[i]].total.views > 0]
-    let s = ui.Scene.new(move b, l, "/compare", top)
+    let who = user.access()
+    let p = board_or_usual(app, who, ui.Lens { tag: "", ..ui.Lens.read(query_of(req)) }, app.desk.site_lines(app.store, who, false)?)?
+    let (b, l) = (p.board.clone(), p.lens.clone())
+    let known = [x.site.slug.clone() for x in b.sites]
+    let asked: Vec<str> = if l.picks is .Some(p) { p.slugs() } else { [] }
+    let gone = [x.clone() for x in asked if !known.contains(x)]
+    // Without sites in the address the page shows the largest, whatever number it is about.
+    let usual = ui.largest_sites(b)
+    let s = ui.Scene.for_compare(ui.Scene.new(move b, l, "/compare", usual))
     let f = ui.Frame { picks: .Some(s.picks.clone()), ..frame(req, user.email, "compare") }
-    html(req, 200, ui.compare_page(f, s, note))
+    html(req, 200, ui.compare_page(f, s, gone, if p.wrong is .Some(_) { p.wrong.clone() } else { p.cut.clone() }))
 }
 
 priv fn all_sites(app: view App, who: core.Access) -> Vec<core.Site> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -42,9 +83,10 @@ priv fn go_view(app: view App, req: http.Request, user: store.User) -> http.Resp
     let to = f.get("to") ?? ""
     // A setting that was chosen in the list.
     if f.get("open") is .Some(open) { return see(ui.safe_next(open)) }
-    if all.any({ x => x.slug == to }) { return see(ui.go_to(c.at, c.s, to, c.put)) }
-    c.sites = ui.sites_for(all, c.q)
-    if c.sites.len() == 1 { return see(ui.go_to(c.at, c.s, c.sites[0].slug, c.put)) }
+    c.sites = [x.clone() for x in all if x.slug == to]
+    if c.sites.is_empty() { c.sites = ui.sites_for(all, c.q) }
+    // On a full chart one more site changes nothing, so the page says why.
+    if c.sites.len() == 1 && c.has_room(c.sites[0].slug) { return see(ui.go_to(c.at, c.s, c.sites[0].slug, c.put)) }
     // The page of all sites has them all.
     if c.q.is_empty() && !c.put { return see("/") }
     html(req, 200, ui.choose_page(frame(req, user.email, "sites"), c))
@@ -52,6 +94,8 @@ priv fn go_view(app: view App, req: http.Request, user: store.User) -> http.Resp
 
 /// The list of the field. The names come first, because they are there at once, and the numbers after them.
 priv fn find_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let text = if query_of(req).get("numbers") is .Some(_) { ui.find_numbers(board_for(app, user.access(), ui.Lens {})?) } else { "${ui.find_names(all_sites(app, user.access())?)}${ui.setting_lines(ui.settings_for(user.access().scopes))}" }
-    plain(req, text)
+    let who = user.access()
+    if query_of(req).get("numbers") is .None { return plain(req, "${ui.find_names(all_sites(app, who)?)}${ui.setting_lines(ui.settings_for(who.scopes))}") }
+    let (b, _) = board_for(app, who, ui.Lens {}, app.desk.site_lines(app.store, who, false)?)?
+    plain(req, ui.find_numbers(move b))
 }

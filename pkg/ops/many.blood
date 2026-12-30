@@ -30,8 +30,8 @@ pub struct SitesChange {
     pub token: str
     /// By site id.
     pub sites: Vec<SiteMove>
-    /// Sites that `*` or a tag also names and the caller may not see.
-    pub hidden: u64
+    /// Whether more sites match, which the token may not see.
+    pub partial: bool
 }
 
 pub fn SiteMove.moves(m: SiteMove) -> bool { !m.changes.is_empty() }
@@ -87,7 +87,7 @@ priv fn change_sites_at(d: view Desk, s: view store.Store, who: core.Access, a: 
     let chosen = chosen_sites(who, a, all.sites)?
     let steps = [step_of(s, who, a, edit.clone(), all, i)? for i in chosen.at]
     keep_controllers(s, all, mut steps)
-    let out = SitesChange { action: a.action, env: a.env, done: false, token: "", sites: [x.m.clone() for x in steps], hidden: chosen.hidden }
+    let out = SitesChange { action: a.action, env: a.env, done: false, token: "", sites: [x.m.clone() for x in steps], partial: chosen.partial }
     if !a.is_many() && out.sites[0].refused is .Some(e) { fail e.clone() }
     if if a.is_many() { true } else { out.deletes() > 0 } {
         if out.moved() == 0 { return out }
@@ -110,7 +110,7 @@ priv fn change_sites_at(d: view Desk, s: view store.Store, who: core.Access, a: 
 
 /// `*` and a tag leave archived sites out, except to bring them back.
 priv fn chosen_sites(who: core.Access, a: core.SitesWriteArgs, sites: Vec<core.Site>) -> core.Chosen fails { core.Error } {
-    if !a.is_many() { return core.Chosen { at: [who.one(a.site, sites)?], hidden: 0 } }
+    if !a.is_many() { return core.Chosen { at: [who.one(a.site, sites)?], partial: false } }
     let list = sites.clone()
     if a.action is .Restore { for x in mut list { x.archived = !x.archived } }
     let out = who.choose(a.refs()?, list)?
@@ -211,7 +211,7 @@ priv fn many_answer(c: SitesChange) -> core.Answer {
     let why: Vec<(str, Vec<str>)> = []
     for m in c.sites { if m.refused is .Some(e) { put_slug<str>(mut why, "${e.message}. ${e.fix}", m.site.slug) } }
     for (text, slugs) in why { notes.push("not changed: ${std.text.join(slugs, " ")}. $text") }
-    if c.hidden > 0 { notes.push("${core.plural(c.hidden, "more site")} this token cannot see") }
+    if c.partial { notes.push("these are the sites this token can see, and not all that match") }
     // Sites with the same change share a line, so that an answer about a hundred of them stays short.
     let groups: Vec<((str, str, str), Vec<str>)> = []
     for m in c.sites { for x in m.changes { put_slug<(str, str, str)>(mut groups, x, m.site.slug) } }

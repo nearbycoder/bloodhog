@@ -8,13 +8,14 @@ priv fn shop(slug: str, people: u64, before: u64, orders: u64) -> core.BoardSite
         mode: .Consent, last: .None, first: .Some(0), counts_views: false, has_goal: true,
         now: [tile for _ in 0..4], before: [tile for _ in 0..4],
         total: core.Tile { visitors: people, views: people * 2, conversions: orders }, total_before: core.Tile { visitors: before, views: before * 2, conversions: before / 2 },
+        covers: [.Whole, .Whole, .Whole, .Part], crowd: people,
         since: .None, since_before: .None, origins: [],
     }
 }
 
 priv fn scene(address: str, sites: Vec<core.BoardSite>) -> Scene {
     let buckets = [core.Bucket { from: i.to_i64(), to: i.to_i64() + 1, label: "2026-12-0${i + 1}", partial: i == 3 } for i in 0..4]
-    let b = core.Board { buckets, interval: .Day, dates: "", before_dates: "", sites: sites.clone(), countries: [], notes: [] }
+    let b = core.Board { buckets, interval: .Day, dates: "", before_dates: "", sites: sites.clone(), notes: [] }
     Scene.new(move b, Lens.read(form(address)), "/compare", ["shop", "blog"])
 }
 
@@ -40,6 +41,19 @@ test "a rate of a few visitors is told as a count, and nothing is compared with 
     assert s.label(.Conversions) == "Orders" && s.about() == "Conversion rate"
     assert scene("", [shop("shop", 2, 1, 2)]).value_of_all(.Rate) == "2 of 2"
     assert delta_of(.Some(50_000.0), .Some(1.0), .Views).text == "over 999%" && delta_of(.Some(5.0), .Some(5.0), .Views) == Delta { text: "0%" }
+}
+
+test "a page says whose clock its hours have, and which hours lack a site" {
+    let s = scene("", [shop("shop", 40, 40, 4), shop("blog", 40, 40, 4)])
+    assert s.hours().is_empty()
+    s.board.interval = .Hour
+    assert s.hours().is_empty()
+    s.board.clock = "Europe/Berlin"
+    assert s.hours() == "Hours are in Europe/Berlin time."
+    s.board.sites[0].covers[0] = .Outside
+    assert s.hours().ends_with("so not every hour has all sites.")
+    // Hours of a report with another clock are found by their moment, and not by their name.
+    assert !s.has_period(0, core.Bucket { from: 0, to: 1, label: "2026-12-04", partial: false }) && s.has_period(1, core.Bucket { from: 0, to: 1, label: "2026-12-04", partial: false })
 }
 
 test "the field for a site leads to it with the same range, or puts it on the chart it came from" {
@@ -69,3 +83,36 @@ test "a site is found by its letters in order, the best match first" {
 }
 
 priv fn found_by(all: Vec<FindSite>, q: str) -> str { std.text.join([f.site.slug.clone() for f in find_sites(all, q)], "") }
+
+/// 24 visitors on each whole day, and `last` on one that is not over.
+priv fn shift(slug: str, covers: Vec<core.Cover>, last: u64) -> core.BoardSite {
+    let x = shop(slug, 100, 100, 40)
+    let tile = core.Tile { visitors: 24, views: 48, conversions: 6 }
+    let cut = core.Tile { visitors: last, views: last, conversions: 0 }
+    x.now = [match c { .Outside => core.Tile {}, .Part => cut, .Whole => tile } for c in covers]
+    x.before = x.now.clone()
+    x.covers = covers.clone()
+    x
+}
+
+priv fn shown(m: charts.Many, name: str) -> str {
+    let t = m.tracks.find({ t => t.name.contains(name) }) ?? return "no line"
+    std.text.join([match v { .Some(n) => "${n.to_i64()}", .None => "-" } for v in t.values], " ")
+}
+
+/// For `docs` the first day is not its own, for the others the last.
+priv fn zones(address: str) -> Scene {
+    scene(address, [shift("app", [.Whole, .Whole, .Part, .Outside], 5), shift("docs", [.Outside, .Whole, .Whole, .Part], 1), shift("shop", [.Whole, .Whole, .Part, .Outside], 14)])
+}
+
+test "no line, table or strip shows a zero for a day that a site does not have" {
+    let s = zones("s=app.1~docs.2~shop.3")
+    let m = s.site_lines(.Mid, true)
+    assert shown(m, "app") == "24 24 5 -" && shown(m, "docs") == "- 24 24 1"
+    assert m.tracks.all({ t => t.end is .Some(e) && e.open })
+    // "Today" is under the last day only when it is today for all.
+    assert !m.ticks.contains("Today") && scene("", [shift("docs", [.Whole, .Whole, .Whole, .Part], 1)]).site_lines(.Mid, true).ticks.contains("Today")
+    // The only 0 of the plot is the one of its scale.
+    assert !m.draw().contains("<b>0</b>")
+    for html in [m.strips(), m.tip(0), m.tip(3)] { assert !html.contains(">0<") }
+}

@@ -91,6 +91,8 @@ In `views` mode only `capture` and `page` do something. The others are there and
 | `consent` (default) | nothing until `consent(true)` | As `cookieless`, and after a yes as `persistent` |
 | `persistent` | one random id in `localStorage` | Visitors over time |
 
+In every mode the server works out the visitor's **country** from the address of the request, stores the two letters and forgets the address. It asks no other service, and the script has no part in it. In `views` mode that is one thing more that is known about a view, beside the names of browser, system and kind of device. It does not join two views, but on a site with few visitors a rare country can point to somebody. `BLOODHOG_COUNTRY=off` on the server turns it off for all sites; there is no switch for one site. Consent and Global Privacy Control do not change it.
+
 No mode writes a cookie. In `views` mode the script sent to the page has no code for storage or ids, and the server drops every id that something else sends.
 
 Call `consent` from your banner:
@@ -205,6 +207,8 @@ await fetch(process.env.BLOODHOG_URL + '/v1/events', {
 
 Several events go in one request as `{"batch":[...]}`, up to 1,000. Give each a `uuid`: when you repeat a request after an error, what arrived the first time is not counted again. `200` means stored. After `429` and `503` wait as long as `Retry-After` says.
 
+**Countries.** An event sent with the secret key never gets the country of the machine that sent it, whatever its `source` is, because that is your backend and not your user. If you want the country, put the address your user came from into the property `$ip`, such as `"$ip": "2001:db8::1"`. It is looked up and not stored. Or name the country yourself as `$geoip_country_code`, such as `DE`, which wins. With the public key it depends on who sends the event. One whose `source` is `web`, `ios`, `android`, `desktop` or `cli` counts as sent by the user's own machine and gets the country of its address, and so does one of a library that runs there, such as posthog-js, posthog-ios or posthog-react-native. One whose `source` is `server` or `import` works as with the secret key, and so does one without a `source`, unless a browser or an app sends it. So a backend that passes on what browsers did should use the secret key.
+
 From a shell, `bloodhog capture deploy_finished --user ci --prop version=1.4.0` does the same.
 
 ## PostHog SDKs
@@ -225,6 +229,7 @@ await posthog.shutdown()
 
 The tests run posthog-node 4 and 6 and what posthog-js 1.467 sends. The other SDKs speak the same protocols but are not tested here. Use a domain of its own as the host and not a path such as `example.com/stats`, because some SDKs drop the path.
 
+- posthog-node and other SDKs for servers ask for no country unless told to, as with PostHog. Make the client with `disableGeoip: false` and put your user's address into the property `$ip`.
 - Feature flags, session replay and surveys are not there. Flags are all off, and recordings are thrown away.
 - posthog-js stores its own ids in cookies and `localStorage` whatever the mode of the site is. In `views` mode the server drops them, but the browser has them. Use the script above, or set `persistence: 'memory'`.
 - posthog-js describes the browser on every event: time zone, language, sizes, exact versions, the title of the page. In `views` mode the server keeps none of that, only the names of browser, system and kind of device.

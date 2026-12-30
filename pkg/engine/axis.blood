@@ -7,37 +7,72 @@ priv struct Axis {
     buckets: Vec<core.Bucket>
     /// For each part, where its own buckets are in `buckets`.
     places: Vec<Vec<u32>>
+    /// The part whose zone names the hours of all of them.
+    clock: u64
 }
 
+/// Days of different zones are the same day of the calendar. Hours are those of one clock for all sites: two clocks would
+/// give one moment two names, and where hours begin at half past, sites would have none in common. The first hour of such a
+/// site can be cut short.
 priv fn new_axis(ask: Ask) -> Axis fails { core.Error } {
-    let a = Axis { frames: [], buckets: [], places: [] }
-    for p in ask.parts { a.frames.push(ask.plan.frame(p.zone, p.site.week_start, ask.now)?) }
-    // Days of different zones are the same day of the calendar. Hours are the same moment.
+    let a = Axis { frames: [], buckets: [], places: [], clock: common_zone(ask) }
+    let clock: Option<core.Zone> = .Some(ask.parts[a.clock].zone.clone())
     let hours = ask.plan.interval is .Hour
+    // What they are sorted by. An hour happens once, and its name says so in autumn too, but does not sort then.
+    let names: Vec<str> = []
+    // How many parts have it. A period that one of them does not have is not complete.
+    let had: Vec<u64> = []
     let seen = Map.new<str, u32>()
-    for f in a.frames {
-        for b in f.buckets {
-            let key = if hours { "${b.from}" } else { b.label.clone() }
-            let known = a.buckets.len().to_u32()
-            let at = seen.ensure(key, known)
-            let place = seen.values_view()[at].to_u64()
-            if place == a.buckets.len() { a.buckets.push(b.clone()) } else if b.partial { a.buckets[place].partial = true }
-        }
-    }
-    let order = [i for i in 0..a.buckets.len()]
-    order.sort_by { x, y => if hours || a.buckets[x].label == a.buckets[y].label { a.buckets[x].from.cmp(a.buckets[y].from) } else { a.buckets[x].label.cmp(a.buckets[y].label) } }
-    let rank: Vec<u32> = Vec.filled<u32>(order.len(), 0)
-    for i in 0..order.len() { rank[order[i]] = i.to_u32() }
-    for f in a.frames {
+    for i in 0..ask.parts.len() {
+        let p = ask.parts[i]
+        let f = ask.plan.frame(p.zone, p.site.week_start, ask.now, clock)?
+        // The range before has a period for each one of the range and gets its place, so that both can be compared.
+        let now = if ask.plan.earlier { core.Plan { earlier: false, ..ask.plan.clone() }.frame(p.zone, p.site.week_start, ask.now, clock)?.buckets } else { f.buckets.clone() }
         let place: Vec<u32> = []
-        for b in f.buckets {
-            let key = if hours { "${b.from}" } else { b.label.clone() }
-            place.push(rank[(seen.get(key) ?? 0).to_u64()])
+        for k in 0..now.len() {
+            let slot = seen.ensure(now[k].label.clone(), a.buckets.len().to_u32())
+            let at = seen.values_view()[slot].to_u64()
+            if at == a.buckets.len() {
+                a.buckets.push(f.buckets[k].clone())
+                names.push(if hours { "${now[k].from + 1_000_000_000_000_000}" } else { now[k].label.clone() })
+                had.push(0)
+            } else if f.buckets[k].partial { a.buckets[at].partial = true }
+            had[at] += 1
+            place.push(at.to_u32())
         }
+        a.frames.push(f)
         a.places.push(place)
     }
+    for i in 0..had.len() { if had[i] < ask.parts.len() { a.buckets[i].partial = true } }
+    let order = [i for i in 0..a.buckets.len()]
+    order.sort_by { x, y => names[x].cmp(names[y]) }
+    let rank: Vec<u32> = Vec.filled<u32>(order.len(), 0)
+    for i in 0..order.len() { rank[order[i]] = i.to_u32() }
+    a.places = [[rank[at.to_u64()] for at in list] for list in a.places]
     a.buckets = [a.buckets[i].clone() for i in order]
     a
+}
+
+/// The first part in the zone that most of them are in.
+priv fn common_zone(ask: Ask) -> u64 {
+    let first = Map.new<str, u64>()
+    let count: Vec<u64> = Vec.filled<u64>(ask.parts.len(), 0)
+    let best: u64 = 0
+    for i in 0..ask.parts.len() {
+        let name = ask.parts[i].zone.name
+        let at = first.lookup(name) ?? i
+        if at == i { first.insert(name.clone(), i) }
+        count[at] += 1
+    }
+    for i in 0..count.len() { if count[i] > count[best] { best = i } }
+    best
+}
+
+/// Whether some site has another time than the clock of the hours.
+priv fn has_other_clock(ask: Ask, a: Axis) -> bool {
+    if !(ask.plan.interval is .Hour) || a.buckets.is_empty() { return false }
+    let zone = ask.parts[a.clock].zone
+    [a.buckets[0].from, a.buckets[a.buckets.len() - 1].from].any({ at => ask.parts.any({ p => p.zone.name != zone.name && p.zone.offset_at(at) != zone.offset_at(at) }) })
 }
 
 /// `buckets` of one part with where each goes, or the range to compare with as one bucket.

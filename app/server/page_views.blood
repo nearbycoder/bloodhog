@@ -12,43 +12,6 @@ priv fn setup_view(app: view App, req: http.Request) -> http.Response needs { st
     html(req, 200, ui.setup_page(frame(req, "", ""), ui.Gate {}))
 }
 
-// ── All sites ────────────────────────────────────────────────────────────────────────────────────────
-
-priv fn home_of(app: view App, req: http.Request, user: store.User) -> ui.HomePage needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let who = user.access()
-    let f = query_of(req)
-    // Several sites are never compared in development.
-    let look = ui.Look { env: .Prod, where: [], metric: "", goal: "", ..ui.Look.read(f) }
-    let shelf = ui.Shelf.read(f)
-    let all = app.desk.site_lines(app.store, who, false)?
-    let tags: Vec<str> = []
-    for x in all { for t in x.site.tags { if !tags.contains(t) { tags.push(t.clone()) } } }
-    tags.sort()
-    let shown = [ui.SiteBrief { site: x.site.clone(), mode: x.mode, last: x.last } for x in all if shelf.takes(x.site)]
-    let out = ui.HomePage { look, shelf, table: core.Answer { head: "" }, sites: shown, tags, all: all.len(), sparks: ui.Sparks {}, now: now_ms(), may_add: who.scopes.has(.SitesWrite), note: said(req) }
-    if out.sites.is_empty() { return out }
-    let slugs = [x.site.slug.clone() for x in out.sites]
-    let a = core.OverviewArgs { sites: slugs.clone(), from: out.look.from.clone(), to: out.look.to.clone(), sort: sort_of(out.shelf.sort), limit: core.MAX_LIMIT }
-    let table = try { app.desk.overview(app.store, who, a)? }
-    match move table {
-        .Ok(t) => out.table = t,
-        .Err(e) => {
-            // The list stays usable, with a range that works.
-            out.note = .Some(ui.Note.of(e))
-            out.look = ui.Look {}
-            out.table = app.desk.overview(app.store, who, core.OverviewArgs { from: out.look.from.clone(), to: "now", ..a })?
-        }
-    }
-    let asked = ui.spark_questions(slugs, out.look)
-    let answers = answers_to(app, who, asked)?
-    out.sparks = ui.Sparks { people: answers.get(.People), views: answers.get(.Visits), events: answers.get(.All) }
-    out
-}
-
-priv fn sort_of(name: str) -> core.SiteSort {
-    match name { "change" => .Change, "name" => .Name, "revenue" => .Revenue, "errors" => .Errors, "events" => .Events, "conversions" => .Conversions, "sessions" => .Sessions, _ => .Visitors }
-}
-
 /// Asks everything at once and keeps each answer with its place on the page. `by_views` is that of `engine.Ask`.
 priv fn answers_to(app: view App, who: core.Access, asked: Vec<(ui.Ask, core.Query)>, by_views: Option<bool> = .None) -> ui.Answers needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let got = app.desk.query_reports(app.store, who, [q.1.clone() for q in asked], by_views)?
@@ -59,14 +22,6 @@ priv fn answers_to(app: view App, who: core.Access, asked: Vec<(ui.Ask, core.Que
         i += 1
     }
     out
-}
-
-priv fn home_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    html(req, 200, ui.home_page(frame(req, user.email, "sites"), home_of(app, req, user)?))
-}
-
-priv fn rows_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    html(req, 200, std.bytes.of_str(ui.home_rows(home_of(app, req, user)?)))
 }
 
 // ── One site ─────────────────────────────────────────────────────────────────────────────────────────
@@ -89,9 +44,11 @@ priv fn site_view(app: view App, req: http.Request, user: store.User) -> http.Re
         }
         .Err(e) => {
             // Something in the address cannot be read. Say so, and show the page without it.
-            if e.code != core.Code.BadArgument { fail e }
-            let p = site_answers(app, who, facts, ui.Look { env: look.env })?
-            p.note = .Some(ui.Note.of(e))
+            let plain = ui.Look { env: look.env }
+            if plain == look { fail e }
+            let wrong = wrong_address(e)?
+            let p = site_answers(app, who, facts, plain)?
+            p.note = .Some(wrong)
             html(req, 400, ui.site_page(site_frame(req, user, p.site.slug), p))
         }
     }
@@ -113,11 +70,12 @@ priv fn site_answers(app: view App, who: core.Access, f: ops.SiteFacts, look: ui
     let elsewhere: Vec<(core.Env, u64)> = []
     let fresh = true
     let hidden = ui.Hidden {}
+    let unplaced: u64 = 0
     for a in f.arrived {
-        if a.env == look.env { fresh = a.last is .None; hidden = ui.Hidden { events: a.hidden, of: a.stored } } else if a.stored > 0 { elsewhere.push((a.env, a.stored)) }
+        if a.env == look.env { fresh = a.last is .None; hidden = ui.Hidden { events: a.hidden, of: a.stored }; unplaced = a.unplaced } else if a.stored > 0 { elsewhere.push((a.env, a.stored)) }
     }
     let live = live_of(app, who, site, mode, look.env, zone)?
-    ui.SitePage { site, mode, look: look.clone(), metric, first: move first, rest: move rest, live, elsewhere, hidden, fresh }
+    ui.SitePage { site, mode, look: look.clone(), metric, first: move first, rest: move rest, live, elsewhere, hidden, fresh, lands: app.atlas.origin(app.cfg), unplaced }
 }
 
 priv fn live_of(app: view App, who: core.Access, site: core.Site, mode: core.IdMode, env: core.Env, zone: core.Zone) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

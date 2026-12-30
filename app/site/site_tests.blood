@@ -1,0 +1,155 @@
+namespace site_app
+
+priv const PAGE: str = "<!DOCTYPE html><title>bloodhog</title><p>All your sites. All your sites. All your sites. All your sites. All your sites."
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// A small website, with things in its folder that nobody may see.
+priv fn build() -> Site needs { std.sys.Fs } fails { std.sys.IoError, BadSite } {
+    put("/w/index.html", PAGE)?
+    put("/w/404.html", "<p>lost")?
+    put("/w/css/site.css", "p { color: red } p { color: red } p { color: red } p { color: red } p { color: red }")?
+    put("/w/fonts/a-b_1.woff2", "font")?
+    put("/w/make/page.html", "source")?
+    put("/w/.vercel/project.json", "secret")?
+    put("/w/css/.hidden.css", "secret")?
+    put("/secret.txt", "secret")?
+    Site.load("/w")?
+}
+
+priv fn ask(site: view Site, reqs: [http.TestReq]) -> Vec<http.TestRes> fails { http.RouteConflict } {
+    provide { Exchange.OfSite(site) } {
+        let server = http.TestServer.new(.{ max_body: std.u64.MAX, max_head: 16_384, max_headers: 100 })?
+        [server.call(r) for r in reqs]
+    }
+}
+
+priv fn why_not(root: str) -> str needs { std.sys.Fs } { match try Site.load(root) { .Ok(_) => "", .Err(e) => e.why } }
+
+test "the folder is read once, without hidden files and sources" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        assert site.files.len() == 3
+        std.sys.Fs.write("/w/css/site.css", std.bytes.of_str("changed"))?
+        let r = ask(site, [http.TestReq.get("/css/site.css")])?
+        assert std.text.from_utf8_lossy(r[0].body).starts_with("p { color")
+    }
+}
+
+test "a folder that cannot be served says why" {
+    provide { std.sys.MemFs } {
+        assert why_not("/nowhere").contains("BLOODHOG_SITE_DIR")
+        put("/w/a.css", "a")?
+        assert why_not("/w").contains("no index.html")
+        put("/w/index.html", "a")?
+        assert why_not("/w").contains("no 404.html")
+        put("/w/404.html", "a")?
+        assert why_not("/w") == ""
+        put("/w/b.exe", "a")?
+        assert why_not("/w").contains("type of .exe is unknown")
+        std.sys.Fs.write("/w/b.exe", [])?
+        put("/v/a b.css", "a")?
+        assert why_not("/v").contains("rename /a b.css")
+    }
+}
+
+test "only the exact path of a file finds it" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        let good: Vec<str> = ["/", "/?utm_source=x", "/css/site.css", "/css/site.css?v=/../x", "/fonts/a-b_1.woff2"]
+        for path in good { assert ask(site, [http.TestReq.get(path)])?[0].status == 200 }
+        let bad: Vec<str> = [
+            "/css", "/css/", "/CSS/site.css", "//", "//css/site.css", "/css//site.css", "/./css/site.css", "/css/../css/site.css", "/../secret.txt", "/..", "/%2e%2e/secret.txt",
+            "/%63ss/site.css", "/css/site.css%00", "/css/site.css/", "/make/page.html", "/.vercel/project.json", "/css/.hidden.css", "/404.html", "/secret.txt", "/w/index.html",
+        ]
+        for path in bad {
+            let r = ask(site, [http.TestReq.get(path)])?
+            assert r[0].status == 404 && std.text.from_utf8_lossy(r[0].body) == "<p>lost"
+        }
+        // The library knows these are no addresses.
+        for path in ["/css\\site.css", "/%zz", "/..%2fsecret.txt", "/css%2fsite.css"] { assert ask(site, [http.TestReq.get(path)])?[0].status == 400 }
+    }
+}
+
+test "the long name of the start page leads to the short one, with the campaign" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        for (path, to) in [("/index.html", "/"), ("/index.html?", "/"), ("/index.html?utm_source=x&b=%0d%0aX:1", "/?utm_source=x&b=%0d%0aX:1"), ("/index.html?//evil.example", "/?//evil.example")] {
+            let r = ask(site, [http.TestReq.get(path)])?
+            assert r[0].status == 308 && r[0].header("Location") == .Some(to)
+        }
+    }
+}
+
+test "every answer has the safety headers, and a file its type, tag and age" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        let r = ask(site, [http.TestReq.get("/"), http.TestReq.get("/fonts/a-b_1.woff2"), http.TestReq.get("/nope"), http.TestReq.get("/login"), http.TestReq.get("/index.html"), http.TestReq.get("/healthz"), http.TestReq.post("/")])?
+        assert [x.status for x in r] == [200, 200, 404, 307, 308, 200, 405]
+        for x in r { for (name, value) in SAFETY { assert x.header(name) == .Some(value.clone()) } }
+        assert r[0].header("Content-Type") == .Some("text/html; charset=utf-8") && r[0].header("Cache-Control") == .Some("public, no-cache") && r[0].header("Vary") == .Some("Accept-Encoding")
+        assert r[1].header("Content-Type") == .Some("font/woff2") && r[1].header("Cache-Control") == .Some("public, max-age=31536000, immutable") && r[1].header("Vary") is .None
+        assert r[2].header("ETag") is .None && r[2].header("Cache-Control") == .Some("public, no-cache")
+        assert r[3].header("Location") == .Some("https://app.bloodhog.com/login")
+        assert r[4].header("Location") == .Some("/")
+        assert r[6].header("Allow") == .Some("GET, HEAD")
+    }
+}
+
+test "the packed form has its own tag, and each tag is good for its form only" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        let get = http.TestReq.get("/")
+        let zip = get.clone().header("Accept-Encoding", "br, gzip")
+        let r = ask(site, [get.clone(), zip.clone()])?
+        let plain = "${r[0].header("ETag") ?? ""}"
+        let packed = "${r[1].header("ETag") ?? ""}"
+        assert plain.starts_with("\"") && packed.starts_with("\"") && plain != packed
+        assert r[0].header("Content-Encoding") is .None && r[1].header("Content-Encoding") == .Some("gzip")
+        assert std.text.from_utf8_lossy(std.compress.gzip.decompress(r[1].body, 10_000)?) == PAGE
+        let again = ask(site, [
+            get.clone().header("If-None-Match", plain), zip.clone().header("If-None-Match", "\"x\", W/$packed"), get.clone().header("If-None-Match", "*"),
+            get.clone().header("If-None-Match", packed), zip.clone().header("If-None-Match", plain), get.clone().header("If-Match", "\"x\""),
+        ])?
+        assert [x.status for x in again] == [304, 304, 304, 200, 200, 412]
+        assert again[0].body.is_empty() && again[1].header("ETag") == .Some(packed) && again[0].header("Vary") == .Some("Accept-Encoding") && again[0].header("Cache-Control") == .Some("public, no-cache")
+    }
+}
+
+test "what is not smaller packed is sent as it is" {
+    provide { std.sys.MemFs } {
+        let r = ask(build()?, [http.TestReq.get("/fonts/a-b_1.woff2").header("Accept-Encoding", "gzip"), http.TestReq.get("/nope").header("Accept-Encoding", "gzip")])?
+        assert r[0].header("Content-Encoding") is .None && r[1].header("Content-Encoding") is .None
+    }
+}
+
+test "a client that refuses gzip gets none" {
+    assert accepts_gzip("gzip, br") && accepts_gzip("br;q=1.0, GZIP;q=0.5")
+    assert accepts_gzip("gzip;x=1") && accepts_gzip("gzip;x=0;q=0.1") && accepts_gzip("gzip; q = 1")
+    for no in ["gzip;q = 0", "gzip;q= 0", "gzip ; Q\t=\t0.0", "gzip;x=1;q=0", "br, gzip;x=1; q=0.000;y=1"] { assert !accepts_gzip(no) }
+    assert !accepts_gzip("gzip;q=0") && !accepts_gzip("gzip;q=0.000, br") && !accepts_gzip("") && !accepts_gzip("br, xgzip")
+}
+
+test "HEAD says what GET would send, and other methods and bodies are refused" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        let r = ask(site, [http.TestReq.head("/"), http.TestReq.head("/nope"), http.TestReq.options("/"), http.TestReq.delete("/css/site.css"), http.TestReq.post("/nope").body_text("x"), http.TestReq.get("/").body_text("x")])?
+        assert [x.status for x in r] == [200, 404, 405, 405, 405, 413]
+        assert r[0].body.is_empty() && r[0].header("Content-Length") == .Some(std.text.show(PAGE.len()))
+    }
+}
+
+test "nothing a proxy or a client says about the address changes an answer" {
+    provide { std.sys.MemFs } {
+        let site = build()?
+        for path in ["/", "/index.html", "/login", "/nope"] {
+            let get = http.TestReq.get(path)
+            let odd = get.clone().host("evil.example").header("X-Forwarded-Host", "evil.example").header("X-Forwarded-Proto", "http").header("X-Forwarded-Prefix", "/evil").header("X-Original-URL", "/css/site.css")
+            let r = ask(site, [get, odd])?
+            assert r[0].status == r[1].status && r[0].body == r[1].body && r[0].header("Location") == r[1].header("Location")
+        }
+    }
+}

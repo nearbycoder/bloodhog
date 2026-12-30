@@ -29,6 +29,37 @@ test "the field for a site leads to it, asks when several fit, and knows only wh
     }
 }
 
+test "a full chart says that a site has to go first, instead of doing nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        for i in 1..9 { let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: "s$i", id_mode: .Some(.Persistent) })? }
+        let full = "s1.1~s2.2~s3.3~s4.4~s5.5~s6.6~s7.7~s8.8"
+        let res = play(app, [
+            page_get("/go?q=shop&put=1&s=$full&at=%2Fcompare%3Ffrom%3D7d", k.cookie), page_get("/go?to=shop&q=sh&put=1&s=$full&at=%2Fcompare", k.cookie),
+            page_get("/go?to=s3&put=1&s=$full&at=%2Fcompare", k.cookie), page_get("/go?q=shop&s=$full&at=%2Fcompare", k.cookie),
+        ])?
+        assert statuses(res) == [200, 200, 303, 303]
+        for i in [0u64, 1] { assert body_of(res[i]).contains("8 sites are on the chart. Take one off first.") && !body_of(res[i]).contains("/sites/shop") }
+        assert body_of(res[0]).contains("href=\"/compare?from=7d&amp;s=$full\"") && where_to(res[2]) == "/compare?s=$full" && where_to(res[3]) == "/sites/shop"
+    }
+}
+
+test "a range that is too much for the server gives the usual page and says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(Config { queries: ops.Limits { memory: 400_000 }, ..test_config() })?
+        defer App.close(move app)
+        let k = furnish(app)?
+        for i in 0..12 { let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: "s$i", id_mode: .Some(.Persistent) })? }
+        let _ = play(app, [browsed(k.public)])?
+        let res = play(app, [page_get(at, k.cookie) for at in ["/", "/?from=1971-01-01", "/compare?from=1971-01-01&s=shop.4"]])?
+        assert statuses(res) == [200, 200, 200] && !body_of(res[0]).contains("note bad")
+        for i in [1u64, 2] { assert body_of(res[i]).contains("note bad") && body_of(res[i]).contains("Choose a shorter range.") }
+        assert body_of(res[2]).contains("pick c4")
+    }
+}
+
 test "the comparison shows what its reader may see, also when the address makes no sense" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
         let app = open_app(test_config())?
@@ -42,5 +73,20 @@ test "the comparison shows what its reader may see, also when the address makes 
         let rules = (res[0].header("Speculation-Rules") ?? "").to_owned().replace("\"", "")
         let file = play(app, [page_get(rules)])?
         assert file[0].status == 200 && file[0].header("Content-Type") == .Some("application/speculationrules+json")
+    }
+}
+
+test "both pages name the clock of their hours when sites have different ones, and only then" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let pages = ["/?from=24h", "/compare?from=24h&s=shop.1", "/compare?from=today&s=shop.1", "/compare?from=7d&s=shop.1"]
+        for r in play(app, [page_get(at, k.cookie) for at in pages])? { assert r.status == 200 && !body_of(r).contains("Hours are in") }
+        for (slug, tz) in [("west", "America/Los_Angeles"), ("east", "Asia/Tokyo")] { let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: slug.clone(), tz: .Some(tz.clone()), id_mode: .Some(.Persistent) })? }
+        let _ = play(app, [browsed(k.public)])?
+        let res = play(app, [page_get(at, k.cookie) for at in pages])?
+        for i in 0..2 { assert body_of(res[i]).contains("Hours are in ") && !body_of(res[i]).contains("own midnight") }
+        assert body_of(res[2]).contains("so not every hour has all sites") && !body_of(res[3]).contains("Hours are in")
     }
 }

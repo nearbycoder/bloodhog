@@ -14,7 +14,7 @@ test "a board has the numbers of the overview, with a period for each day" {
         let d = Desk.new(Limits {}, "")?
         fill(d, s)?
         let b = d.sites_board(s, admin(), BoardArgs { from: "7d" })?
-        assert b.buckets.len() == 7 && b.interval is .Day && b.last_full() == 5
+        assert b.buckets.len() == 7 && b.interval is .Day && b.end(.Visitors) == .Some(core.End { at: 6, open: true })
         assert b.dates == "2026-09-29 to 2026-10-05 12:00" && b.before_dates == "2026-09-22 to 2026-09-28 12:00"
         let shop = by_slug(b, "shop")?
         assert shop.total == core.Tile { visitors: 3, views: 3, conversions: 2 } && shop.total_before == core.Tile { visitors: 1, views: 1 }
@@ -71,7 +71,8 @@ test "sources are shares of each site's own visitors, and countries add up over 
         assert app.origins == [core.Origin { name: .Is("search.example"), visitors: 2 }, core.Origin { name: .Missing, visitors: 1 }, core.Origin { name: .Is("news.example"), visitors: 1 }]
         assert app.share_from(.Is("search.example")) == .Some(0.5) && app.share_from(.Is("other.example")) == .Some(0.0)
         assert by_slug(b, "empty")?.share_from(.Missing) is .None && by_slug(b, "empty")?.first is .None
-        assert b.countries == [core.Origin { name: .Is("DE"), visitors: 4 }, core.Origin { name: .Is("US"), visitors: 1 }]
+        assert b.countries() == ([core.Origin { name: .Is("DE"), visitors: 4 }, core.Origin { name: .Is("US"), visitors: 1 }], 5)
+        assert app.countries == [core.Origin { name: .Is("DE"), visitors: 3 }, core.Origin { name: .Is("US"), visitors: 1 }] && by_slug(b, "docs")?.countries.len() == 1
     }
 }
 
@@ -95,5 +96,55 @@ test "a slow board is given again for ten seconds, and only to who may see the s
         assert [x.site.slug.clone() for x in kept.read(d, s, agent([.Slug("blog")]), BoardArgs {})?.sites] == ["blog"]
         std.sys.Clock.Test.advance(std.time.seconds(10))
         assert kept.read(d, s, admin(), BoardArgs {})?.of_range(.Views) == .Some(7.0)
+    }
+}
+
+test "sites of three time zones each keep their own days, and a day that is not theirs is no zero" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        // One visitor an hour for 40 days, the same on every site. At noon in Greenwich it is the 6th in Auckland.
+        let zones: Vec<(str, str)> = [("shop", "Europe/Berlin"), ("docs", "Pacific/Auckland"), ("app", "America/Los_Angeles")]
+        for (slug, tz) in zones {
+            let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Create, site: slug.clone(), tz: .Some(tz.clone()) })?
+            put(s, dataset_of(s.catalog(), slug, .Prod)?.id, [event(i, "$$pageview", "v$i", NOON - i.to_i64() * 3_600_000 - 60_000) for i in 0..960])?
+        }
+        let b = d.sites_board(s, admin(), BoardArgs { from: "7d" })?
+        assert b.buckets.len() == 8
+        assert show(by_slug(b, "shop")?.points(.Visitors)) == "24 24 24 24 24 24 14 -"
+        assert show(by_slug(b, "app")?.points(.Visitors)) == "24 24 24 24 24 24 5 -"
+        assert show(by_slug(b, "docs")?.points(.Visitors)) == "- 24 24 24 24 24 24 1"
+        assert show(b.points(.Visitors)) == "- 72 72 72 72 72 43 -" && b.end(.Visitors) == .Some(core.End { at: 6, open: true })
+        for x in b.sites { for v in x.points(.Visitors, true) { assert !(v == .Some(0.0)) } }
+        // The clocks of Auckland went forward on the 27th, so 71 and not 72 came on that day.
+        let weeks = [v ?? 72.0 for v in d.sites_board(s, admin(), BoardArgs { from: "14d" })?.weeks(.Visitors)]
+        assert weeks.len() == 15 && weeks.all({ v => v > 71.7 && v < 72.01 })
+        assert b.notes.any({ n => n.contains("each site uses its own days") })
+    }
+}
+
+test "the hours of sites in two time zones have the names of one clock, and all of them are in the sum" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        for (slug, tz) in [("docs", "Europe/Berlin"), ("app", "America/Los_Angeles")] {
+            let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Create, site: slug.clone(), tz: .Some(tz.clone()) })?
+            put(s, dataset_of(s.catalog(), slug, .Prod)?.id, [event(i, "$$pageview", "v$i", NOON - i.to_i64() * 3_600_000 - 60_000) for i in 0..60])?
+        }
+        let ranges: Vec<(str, u64)> = [("today", 14), ("24h", 24)]
+        for (from, hours) in ranges {
+            let b = d.sites_board(s, admin(), BoardArgs { sites: ["app", "docs"], from: from.clone() })?
+            // Noon in Greenwich is 05:00 in Los Angeles, where 5 hours of the day are over. In Berlin it is 14:00.
+            assert b.interval is .Hour && b.clock == b.sites[0].site.zone && b.buckets.len() == hours
+            for i in 1..b.buckets.len() { assert b.buckets[i - 1].from < b.buckets[i].from && b.buckets[i - 1].label < b.buckets[i].label }
+            let sum: f64 = 0.0
+            for v in b.points(.Views) { sum += v ?? 0.0 }
+            assert b.of_range(.Views) == .Some(sum) && b.has_gaps() == (from == "today")
+            assert !b.notes.any({ n => n.contains("own days") })
+        }
+        assert d.sites_board(s, admin(), BoardArgs { sites: ["app"], from: "today" })?.clock.is_empty()
+        assert d.sites_board(s, admin(), BoardArgs { sites: ["app", "docs"], from: "7d" })?.clock.is_empty()
     }
 }

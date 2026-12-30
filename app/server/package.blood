@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "core" }
         Dep { name: "wire" }
+        Dep { name: "geo" }
         Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ops", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ui" }

@@ -1,0 +1,31 @@
+/// Where a few sites stand among all.
+namespace charts
+
+priv fn stand(all: Vec<f64>, dots: Vec<Dot>, spread: Spread) -> Among { Among { title: "Visitors", all: all.clone(), dots: dots.clone(), spread } }
+
+test "ten times as many is the same distance anywhere, and half is as far as twice" {
+    let a = stand([1.0, 10.0, 100.0], [], .Times)
+    assert (a.at(10.0, 1.0, 100.0) - 50.0).abs() < 0.001 && a.at(1.0, 1.0, 100.0) == 1.5 && a.at(100.0, 1.0, 100.0) == 98.5
+    let c = stand([-0.5, 0.0, 1.0], [], .Change)
+    assert (c.at(0.0, -0.5, 1.0) - 50.0).abs() < 0.001
+    // A site that lost everybody is at the end of the line and not beyond it.
+    assert c.at(-1.0, -1.0, 1.0) == 1.5
+}
+
+test "the numbers below a line are round, within it and never on each other" {
+    for (all, spread) in [([3.0f64, 6748.0], Spread.Times), ([-0.43, 4.2], Spread.Change), ([1.71, 2.31], Spread.Even), ([0.031, 0.412], Spread.Even)] {
+        let a = stand(all.to_vec(), [], spread)
+        let steps = a.steps(all[0], all[1])
+        assert steps.len() >= 2 && steps.all({ s => s.0 >= all[0] && s.0 <= all[1] })
+        for i in 0..steps.len() { for j in 0..i { assert (steps[i].1 - steps[j].1).abs() >= LEAST_GAP } }
+    }
+    assert round_step(0.15) == 0.2 && round_step(3.0) == 5.0
+}
+
+test "each picked site has a dot with its mark, and is told in words" {
+    let line = stand([1.0, 5.0, 9.0], [Dot { value: 9.0, slot: 3, mark: .Some(0), text: "A <b>, 9, 1 of 3" }, Dot { value: 1.0, slot: 1, text: "B, 1, 3 of 3" }], .Times).draw()
+    assert line.contains("aria-label=\"Visitors: A &lt;b&gt;, 9, 1 of 3; B, 1, 3 of 3\"") && !line.contains("<b>")
+    assert line.contains("<circle class=\"c3 qq q0 g0\"") && line.contains("<circle class=\"c1\"") && line.count("v14") == 3
+    // Where all are the same nobody stands anywhere.
+    assert stand([4.0, 4.0], [], .Times).draw() == "" && stand([], [], .Even).draw() == ""
+}

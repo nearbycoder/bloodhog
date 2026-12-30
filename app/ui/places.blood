@@ -1,0 +1,104 @@
+/// Where visitors are: the map of the world and the list of countries.
+namespace ui
+
+/// Countries for `charts.world`, in the order they are given. `href` gives the address behind a code, or nothing.
+///
+/// Counts of several sites are the visitors of each, added up: nobody can say who of them is the same person. Then
+/// `charts.World.total` has to be added up in the same way.
+pub fn country_places(rows: Vec<(str, u64)>, href: (str) -> str) -> Vec<charts.Place> {
+    [charts.Place { code: code.clone(), name: country_name(code), count, href: href(code) } for (code, count) in rows]
+}
+
+/// Where this server has countries from.
+@derive(Eq, Show)
+pub enum Lands {
+    /// The table that is part of the program
+    Table
+    /// Only this header of the proxy
+    Header(str)
+    Damaged
+    Off
+}
+
+/// Why no event has a country, with what to do about it.
+priv fn why_nowhere(p: SitePage) -> str {
+    match p.lands {
+        .Off => "This server does not look countries up, because BLOODHOG_COUNTRY is off.",
+        .Damaged => "The table of countries in this program is damaged. Take another release.",
+        .Header(name) => "This server takes the country only from the header $name, and no event came with one.",
+        .Table if p.unplaced > 0 => "The addresses that events come from do not reach this server. $FIX_PROXY",
+        .Table => "The country is worked out when an event arrives. Events from before this server could do that have none, and never get one, because the address they came from is not kept. An address of a private network has none either.",
+    }
+}
+
+priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
+    let s = Split { ask: .Countries, tab: "Country", field: "country", missing: UNKNOWN.clone() }
+    let report = p.rest.get(.Countries)
+    let (rows, _) = rows_of(report, p.blind())
+    let known = [r.clone() for r in rows if r.key is .Is(_)]
+    // Nobody visits a backend.
+    if is_quiet(p.first) && known.is_empty() { return }
+    let total: u64 = match visits_of(report) { .Some(x) => row_with(.All, x.total.now, p.blind()).count, .None => 0 }
+    panel(mut v, "Where they are", "places") { v =>
+        if p.rest.error(.Countries) is .Some(e) {
+            failed(mut v, e)
+            return
+        }
+        if rows.is_empty() {
+            nothing(mut v, "Nothing in this range.")
+            return
+        }
+        if known.is_empty() {
+            nothing(mut v, "No country is known for ${if total == 1 { "this" } else { "these" }} ${charts.grouped(total)} ${p.noun(total)}.", why_nowhere(p))
+            return
+        }
+        v.div(class: "where") { v =>
+            v.div { v =>
+                // Each country on the map is a link, and there can be 200 of them before the list.
+                v.link("#countries", class: "skip-map") { v => v.text("Skip the map") }
+                markup(mut v, "map", charts.world(charts.World { title: "${p.crowd()} by country", places: [place_of(p, r) for r in known], total, one: p.noun(1), many: p.noun(2) }))
+                if rows.find({ r => r.key is .Missing }) is .Some(r) { unknown(mut v, p, r.count, total) }
+            }
+            v.div(id: "countries") { v =>
+                v.attr("tabindex", "-1")
+                let top = known.clone()
+                top.truncate(LIST_ROWS)
+                list_table(mut v, p, s, top)
+                if known.len() > top.len() { say(mut v, "p", "more", "and ${charts.grouped(known.len() - top.len())} more on the map") }
+            }
+        }
+    }
+}
+
+/// `1 visitor`, `2 visitors or views`: the word after the number.
+priv fn SitePage.noun(p: SitePage, n: u64) -> str {
+    let view_word = core.noun(n, "view")
+    if p.blind() { view_word } else if is_mixed(p.mode, p.first) { "${core.noun(n, "visitor")} or $view_word" } else { core.noun(n, "visitor") }
+}
+
+/// Those without a country are on no map, so their number stands below it.
+priv fn unknown(mut v: web.View<web.Empty>, p: SitePage, count: u64, total: u64) {
+    v.p(class: "scale unknown") { v =>
+        let all = p.look.where.clone()
+        all.push("country!=*")
+        v.link(Look { where: all, ..p.look.clone() }.href(p.path()), title: "Show only those without a country") { v => v.text("Country not known") }
+        v.text(": ${charts.grouped(count)} ${p.noun(count)}, ${rate_text(count, total)}")
+    }
+}
+
+/// A click shows only this country, as in the list. On the one that is shown alone it takes the filter away again.
+priv fn place_of(p: SitePage, r: Row) -> charts.Place {
+    let code = slice_text(r.key, "")
+    let where = condition("country", r.key)
+    let on = p.look.where.contains(where)
+    let rest = [w.clone() for w in p.look.where if w != where]
+    if !on { rest.push(where) }
+    charts.Place {
+        code: code.clone(),
+        name: country_name(code),
+        count: r.count,
+        href: Look { where: rest, ..p.look.clone() }.href(p.path()),
+        on,
+        hint: if on { "Click to show all countries again" } else { "" },
+    }
+}

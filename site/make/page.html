@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://app.bloodhog.com; connect-src https://app.bloodhog.com; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodhog: open source analytics for all your sites</title>
+<meta name="description" content="Open source product analytics that you run yourself. Visitors, sources, funnels, revenue and errors of every site you have, in one container, for people and AI agents. MIT.">
+<link rel="canonical" href="https://bloodhog.com/">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://bloodhog.com/">
+<meta property="og:title" content="All your sites. One nose.">
+<meta property="og:description" content="Open source analytics that you run yourself, for people and AI agents. One container, one SQLite file, MIT.">
+<meta property="og:image" content="https://bloodhog.com/assets/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="A red hog whose head is a drop of blood, under drops that fall from small websites">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#eff3f0" media="(prefers-color-scheme: light)" data-of="light">
+<meta name="theme-color" content="#182620" media="(prefers-color-scheme: dark)" data-of="dark">
+<script src="js/mode.js"></script>
+<link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="assets/touch.png">
+<link rel="preload" href="fonts/bagel-fat-one.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/familjen-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/site.css">
+<script src="js/boot.js"></script>
+<script type="module" src="js/main.js"></script>
+<script type="module" src="js/count.js" referrerpolicy="no-referrer"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the content</a>
+<canvas id="stream" aria-hidden="true"></canvas>
+
+<header class="top" data-tone="paper">
+  <a class="brand" href="#top" aria-label="bloodhog, to the top"><svg viewBox="0 0 64 64" aria-hidden="true">{{mark}}</svg><span>bloodhog</span></a>
+  <nav aria-label="On this page">
+    <a href="#compare">Compare</a>
+    <a href="#ask">Reports</a>
+    <a href="#agents">Agents</a>
+    <a href="#install">Install</a>
+  </nav>
+  <a class="signin" href="https://app.bloodhog.com">Sign in</a>
+  <a class="coffee" href="https://buymeacoffee.com/nearbycoder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h13v7a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5ZM17 10h1.6a2.4 2.4 0 0 1 0 6H17M8 2.5v2.6M12.6 2.5v2.6"/></svg><span><span class="long">Buy me a </span>coffee</span></a>
+  <button type="button" class="mode" aria-label="Switch to dark"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="moon" d="M20.5 14.2A8.8 8.8 0 1 1 9.8 3.5a7 7 0 0 0 10.7 10.7Z"/><path class="sun" d="M12 7.6a4.4 4.4 0 0 1 0 8.8a4.4 4.4 0 0 1 0-8.8ZM12 2.2v1.4M12 20.4v1.4M2.2 12h1.4M20.4 12h1.4M5.1 5.1l1 1M17.9 17.9l1 1M5.1 18.9l1-1M17.9 6.1l1-1"/></svg></button>
+  <a class="hub" href="https://github.com/nearbycoder/bloodhog">GitHub</a>
+</header>
+
+<main id="main">
+
+<section class="hero paper" id="top" data-tone="paper">
+  <div class="ground"></div>
+  <div class="minis" role="group" aria-label="Small websites. Press one to send a visit">
+    <button type="button" class="mini" data-mini="fieldnotes.example" aria-label="Send a visit from fieldnotes.example"><svg viewBox="0 0 112 76" aria-hidden="true"><path class="p" d="M0 0h112v76H0z"/><path class="k" d="M0 0h30v76H0z"/><path class="w" d="M6 12h18M6 21h14M6 30h16M6 39h10"/><path class="l" d="M40 14h40M40 26h60M40 35h56M40 44h60M40 53h34"/><path class="c s2" d="M40 62h14"/></svg><span>fieldnotes.example</span></button>
+    <button type="button" class="mini" data-mini="ferrytimes.example" aria-label="Send a visit from ferrytimes.example"><svg viewBox="0 0 112 76" aria-hidden="true"><path class="p" d="M0 0h112v76H0z"/><path class="kk" d="M0 0h112v16H0z"/><path class="g" d="M10 26h22M10 37h22M10 48h22M10 59h22"/><path class="l" d="M44 26h16M70 26h16M44 37h16M70 37h16M44 48h16M70 48h16M44 59h16M70 59h16"/><path class="c s3" d="M96 26h6M96 48h6"/></svg><span>ferrytimes.example</span></button>
+    <button type="button" class="mini" data-mini="lantern.example" aria-label="Send a visit from lantern.example"><svg viewBox="0 0 112 76" aria-hidden="true"><path class="p" d="M0 0h112v76H0z"/><path class="kk" d="M56 8a13 15 0 0 1 0 30a13 15 0 0 1 0-30z"/><path class="c s4" d="M50 23h12"/><path class="g" d="M22 50h68M28 58h56M36 66h40"/></svg><span>lantern.example</span></button>
+    <button type="button" class="mini" data-mini="harbor.example" aria-label="Send a visit from harbor.example"><svg viewBox="0 0 112 76" aria-hidden="true"><path class="p" d="M0 0h112v76H0z"/><path class="q" d="M8 10h28v34H8zM42 10h28v34H42zM76 10h28v34H76z"/><path class="kk" d="M22 17l8 13H14zM56 16a8 8 0 0 1 0 16a8 8 0 0 1 0-16zM84 18h12v14H84z"/><path class="g" d="M10 54h16M44 54h20M78 54h14"/><path class="c s7" d="M10 64h12M44 64h12M78 64h12"/></svg><span>harbor.example</span></button>
+    <button type="button" class="mini" data-mini="kite.example" aria-label="Send a visit from kite.example"><svg viewBox="0 0 112 76" aria-hidden="true"><path class="q" d="M0 0h112v76H0z"/><path class="kk" d="M74 8l20 20-26 24-12-26z"/><path class="t" d="M68 52c-6 10-22 2-28 14"/><path class="l" d="M10 16h30M10 28h22"/><path class="c s6" d="M10 42h16"/></svg><span>kite.example</span></button>
+    <button type="button" class="mini" data-mini="quizevening.example" aria-label="Send a visit from quizevening.example"><svg viewBox="0 0 112 76" aria-hidden="true"><path class="kk" d="M0 0h112v76H0z"/><path class="w" d="M24 16h64M34 26h44"/><path class="p" d="M10 38h42v12H10zM60 38h42v12H60zM10 56h42v12H10z"/><path class="f s5" d="M60 56h42v12H60z"/></svg><span>quizevening.example</span></button>
+  </div>
+
+  <div class="say">
+    <h1>All your sites. <span>One nose.</span></h1>
+    <p class="loud">Open source analytics you run yourself.</p>
+    <p class="lede">bloodhog counts visitors, sources, sign-ups and sales for every site you have. You and your AI agents ask it the same questions. MIT licensed, all of it on GitHub.</p>
+    <div class="go">
+      <a class="button" href="https://github.com/nearbycoder/bloodhog">Get it on GitHub</a>
+      <a class="quiet" href="#install">or start it with Docker</a>
+    </div>
+    <div class="code" data-copy><pre tabindex="0" aria-label="Commands to start bloodhog"><code>git clone --branch production --single-branch \
+  https://github.com/nearbycoder/bloodhog.git
+cd bloodhog
+docker compose up -d</code></pre><button type="button" class="copy" hidden>Copy</button></div>
+  </div>
+
+  <div class="den">
+    <svg class="hog" viewBox="-6 -2 76 70" role="img" aria-label="A red hog whose head is a drop of blood, smelling the drops that fall from the websites">
+      <path class="skin" d="M32 2.5C34.5 10 40.5 14.8 46 19.8C49.3 16.6 54 14.6 59.2 14.6C60.3 14.6 61 15.6 60.7 16.7C59.3 23.3 57 28.3 53.3 31.8C54.7 35 55.4 38.4 55.4 41.8C55.4 53.3 45.2 61.5 32 61.5C18.8 61.5 8.6 53.3 8.6 41.8C8.6 38.4 9.3 35 10.7 31.8C7 28.3 4.7 23.3 3.3 16.7C3 15.6 3.7 14.6 4.8 14.6C10 14.6 14.7 16.6 18 19.8C23.5 14.8 29.5 10 32 2.5Z"/>
+      <g class="eyes"><path class="white" d="M17.3 25.6L26.3 29.8A4.7 4.7 0 0 1 17.3 25.6ZM46.7 25.6L37.7 29.8A4.7 4.7 0 0 0 46.7 25.6Z"/></g>
+      <g class="snout"><path class="white" d="M25.5 35H38.5A10 10 0 0 1 38.5 55H25.5A10 10 0 0 1 25.5 35Z"/><rect class="hole" x="23" y="40" width="5.2" height="10" rx="2.6"/><rect class="hole" x="35.8" y="40" width="5.2" height="10" rx="2.6"/></g>
+    </svg>
+    {{flight}}
+    <p class="scent" aria-hidden="true"></p>
+  </div>
+</section>
+
+<section class="compare paper scene" id="compare" data-tone="paper">
+  <div class="ground"></div>
+  <div class="stage">
+    <div class="words">
+      <h2>Put eight sites on one chart.</h2>
+      <p>Pick up to eight, and each keeps its colour. Switch to growth when a small one stands beside a large one.</p>
+    </div>
+    <figure class="chart" data-fig="chart">
+      <div class="tools">
+        <ul class="chips">
+{{chips}}
+        </ul>
+        <div class="switch" role="group" aria-label="Scale">
+          <button type="button" aria-pressed="true" data-scale="same">Same scale</button>
+          <button type="button" aria-pressed="false" data-scale="growth">Growth</button>
+        </div>
+      </div>
+      <div class="plot">
+        <ol class="ys" aria-hidden="true"><li>240</li><li>180</li><li>120</li><li>60</li><li>0</li></ol>
+        <div class="area">
+          <svg viewBox="0 0 1000 400" preserveAspectRatio="none" role="img" aria-label="Views a day of six invented sites over 28 days. Ferry Times and Fieldnotes lead.">{{lines}}</svg>
+          <i class="hair" hidden></i>
+          <input type="range" min="0" max="27" value="27" aria-label="Day to read" class="reader">
+        </div>
+        <ol class="ends" aria-hidden="true"></ol>
+        <p class="xs" aria-hidden="true"><span>Dec 3</span><span>Dec 10</span><span>Dec 17</span><span>Dec 24</span><span class="day">Today</span></p>
+      </div>
+      <figcaption><b class="what">Views in 28 days.</b> Invented sites, real answers: 57,985 made-up events went into a bloodhog server, and it counted these. <span class="rest">Today is not over, so its line is dashed.</span></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="world ink scene" id="map" data-tone="ink">
+  <div class="ground"></div>
+  <div class="stage">
+    <div class="words">
+      <h2>Where they are. Not who.</h2>
+      <p>The server looks countries up in a table of its own. It asks no outside service and does not store the address.</p>
+    </div>
+    <figure class="atlas" data-fig="map">
+      {{map}}
+      <figcaption>
+        <p class="spot"><b>1,649</b> <span>visitors in 28 days</span></p>
+        <ol class="lands">{{lands}}</ol>
+        <p class="fine">Sample data, countries invented.</p>
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="ask paper scene" id="ask" data-tone="paper">
+  <div class="ground"></div>
+  <div class="stage">
+    <h2>Same visits. Next question.</h2>
+    <ol class="asks" hidden></ol>
+    <div class="reports">
+      <article class="report" data-fig="sources"><h3>Where do they come from?</h3><p>Referrers, channels and campaigns, for one site or all of them. A sign-up counts for the source that began the visit.</p><div class="fig">{{sources}}<p class="fine">Fieldnotes, visitors by source, 28 days. A person can come from two.</p></div></article>
+      <article class="report" data-fig="funnel"><h3>Where do they stop?</h3><p>Name the steps in order. Here one drop is one visitor, and the faded ones went no further.</p><div class="fig">{{funnel}}<p class="fine">Harbor Shop, 28 days. 169 still have time to finish, and the report says so.</p></div></article>
+      <article class="report" data-fig="kept"><h3>Do they come back?</h3><p>Each row is the people who first came in one week. A week that is not over stays empty instead of showing a low number.</p><div class="fig">{{kept}}<p class="fine">Fieldnotes, share that came back in the weeks after.</p></div></article>
+      <article class="report" data-fig="money"><h3>What did they pay?</h3><p>Send a purchase with its amount. Orders are counted once, refunds come off, and currencies are never added together.</p><div class="fig"><p class="sum"><b>11,957 EUR</b> 131 orders, 97 buyers</p>{{money}}<p class="fine">Harbor Shop, 28 days. One drop is 20 EUR.</p></div></article>
+      <article class="report" data-fig="errors"><h3>What broke?</h3><p>Errors that have one cause become one line, with the people and the sites it hit.</p><div class="fig cause-fig">{{errors}}</div></article>
+    </div>
+  </div>
+</section>
+
+<section class="agents ink scene" id="agents" data-tone="ink">
+  <div class="ground"></div>
+  <div class="stage">
+    <div class="words">
+      <h2>Your agent has the same nose.</h2>
+      <p>The MCP server, the REST API and the command line run the same operations, and count like the pages. Answers are short tables that say what was left out.</p>
+      <p>A token for an agent reads reports. It cannot see single people unless you allow it.</p>
+      <div class="code" data-copy><pre tabindex="0" aria-label="Command that connects Claude Code"><code>claude mcp add --transport http bloodhog \
+  https://stats.example.com/mcp \
+  --header "Authorization: Bearer THE-TOKEN"</code></pre><button type="button" class="copy" hidden>Copy</button></div>
+    </div>
+    <div class="talk" data-fig="talk">
+      <p class="you">Which of my sites grew this week, and where did the visitors come from?</p>
+      <div class="call"><p><b>overview</b> <code>{"sites": ["fieldnotes", "lantern", "harbor-shop", "quiz-evening"]}</code></p><pre>{{overview}}</pre></div>
+      <div class="call"><p><b>query</b> <code>{"kind": "web", "by": "referrer", "sites": ["quiz-evening"], "compare": "previous", "limit": 5}</code></p><pre>{{referrers}}</pre></div>
+      <p class="bot">Quiz Evening grew most: 37 visitors, up 8.8% on the week before. Google sent 15 of them, up from 11. Fieldnotes is up 4.2% to 346, Paper Lantern stood still, and Harbor Shop lost 3.7%.</p>
+      <p class="fine">Real answers of the tools to sample data. The words of the agent are an example.</p>
+    </div>
+  </div>
+</section>
+
+<section class="night ink scene" id="private" data-tone="ink">
+  <div class="ground"></div>
+  <div class="stage">
+    <svg class="big" viewBox="0 0 640 860" aria-hidden="true"><path d="M320 10C350 180 610 330 610 550A290 290 0 0 1 30 550C30 330 290 180 320 10Z"/></svg>
+    <ul class="shed" aria-label="Not stored"><li>203.0.113.7</li><li>Mozilla/5.0 (X11; Linux x86_64; rv:133.0)</li><li>cookie</li><li>?email=ann@example.com</li></ul>
+    <div class="inside" data-fig="night">
+      <h2>It forgets your visitors every night.</h2>
+      <p>By default, until somebody says yes, their id is good for one day. The secret that made it is deleted a day later, and then nobody can make that id again.</p>
+      <p>No cookies. No full address and no browser string on disk. Or choose to count views only, and follow nobody at all.</p>
+    </div>
+  </div>
+</section>
+
+<section class="install blood" id="install" data-tone="blood">
+  <div class="ground"></div>
+  {{edge}}
+  <div class="stage">
+    <div class="words">
+      <h2>One container. One file.</h2>
+      <p class="big-p">All events are in one SQLite file on your disk. Put a proxy with TLS in front and it takes events from the internet.</p>
+      <div class="go"><a class="button" href="https://github.com/nearbycoder/bloodhog">Get it on GitHub</a><a class="quiet" href="https://github.com/nearbycoder/bloodhog/blob/main/docs/self-hosting.md">Read the self-hosting guide</a></div>
+    </div>
+    <div class="code tall" data-copy><pre tabindex="0" aria-label="Commands to start bloodhog"><code>git clone --branch production --single-branch \
+  https://github.com/nearbycoder/bloodhog.git
+cd bloodhog
+docker compose up -d
+docker compose logs bloodhog | grep 'setup token'</code></pre><button type="button" class="copy" hidden>Copy</button><p>Then open <b>http://127.0.0.1:8080</b> in Chrome and enter the token.</p></div>
+    <dl class="facts">
+      <div><dt>105 MB</dt><dd>is about what 5 million made-up events took on a laptop, packed.</dd></div>
+      <div><dt>1 GB</dt><dd>of memory is enough to start, on amd64 or arm64.</dd></div>
+      <div><dt>On disk, then OK</dt><dd>A client hears "stored" only after the event is.</dd></div>
+    </dl>
+    <div class="pair">
+      <div>
+        <h3>Already on PostHog? Keep your code.</h3>
+        <p>bloodhog speaks the protocol of its SDKs. Change the key and the host. Tested with posthog-js and posthog-node.</p>
+        <div class="code"><pre tabindex="0" aria-label="How to point posthog-js at bloodhog"><code>posthog.init('KEY', {
+  api_host: 'https://stats.example.com'
+})</code></pre></div>
+        <p class="fine">bloodhog is not affiliated with or endorsed by PostHog.</p>
+      </div>
+      <div>
+        <h3>Written in Blood. Of course.</h3>
+        <p>The server, its pages and the small parts that run in the browser are written in <a href="https://blood.so">Blood</a>. The counter for your sites is 2.5 to 3.7 KB of JavaScript.</p>
+        <p>Open source under the MIT licence: read it, change it, run it for as many sites as you like.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="lacks paper" id="missing" data-tone="paper">
+  <div class="ground"></div>
+  <div class="stage">
+    <h2>What it does not do.</h2>
+    <ul>
+      <li><b>Feature flags</b><span>None. SDKs that ask get no flags.</span></li>
+      <li><b>Session replay</b><span>None. Recordings are thrown away.</span></li>
+      <li><b>Surveys and heatmaps</b><span>None.</span></li>
+      <li><b>SQL</b><span>None. Reports, breakdowns and filters instead.</span></li>
+      <li><b>OAuth for MCP</b><span>A token only, so clients that insist on OAuth cannot connect.</span></li>
+      <li><b>More than one server</b><span>One server, one copy. We expect it to be fine to about 25 million events and have not measured that.</span></li>
+    </ul>
+    <p class="age">It is also young. It passes its tests, but has not run for long on real servers, and its own pages were tested in Chrome only. Expect changes, and keep backups.</p>
+  </div>
+</section>
+
+<section class="end paper" id="coffee" data-tone="paper">
+  <div class="ground"></div>
+  <div class="stage">
+    <div class="words">
+      <h2>Free to the last drop.</h2>
+      <p>bloodhog is open source and costs nothing. If it is useful to you, a coffee keeps the person behind it awake.</p>
+      <div class="go"><a class="button" href="https://github.com/nearbycoder/bloodhog">Get it on GitHub</a><a class="button brown" href="https://buymeacoffee.com/nearbycoder">Buy me a coffee</a></div>
+    </div>
+    <div class="table">
+      <svg class="hog" viewBox="-6 -2 76 70" aria-hidden="true">
+        <path class="skin" d="M32 2.5C34.5 10 40.5 14.8 46 19.8C49.3 16.6 54 14.6 59.2 14.6C60.3 14.6 61 15.6 60.7 16.7C59.3 23.3 57 28.3 53.3 31.8C54.7 35 55.4 38.4 55.4 41.8C55.4 53.3 45.2 61.5 32 61.5C18.8 61.5 8.6 53.3 8.6 41.8C8.6 38.4 9.3 35 10.7 31.8C7 28.3 4.7 23.3 3.3 16.7C3 15.6 3.7 14.6 4.8 14.6C10 14.6 14.7 16.6 18 19.8C23.5 14.8 29.5 10 32 2.5Z"/>
+        <g class="eyes"><path class="white" d="M17.3 25.6L26.3 29.8A4.7 4.7 0 0 1 17.3 25.6ZM46.7 25.6L37.7 29.8A4.7 4.7 0 0 0 46.7 25.6Z"/></g>
+        <g class="snout"><path class="white" d="M25.5 35H38.5A10 10 0 0 1 38.5 55H25.5A10 10 0 0 1 25.5 35Z"/><rect class="hole" x="23" y="40" width="5.2" height="10" rx="2.6"/><rect class="hole" x="35.8" y="40" width="5.2" height="10" rx="2.6"/></g>
+      </svg>
+      <a class="cup" href="https://buymeacoffee.com/nearbycoder" aria-label="Buy me a coffee">{{last}}<svg viewBox="0 0 150 130" aria-hidden="true"><path class="handle" d="M112 42h10a20 20 0 0 1 0 42h-14"/><path class="china" d="M10 26h106v46a48 48 0 0 1-48 48H58a48 48 0 0 1-48-48Z"/><path class="brew" d="M20 34h86v6H20z"/></svg></a>
+    </div>
+  </div>
+  <footer>
+    <p class="who"><svg viewBox="0 0 64 64" aria-hidden="true">{{mark}}</svg><b>bloodhog</b> Open source, MIT licence.</p>
+    <nav aria-label="More"><a href="https://github.com/nearbycoder/bloodhog">GitHub</a><a href="https://github.com/nearbycoder/bloodhog/blob/main/docs/install.md">Install</a><a href="https://github.com/nearbycoder/bloodhog/blob/main/docs/self-hosting.md">Self-hosting</a><a href="https://github.com/nearbycoder/bloodhog/blob/main/SECURITY.md">Security</a><a href="https://blood.so">Blood</a><a href="https://buymeacoffee.com/nearbycoder">Buy me a coffee</a><a href="https://app.bloodhog.com">Sign in</a></nav>
+    <p class="fine">An independent project, not affiliated with or endorsed by PostHog. This page sets no cookies. It counts visits and clicks anonymously, with bloodhog of course.</p>
+  </footer>
+</section>
+</main>
+</body>
+</html>

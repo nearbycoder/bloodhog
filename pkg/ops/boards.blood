@@ -50,6 +50,8 @@ pub fn Boards.read(b: view Boards, d: view Desk, s: view store.Store, who: core.
 /// Everything the numbers depend on, but the events.
 priv fn board_key(at: Picked, plan: core.Plan) -> str {
     let out = plan.tag.clone()
+    // They are part of the answer, and not everybody gets the same.
+    for n in at.notes { out.push(" $n") }
     for i in 0..at.sites.len() { out.push(" ${at.datasets[i].id} ${std.text.show(at.datasets[i].id_mode)} ${at.sites[i].zone} ${std.text.show(at.sites[i].goals)}") }
     out
 }
