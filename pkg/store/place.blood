@@ -12,6 +12,8 @@ priv enum Fate {
     Duplicate
     /// Will never be stored, and why.
     Dropped(str)
+    /// The same, but the database is what refused it.
+    Failed(str)
 }
 
 /// Everything the writer keeps besides its connection.
@@ -23,6 +25,8 @@ priv struct State {
     dedupe: Dedupe
     /// The id of the next row of `hot`.
     next_hot: i64
+    /// See `Options.max_cached`.
+    max_cached: u64
 }
 
 /// One row of `hot` holds many events, up to about this many bytes.
@@ -30,7 +34,7 @@ priv const HOT_CHUNK: u64 = 262_144
 
 priv const OLDEST_TS: i64 = 946_684_800_000
 
-priv fn load_state(mut c: Conn, sip: std.crypto.SipKey) -> State needs { std.sys.Fs, std.sys.Random } fails { core.Error } {
+priv fn load_state(mut c: Conn, sip: std.crypto.SipKey, max_cached: u64) -> State needs { std.sys.Fs, std.sys.Random } fails { core.Error } {
     let secret = meta_get(mut c, "secret")? ?? []
     if secret.len() != 32 {
         secret = random_bytes(32)?
@@ -46,15 +50,29 @@ priv fn load_state(mut c: Conn, sip: std.crypto.SipKey) -> State needs { std.sys
         folk: Folk { secret: key, moved: [], counts: Map.new() },
         dedupe: load_dedupe(mut c)?,
         next_hot: std.num.max(top_hot, meta_int(mut c, "flushed_to")?) + 1,
+        max_cached,
+    }
+}
+
+/// Throws the largest books away until the rest is small enough. Only between two transactions: inside one, a book
+/// knows ids, counts and visits that are not in the file yet.
+priv fn shed_books(mut s: State) {
+    loop {
+        let sum: u64 = 0
+        let largest: u64 = 0
+        for i in 0..s.books.len() {
+            sum += book_bytes(s.books[i])
+            if book_bytes(s.books[i]) > book_bytes(s.books[largest]) { largest = i }
+        }
+        if sum <= s.max_cached { return }
+        let _ = s.books.try_remove(largest)
+        s.book_at.clear()
+        for i in 0..s.books.len() { s.book_at.insert(s.books[i].dataset, i) }
     }
 }
 
 priv fn book_of(mut c: Conn, mut s: State, dataset: u32) -> u64 needs { std.sys.Fs } fails { core.Error } {
-    if s.book_at.lookup(dataset) is .Some(at) {
-        if !is_large(s.books[at]) { return at }
-        s.books[at] = load_book(mut c, dataset, s.sip)?
-        return at
-    }
+    if s.book_at.lookup(dataset) is .Some(at) { return at }
     let b = load_book(mut c, dataset, s.sip)?
     s.books.push(b)
     s.book_at.insert(dataset, s.books.len() - 1)
@@ -85,6 +103,7 @@ priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u6
     let touched = Set.new<u64>()
     let chunk = std.bytes.Bytes.new()
     let one = std.bytes.Bytes.new()
+    let brought: u64 = 0
     for i in from..to {
         let found = try book_of(mut c, mut s, items[i].row.dataset)
         if found is .Err(e) && e.code == .NotFound {
@@ -94,7 +113,13 @@ priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u6
         let at = found?
         let _ = touched.insert(at)
         if s.books[at].mode == .Views { forget_ids(mut items[i].row.event) }
+        let had = s.books[at].traits
         let fate = place_one(mut c, mut s.books[at], mut s.folk, s.dedupe, mut items[i].row)?
+        brought += std.num.max(s.books[at].traits, had) - had
+        if brought > s.max_cached / 2 {
+            for k in 0..s.books.len() { forget_traits(mut s.books[k]) }
+            brought = 0
+        }
         match fate {
             .Stored => {
                 count_one(mut s.folk, items[i].row.dataset, "stored")
@@ -106,7 +131,7 @@ priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u6
             },
             .Duplicate => count_one(mut s.folk, items[i].row.dataset, "duplicate"),
             .Dropped(why) => count_one(mut s.folk, items[i].row.dataset, "dropped: $why"),
-            .Open => {},
+            .Open | .Failed(_) => {},
         }
         fates.push(fate)
     }
@@ -159,6 +184,7 @@ priv fn place_one(mut c: Conn, mut b: Book, mut f: Folk, d: Dedupe, mut row: cor
     ids.session = visit_of(mut c, mut b, mut f, e, ids.aid)?
     let (name, over) = name_id(mut b, e.name, e.ts)
     ids.name = name
+    ids.spelled = over
     if over { count_one(mut f, b.dataset, "event name past the first $MAX_NAMES") }
     for p in e.props {
         let id = prop_id(mut b, p.key, p.value, e.ts)

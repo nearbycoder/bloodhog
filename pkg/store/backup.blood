@@ -68,7 +68,7 @@ priv fn unpin(s: view Store) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.
 priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { core.Error } {
     let source = std.sys.Fs.open(from, .Read) catch { e => fail io_error(e) }
     defer std.sys.Fs.close_quiet(move source)
-    let target = std.sys.Fs.open(to, .Truncate) catch { e => fail io_error(e) }
+    let target = open_private(to, .Truncate)?
     defer std.sys.Fs.close_quiet(move target)
     let size = std.sys.Fs.size(source) catch { e => fail io_error(e) }
     let at: u64 = 0

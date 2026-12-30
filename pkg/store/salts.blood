@@ -64,7 +64,7 @@ priv fn put_salts(mut all: Vec<DaySalt>, next: Vec<DaySalt>, path: str) needs { 
     let part = "$path.part"
     {
         // Whoever reads this file can link the ids of a day to addresses.
-        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .Truncate, 0o600) catch { e => fail io_error(e) }
+        let fd = open_private(part, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, std.bytes.of_str(text)) catch { e => fail io_error(e) }
         std.sys.Fs.sync(fd, .Stable) catch { e => fail io_error(e) }

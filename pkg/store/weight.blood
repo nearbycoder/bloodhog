@@ -1,0 +1,67 @@
+/// How much memory the writer's books take. Clients choose how long texts are, so a number of entries says little.
+namespace store
+
+/// What a text takes besides its place in a table.
+priv fn text_cost(s: str) -> u64 { if s.is_empty() { 0 } else { s.len() + 16 } }
+
+/// `n` rows of `row` bytes in a table that finds them by key, with the room it keeps for more.
+priv fn table_cost(n: u64, row: u64) -> u64 { n * (row + row / 2 + 24) }
+
+/// About how many bytes a book holds.
+priv fn book_bytes(b: Book) -> u64 {
+    let key = std.mem.size_of<str>()
+    b.texts + b.traits
+        + table_cost(b.names.len(), std.mem.size_of<Name>() + key)
+        + table_cost(b.props.len(), std.mem.size_of<PropKey>() + key)
+        + table_cost(b.actors.len(), std.mem.size_of<Known>() + key)
+        + table_cost(b.actor_at.len(), 16)
+        + table_cost(b.users.len(), 8)
+        + table_cost(b.groups.len(), std.mem.size_of<GroupInfo>() + key)
+        + table_cost(b.visits.len(), std.mem.size_of<Held>() + 8)
+        + table_cost(b.visit_at.len(), key + 8)
+}
+
+priv fn person_cost(p: Person) -> u64 {
+    let n = table_cost(1, std.mem.size_of<Person>() + 4)
+    for t in p.traits { n += std.mem.size_of<Trait>() + text_cost(t.key) + t.value.text_bytes() + 16 }
+    n
+}
+
+/// The same for the texts of a visit, which grow while its events come in.
+priv fn visit_cost(v: Visit) -> u64 {
+    let s: view core.Session = v.of
+    let x: view core.Entry = s.entry
+    text_cost(s.host) + text_cost(s.exit) + text_cost(s.country) + text_cost(s.browser) + text_cost(s.os) + text_cost(s.device_type) + text_cost(s.release)
+        + text_cost(x.referrer) + text_cost(x.utm_source) + text_cost(x.utm_medium) + text_cost(x.utm_campaign) + text_cost(x.utm_term)
+        + text_cost(x.utm_content) + text_cost(x.click) + text_cost(x.landing) + text_cost(x.channel)
+}
+
+/// Every change of these four tables goes through here, so that `texts` and `traits` stay true.
+priv fn put_owner(mut owners: Map<u32, Person>, mut sum: u64, id: u32, move p: Person) {
+    drop_owner(mut owners, mut sum, id)
+    sum += person_cost(p)
+    owners.insert(id, move p)
+}
+
+priv fn drop_owner(mut owners: Map<u32, Person>, mut sum: u64, id: u32) {
+    if owners.get_view(id) is .Some(old) { sum -= person_cost(old) }
+    let _ = owners.remove(id)
+}
+
+priv fn put_visit(mut b: Book, id: u64, move h: Held) {
+    b.texts += visit_cost(h.visit) + h.key.len() + 16
+    b.visits.insert(id, move h)
+}
+
+priv fn put_visit_at(mut b: Book, name: str, id: u64) {
+    if b.visit_at.get_cloned_str(name) is .None { b.texts += text_cost(name) }
+    b.visit_at.insert(name.clone(), id)
+}
+
+/// Properties are written as soon as they change, so they can be forgotten at any time. One small event can bring in
+/// megabytes of them.
+priv fn forget_traits(mut b: Book) {
+    b.persons = Map.new()
+    b.group_props = Map.new()
+    b.traits = 0
+}

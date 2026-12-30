@@ -112,16 +112,21 @@ priv fn take_events(app: view App, req: http.Request, r: wire.Request) -> wire.R
     for id in sets {
         let events = [a.event.clone() for a in batch.accepted if a.dataset == id]
         let ids = [(e.uuid.text(), e.name.clone()) for e in events]
-        let got = app.store.ingest(store.Batch { dataset: id, events }) catch { e => return not_stored(e) }
-        for d in got.dropped {
-            batch.dropped.push(wire.Dropped { uuid: ids[d.at].0.clone(), event: ids[d.at].1.clone(), reason: .Malformed })
-        }
+        let got = app.store.ingest(store.Batch { dataset: id, events }) catch { e => return not_stored(app, e) }
+        for d in got.dropped { batch.dropped.push(told(door.site.slug, d, ids[d.at].0, ids[d.at].1)) }
     }
     batch.reply(r)
 }
 
+/// An event the store did not take, as the client hears it. When nothing is wrong with the event, the log says why.
+priv fn told(site: str, d: store.Drop, uuid: str, event: str) -> wire.Dropped needs { std.Log } {
+    if d.failed { std.Log.error("an event of $site cannot be stored: ${d.why}") }
+    wire.Dropped { uuid: uuid.clone(), event: event.clone(), reason: if d.failed { .NotStored } else { .Malformed } }
+}
+
 /// Whatever went wrong, the client still has the events and should come back with them.
-priv fn not_stored(e: core.Error) -> wire.Reply needs { std.Log } {
+priv fn not_stored(app: view App, e: core.Error) -> wire.Reply needs { std.Log } {
+    if e.code is .DiskFull { app.pulse.trip("the disk is full") }
     if !(e.code is .Busy) { std.Log.error("events not stored: ${e.message}. ${e.fix}") }
     wire.busy(if e.code is .DiskFull { 30 } else { 5 })
 }
@@ -137,7 +142,7 @@ priv fn read_events(app: view App, req: http.Request, r: wire.Request) -> Result
     } }
     let .Some(door) = open_door(app.store, envelope.key) else { return .Err(wire.unknown_key()) }
     let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
-    let salts = salts_of(app.store, door.site.slug) catch { e => return .Err(not_stored(e)) }
+    let salts = salts_of(app.store, door.site.slug) catch { e => return .Err(not_stored(app, e)) }
     let fresh = seed() catch { _ => return .Err(wire.busy(5)) }
     let target = wire.Target {
         main: door.main.clone(),

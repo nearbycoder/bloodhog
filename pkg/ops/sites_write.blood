@@ -12,7 +12,7 @@ pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: 
             add_preset(mut edit, [g.name.clone() for g in site.goals])?
             stays_visible(who, site, edit)?
             s.update_site(who.who, a.site, a.env, edit)?
-            changed(d, s, a.site, "updated ${a.site}")?
+            changed(d, s, who, a.site, "updated ${a.site}")?
         }
         .Archive => {
             s.archive_site(who.who, a.site, true)?
@@ -88,7 +88,7 @@ priv fn create_site(d: view Desk, s: view store.Store, who: core.Access, a: core
     if !who.sees(blank) { fail core.Error.new(.Forbidden, "this token may not see a site '${a.site}', so it may not create it", "its sites are ${std.text.join([r.text() for r in who.sites], ", ")}. Use one of those tags or names, or ask an owner for a token with sites *") }
     add_preset(mut edit, [])?
     let _ = s.create_site(who.who, a.site, edit)?
-    changed(d, s, a.site, "created ${a.site}")?
+    changed(d, s, who, a.site, "created ${a.site}")?
 }
 
 priv fn add_preset(mut edit: core.SiteEdit, have: Vec<str>) fails { core.Error } {
@@ -107,10 +107,10 @@ priv fn stays_visible(who: core.Access, site: core.Site, edit: core.SiteEdit) fa
 }
 
 /// The site as it is now, after a change that already happened.
-priv fn changed(d: view Desk, s: view store.Store, slug: str, head: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn changed(d: view Desk, s: view store.Store, who: core.Access, slug: str, head: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let all = s.catalog()
     let .Some(x) = all.sites.find({ y => y.slug == slug }) else { return core.Answer { head: head.clone() } }
-    core.Answer { head: "$head. It is now:", ..one_site(d, s, all, x)? }
+    core.Answer { head: "$head. It is now:", ..one_site(d, s, who, all, x)? }
 }
 
 priv fn delete_preview(d: view Desk, s: view store.Store, all: store.Catalog, slug: str, what: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

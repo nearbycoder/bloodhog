@@ -5,19 +5,19 @@ namespace store
 pub const LINK_PROP: str = "link_id"
 
 /// Turns a checked plan into the engine's question about `datasets`, in that order. Takes the events in
-/// memory out of `snap`, so call it once for each snapshot; `provide { StoredShelf(snap) }` has the rest.
+/// memory and the people out of `snap`, so call it once for each snapshot; `provide { StoredShelf(snap) }` has the rest.
 pub fn Store.ask(s: view Store, mut snap: Snapshot, datasets: Vec<u32>, plan: core.Plan, memory: u64 = 268_435_456) -> engine.Ask needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let seed = std.bytes.load_u64_le(random_bytes(8)?, 0)
     let fresh = std.mem.replace<Vec<engine.Fresh>>(mut snap.fresh, [])
+    let crowds = std.mem.replace<Vec<People>>(mut snap.people, [])
     let members = std.SecureMap.new<str, u32>() catch { _ => fail core.Error.new(.Internal, "the system gives no random numbers", "check the host") }
     let link = if plan.kind is .Overlap { link_of(s, datasets)? } else { "" }
     let parts: Vec<engine.Part> = []
     for d in datasets {
         let (site, dataset, zone) = s.held.with { mut h => place_of(h, d) } ?? { fail core.Error.new(.NotFound, "no dataset $d", "sites lists the sites") }
-        let people: Vec<People> = [p.clone() for p in snap.people if p.dataset == d]
-        if people.is_empty() { fail core.Error.new(.Internal, "the snapshot lacks dataset $d", "report this") }
+        let .Some(at) = crowds.find_index({ p => p.dataset == d }) else { fail core.Error.new(.Internal, "the snapshot lacks dataset $d", "report this") }
         let segments = [g.clone() for g in snap.segments if g.dataset == d]
-        let r = snap.conn.with { mut c => try read_part(mut c, dataset, site, plan.zone ?? zone, people[0], segments, plan) }
+        let r = snap.conn.with { mut c => try read_part(mut c, dataset, site, plan.zone ?? zone, crowds[at], segments, plan, memory) }
         let part = r?
         if !link.is_empty() {
             let m = snap.conn.with { mut c => try read_members(mut c, d, part.people.len(), mut members) }
@@ -46,7 +46,7 @@ priv fn link_name(h: Shelves, dataset: u32) -> str {
     match h.catalog.datasets.find({ x => x.id == dataset }) { .Some(d) => h.links.lookup(d.site) ?? "", .None => "" }
 }
 
-priv fn read_part(mut c: Conn, dataset: core.Dataset, site: core.Site, zone: core.Zone, crowd: People, segments: Vec<engine.Segment>, plan: core.Plan) -> engine.Part needs { std.sys.Fs } fails { core.Error } {
+priv fn read_part(mut c: Conn, dataset: core.Dataset, site: core.Site, zone: core.Zone, crowd: People, segments: Vec<engine.Segment>, plan: core.Plan, memory: u64) -> engine.Part needs { std.sys.Fs } fails { core.Error } {
     let people = [if p == 0 { engine.HIDDEN } else { p } for p in crowd.person]
     // An event of id 0 has no person; the engine never asks for it.
     let trimmed = conn_int(mut c, "SELECT trimmed FROM dataset WHERE id=?", [int(dataset.id.to_i64())])?
@@ -57,7 +57,7 @@ priv fn read_part(mut c: Conn, dataset: core.Dataset, site: core.Site, zone: cor
     for r in conn_rows(mut c, "SELECT name FROM group_type WHERE site=(SELECT site FROM dataset WHERE id=?) ORDER BY slot", [int(dataset.id.to_i64())])? { groups.push(as_text(r[0])) }
     let outside: Vec<engine.Outside> = []
     let wanted = engine.outside_fields(plan, site)?
-    for field in wanted { outside.push(read_outside(mut c, dataset.id, field, groups, crowd.person.len())?) }
+    for field in wanted { outside.push(read_outside(mut c, dataset.id, field, groups, crowd.person.len(), memory)?) }
     engine.Part { dataset: dataset.clone(), site: site.clone(), zone: zone.clone(), segments: segments.clone(), names, keys, groups, people, old, outside }
 }
 
@@ -72,13 +72,27 @@ priv fn texts_of(mut c: Conn, sql: str, dataset: u32) -> Vec<str> needs { std.sy
 }
 
 /// Values and the place of each of them, plus 1.
-priv struct Values { list: Vec<core.Value>, at: Map<str, u32> }
+priv struct Values {
+    list: Vec<core.Value>
+    at: Map<str, u32>
+    bytes: u64
+    /// Of all of these. A person can have megabytes of properties, so this is checked while they are read.
+    memory: u64
+}
 
-priv fn code_of(mut v: Values, value: core.Value) -> u32 {
+priv fn hold_value(mut v: Values, value: core.Value) -> u32 fails { core.Error } {
+    v.bytes += engine.OUTSIDE_VALUE + value.text_bytes()
+    if v.bytes > v.memory { fail engine.too_big(v.memory) }
+    v.list.push(value.clone())
+    v.list.len().to_u32()
+}
+
+priv fn code_of(mut v: Values, value: core.Value) -> u32 fails { core.Error } {
     let key = value.to_json()
     if v.at.lookup(key) is .Some(code) { return code }
-    v.list.push(value.clone())
-    let code = v.list.len().to_u32()
+    // The text is there twice while this reads.
+    v.bytes += engine.OUTSIDE_VALUE + key.len()
+    let code = hold_value(mut v, value)?
     v.at.insert(key, code)
     code
 }
@@ -89,32 +103,31 @@ priv fn put_code(mut codes: Vec<u32>, id: u32, code: u32) {
 }
 
 /// The value of `field` for each id. `len` is one more than the highest id there can be.
-priv fn read_outside(mut c: Conn, dataset: u32, field: core.Field, groups: Vec<str>, len: u64) -> engine.Outside needs { std.sys.Fs } fails { core.Error } {
+priv fn read_outside(mut c: Conn, dataset: u32, field: core.Field, groups: Vec<str>, len: u64, memory: u64) -> engine.Outside needs { std.sys.Fs } fails { core.Error } {
     let codes: Vec<u32> = Vec.filled<u32>(len, 0)
-    let v = Values { list: [], at: Map.new() }
+    let v = Values { list: [], at: Map.new(), bytes: 0, memory }
     match field {
         .Person(name) => conn_each<core.Error>(mut c, "SELECT id, props FROM person WHERE id>=? AND id<?", range_of(dataset)) { st =>
-            if trait_in(as_bytes(cell(st, 1)?), name)? is .Some(value) { put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, value)) }
+            if trait_in(as_bytes(cell(st, 1)?), name)? is .Some(value) { put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, value)?) }
             true
         }?,
         .Group(kind) => {
             let slot = groups.find_index({ g => g == kind }) ?? core.GROUP_SLOTS
             conn_each<core.Error>(mut c, "SELECT id, key FROM grp WHERE id>=? AND id<? AND slot=?", slot_range(dataset, slot)) { st =>
-                put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, .Str(as_text(cell(st, 1)?))))
+                put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, .Str(as_text(cell(st, 1)?)))?)
                 true
             }?
         }
         .GroupProp { kind, name } => {
             let slot = groups.find_index({ g => g == kind }) ?? core.GROUP_SLOTS
             conn_each<core.Error>(mut c, "SELECT id, props FROM grp WHERE id>=? AND id<? AND slot=?", slot_range(dataset, slot)) { st =>
-                if trait_in(as_bytes(cell(st, 1)?), name)? is .Some(value) { put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, value)) }
+                if trait_in(as_bytes(cell(st, 1)?), name)? is .Some(value) { put_code(mut codes, low_id(as_int(cell(st, 0)?)), code_of(mut v, value)?) }
                 true
             }?
         }
         // Raw ids are all different, so no table of the ones seen.
         .Column(_) => conn_each<core.Error>(mut c, "SELECT id, text FROM actor WHERE id>=? AND id<?", range_of(dataset)) { st =>
-            v.list.push(.Str(as_text(cell(st, 1)?)))
-            put_code(mut codes, low_id(as_int(cell(st, 0)?)), v.list.len().to_u32())
+            put_code(mut codes, low_id(as_int(cell(st, 0)?)), hold_value(mut v, .Str(as_text(cell(st, 1)?)))?)
             true
         }?,
         .Prop(_) => {},

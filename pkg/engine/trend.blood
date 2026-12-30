@@ -7,9 +7,6 @@ priv struct Sum { n: u64, money: i64, real: f64, low: f64, high: f64, whole: boo
 
 priv const NO_SUM: Sum = Sum { n: 0, money: 0, real: 0.0, low: 0.0, high: 0.0, whole: true }
 
-@derive(Copy)
-priv struct Sample { cell: u32, x: f64 }
-
 /// What was measured in one range. A cell is `series * periods + period`.
 priv struct Tally {
     periods: u64
@@ -18,7 +15,7 @@ priv struct Tally {
     whole: Uniq
     counts: Vec<u64>
     sums: Vec<Sum>
-    samples: Vec<Sample>
+    samples: Samples
 }
 
 /// Which series there are. Shared by both ranges of a comparison.
@@ -70,7 +67,7 @@ priv fn fill_cash(mut n: Names, code: u64, currency: str) {
 
 priv fn tally(mut r: Reader, ask: Ask, axis: Axis, use: Vec<bool>, earlier: bool, mut names: Names, mut notes: Vec<str>) -> Tally needs { Shelf } fails { core.Error } {
     let p = ask.plan
-    let t = Tally { periods: if earlier { 1 } else { axis.buckets.len() }, users: Uniq.new(), whole: Uniq.new(), counts: [], sums: [], samples: [] }
+    let t = Tally { periods: if earlier { 1 } else { axis.buckets.len() }, users: Uniq.new(), whole: Uniq.new(), counts: [], sums: [], samples: Samples.new() }
     let actor: core.Actor = if p.measure is .Sessions { .Session } else { p.actor.clone() }
     let crowd = new_crowd(actor)
     let silent = false
@@ -129,7 +126,7 @@ priv fn split_by(mut r: Reader, ask: Ask, part: Part, visits: Visits, by: Option
     match by { .Some(look) => split(mut r, ask, part, visits, look, mut words)?, .None => fill_codes(mut r.codes, r.pick.len(), 0) }
 }
 
-priv fn tally_size(t: Tally) -> u64 { t.users.size() + t.whole.size() + t.counts.len() * 8 + t.sums.len() * 48 + t.samples.len() * 16 }
+priv fn tally_size(t: Tally) -> u64 { t.users.size() + t.whole.size() + t.counts.len() * 8 + t.sums.len() * 48 + t.samples.size() }
 
 priv const MAX_CELLS: u64 = 4_294_967_295
 
@@ -169,7 +166,7 @@ priv fn count_events(r: Reader, names: Names, mut t: Tally) fails { core.Error }
 
 priv fn add_value(mut t: Tally, stat: core.Stat, cell: u64, x: f64, money: i64) {
     if stat is .Percentile(_) {
-        t.samples.push(Sample { cell: cell.to_u32(), x })
+        t.samples.add(cell.to_u32(), x)
         return
     }
     if t.sums.len() <= cell { grow_to(mut t.sums, cell + 1, NO_SUM) }
@@ -233,7 +230,7 @@ priv fn numbers(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look)
                 let code = code32.to_u64()
                 if r.memo[code] == 0 {
                     r.memo[code] = 1
-                    known[code] = look_value(r, part, visits, look, code)?.number() ?? std.f64.NAN
+                    known[code] = look_value(r, part, visits, look, code).number() ?? std.f64.NAN
                 }
                 out.push(known[code])
             }
@@ -418,45 +415,4 @@ priv fn stat_cell(x: f64, whole: bool, money: bool, currency: str) -> core.Cell 
     if x.is_nan() { return .Empty }
     if money { return .Cash(core.Money { minor: (x + 0.5).floor().to_i64(), currency: currency.clone() }) }
     if whole && is_whole(x) { .Int(x.to_i64()) } else { .Real(x) }
-}
-
-/// Percentile `p` of each place, between the two nearest samples when it falls between them. NaN without samples.
-priv fn percentiles(samples: Vec<Sample>, stored: u64, slots: Vec<u32>, periods: u64, size: u64, p: u8, mut whole: Vec<bool>) -> Vec<f64> {
-    let ends: Vec<u64> = Vec.filled<u64>(size + 1, 0)
-    for s in samples { if place_of(slots, stored, periods, s.cell.to_u64()) is .Some(at) { ends[at + 1] += 1 } }
-    for i in 1..ends.len() { ends[i] += ends[i - 1] }
-    let keys: Vec<u64> = Vec.filled<u64>(ends[size], 0)
-    let next = ends.clone()
-    for s in samples {
-        let .Some(at) = place_of(slots, stored, periods, s.cell.to_u64()) else { continue }
-        keys[next[at]] = sort_key(s.x)
-        next[at] += 1
-        if !is_whole(s.x) { whole[at] = false }
-    }
-    let out: Vec<f64> = []
-    for i in 0..size {
-        let some = keys.slice(ends[i], ends[i + 1])
-        some.sort()
-        out.push(percentile(some, p))
-    }
-    out
-}
-
-priv const SIGN: u64 = 1 << 63
-
-/// An integer that sorts like the float.
-priv fn sort_key(x: f64) -> u64 {
-    let bits = x.to_bits()
-    if bits & SIGN == 0 { bits | SIGN } else { bits ^ std.u64.MAX }
-}
-
-priv fn from_key(k: u64) -> f64 { std.f64.from_bits(if k & SIGN == 0 { k ^ std.u64.MAX } else { k ^ SIGN }) }
-
-priv fn percentile(sorted: Vec<u64>, p: u8) -> f64 {
-    if sorted.is_empty() { return std.f64.NAN }
-    let at = p.to_u64() * (sorted.len() - 1)
-    let low = from_key(sorted[at / 100])
-    if at % 100 == 0 { return low }
-    let high = from_key(sorted[at / 100 + 1])
-    low + (high - low) * (at % 100).to_f64() / 100.0
 }

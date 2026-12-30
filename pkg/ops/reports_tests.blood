@@ -140,3 +140,30 @@ test "a report stops at its deadline and its memory" {
         assert code_of(try small.query(s, admin(), core.Query { kind: .Trend })) == "too_expensive"
     }
 }
+
+test "names past the cap are counted together, said to be, and found one by one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let shop = make(d, s, "shop", "apps", ["done=finish"])?
+        put(s, shop, [event(1, "(other)", "ann", NOON - 9_000)])?
+        // Only a name so far.
+        assert !note(d.schema(s, admin(), core.SchemaArgs {})?, "past the first")
+        put(s, shop, [event(100 + n, "junk $n", "eve", NOON - 8_000) for n in 1..store.MAX_NAMES])?
+        put(s, shop, [event(2, "finish", "ann", NOON - 7_000), event(4, "finish", "bob", NOON - 6_000), event(3, "start", "ann", NOON - 7_500)])?
+        let names = d.schema(s, admin(), core.SchemaArgs { limit: 5 })?
+        assert names.rows[0][0].text() == "(other)" && names.rows[0][1].text() == "4"
+        assert note(names, "4 events have a name past the first 5000")
+        let q = core.Query { kind: .Trend, sites: ["shop"], events: ["finish", "@done", "start"], measure: "events", interval: .Total }
+        let a = d.query(s, admin(), q)?
+        assert row(a, "finish") == "finish|2" && row(a, "@done") == "@done|2" && row(a, "start") == "start|1"
+        let steps = d.query(s, admin(), core.Query { kind: .Funnel, sites: ["shop"], events: ["start", "@done"] })?
+        assert [r[2].text() for r in steps.rows] == ["1", "1"]
+        let one = d.schema(s, admin(), core.SchemaArgs { event: .Some("finish") })?
+        assert row(one, "props.plan") == "props.plan|text|100%|pro (2)"
+        assert code_of(try d.schema(s, admin(), core.SchemaArgs { event: .Some("never") })) == "not_found"
+        let list = d.events(s, admin(), core.EventsArgs { site: "shop", event: .Some("finish") })?
+        assert list.rows.len() == 2 && list.rows.all({ r => r.any({ c => c.text() == "finish" }) })
+    }
+}

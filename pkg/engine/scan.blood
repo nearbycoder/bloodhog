@@ -59,12 +59,13 @@ priv fn add_steps(mut s: Scan, part: Part, steps: Vec<core.Step>, facts: Vec<cor
         let bit = 1u32 << i.to_u32()
         for m in steps[i].any {
             for id in 1..part.names.len() {
-                if part.names[id] != m.event { continue }
-                if m.where.is_empty() {
-                    s.masks[id] = s.masks[id] | bit
-                } else {
-                    s.maybe.push(Maybe { name: id, bit, tests: [new_test(part, f, facts)? for f in m.where] })
-                }
+                let own = part.names[id] == core.OTHER_NAME && m.event != core.OTHER_NAME
+                if part.names[id] != m.event && !own { continue }
+                let where = m.where.clone()
+                // The name may be one without an id.
+                if own { where.push(core.Filter { field: .Column(.Event), how: .Is, values: [m.event.clone()] }) }
+                let tests = [new_test(part, f, facts)? for f in where]
+                if tests.is_empty() { s.masks[id] = s.masks[id] | bit } else { s.maybe.push(Maybe { name: id, bit, tests }) }
             }
         }
     }
@@ -264,14 +265,16 @@ priv fn find_twice(mut r: Reader, ask: Ask, part: Part, mut s: Scan) needs { She
         if piece.stored && !part.segments[piece.at].has(C_TXN) { continue }
         select(mut r, ask, part, Visits.none(), s, piece)?
         if r.pick.is_empty() { continue }
-        load(mut r, ask, part, [C_TXN, C_NAME, C_TRUSTED, C_TS])?
+        load(mut r, ask, part, [C_TXN, C_NAME, C_SPELLED, C_TRUSTED, C_TS])?
         let txn = lane_of(r, C_TXN)
         if r.lanes[txn].shape is .Empty { continue }
         for row32 in r.pick {
             let row = row32.to_u64()
             let code = r.lanes[txn].codes[row]
             if code == 0 { continue }
-            let of = id_at(r.lanes[lane_of(r, C_NAME)], row) << 32 | texts.add(r.lanes[txn].text(code.to_u64())).to_u64()
+            let own = r.lanes[lane_of(r, C_SPELLED)]
+            let name = if own.codes[row] == 0 { id_at(r.lanes[lane_of(r, C_NAME)], row) } else { part.names.len() + texts.add(own.text(own.codes[row].to_u64())).to_u64() }
+            let of = name << 32 | texts.add(r.lanes[txn].text(code.to_u64())).to_u64()
             let new = Winner { key: row_key(piece, row), trusted: id_at(r.lanes[lane_of(r, C_TRUSTED)], row) == 1, ts: r.lanes[lane_of(r, C_TS)].wide[row] }
             if (try best.get(of)) is .Ok(old) {
                 let wins = if new.trusted != old.trusted { new.trusted } else { new.ts < old.ts }

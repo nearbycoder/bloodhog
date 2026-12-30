@@ -1,6 +1,7 @@
 Package {
     name: "store"
     caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env]
     deps: [
         Dep { name: "core" }
         Dep { name: "engine" }

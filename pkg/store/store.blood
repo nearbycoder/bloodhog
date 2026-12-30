@@ -12,7 +12,13 @@ pub struct Options {
     /// Bytes of events that may wait for the disk. More are refused with `Busy`.
     pub max_waiting: u64 = 67_108_864
     /// Room kept free for deletes on a full disk.
-    pub reserve: u64 = 67_108_864
+    pub reserve: u64 = 134_217_728
+    /// The write-ahead log is emptied when it has more bytes than this, or twice as many when queries are in the way.
+    /// That should fit into `reserve`, because the main file can grow by as much. Emptying it often costs time: every
+    /// client waits for the disk meanwhile.
+    pub max_log: u64 = 67_108_864
+    /// About how many bytes the writer remembers of ids, visits and people between two commits, over all datasets.
+    pub max_cached: u64 = 33_554_432
 }
 
 pub struct Store {
@@ -30,9 +36,15 @@ pub struct Store {
     /// The batch of whoever leads next, ahead of `waiting`.
     first: std.sync.Channel<Waiting>
     load: std.sync.Mutex<Load>
+    /// Tells `write_loop` that something waits.
+    wake: std.sync.Channel<()>
+    /// How many wait for the writer beside `write_loop`, and how many got it so far.
+    wanted: std.sync.Atomic<u64>
+    turns: std.sync.Atomic<u64>
     /// Idle connections for queries.
     readers: std.sync.Channel<Conn>
     counts: std.sync.Mutex<Map<(u32, str), u64>>
+    owed: std.sync.Mutex<Owed>
     held: std.sync.Mutex<Shelves>
     salts: std.sync.Mutex<Vec<DaySalt>>
 }
@@ -46,6 +58,8 @@ priv linear struct Writer {
     stale: bool
     /// A backup copies the main file, which must not change meanwhile.
     pinned: bool
+    /// The length of the log at which to try again to empty it, when queries were in the way.
+    trim_at: u64
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
@@ -69,6 +83,7 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
     let seed: [u8; 16] = [0; 16]
     for i in 0..16 { seed[i] = raw[i] }
     let sip = std.crypto.SipKey.from_bytes(seed)
+    make_private(options.path)?
     let conn = conn_open(options.path, true, sip)?
     errdefer conn_close(move conn)
     let (state, live) = prepare(mut conn, options, sip)?
@@ -85,13 +100,17 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
         lock: move lock,
         secret,
         jobs: move jobs,
-        writer: hold_writer(Writer { conn: move conn, state: move state, full, stale: false, pinned: false }),
+        writer: hold_writer(Writer { conn: move conn, state: move state, full, stale: false, pinned: false, trim_at: 0 }),
         live: std.sync.Mutex.new(move live),
         waiting: std.sync.Channel.unbounded<Waiting>(),
         first: std.sync.Channel.new<Waiting>(1),
-        load: std.sync.Mutex.new(Load { bytes: 0, led: false }),
+        load: std.sync.Mutex.new(Load { bytes: 0, led: false, served: false }),
+        wake: std.sync.Channel.new<()>(1),
+        wanted: std.sync.Atomic.new(0),
+        turns: std.sync.Atomic.new(0),
         readers: std.sync.Channel.new<Conn>(IDLE_READERS),
         counts: std.sync.Mutex.new(Map.new<(u32, str), u64>()),
+        owed: std.sync.Mutex.new(no_debts()),
         held: std.sync.Mutex.new(shelves),
         salts: std.sync.Mutex.new(salts),
     }
@@ -102,7 +121,7 @@ priv fn prepare(mut c: Conn, options: Options, sip: std.crypto.SipKey) -> (State
     let _ = conn_checkpoint(mut c)?
     delete_state(mut c, SEG_PENDING)?
     delete_state(mut c, SEG_DEAD)?
-    let state = load_state(mut c, sip)?
+    let state = load_state(mut c, sip, options.max_cached)?
     let live = load_live(mut c, options.limits)?
     (state, live)
 }
@@ -113,7 +132,7 @@ priv fn lock_path(path: str) -> str {
 
 /// Two processes on one file would each cache what the other one changes.
 priv fn take_lock(path: str, wait_ms: i64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail io_error(e) }
+    let fd = open_private(path, .ReadWriteCreate)?
     errdefer std.sys.Fs.close_quiet(move fd)
     let until = now_ms() + wait_ms
     loop {
@@ -131,13 +150,15 @@ priv fn take_lock(path: str, wait_ms: i64) -> std.os.Fd needs { std.sys.Fs, std.
 
 /// Everything accepted is on disk already; this only leaves the file tidy.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { lock, jobs, writer, live, waiting, first, load, readers, counts, held, salts, .. } = move s
+    let Store { lock, jobs, writer, live, waiting, first, load, wake, readers, counts, owed, held, salts, .. } = move s
     std.sync.Channel.release(move jobs)
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move load)
+    std.sync.Channel.release(move wake)
     std.sync.Channel.close_drain(move waiting) { move one => drop_waiting(move one) }
     std.sync.Channel.close_drain(move first) { move one => drop_waiting(move one) }
     let _ = std.sync.Mutex.into_inner(move counts)
+    let _ = std.sync.Mutex.into_inner(move owed)
     let _ = std.sync.Mutex.into_inner(move held)
     let _ = std.sync.Mutex.into_inner(move salts)
     std.sync.Channel.close_drain(move readers) { move c => conn_close(move c) }
@@ -166,12 +187,28 @@ priv fn put_writer(ch: std.sync.Channel<Writer>, move w: Writer) needs { std.sys
     }
 }
 
+priv fn count_now(n: std.sync.Atomic<u64>) -> u64 { n.load(.Acquire) }
+
+priv fn count_up(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .AcqRel) }
+
+priv fn count_down(n: std.sync.Atomic<u64>) { let _ = n.fetch_sub(1, .AcqRel) }
+
 /// Waits for the writer. Give it back on every path.
 priv fn take_writer(s: view Store) -> Writer fails { core.Error } {
-    s.writer.recv() catch { _ => fail core.Error.new(.Internal, "the store is closed", "restart bloodhog") }
+    count_up(s.wanted)
+    let got = try s.writer.recv()
+    count_up(s.turns)
+    count_down(s.wanted)
+    match move got {
+        .Ok(w) => move w,
+        .Err(_) => fail core.Error.new(.Internal, "the store is closed", "restart bloodhog"),
+    }
 }
 
-priv fn give_writer(s: view Store, move w: Writer) needs { std.sys.Fs } { put_writer(s.writer, move w) }
+priv fn give_writer(s: view Store, move w: Writer) needs { std.sys.Fs } {
+    trim_log(s, mut w)
+    put_writer(s.writer, move w)
+}
 
 /// A view of these datasets for a query that has `budget_ms`.
 pub fn Store.snapshot(s: view Store, datasets: Vec<u32>, budget_ms: i64) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

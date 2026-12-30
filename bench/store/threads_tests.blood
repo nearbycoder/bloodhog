@@ -23,6 +23,43 @@ test "requests that arrive together are all answered, and each event is stored o
     }
 }
 
+test "with a writer task only that one touches the disk for events, everybody else still gets a turn, and what is waiting at the end is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let s = store.Store.open(store.Options { path: "/t.db", reserve: 65_536 })?
+        defer store.Store.close(move s)
+        let d = dataset_of(s)?
+        let right: u64 = 0
+        let turns: u64 = 0
+        scope {
+            let commits = fork { s.write_loop() }
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            // An empty disk of their own: a commit made by one of these would fail. Memory grew for hours
+            // when they all took turns to commit.
+            for w in 0..WORKERS { tasks.push(fork { provide { std.sys.MemFs } { send_twice(s, d, w) } }) }
+            let others = fork { write_beside(s) }
+            for t in move tasks { right += std.tasks.Task.join_ok(move t) }
+            turns = others.join_ok()
+            s.end_writing()
+            commits.join_ok()
+        }
+        assert right == WORKERS * EACH
+        assert turns == EACH
+        assert s.status()?.waiting_bytes == 0
+        // The task has ended. Whoever brings events now commits them.
+        assert send_twice(s, d, WORKERS) == EACH
+        let named: u64 = 0
+        for n in s.names(d)? { named += n.events }
+        assert named == (WORKERS + 1) * EACH
+    }
+}
+
+/// Work that needs the writer too. Answers how often it got it.
+priv fn write_beside(s: view store.Store) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let done: u64 = 0
+    for _ in 0..EACH { if (try s.annotate("me", .None, 1_000, "note")).is_ok() { done += 1 } }
+    done
+}
+
 /// Sends events one at a time, each twice. Answers how many were stored once and then recognised.
 priv fn send_twice(s: view store.Store, d: u32, w: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let right: u64 = 0

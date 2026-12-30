@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the program and drives it from outside with real SDKs, MCP clients, REST and the CLI.
-# Needs node 22 or newer. BLOODHOG_BIN tests a program that is built already. SEED repeats a run.
+# Needs node 22.13 or newer. BLOODHOG_BIN tests a program that is built already. SEED repeats a run.
 # Arguments go to `node --test`, such as numbers.test.mjs.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)

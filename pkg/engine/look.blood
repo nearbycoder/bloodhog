@@ -63,7 +63,7 @@ priv fn look_columns(look: Look) -> Vec<u32> {
         .Same(_) => [],
         .Stored(column) => [column],
         .Enum { of: _, column } => [column],
-        .Name => [C_NAME],
+        .Name => [C_NAME, C_SPELLED],
         .Outside { at: _, column, person: _ } => [column],
         .Extra(_) => [C_PROPS],
         .Visit(_) => [C_SESSION, C_AID, C_TS],
@@ -109,9 +109,15 @@ priv fn look_up(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look)
             .Coded(8)
         }
         .Name => {
-            let l = lane_of(r, C_NAME)
-            for row in r.pick { r.codes.push(id_at(r.lanes[l], row.to_u64()).to_u32()) }
-            .Coded(part.names.len())
+            // Names without an id come after those with one.
+            let (l, own) = (lane_of(r, C_NAME), lane_of(r, C_SPELLED))
+            for row in r.pick {
+                let id = id_at(r.lanes[l], row.to_u64())
+                if id >= part.names.len() { fail unknown_id("event name", id) }
+                let code = r.lanes[own].codes[row.to_u64()]
+                r.codes.push(if code == 0 { id.to_u32() } else { part.names.len().to_u32() + code })
+            }
+            .Coded(part.names.len() + r.lanes[own].top)
         }
         .Outside { at, column, person } => {
             let l = lane_of(r, column)
@@ -158,7 +164,7 @@ priv fn enum_value(of: core.Column, code: u64) -> core.Value {
 }
 
 /// What `code` stands for. `Found.One` is code 0.
-priv fn look_value(r: Reader, part: Part, visits: Visits, look: Look, code: u64) -> core.Value fails { core.Error } {
+priv fn look_value(r: Reader, part: Part, visits: Visits, look: Look, code: u64) -> core.Value {
     match look {
         .Same(v) => v.clone(),
         .Enum { of, column: _ } => enum_value(of, code),
@@ -166,8 +172,8 @@ priv fn look_value(r: Reader, part: Part, visits: Visits, look: Look, code: u64)
         .Stored(column) => code_value(r.lanes[lane_of(r, column)], code, is_property(column)),
         .Extra(name) => member(r.lanes[lane_of(r, C_PROPS)].text(code), name),
         .Name => {
-            if code >= part.names.len() { fail unknown_id("event name", code) }
-            .Str(part.names[code].clone())
+            let known = part.names.len()
+            if code < known { .Str(part.names[code].clone()) } else { code_value(r.lanes[lane_of(r, C_SPELLED)], code - known, false) }
         }
         .Outside { at, .. } => part.outside[at].values[code - 1].clone(),
         .Visit(_) => .Str(visits.words.text(code)),
@@ -252,14 +258,14 @@ priv fn keep(mut r: Reader, ask: Ask, part: Part, visits: Visits, t: Test) needs
     let kept: u64 = 0
     match look_up(mut r, ask, part, visits, t.look)? {
         .One => {
-            if t.filter.accepts(look_value(r, part, visits, t.look, 0)?) { return }
+            if t.filter.accepts(look_value(r, part, visits, t.look, 0)) { return }
         }
         .Coded(top) => {
             clear_memo(mut r, top)
             for i in 0..r.pick.len() {
                 let code = r.codes[i].to_u64()
                 if code > top { fail unknown_id(t.filter.field.text(), code) }
-                if r.memo[code] == 0 { r.memo[code] = if t.filter.accepts(look_value(r, part, visits, t.look, code)?) { 2 } else { 1 } }
+                if r.memo[code] == 0 { r.memo[code] = if t.filter.accepts(look_value(r, part, visits, t.look, code)) { 2 } else { 1 } }
                 if r.memo[code] == 1 { continue }
                 r.pick[kept] = r.pick[i]
                 r.mask[kept] = r.mask[i]
@@ -283,7 +289,7 @@ priv fn keep(mut r: Reader, ask: Ask, part: Part, visits: Visits, t: Test) needs
 priv fn split(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look, mut words: Words) needs { Shelf } fails { core.Error } {
     match look_up(mut r, ask, part, visits, look)? {
         .One => {
-            let code = word_of(mut words, look_value(r, part, visits, look, 0)?)
+            let code = word_of(mut words, look_value(r, part, visits, look, 0))
             fill_codes(mut r.codes, r.pick.len(), code)
         }
         .Coded(top) => {
@@ -291,7 +297,7 @@ priv fn split(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look, m
             for i in 0..r.codes.len() {
                 let code = r.codes[i].to_u64()
                 if code > top { fail unknown_id("value", code) }
-                if r.memo[code] == 0 { r.memo[code] = word_of(mut words, look_value(r, part, visits, look, code)?) + 1 }
+                if r.memo[code] == 0 { r.memo[code] = word_of(mut words, look_value(r, part, visits, look, code)) + 1 }
                 r.codes[i] = r.memo[code] - 1
             }
         }

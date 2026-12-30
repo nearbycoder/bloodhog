@@ -1,0 +1,99 @@
+/// Numbers of which a percentile is wanted. Equal ones are kept once with their count, so what is held depends on how
+/// many different numbers there are and not on how many events.
+namespace engine
+
+/// `n` times the number `x`.
+@derive(Copy)
+priv struct Sample { cell: u32, n: u32, x: f64 }
+
+struct Samples {
+    list: Vec<Sample>
+    /// Join equal ones when the list is this long.
+    join_at: u64
+}
+
+priv const FEW_SAMPLES: u64 = 65_536
+
+fn Samples.new() -> Samples { Samples { list: [], join_at: FEW_SAMPLES } }
+
+/// Memory held.
+fn Samples.size(s: Samples) -> u64 { s.list.cap() * 16 }
+
+fn Samples.add(mut s: Samples, cell: u32, x: f64) {
+    if s.list.len() >= s.join_at { join_equal(mut s) }
+    s.list.push(Sample { cell, n: 1, x })
+}
+
+priv fn join_equal(mut s: Samples) {
+    s.list.sort_by { a, b => if a.cell != b.cell { a.cell.cmp(b.cell) } else { sort_key(a.x).cmp(sort_key(b.x)) } }
+    let kept: u64 = 0
+    for i in 0..s.list.len() {
+        let one = s.list[i]
+        if kept > 0 && s.list[kept - 1].cell == one.cell && s.list[kept - 1].x == one.x && s.list[kept - 1].n <= std.u32.MAX - one.n {
+            s.list[kept - 1].n += one.n
+        } else {
+            s.list[kept] = one
+            kept += 1
+        }
+    }
+    s.list.truncate(kept)
+    // Numbers that are all different are sorted once for each time the list doubles.
+    s.join_at = std.num.max(kept * 2, FEW_SAMPLES)
+}
+
+/// `n` times a number, as its `sort_key`.
+@derive(Copy)
+priv struct Weight { key: u64, n: u32 }
+
+/// Percentile `p` of each place, between the two nearest samples when it falls between them. NaN without samples.
+priv fn percentiles(samples: Samples, stored: u64, slots: Vec<u32>, periods: u64, size: u64, p: u8, mut whole: Vec<bool>) -> Vec<f64> {
+    let ends: Vec<u64> = Vec.filled<u64>(size + 1, 0)
+    for s in samples.list { if place_of(slots, stored, periods, s.cell.to_u64()) is .Some(at) { ends[at + 1] += 1 } }
+    for i in 1..ends.len() { ends[i] += ends[i - 1] }
+    let all: Vec<Weight> = Vec.filled<Weight>(ends[size], Weight { key: 0, n: 0 })
+    let next = ends.clone()
+    for s in samples.list {
+        let .Some(at) = place_of(slots, stored, periods, s.cell.to_u64()) else { continue }
+        all[next[at]] = Weight { key: sort_key(s.x), n: s.n }
+        next[at] += 1
+        if !is_whole(s.x) { whole[at] = false }
+    }
+    let out: Vec<f64> = []
+    for i in 0..size {
+        let some = all.slice(ends[i], ends[i + 1])
+        some.sort_by_key { w => w.key }
+        out.push(percentile(some, p))
+    }
+    out
+}
+
+priv const SIGN: u64 = 1 << 63
+
+/// An integer that sorts like the float.
+priv fn sort_key(x: f64) -> u64 {
+    let bits = x.to_bits()
+    if bits & SIGN == 0 { bits | SIGN } else { bits ^ std.u64.MAX }
+}
+
+priv fn from_key(k: u64) -> f64 { std.f64.from_bits(if k & SIGN == 0 { k ^ std.u64.MAX } else { k ^ SIGN }) }
+
+priv fn percentile(sorted: Vec<Weight>, p: u8) -> f64 {
+    let count: u64 = 0
+    for w in sorted { count += w.n.to_u64() }
+    if count == 0 { return std.f64.NAN }
+    let at = p.to_u64() * (count - 1)
+    let low = nth(sorted, at / 100)
+    if at % 100 == 0 { return low }
+    let high = nth(sorted, at / 100 + 1)
+    low + (high - low) * (at % 100).to_f64() / 100.0
+}
+
+/// The number at `at` when each is written out as often as it came.
+priv fn nth(sorted: Vec<Weight>, at: u64) -> f64 {
+    let past: u64 = 0
+    for w in sorted {
+        past += w.n.to_u64()
+        if at < past { return from_key(w.key) }
+    }
+    std.f64.NAN
+}

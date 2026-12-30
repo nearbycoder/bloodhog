@@ -45,6 +45,8 @@ pub enum Drop {
     NotSupported
     /// It only says who somebody is, and this site keeps no visitors.
     ViewsOnly
+    /// Nothing is wrong with the event, but the database refused it again and again.
+    NotStored
 }
 
 @derive(Eq, Show)

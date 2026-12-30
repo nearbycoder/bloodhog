@@ -103,6 +103,26 @@ test "one failed write is repaired and nobody notices" {
     }
 }
 
+test "a log that fills the disk is emptied, and nobody is refused" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let s = open_test(engine.Limits {}, 1_048_576)?
+            defer Store.close(move s)
+            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db.reserve")
+            std.sim.Disk.faults(faults(0, used + 1_500_000))
+            let longest: u64 = 0
+            for b in 0u64..150 {
+                assert s.ingest(Batch { dataset: 1, events: batch_of(b) })?.stored == 10
+                longest = std.num.max(longest, s.status()?.log_bytes)
+                assert !s.status()?.full
+            }
+            // Together they wrote more than there is room for.
+            assert longest > 700_000 && longest < 1_500_000
+            assert file_size("/bloodhog.db.reserve") == 1_048_576 && ask(s, "SELECT count(*) FROM hot")? == 150
+        }
+    }
+}
+
 test "a full disk refuses events, loses none, and takes them again after a deletion" {
     provide { std.sim.SimDisk } {
         provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {

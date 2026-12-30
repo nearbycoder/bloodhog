@@ -45,7 +45,7 @@ priv fn change<R, E>(s: view Store, log: Log, settings: bool, body: (mut Conn, m
 priv fn logged<R, E>(mut c: Conn, mut state: State, log: Log, body: (mut Conn, mut State) -> R from { body } fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { core.Error, E } {
     let _ = conn_run(mut c, "BEGIN IMMEDIATE", [])?
     errdefer roll_back(mut c)
-    add_entry(mut c, log)?
+    add_entry(mut c, log, now_ms())?
     let out = body(mut c, mut state)?
     let _ = conn_run(mut c, "COMMIT", [])?
     out
@@ -53,8 +53,8 @@ priv fn logged<R, E>(mut c: Conn, mut state: State, log: Log, body: (mut Conn, m
 
 priv fn can_read(mut c: Conn) -> bool needs { std.sys.Fs } { !c.db.is_in_transaction() && (try conn_int(mut c, "SELECT count(*) FROM meta", [])).is_ok() }
 
-priv fn add_entry(mut c: Conn, log: Log) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
-    let _ = conn_run(mut c, "INSERT INTO audit(at,who,action,target,detail) VALUES(?,?,?,?,?)", [int(now_ms()), text(log.who), text(log.action), text(log.target), text(core.clip(log.detail, 4_000))])?
+priv fn add_entry(mut c: Conn, log: Log, at: i64) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "INSERT INTO audit(at,who,action,target,detail) VALUES(?,?,?,?,?)", [int(at), text(log.who), text(log.action), text(log.target), text(core.clip(log.detail, 4_000))])?
 }
 
 /// Runs `body` with a connection of its own that only reads.

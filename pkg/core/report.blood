@@ -266,7 +266,7 @@ pub struct Shared {
 
 @derive(Eq, Show)
 pub struct Overlap {
-    /// The link group that lets these sites share people.
+    /// The link group that lets these sites share people, or empty when the caller may not see all of it.
     pub group: str
     pub sites: Vec<SiteActors>
     /// Each pair once, most shared people first.

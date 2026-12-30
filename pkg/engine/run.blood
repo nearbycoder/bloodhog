@@ -6,7 +6,7 @@ namespace engine
 pub fn run(ask: Ask) -> core.Report needs { Shelf } fails { core.Error } {
     if ask.parts.is_empty() { fail core.Error.new(.NotFound, "no site to answer about", "sites lists the sites you may see") }
     let axis = new_axis(ask)?
-    let r = new_reader(ask)
+    let r = new_reader(ask)?
     let notes: Vec<str> = []
     let data: core.Data = match ask.plan.kind {
         .Trend => .Trend(trend(mut r, ask, axis, mut notes)?),

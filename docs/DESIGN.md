@@ -55,22 +55,25 @@ Files stay under 800 lines. Packages without caps stay pure so they test fast an
 
 One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted, guarded by an exclusive lock on `/data/bloodhog.lock`. One writer task.
 
-- Requests that wait for the disk share the next commit. One of them leads, and the lead goes to the oldest one waiting, so nobody starves.
+- Requests that wait for the disk share the next commit. One thread makes all commits of events, and after each it lets one of the others that wait for the writer (a flush, a sign-in) go first. It has to be one thread: the allocator keeps blocks per thread, and when 32 ingest workers took turns, each kept nearly empty blocks for what the writer remembers, and memory grew for hours. `store` without its writer task, as in tests and in the CLI, lets the waiting requests lead in turn, oldest first.
 - `hot` is the durable append-only log of events not yet in a segment. One row holds the events of one dataset in one commit.
 - `segment` + `seg_col` hold columnar zstd blobs. A segment covers one dataset and one UTC month, sorted by `ts`, at most 65,536 rows and 32 MiB of raw input. Every blob starts with a format version byte. Integer columns support negatives and the full 64-bit range.
 - The header of a blob also holds its column, its number of rows and a checksum, so a damaged or misplaced blob is an error.
 - `engine` asks for blobs through its service `Shelf`, which `store` provides. The engine never touches SQLite or a file.
-- Dictionaries (event names, property keys, values where needed, distinct ids) are per dataset. Property keys are capped at 1,000 per dataset; the rest go to one overflow column and raise a warning. Event names are capped at 5,000; the rest are stored as `(other)`.
+- Dictionaries (event names, property keys, values where needed, distinct ids) are per dataset. Property keys are capped at 1,000 per dataset; the rest go to one overflow column and raise a warning. Event names are capped at 5,000. An event with a later name gets the id of `(other)` and carries its name itself, in a column of its own, so every report, goal and filter still finds it by its name. Only the list of `schema` shows those together, and says so. The names reports know by themselves (views and passive events) always get an entry.
 - `dedupe` is keyed by `(dataset, uuid)`, partitioned by receive day, kept 30 days. Check and insert happen in the event's own transaction.
 - An old segment is deleted only when no running query holds a directory version that lists it.
-- No read transaction spans a query. Checkpoint (`TRUNCATE`) at start and after each flush, and on `ResourceLimit` checkpoint and retry.
+- No read transaction spans a query. Checkpoint at start, after each flush, after any commit that leaves the log longer than 64 MiB, and on `ResourceLimit`, then retry. A commit of one event adds about 20 KiB to the log, so waiting for a flush let it grow to 1 GB. Pages are moved without blocking queries (`PASSIVE`). Cutting the log (`TRUNCATE`) waits at most 20 ms for them; if that fails, the next try comes after 64 MiB more. All clients wait while the disk takes in what was moved, so doing it more often is worse: with a limit of 16 MiB one request in a hundred took over a second at 4,000 events a second, with 64 MiB about 50 ms. The reserve file has 128 MiB, because emptying the log can make the main file grow by as much.
+- What the writer remembers of ids, visits, people and dictionaries is bounded over all datasets, by bytes (about 32 MiB) because clients choose how long texts are. The largest datasets are forgotten first, and only between two transactions: inside one, memory knows what the file does not yet. Properties of people and groups are the exception: they are written as soon as they change, so they are also forgotten within a transaction when it brings in more than half as much.
+- Memory that grows with the data: 12 bytes for each raw id ever seen, 10 bits for each event of the last 30 days (the filters of `dedupe`), and about 200 bytes for each segment. The rest has a limit or depends on the number of sites. Once a minute the heap gives free pages back to the system.
+- Counts for ingest health stay in memory until the commit that has them succeeds. Upkeep writes them when no event does.
 - Limits are in bytes as well as rows for the queue, group commit, MemTable, flush and merge.
 - A batch that cannot be stored is split until the bad event is isolated, dropped and counted; it never blocks others.
-- Disk nearly full: refuse ingest with 503 while deletes and reads still work. A reserve file is released to make room, and made again before ingest goes on.
+- Disk nearly full: empty the log and try again, because on a small volume it can be all that is in the way. If that does not help, refuse ingest with 503 while deletes and reads still work. A reserve file is released to make room, and made again before ingest goes on. With no free byte at all people can still sign in and tokens can read: the last use of a token is only noted in memory and written by upkeep, and a sign-in that cannot be written counts from memory (at most 1,000) until it can.
 - Deleting a person rewrites the segments holding them, removes their id strings, and records a tombstone that is replayed after a restore. Tombstones are keyed hashes in `bloodhog.db.erased`, outside the database, because a restored database is older than the deletion. Keep that file when restoring. A database up to 512 MiB is rewritten afterwards so that no freed page holds old text.
 - Backups: a checkpoint, then a copy of the database file while further checkpoints are held back, so ingest goes on and the copy is one moment. The copy gets its name only after `integrity_check` and after every segment and hot row in it was decoded. This replaces `VACUUM INTO` by a bundled `sqlite3`: a second program is not needed, and `integrity_check` alone does not see a damaged blob.
 - The server makes a copy once a day in `data/backups` and keeps the newest two (`BLOODHOG_BACKUP_KEEP`); `bloodhog backup` makes one now. They are on the same disk, so they help against mistakes, not against losing the disk.
-- A data folder that the server creates is readable only by its user, and so is the file of salts.
+- The database, its log, its copies and every other file of the store have mode 0600 from their first moment, and a start corrects files that are open to others. Folders that the server creates have mode 0700. A volume without modes is left as it is.
 - The salts of cookieless ids live in `bloodhog.db.salts`, are deleted with their day, and are never part of a backup. A backup would otherwise make old days linkable for good.
 - `dev` keeps 30 days unless told otherwise. Retention removes whole months, with their visits and the people nobody saw since.
 - Deleting a site removes its events, people and settings. The id of a dataset is never given out again.
@@ -80,7 +83,7 @@ One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted,
 
 Paths: `/i` (neutral name for our own clients), `/i/v1/analytics/events` and `/i/v1/ai/events` (PostHog v1); `/batch/`, `/e/`, `/i/v0/e/`, `/capture/`, `/track/`, `/engage/` (v0); `/array/{key}/config` and `/config.js`; `/flags/` and `/decide/`; `/v1/events` (native, same shape as v1). Trailing slash optional.
 
-- Success is `200 {"status":1,"results":{}}`. Overload or full disk is `503` with `Retry-After`. Unknown key is `401`. A bad event inside a good batch is dropped, counted by reason and visible in ingest health.
+- Success is `200 {"status":1,"results":{}}`. Overload or full disk is `503` with `Retry-After`. Unknown key is `401`. A bad event inside a good batch is dropped, counted by reason and visible in ingest health. `not_stored` is the reason when nothing is wrong with the event but the database refused it; the log then says why.
 - Bodies are sniffed (gzip magic, JSON, base64, form), never trusted by header. At most 20 MiB compressed and 64 MiB inflated, 64 KiB per event (1 MiB for `$exception` and `$ai_*`), with a cap on bytes in flight.
 - The body decides the protocol, not the path. An event is `event`, `uuid`, `distinct_id`, `timestamp`, `session_id`, `window_id`, `view_id`, `device_id`, `source`, `release`, `consent`, `groups`, `properties`, `options`, `$set`, `$set_once`, `$unset`. Only `event` and the key are required. The PostHog name of each inside `properties` means the same; the outer one wins.
 - At most 1,000 events per request. A property value keeps 24 levels, 200 items per list and 8 KiB per text (whole texts for `$exception` and `$ai_*`).
@@ -117,7 +120,7 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 - Funnels are ordered, with a conversion window. Equal timestamps go in step order; the first of two step-1 matches is kept. One event serves one step. A person who can finish only from a later step 1 counts as finished. A group is the value at step 1.
 - Retention defaults to first-ever, at day 1, 7 and 30; unfinished periods are empty, not zero. `where` applies to the first event too. Retention and lifecycle leave out ids that change every day, with a note.
 - `overview` counts everybody who was active, also in an app without pages or visits. `converted` is how many of them did the goal `convert`, which each site maps to its own event; presets do that.
-- Admission: two queries at once, 20 seconds and 256 MiB each (`BLOODHOG_QUERIES`, `BLOODHOG_QUERY_MB`). The next ones wait up to 5 seconds and are then told to come back. Queries run in a pool separate from ingest. Cardinality is capped at top N plus `(other)`.
+- Admission: two queries at once, 20 seconds and 256 MiB each (`BLOODHOG_QUERIES`, `BLOODHOG_QUERY_MB`). That includes what a query is given: people, their properties, names and events that are in no segment yet. The next ones wait up to 5 seconds and are then told to come back. Queries run in a pool separate from ingest. Cardinality is capped at top N plus `(other)`.
 - No SQL over events in the first release; raw export is available instead.
 
 ## Access
@@ -127,6 +130,7 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 - Only a signed-in user makes, lists and revokes tokens and changes users: a token can never make another one. A token never gives more than its user has, now or later. Nobody has `persons:read` until it is granted by name, not even the first user.
 - Sign-in is limited to 10 tries a minute for each address, then answers 429.
 - Tokens carry scopes and a site list. Person data needs `persons:read`, separate from every role. The default agent token can read reports and add annotations only.
+- A site that is linked to sites the caller may not see says only that there are some. A link group is named after one of its sites, so its name is hidden then, too.
 - Destructive operations return a preview and a confirm token first. Every write lands in the audit log with the token's name.
 
 ## Agent surface
@@ -136,7 +140,7 @@ Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`
 ## Server
 
 - One reactor thread, and two worker pools: ingest (32) and everything that reads (6), so a slow report never delays an event. A worker parses a body under a semaphore of two and then waits for the commit outside it. Each request gets its own answer from the commit that holds it.
-- `/healthz` says the process answers. `/readyz` says it can store: it is 503 before the first round of upkeep and while the disk is full.
+- `/healthz` says the process answers. `/readyz` says it can store: it is 503 before the first round of upkeep and while the disk is full, from the first event refused for that.
 - Limits: 100 requests a second for each client address with bursts of 400, 2,000 a second for each public key with bursts of 10,000, 128 MiB of bodies in flight. Refused ones get 429 or 503 with `Retry-After`. Requests with a secret key have only the limit of bytes, because the servers of an app share one address.
 - `X-Forwarded-For` is the only source of a client address. Without a proxy that sets it there is no limit by address, no country and no cookieless id, because `pkg/http` does not tell the address of a connection.
 - On SIGTERM it takes no more connections, finishes open requests for up to 5 seconds, ends the pools, then the jobs, and closes the store last.
@@ -179,5 +183,7 @@ For sites that want to know where visits come from and what gets used, without f
 Exactly one replica. `blood run bench/engine --release -- 5000000` measures the engine alone: 5 million events take 105 MiB, and a report over all 60 sites takes 37 to 153 ms on one core of an Apple M5 Max. Comfortable to about 25 million events on a small VPS; that figure is an estimate until measured there.
 
 `blood build bench/store --release` gives a program that measures ingest through the whole store: dictionaries, dedupe, people, visits and `synchronous=FULL`. On an Apple M5 Max it stores 105,000 to 121,000 events a second in batches of 1,000, and 60,000 a second when 32 clients send one event each. macOS does not wait for the disk's own cache as Linux does, so a server will be slower for small batches. `scripts/crash-store.sh` kills it again and again and checks that every promised event is there once.
+
+Memory of the whole server on macOS, at 2,000 events and 4 queries a second from 20,000 people for 30 minutes (3.6 million events): 82 to 112 MB from the first minute to the last, measured with `MallocLargeCache=0`, which stops the system from keeping freed blocks for later. With its default macOS counts those as well, and the same run rose from about 200 to about 250 MB. A query takes more for a moment, up to its own limit, and each new person adds to what stays (see Storage). Not measured on Linux yet.
 
 bloodhog is an independent project. It is not affiliated with or endorsed by PostHog.

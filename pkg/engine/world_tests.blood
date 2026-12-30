@@ -4,7 +4,7 @@ namespace engine
 /// 2026-10-01T00:00:00Z
 priv const START: i64 = 1_790_812_800_000
 
-priv const NAMES: [str; 12] = ["", "$$pageview", "$$screen", "signup", "click", "purchase", "refund", "$$exception", "$$web_vitals", "$$pageleave", "play", "sync"]
+priv const NAMES: [str; 13] = ["", "$$pageview", "$$screen", "signup", "click", "purchase", "refund", "$$exception", "$$web_vitals", "$$pageleave", "play", "sync", "(other)"]
 priv const KEYS: [str; 8] = ["", "plan", "ms", "level", "mixed", "$$exception_fingerprint", "$$engaged_ms", "url"]
 
 priv struct World {
@@ -71,6 +71,11 @@ priv fn random_world(seed: u64, count: u64, parts: u32, days: i64) -> World {
                 },
             }
             fill(mut r, mut row, k, channel, session)
+            // Two names came when the dictionary was full.
+            if name == 6 || name == 10 {
+                row.ids.name = 12
+                row.ids.spelled = true
+            }
             w.rows.push(row)
         }
     }

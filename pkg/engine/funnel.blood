@@ -135,7 +135,7 @@ priv fn walk(mut w: Walk, hits: Vec<StepHit>) {
 priv struct Funneled {
     /// `value * steps + step`
     counts: Vec<u64>
-    waits: Vec<Sample>
+    waits: Samples
     open: u64
 }
 
@@ -145,13 +145,13 @@ priv fn funnel(mut r: Reader, ask: Ask, axis: Axis, mut notes: Vec<str>) -> core
     let steps = p.events.len()
     let words = Words.new(ask.seed)
     if splits_sites(p) { for i in 0..ask.parts.len() { if use[i] { let _ = words.add(ask.parts[i].site.slug) } } }
-    let out = Funneled { counts: [], waits: [], open: 0 }
+    let out = Funneled { counts: [], waits: Samples.new(), open: 0 }
     let crowd = new_crowd(p.actor)
     for i in 0..ask.parts.len() {
         if !use[i] { continue }
         let part = ask.parts[i]
         let hits = step_hits(mut r, ask, part, axis.frames[i].range, mut crowd, mut words)?
-        spend(r, hits.len() * 52 + out.waits.len() * 16 + words.size())?
+        spend(r, hits.len() * 52 + out.waits.size() + words.size())?
         walk_all(hits, crowd, steps, p.window_ms, ask.now, mut out)
     }
     grow_to(mut out.counts, (words.len() + 1) * steps, 0)
@@ -215,7 +215,7 @@ priv fn walk_all(hits: Vec<StepHit>, crowd: Crowd, steps: u64, window: i64, now:
         grow_to(mut out.counts, first + steps, 0)
         for k in 0..best.times.len() {
             out.counts[first + k] += 1
-            if k > 0 { out.waits.push(Sample { cell: (first + k).to_u32(), x: (best.times[k] - best.times[k - 1]).to_f64() }) }
+            if k > 0 { out.waits.add((first + k).to_u32(), (best.times[k] - best.times[k - 1]).to_f64()) }
         }
         if best.times.len() < steps && now.saturating_sub(w.paths[0].start) < window { out.open += 1 }
     }

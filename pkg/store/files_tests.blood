@@ -1,0 +1,40 @@
+namespace store
+
+priv fn mode_of(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode & 0o777 }
+
+/// Opens the file to everybody, as an earlier version or a restore by hand leaves it.
+priv fn open_up(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let r = try std.sys.set_file_mode(fd, 0o644)
+    std.sys.Fs.close(move fd)?
+    r?
+}
+
+test "every file of the store, and a copy of it, is for its user alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.with_prefix("bloodhog-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/bloodhog.db"
+        let files = [path.clone(), "$path-wal", "$path-shm", "$path.reserve", "$path.erased", "$path.salts", "${dir.path()}/bloodhog.lock"]
+        let day = now_ms()
+        let d: u32 = 0
+        {
+            let s = Store.open(Options { path: path.clone(), reserve: 4_096 })?
+            defer Store.close(move s)
+            d = persistent(s, "shop")?
+            assert s.ingest(Batch { dataset: d, events: [event(1, "a", "ann", day), event(2, "a", "bob", day)] })?.stored == 2
+            let _ = s.salts(core.Zone.utc())?
+            let _ = s.erase_person("cli", d, "bob")?
+            for f in files { assert mode_of(f)? == 0o600 }
+            let _ = s.backup("${dir.path()}/copy.db")?
+            assert mode_of("${dir.path()}/copy.db")? == 0o600
+        }
+        for f in files { if std.sys.Fs.exists(f)? { open_up(f)? } }
+        assert mode_of(path)? == 0o644
+        let s = Store.open(Options { path: path.clone(), reserve: 4_096 })?
+        defer Store.close(move s)
+        assert s.ingest(Batch { dataset: d, events: [event(3, "a", "cat", day)] })?.stored == 1
+        for f in files { assert mode_of(f)? == 0o600 }
+        assert ask(s, "SELECT count(*) FROM actor")? == 2
+    }
+}

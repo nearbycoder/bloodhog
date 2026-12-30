@@ -1,8 +1,8 @@
 /// The way of events into the file.
 ///
-/// Requests that wait while another one is being written share the next commit. One of them at a time
-/// leads: it stores the events of all, answers them, and makes the oldest one still waiting the next
-/// leader. An answer without an error means the events are on disk.
+/// Requests that wait while another one is being written share the next commit. In the server one task,
+/// `Store.write_loop`, makes all commits. Without it one request at a time leads: it stores the events
+/// of all, answers them, and makes the oldest one still waiting the next leader. An answer without an error means the events are on disk.
 namespace store
 
 /// Accepted events of one request.
@@ -17,6 +17,8 @@ pub struct Drop {
     /// Its position in the batch.
     pub at: u64
     pub why: str
+    /// Nothing is wrong with the event as far as we know: the database refused it. Worth a line in the log.
+    pub failed: bool = false
 }
 
 @derive(Eq, Show)
@@ -36,9 +38,9 @@ priv enum Reply {
     Lead
 }
 
-/// Batches waiting for the writer, in bytes, and whether somebody leads.
+/// Batches waiting for the writer, in bytes, whether somebody writes them, and whether `write_loop` runs.
 @derive(Copy)
-priv struct Load { bytes: u64, led: bool }
+priv struct Load { bytes: u64, led: bool, served: bool }
 
 /// One commit takes at most about this much.
 priv const GROUP_EVENTS: u64 = 5_000
@@ -57,7 +59,7 @@ pub fn Store.ingest(s: view Store, move batch: Batch) -> Receipt needs { std.sys
     defer std.sync.Channel.release(move mine)
     push_waiting(s.waiting, Waiting { bytes: size, batch, to: mine.sink() })
     let first = s.load.with { mut q => take_lead(mut q) }
-    if first { lead(s, mine)? }
+    if first && !wake_writer(s) { lead(s, mine)? }
     loop {
         match try mine.recv() {
             .Ok(.Answer(.Ok(r))) => break r,
@@ -125,7 +127,7 @@ priv fn end_lead(mut q: Load, waiting: view std.sync.Channel<Waiting>) -> bool {
 }
 
 /// Counts something about a dataset that no stored event shows, such as events refused before they
-/// got here. Written with the next commit.
+/// got here. Written with the next commit, or by `Store.maintain`.
 pub fn Store.count(s: view Store, dataset: u32, what: str, n: u64) { s.counts.with { mut all => count_in(mut all, dataset, what, n) } }
 
 priv fn next_waiting(s: view Store) -> Option<Waiting> {
@@ -171,6 +173,7 @@ priv fn store_group(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Cl
             .Stored => receipts[job].stored += 1,
             .Duplicate => receipts[job].duplicates += 1,
             .Dropped(why) => receipts[job].dropped.push(Drop { at: items[i].at, why: why.clone() }),
+            .Failed(why) => receipts[job].dropped.push(Drop { at: items[i].at, why: why.clone(), failed: true }),
         }
     }
     let i: u64 = 0
@@ -189,10 +192,6 @@ priv fn store_items(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fate
     for i in items { bytes += i.row.event.size() }
     let room = s.live.with { mut l => l.mem.has_room(items.len(), bytes) }
     if !room { fail core.Error.new(.Busy, "events arrive faster than they can be written to segments", "retry in a few seconds") }
-    s.counts.with { mut all =>
-        for (key, n) in all.entries() { count_in(mut w.state.folk.counts, key.0, key.1, n) }
-        all.clear()
-    }
     store_range(s, mut w, mut items, mut fates, 0, items.len())?
 }
 
@@ -200,6 +199,7 @@ priv fn store_items(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fate
 /// at fault is alone and can be dropped.
 priv fn store_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>, from: u64, to: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let first = try commit_range(s, mut w, mut items, mut fates, from, to)
+    if first is .Err(e) && e.code is .DiskFull && cut_log(s, mut w) { first = try commit_range(s, mut w, mut items, mut fates, from, to) }
     let .Err(why) = first else { return }
     if why.code is .DiskFull { set_full(s, mut w) }
     reload(s, mut w)?
@@ -220,12 +220,26 @@ priv fn store_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fate
     let .Err(again) = second else { return }
     reload(s, mut w)?
     probe(mut w.conn)?
-    count_in(mut w.state.folk.counts, items[from].row.dataset, "dropped: cannot be stored", 1)
-    fates[from] = .Dropped("cannot be stored: ${again.message}")
+    s.count(items[from].row.dataset, "dropped: cannot be stored", 1)
+    fates[from] = .Failed(again.message)
+}
+
+/// On a small disk the log can be all that is in the way. Answers whether that was emptied.
+priv fn cut_log(s: view Store, mut w: Writer) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if w.pinned || log_size(s) == 0 { return false }
+    if (try reload(s, mut w)).is_err() { return false }
+    if (try conn_trim(mut w.conn)).is_ok() { return true }
+    // The main file has to grow first. The reserve makes room for that, and has to fit again afterwards.
+    drop_file(reserve_path(s.options.path))
+    (try conn_trim(mut w.conn)).is_ok() && (try keep_reserve(s.options.path, s.options.reserve)).is_ok()
 }
 
 priv fn commit_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>, from: u64, to: u64) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    // They stay in `s.counts` until the commit that has them, because a failure throws `w.state` away.
+    let counts = s.counts.with { mut all => all.entries() }
+    for (key, n) in counts { count_in(mut w.state.folk.counts, key.0, key.1, n) }
     let got = place_range(mut w.conn, mut w.state, mut items, from, to, core.floor_div(now_ms(), core.DAY_MS))?
+    settle_counts(s, counts)
     s.live.with { mut l =>
         for i in from..to {
             if !(got[i - from] is .Stored) { continue }
@@ -239,7 +253,19 @@ priv fn commit_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fat
     for i in from..to { fates[i] = got[i - from].clone() }
 }
 
+/// Takes away what is in the file now. More may have been counted meanwhile.
+priv fn settle_counts(s: view Store, written: Vec<((u32, str), u64)>) {
+    if written.is_empty() { return }
+    s.counts.with { mut all =>
+        for (key, n) in written {
+            let left = (all.lookup(key) ?? n) - n
+            if left == 0 { let _ = all.remove(key) } else { all.insert(key.clone(), left) }
+        }
+    }
+}
+
 priv fn place_range(mut c: Conn, mut state: State, mut items: Vec<Item>, from: u64, to: u64, today: i64) -> Vec<Fate> needs { std.sys.Fs } fails { core.Error } {
+    shed_books(mut state)
     if today > state.dedupe.day {
         conn_tx<(), core.Error>(mut c) { mut c => roll_dedupe(mut c, mut state.dedupe, today)? }?
     }
@@ -255,7 +281,7 @@ priv fn reload(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, 
     conn_close(move std.mem.replace<Conn>(mut w.conn, conn_none()?))
     let fresh = conn_open(s.options.path, true, sip)?
     conn_close(move std.mem.replace<Conn>(mut w.conn, move fresh))
-    w.state = load_state(mut w.conn, sip)?
+    w.state = load_state(mut w.conn, sip, s.options.max_cached)?
     let r = s.live.with { mut l => try refresh(mut w.conn, mut l) }
     r?
     w.stale = false

@@ -92,18 +92,18 @@ priv fn load_owner(mut c: Conn, sql: str, row: i64) -> Person needs { std.sys.Fs
 }
 
 priv fn person_traits(mut c: Conn, mut b: Book, person: u32) -> Vec<Trait> needs { std.sys.Fs } fails { core.Error } {
-    if !b.persons.contains(person) { b.persons.insert(person, load_owner(mut c, "SELECT props FROM person WHERE id=?", first_row(b.dataset, person))?) }
+    if !b.persons.contains(person) { put_owner(mut b.persons, mut b.traits, person, load_owner(mut c, "SELECT props FROM person WHERE id=?", first_row(b.dataset, person))?) }
     match b.persons.get_view(person) { .Some(p) => p.traits.clone(), .None => [] }
 }
 
 priv fn save_person(mut c: Conn, mut b: Book, person: u32, traits: Vec<Trait>, ts: i64) needs { std.sys.Fs } fails { core.Error } {
     let _ = conn_run(mut c, "INSERT INTO person(id,props,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET props=excluded.props, updated=max(updated, excluded.updated)", [int(first_row(b.dataset, person)), blob(trait_bytes(traits)), int(ts)])?
-    b.persons.insert(person, Person { traits: traits.clone(), mark: 0, marked: std.i64.MIN })
+    put_owner(mut b.persons, mut b.traits, person, Person { traits: traits.clone(), mark: 0, marked: std.i64.MIN })
 }
 
 priv fn drop_person(mut c: Conn, mut b: Book, person: u32) needs { std.sys.Fs } fails { core.Error } {
     let _ = conn_run(mut c, "DELETE FROM person WHERE id=?", [int(first_row(b.dataset, person))])?
-    let _ = b.persons.remove(person)
+    drop_owner(mut b.persons, mut b.traits, person)
 }
 
 /// Whether the owner's last change was this one, less than an hour before.
@@ -194,6 +194,7 @@ priv fn group_of(mut c: Conn, mut b: Book, mut f: Folk, g: core.GroupKey, ts: i6
         let _ = conn_run(mut c, "UPDATE grp SET first_ts=min(first_ts, ?) WHERE id=?", [int(ts), int(row)])?
         first = conn_int(mut c, "SELECT first_ts FROM grp WHERE id=?", [int(row)])?
     }
+    b.texts += text_cost(name)
     b.groups.insert(name, GroupInfo { id: low_id(row), first })
     .Some((slot, low_id(row)))
 }
@@ -205,11 +206,11 @@ priv fn change_group(mut c: Conn, mut b: Book, mut f: Folk, group: core.GroupKey
     let mark = change_mark(change)
     if is_repeat(b.group_props, id, mark, ts) { return }
     let row = first_row(b.dataset, id)
-    if !b.group_props.contains(id) { b.group_props.insert(id, load_owner(mut c, "SELECT props FROM grp WHERE id=?", row)?) }
+    if !b.group_props.contains(id) { put_owner(mut b.group_props, mut b.traits, id, load_owner(mut c, "SELECT props FROM grp WHERE id=?", row)?) }
     let traits = match b.group_props.get_view(id) { .Some(p) => p.traits.clone(), .None => [] }
     let (diffs, over) = apply_change(mut traits, change, ts)
     if over > 0 { count_in(mut f.counts, b.dataset, "group property dropped: over $MAX_TRAITS", over) }
     let _ = conn_run(mut c, "UPDATE grp SET props=?, updated=max(updated, ?) WHERE id=?", [blob(trait_bytes(traits)), int(ts), int(row)])?
-    b.group_props.insert(id, Person { traits, mark, marked: ts })
+    put_owner(mut b.group_props, mut b.traits, id, Person { traits, mark, marked: ts })
     save_diffs(mut c, b.dataset, OWNER_GROUP, id, diffs, ts)?
 }

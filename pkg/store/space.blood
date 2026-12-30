@@ -22,7 +22,7 @@ priv fn keep_reserve(path: str, size: u64) needs { std.sys.Fs } fails { core.Err
     let file = reserve_path(path)
     if (try std.sys.Fs.stat(file)) is .Ok(st) && st.len == size { return }
     errdefer drop_file(file)
-    let fd = std.sys.Fs.open(file, .Truncate) catch { e => fail io_error(e) }
+    let fd = open_private(file, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     let zeros: Vec<u8> = Vec.filled<u8>(std.num.min(size, 1_048_576), 0)
     let left = size
@@ -75,6 +75,7 @@ pub fn Store.maintain(s: view Store) -> Upkeep needs { std.sys.Fs, std.sys.Clock
         .Err(e) => out.errors.push(e),
     }
     note(mut out, try sweep(s))
+    note(mut out, try pay_debts(s))
     note(mut out, try resume_erasures(s))
     note(mut out, try finish_deletions(s))
     note(mut out, try trim_daily(s))
@@ -103,7 +104,7 @@ pub fn Store.status(s: view Store) -> Status needs { std.sys.Fs } fails { core.E
     Status {
         full,
         database_bytes: file_size(s.options.path),
-        log_bytes: file_size("${s.options.path}-wal"),
+        log_bytes: log_size(s),
         hot_events: hot,
         segments,
         waiting_bytes: s.load.with { mut q => q.bytes },

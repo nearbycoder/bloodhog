@@ -19,6 +19,8 @@ test "an event is known for 30 receive days, across restarts and in its own data
         for day in 101i64..130 {
             roll_dedupe(mut c, mut d, day)?
             assert !is_first(mut c, d, 1, uuid(day.to_u64()))?
+            // A connection that kept a statement for each table would grow every day.
+            assert c.stmts.len() < 45
         }
         let again = load_dedupe(mut c)?
         assert again.day == 129 && again.older.len() == 29

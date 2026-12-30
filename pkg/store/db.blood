@@ -40,6 +40,7 @@ priv fn as_opt_int(v: bsqlite.OwnedVal) -> Option<i64> { v.as_i64() }
 /// The settings every connection has. `FULL` is what makes an answered event a stored one, and
 /// checkpoints happen only where this package asks for them.
 priv const WRITER_SETTINGS: str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=-32768"
+priv const BUSY_WAIT: std.time.Duration = std.time.seconds(5)
 priv const READER_SETTINGS: str = "PRAGMA cache_size=-8192"
 
 priv fn conn_open(path: str, write: bool, key: std.crypto.SipKey) -> Conn needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
@@ -56,7 +57,7 @@ priv fn conn_open(path: str, write: bool, key: std.crypto.SipKey) -> Conn needs 
             },
         }
     }
-    db.set_busy_timeout(std.time.seconds(5))
+    db.set_busy_timeout(BUSY_WAIT)
     let c = Conn { db, at: Map.new(), stmts: Vec.new_linear() }
     match try c.db.exec(if write { WRITER_SETTINGS } else { READER_SETTINGS }) {
         .Ok(_) => c,
@@ -96,6 +97,12 @@ priv fn conn_close(move c: Conn) needs { std.sys.Fs } {
     let Conn { db, stmts, .. } = move c
     for held in move stmts { end_held(move held, mut db) }
     bsqlite.Database.close(move db)
+}
+
+/// Ends every prepared statement. The next use prepares it again.
+priv fn conn_forget(mut c: Conn) needs { std.sys.Fs } {
+    for held in move std.mem.replace<Vec<Option<bsqlite.Statement>>>(mut c.stmts, Vec.new_linear()) { end_held(move held, mut c.db) }
+    c.at = Map.new()
 }
 
 /// Runs `sql` and gives each row to `each`, which answers whether it wants another one.
@@ -185,6 +192,15 @@ priv fn conn_checkpoint(mut c: Conn) -> bool needs { std.sys.Fs } fails { core.E
     conn_int(mut c, "PRAGMA wal_checkpoint(TRUNCATE)", [])? == 0
 }
 
+/// The same without holding anybody up for long: the pages move while queries go on, and only cutting the log needs a
+/// moment without them. Fails with `Busy` when there was none.
+priv fn conn_trim(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_int(mut c, "PRAGMA wal_checkpoint(PASSIVE)", [])?
+    c.db.set_busy_timeout(std.time.millis(20))
+    defer c.db.set_busy_timeout(BUSY_WAIT)
+    let _ = conn_checkpoint(mut c)?
+}
+
 priv fn db_error(e: bsqlite.Error) -> core.Error {
     match e {
         .Full => core.Error.new(.DiskFull, "the disk is full", "free space or enlarge the volume. Deleting data still works"),
@@ -192,7 +208,7 @@ priv fn db_error(e: bsqlite.Error) -> core.Error {
         .Corrupt | .Truncated | .InvalidHeader => core.Error.new(.Corrupt, "the database file is damaged: ${bsqlite.error_text(e)}", "restore the newest backup"),
         // The log or one statement outgrew a fixed limit. A checkpoint cures the first.
         .ResourceLimit => core.Error.new(.TooExpensive, "the database hit a size limit", "retry with less data at once"),
-        .Constraint => core.Error.new(.Conflict, "that name is taken", "choose another one"),
+        .Constraint => core.Error.new(.Conflict, "that name or number is taken", "choose another one"),
         _ => core.Error.new(.Internal, "the database failed: ${bsqlite.error_text(e)}", "retry, and look at the server log if it stays"),
     }
 }

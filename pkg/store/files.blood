@@ -1,0 +1,30 @@
+/// Files that only the user of the server can read: what people did is in all of them, also in copies.
+namespace store
+
+priv const PRIVATE: u32 = 0o600
+
+/// Opens a file with that mode from its first moment. It fixes one that is there with a wider mode.
+priv fn open_private(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { core.Error } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, PRIVATE) catch { e => fail io_error(e) }
+    narrow(fd)
+    fd
+}
+
+/// Takes the file away from other users of the machine, if it is there.
+pub fn keep_private(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.mode & 0o777 == PRIVATE { return }
+    if (try std.sys.Fs.open(path, .Read)) is .Ok(fd) {
+        narrow(fd)
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Some volumes have no modes. Whoever mounts one decides who can read it.
+priv fn narrow(fd: std.os.Fd) needs { std.sys.Fs } { std.sys.set_file_mode(fd, PRIVATE) ?? () }
+
+/// Before the database is opened: it gives its own mode to the log and the index that it makes.
+priv fn make_private(path: str) needs { std.sys.Fs } fails { core.Error } {
+    let fd = open_private(path, .ReadWriteCreate)?
+    std.sys.Fs.close_quiet(move fd)
+    for end in ["-wal", "-shm", ".reserve", ".erased", ".salts"] { keep_private("$path$end") }
+}

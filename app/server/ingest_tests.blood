@@ -127,3 +127,34 @@ test "a visitor without consent is one person for each address and browser, and 
         assert !body_of(res[5]).contains("203.0.113") && !body_of(res[5]).contains("AppleWebKit")
     }
 }
+
+test "an event the database refuses is not called malformed" {
+    let (bad, failed) = provide { std.Log.Null } { (told("shop", store.Drop { at: 0, why: "no such dataset" }, "u1", "a"), told("shop", store.Drop { at: 1, why: "the number is taken", failed: true }, "u2", "b")) }
+    assert bad == wire.Dropped { uuid: "u1", event: "a", reason: .Malformed }
+    assert failed == wire.Dropped { uuid: "u2", event: "b", reason: .NotStored }
+    assert core.wire_name(failed.reason) == "not_stored"
+}
+
+test "a full disk is known to readyz with the first refused event" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+            let app = open_app(test_config())?
+            defer App.close(move app)
+            let k = furnish(app)?
+            let ready = http.TestReq.get("/readyz").host(HOST)
+            assert app.store.maintain().errors.is_empty()
+            app.pulse.set(look(app))
+            assert statuses(play(app, [post("/i", batch(k.public, 0, 1)), ready.clone()])?) == [200, 200]
+            let used: u64 = 0
+            // Too little also without the log, which the store empties before it gives up.
+            for end in ["", ".reserve"] { used += std.sys.Fs.stat("${app.cfg.db_path()}$end")?.len }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used })
+            let res = play(app, [post("/i", batch(k.public, 1, 50)), ready.clone()])?
+            assert statuses(res) == [503, 503] && res[0].header("Retry-After") == .Some("30")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert app.store.maintain().errors.is_empty()
+            app.pulse.set(look(app))
+            assert statuses(play(app, [post("/i", batch(k.public, 1, 50)), ready.clone()])?) == [200, 200]
+        }
+    }
+}

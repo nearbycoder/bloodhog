@@ -34,6 +34,8 @@ priv fn load_dedupe(mut c: Conn) -> Dedupe needs { std.sys.Fs } fails { core.Err
 /// Opens the table of `today` and closes the one before. Runs in a transaction of its own.
 priv fn roll_dedupe(mut c: Conn, mut d: Dedupe, today: i64) needs { std.sys.Fs } fails { core.Error } {
     if today <= d.day { return }
+    // Statements about the tables of single days would add up for as long as the server runs.
+    conn_forget(mut c)
     if d.day >= 0 {
         let count = conn_int(mut c, "SELECT count(*) FROM dedupe_${d.day}", [])?.to_u64()
         let bloom: Vec<u8> = Vec.filled<u8>(std.num.max(count * 10 / 8, 8), 0)

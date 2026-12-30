@@ -22,7 +22,7 @@ pub fn Desk.sites(d: view Desk, s: view store.Store, who: core.Access, a: core.S
     who.need(.ConfigRead)?
     a.check()?
     let all = s.catalog()
-    if a.site is .Some(slug) { return one_site(d, s, all, all.sites[who.one(slug, all.sites)?])? }
+    if a.site is .Some(slug) { return one_site(d, s, who, all, all.sites[who.one(slug, all.sites)?])? }
     let rows: Vec<Vec<core.Cell>> = []
     let hidden: u64 = 0
     for x in all.sites {
@@ -52,7 +52,7 @@ priv fn finds(x: core.Site, search: Option<str>) -> bool {
     matches(x.slug, search) || matches(x.name, search) || x.domains.any({ y => matches(y.text(), search) }) || x.tags.any({ t => matches(t, search) })
 }
 
-priv fn one_site(d: view Desk, s: view store.Store, all: store.Catalog, x: core.Site) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn one_site(d: view Desk, s: view store.Store, who: core.Access, all: store.Catalog, x: core.Site) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let zone = core.Zone.named(x.zone)?
     let rows: Vec<Vec<core.Cell>> = []
     add(mut rows, "name", x.name)
@@ -65,7 +65,11 @@ priv fn one_site(d: view Desk, s: view store.Store, all: store.Catalog, x: core.
     add(mut rows, "controller", x.controller)
     add(mut rows, "preset", x.preset)
     for g in x.goals { add(mut rows, "goal @${g.name}", g.text()[g.name.len() + 1..].clone()) }
-    for (name, list) in s.link_groups() { if list.contains(x.slug) { add(mut rows, "link group", "$name: ${std.text.join(list, " ")}") } }
+    if s.link_groups().find({ g => g.1.contains(x.slug) }) is .Some(g) {
+        let known = [y.clone() for y in g.1 if sees_slug(who, all, y)]
+        // A group is named after one of its sites.
+        add(mut rows, "link group", if known.len() == g.1.len() { "${g.0}: ${std.text.join(known, " ")}" } else { "${std.text.join(known, " ")} and sites this token may not see" })
+    }
     let public_key = ""
     let keys = s.keys(x.slug)?
     for env in [core.Env.Prod, .Staging, .Dev] {
@@ -88,6 +92,8 @@ priv fn one_site(d: view Desk, s: view store.Store, all: store.Catalog, x: core.
     if !public_key.is_empty() { add(mut rows, "install", snippet(d.origin, public_key)) }
     core.Answer { head: "site ${x.slug}, times in ${x.zone}", notes: [], cols: ["setting", "value"], rows }
 }
+
+priv fn sees_slug(who: core.Access, all: store.Catalog, slug: str) -> bool { all.sites.any({ y => y.slug == slug && who.sees(y) }) }
 
 priv fn add(mut rows: Vec<Vec<core.Cell>>, name: str, value: str) { if !value.is_empty() { rows.push([.Text(name.clone()), .Text(value.clone())]) } }
 

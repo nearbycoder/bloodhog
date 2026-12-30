@@ -20,6 +20,8 @@ pub fn App.open(cfg: Config) -> App needs { std.sys.Fs, std.sys.Clock, std.sys.R
         if !up.is_empty() { std.sys.Fs.make_dir_all(up)? }
         std.sys.Fs.create_dir_mode(cfg.data, 0o700)?
     }
+    // Copies that an earlier version, or somebody by hand, left open to others.
+    for name in backups_in(cfg.backup_dir())? { store.keep_private("${cfg.backup_dir()}/$name") }
     let mcp = Mcp.new()?
     let desk = ops.Desk.new(cfg.queries, cfg.origin)?
     let s = store.Store.open(store.Options { path: cfg.db_path(), max_waiting: cfg.max_waiting }, cfg.lock_wait_ms)?

@@ -1,0 +1,342 @@
+/// What has a limit: the writer's memory, the log, the dictionary of names, and the disk.
+namespace store
+
+/// Events that make every kind of thing a book remembers, for batch `b`: ten people seen before and one new one.
+priv fn mixed_batch(b: u64) -> Vec<core.Event> {
+    let out: Vec<core.Event> = []
+    for i in 0u64..11 {
+        let who = if i == 5 { "new $b" } else { "u${(b * 7 + i) % 40}" }
+        let e = event(b * 100 + i, if i % 3 == 0 { "$$pageview" } else { "name ${b % 9}" }, who, NOON + (b * 60_000 + i).to_i64())
+        if i % 2 == 0 { e.session = "s ${b / 4} $who" }
+        e.props = [prop("key ${b % 5}", .Int(i.to_i64()))]
+        if i == 4 { e.groups = [core.GroupKey { kind: "team", key: "t${b % 6}" }] }
+        if i == 5 {
+            e.change = .Some(core.Change { set: [prop("plan", .Str("p$b"))] })
+        }
+        out.push(e)
+    }
+    out
+}
+
+/// All that the writer keeps in tables, but not what depends on the key of the file.
+priv fn dump(s: view Store) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out: Vec<str> = []
+    for sql in [
+        "SELECT id, next_id FROM dataset ORDER BY id",
+        "SELECT id, person, first_ts FROM actor ORDER BY id",
+        "SELECT id, text, first_ts, last_ts, events FROM name ORDER BY id",
+        "SELECT id, text FROM prop ORDER BY id",
+        "SELECT dataset, day, what, n FROM health ORDER BY dataset, day, what",
+    ] {
+        let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, sql, [])? }?
+        for r in rows { out.push(line([if as_opt_int(x) is .Some(n) { "$n" } else { as_text(x) } for x in r])) }
+    }
+    for v in visits(s)? { out.push("$v") }
+    line(out)
+}
+
+priv fn cached_now(s: view Store) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<u64, core.Error>(s) { mut w =>
+        let n: u64 = 0
+        for b in w.state.books { n += book_bytes(b) }
+        n
+    }?
+}
+
+/// The texts and properties of a book, counted anew.
+priv fn recount(b: Book) -> (u64, u64) {
+    let texts: u64 = 0
+    for n in b.names { texts += 2 * text_cost(n.text) }
+    for p in b.props { texts += 2 * text_cost(p.text) }
+    for k in b.actors.keys_view() { texts += text_cost(k) }
+    for k in b.groups.keys_view() { texts += text_cost(k) }
+    for k in b.visit_at.keys_view() { texts += text_cost(k) }
+    for h in b.visits.values_view() { texts += visit_cost(h.visit) + h.key.len() + 16 }
+    let traits: u64 = 0
+    for p in b.persons.values_view() { traits += person_cost(p) }
+    for p in b.group_props.values_view() { traits += person_cost(p) }
+    (texts, traits)
+}
+
+test "a writer that remembers little stores the same as one that remembers all" {
+    let seen: Vec<str> = []
+    for max_cached in [33_554_432u64, 20_000, 0] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let o = Options { path: "/bloodhog.db", reserve: 65_536, max_cached }
+            {
+                let s = open_with(o)?
+                defer Store.close(move s)
+                for b in 0u64..60 { assert s.ingest(Batch { dataset: 1, events: mixed_batch(b) })? == Receipt { stored: 11 } }
+                assert ask(s, "SELECT count(*) FROM actor")? == 100
+                assert ask(s, "SELECT next_id - (SELECT max(id & 4294967295) FROM actor) FROM dataset WHERE id=1")? == 1
+                let held = cached_now(s)?
+                if max_cached > 1_000_000 { assert held > 100_000 } else { assert held < 45_000 }
+                with_writer<(), core.Error>(s) { mut w => for b in w.state.books { assert recount(b) == (b.texts, b.traits) } }?
+                assert ask(s, "SELECT sum(events) FROM name")? == 660
+            }
+            let s = Store.open(o)?
+            defer Store.close(move s)
+            for b in 60u64..80 { assert s.ingest(Batch { dataset: 1, events: mixed_batch(b) })? == Receipt { stored: 11 } }
+            assert visible(s, 1)? == 880
+            seen.push(dump(s)?)
+        }
+    }
+    assert seen[0] == seen[1] && seen[0] == seen[2]
+}
+
+test "the largest books go first, and one batch can be larger than the limit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_with(Options { path: "/bloodhog.db", reserve: 65_536, max_cached: 20_000 })?
+        defer Store.close(move s)
+        let small = persistent(s, "small")?
+        let big = persistent(s, "big")?
+        assert s.ingest(Batch { dataset: small, events: [event(1, "a", "ann", NOON)] })?.stored == 1
+        assert s.ingest(Batch { dataset: big, events: [event(n, "a", "u$n", NOON - 1) for n in 100..400] })?.stored == 300
+        assert cached_now(s)? > 100_000
+        assert s.ingest(Batch { dataset: small, events: [event(2, "a", "ann", NOON), event(3, "a", "bob", NOON)] })?.stored == 2
+        let left = with_writer<Vec<u32>, core.Error>(s) { mut w => [b.dataset for b in w.state.books] }?
+        assert left == [small]
+        assert s.ingest(Batch { dataset: big, events: [event(400, "a", "u100", NOON - 1), event(401, "a", "u400", NOON - 1)] })?.stored == 2
+        assert totals(s, [big], core.Query { measure: "users", ..trend("site") })? == "big 301"
+    }
+}
+
+priv fn about(n: u64, key: str, size: u64) -> core.Event {
+    let e = event(n, "$$identify", "u${n % 100}", NOON + n.to_i64())
+    e.change = .Some(core.Change { set: [prop(key, .Str("x".repeat(size)))] })
+    e
+}
+
+/// How many values of the first property the question holds.
+priv fn values_asked(s: view Store, d: u32, plan: core.Plan, memory: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot([d], 60_000)?
+    let r = try s.ask(mut snap, [d], plan, memory)
+    let left = snap.people.len()
+    s.release(move snap)
+    assert left == 0
+    r?.parts[0].outside[0].values.len()
+}
+
+test "people with large properties do not fill the memory, not even within one batch" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_with(Options { path: "/bloodhog.db", reserve: 65_536, max_cached: 1_000_000 })?
+        defer Store.close(move s)
+        let d = persistent(s, "shop")?
+        for key in ["bio", "notes", "address"] {
+            assert s.ingest(Batch { dataset: d, events: [about(n + 1_000 * key.len(), key, 30_000) for n in 0u64..100] })?.stored == 100
+        }
+        // These events are small, but each one is about somebody with 90 KB of properties: 9 MB in all.
+        assert s.ingest(Batch { dataset: d, events: [about(n + 9_000, "plan", 3) for n in 0u64..100] })?.stored == 100
+        // What was known before stays, half as much may come in, and the last one goes over it.
+        assert cached_now(s)? < 1_600_000
+        let props = s.person(d, "u7")?.props
+        props.sort_by { a, b => a.key.cmp(b.key) }
+        assert ["${p.key} ${p.value.text_bytes()}" for p in props] == ["address 30000", "bio 30000", "notes 30000", "plan 3"]
+
+        // A query that needs them says so before it has read them all.
+        let plan = trend("person.bio").check(now_ms())?
+        assert values_asked(s, d, plan, 268_435_456)? == 1
+        assert (try values_asked(s, d, plan, 50_000)) is .Err(e) && e.code == .TooExpensive
+    }
+}
+
+test "a query is refused when its people alone need more memory than it may have" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let d = persistent(s, "shop")?
+        assert s.ingest(Batch { dataset: d, events: [event(n, "a", "u$n", NOON - 1) for n in 0..5_000] })?.stored == 5_000
+        assert s.flush(true)?
+        let plan = trend("site").check(now_ms())?
+        for (memory, fits) in [(15_000u64, false), (4_000_000, true)] {
+            let snap = s.snapshot([d], 60_000)?
+            let asked = try s.ask(mut snap, [d], plan, memory)
+            let r: Result<core.Report, core.Error> = match asked {
+                .Ok(ask) => provide { StoredShelf(snap) } { try engine.run(ask) },
+                .Err(e) => .Err(e.clone()),
+            }
+            s.release(move snap)
+            if fits { assert r.is_ok() } else { assert r is .Err(e) && e.code == .TooExpensive }
+        }
+    }
+}
+
+test "the log is emptied before it is long, whatever small batches add to it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_with(Options { path: "/bloodhog.db", reserve: 65_536, max_log: 200_000 })?
+        defer Store.close(move s)
+        let longest: u64 = 0
+        for n in 0u64..400 {
+            send(s, [event(n, "click", "u${n % 30}", NOON)])?
+            longest = std.num.max(longest, s.status()?.log_bytes)
+        }
+        assert longest <= 200_000 && s.status()?.hot_events == 400
+
+        // A query that reads from the log keeps it. Nobody waits for that, and later it is emptied after all.
+        let grown = read<u64, core.Error>(s) { mut c =>
+            let _ = conn_run(mut c, "BEGIN", [])?
+            let before = conn_int(mut c, "SELECT count(*) FROM hot", [])?
+            for n in 400u64..500 { send(s, [event(n, "click", "u${n % 30}", NOON)])? }
+            assert conn_int(mut c, "SELECT count(*) FROM hot", [])? == before
+            let _ = conn_run(mut c, "COMMIT", [])?
+            s.status()?.log_bytes
+        }?
+        assert grown > 200_000
+        for n in 500u64..600 { send(s, [event(n, "click", "u${n % 30}", NOON)])? }
+        assert s.status()?.log_bytes <= 200_000
+
+        // A backup copies the main file, so the log has to wait for it.
+        pin(s)?
+        for n in 600u64..700 { send(s, [event(n, "click", "u${n % 30}", NOON)])? }
+        assert s.status()?.log_bytes > 200_000
+        assert unpin(s)?
+        assert s.status()?.log_bytes == 0 && visible(s, 1)? == 700
+    }
+}
+
+test "an event with a name past the cap is found by its name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d: u32 = 0
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            d = s.create_site("ann", "shop", edit_of(core.SitesWriteArgs { action: .Create, site: "shop", id_mode: .Some(.Persistent), goals: ["paid=buy{props.plan=pro}", "free=buy{props.plan=free}"] })?)?[0].info.key.dataset
+            assert s.ingest(Batch { dataset: d, events: [event(n, "junk $n", "eve", NOON - 60_000) for n in 1_000..1_000 + MAX_NAMES] })?.stored == MAX_NAMES
+            let buy = event(3, "buy", "ann", NOON - 7)
+            buy.props = [prop("plan", .Str("pro"))]
+            // Reports know a view by its name, so it gets an entry in any case.
+            assert s.ingest(Batch { dataset: d, events: [event(1, "$$pageview", "ann", NOON - 9), event(2, "sign_up", "ann", NOON - 8), buy, event(4, "sign_up", "bob", NOON - 6), event(5, "junk 1000", "bob", NOON - 5)] })?.stored == 5
+            check_late(s, d)?
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        check_late(s, d)?
+        assert s.flush(true)?
+        check_late(s, d)?
+        assert ask(s, "SELECT events FROM name WHERE text='(other)'")? == 3
+        assert ask(s, "SELECT n FROM health WHERE what LIKE 'event name past%'")? == 3
+    }
+}
+
+priv fn check_late(s: view Store, d: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let of = core.Query { kind: .Trend, from: "7d", measure: "events", events: ["sign_up"] }
+    assert totals(s, [d], of)? == "all 2"
+    assert totals(s, [d], core.Query { events: ["buy"], ..of.clone() })? == "all 1"
+    assert totals(s, [d], core.Query { events: ["@paid"], ..of.clone() })? == "all 1"
+    assert totals(s, [d], core.Query { events: ["@free"], ..of.clone() })? == "all 0"
+    assert totals(s, [d], core.Query { events: ["junk 1000"], ..of.clone() })? == "all 2"
+    assert totals(s, [d], core.Query { events: ["$$pageview"], ..of.clone() })? == "all 1"
+    assert totals(s, [d], core.Query { events: ["never sent"], ..of.clone() })? == "all 0"
+    assert totals(s, [d], core.Query { events: [], by: .Some("event"), where: ["user=ann"], ..of.clone() })? == "$$pageview 1, buy 1, sign_up 1"
+    assert [v.views for v in visits(s)? if v.aid == 2] == [1]
+}
+
+/// Makes the database refuse events with the name `poison`.
+priv fn refuse_poison(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w => let _ = conn_run(mut w.conn, "CREATE TRIGGER poison BEFORE INSERT ON name WHEN new.text='poison' BEGIN SELECT RAISE(ABORT, 'no'); END", [])? }?
+}
+
+test "what was counted is written though nothing is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            refuse_poison(s)?
+            s.count(1, "dropped: malformed", 2)
+            for n in 0u64..3 {
+                let r = s.ingest(Batch { dataset: 1, events: [event(n, "poison", "ann", NOON)] })?
+                assert r.stored == 0 && r.dropped.len() == 1 && r.dropped[0].failed && r.dropped[0].why.contains("taken")
+            }
+            let bad = s.ingest(Batch { dataset: 9, events: [event(9, "ok", "ann", NOON)] })?
+            assert !bad.dropped[0].failed
+            assert ask(s, "SELECT count(*) FROM hot")? == 0
+            assert s.maintain().errors.is_empty()
+            assert ask(s, "SELECT n FROM health WHERE dataset=1 AND what='dropped: cannot be stored'")? == 3
+            assert ask(s, "SELECT n FROM health WHERE what='dropped: malformed'")? == 2
+            assert s.maintain().errors.is_empty()
+            s.count(1, "dropped: malformed", 1)
+            send(s, [event(20, "ok", "ann", NOON)])?
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        assert ask(s, "SELECT n FROM health WHERE dataset=1 AND what='dropped: cannot be stored'")? == 3
+        assert ask(s, "SELECT n FROM health WHERE what='dropped: malformed'")? == 3
+    }
+}
+
+/// Leaves no free byte, and a store that knows.
+priv fn use_up(s: view Store) needs { std.sys.Fs, std.sim.Disk, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    for b in 0u64..2_000 {
+        let used: u64 = 0
+        for end in ["", "-wal", ".reserve"] { used += file_size("/bloodhog.db$end") }
+        std.sim.Disk.faults(faults(0, used))
+        if (try s.ingest(Batch { dataset: 1, events: batch_of(b) })) is .Err(e) && e.code is .DiskFull { break }
+    }
+    let left: u64 = 0
+    for end in ["", "-wal", ".reserve"] { left += file_size("/bloodhog.db$end") }
+    std.sim.Disk.faults(faults(0, left))
+    assert s.status()?.full
+}
+
+test "with no free byte people still sign in and out, and tokens read" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let tokens: Vec<str> = []
+            {
+                let s = open_test(TINY, 262_144)?
+                defer Store.close(move s)
+                let ann = s.add_user("cli", "ann@example.com", "correct horse", Member { name: "Ann", role: .Owner })?
+                let bob = s.add_user("cli", "bob@example.com", "battery staple", Member { name: "Bob", role: .Editor })?
+                let made = s.create_token("ann@example.com", Grant { name: "ci", scopes: core.agent_scopes(), sites: [.All] })?
+                assert s.maintain().errors.is_empty()
+                use_up(s)?
+                assert s.bearer(made.text)?.is_some()
+                assert s.tokens()?[0].used == NOON
+                assert (try s.login("ann@example.com", "wrong horse!")) is .Err(e) && e.code == .Unauthorized
+                for _ in 0..3 { tokens.push(s.login("ann@example.com", "correct horse")?.token.clone()) }
+                tokens.push(s.login("bob@example.com", "battery staple")?.token.clone())
+                assert ask(s, "SELECT count(*) FROM login")? == 0
+                for t in tokens { assert s.signed_in(t)?.is_some() }
+                s.logout(tokens[0])?
+                assert s.signed_in(tokens[0])? is .None && s.signed_in(tokens[1])? is .Some(u) && u.id == ann
+                let _ = s.maintain()
+                assert s.signed_in(tokens[1])?.is_some() && ask(s, "SELECT count(*) FROM login")? == 0
+
+                std.sim.Disk.faults(faults(0, 0))
+                assert s.maintain().errors.is_empty()
+                assert ask(s, "SELECT count(*) FROM login")? == 3
+                assert ask(s, "SELECT count(*) FROM audit WHERE action='user.login'")? == 3
+                assert ask(s, "SELECT used FROM token")? == NOON
+                assert s.owed.with { mut o => o.logins.is_empty() && o.used.is_empty() }
+                s.set_password("cli", bob, "another secret")?
+                assert s.signed_in(tokens[3])? is .None
+            }
+            let s = reopen_test(TINY, 262_144)?
+            defer Store.close(move s)
+            assert [s.signed_in(t)?.is_some() for t in tokens] == [false, true, true, false]
+        }
+    }
+}
+
+test "a sign-in that is not written yet ends with its time, its password and its user" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = s.add_user("cli", "ann@example.com", "correct horse", Member { name: "Ann", role: .Owner })?
+        let bob = s.add_user("cli", "bob@example.com", "battery staple", Member { name: "Bob", role: .Editor })?
+        let one = HeldLogin { hash: token_hash("one"), user: bob, created: NOON, expires: NOON + 1_000 }
+        hold_login(s, one.clone())
+        assert s.signed_in("one")?.is_some() && s.signed_in("two")? is .None
+        s.set_password("cli", bob, "another secret")?
+        assert s.signed_in("one")? is .None
+        hold_login(s, one.clone())
+        s.update_user("cli", bob, Member { name: "Bob", role: .Editor, disabled: true })?
+        s.update_user("cli", bob, Member { name: "Bob", role: .Editor })?
+        assert s.signed_in("one")? is .None
+        hold_login(s, one.clone())
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert s.signed_in("one")? is .None
+        s.delete_user("cli", bob)?
+        assert s.maintain().errors.is_empty() && ask(s, "SELECT count(*) FROM login")? == 0
+    }
+}

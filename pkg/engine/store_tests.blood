@@ -87,7 +87,7 @@ priv fn lines_of(rows: Vec<core.Row>) -> Vec<str> {
         let rare = e.prop("rare")
         let aid = if e.id_kind is .None { 0 } else { r.ids.aid }
         let entry = e.entry ?? core.Entry { channel: "-" }
-        out.push("${r.dataset} ${e.ts} ${r.ids.name} $aid ${r.ids.device} ${r.ids.session.to_i64()} ${r.ids.groups[0]} ${r.ids.groups[2]} ${e.source.code()} ${e.traffic.code()} ${e.path} ${e.country} ${e.amount} ${e.currency} ${e.txn} ${entry.channel} ${entry.landing} ${e.received_at} ${e.client_ts} $props ${rare.to_json()}")
+        out.push("${r.dataset} ${e.ts} ${r.ids.name}${if r.ids.spelled { e.name.clone() } else { "" }} $aid ${r.ids.device} ${r.ids.session.to_i64()} ${r.ids.groups[0]} ${r.ids.groups[2]} ${e.source.code()} ${e.traffic.code()} ${e.path} ${e.country} ${e.amount} ${e.currency} ${e.txn} ${entry.channel} ${entry.landing} ${e.received_at} ${e.client_ts} $props ${rare.to_json()}")
     }
     out.sort()
     out
@@ -106,7 +106,7 @@ priv fn lines_in(dataset: u32, rows: u64, lanes: Vec<Lane>, mut out: Vec<str>) {
         let client = lanes[C_CLIENT.to_u64()].int(i)
         let client_ts: Option<i64> = match client { .Some(d) => .Some(ts + d), .None => .None }
         let channel = if number_at(lanes, C_ENTRY, i) == 1 { text_at(lanes, C_CHANNEL, i) } else { "-" }
-        out.push("$dataset $ts ${number_at(lanes, C_NAME, i)} ${number_at(lanes, C_AID, i)} ${number_at(lanes, C_DEVICE, i)} ${number_at(lanes, C_SESSION, i)} ${number_at(lanes, C_GROUP, i)} ${number_at(lanes, C_GROUP + 2, i)} ${number_at(lanes, C_SOURCE, i)} ${number_at(lanes, C_TRAFFIC, i)} ${text_at(lanes, C_PATH, i)} ${text_at(lanes, C_COUNTRY, i)} ${lanes[C_AMOUNT.to_u64()].int(i)} ${text_at(lanes, C_CURRENCY, i)} ${text_at(lanes, C_TXN, i)} $channel ${text_at(lanes, C_LANDING, i)} ${ts + number_at(lanes, C_RECEIVED, i)} $client_ts $props $rare")
+        out.push("$dataset $ts ${number_at(lanes, C_NAME, i)}${text_at(lanes, C_SPELLED, i)} ${number_at(lanes, C_AID, i)} ${number_at(lanes, C_DEVICE, i)} ${number_at(lanes, C_SESSION, i)} ${number_at(lanes, C_GROUP, i)} ${number_at(lanes, C_GROUP + 2, i)} ${number_at(lanes, C_SOURCE, i)} ${number_at(lanes, C_TRAFFIC, i)} ${text_at(lanes, C_PATH, i)} ${text_at(lanes, C_COUNTRY, i)} ${lanes[C_AMOUNT.to_u64()].int(i)} ${text_at(lanes, C_CURRENCY, i)} ${text_at(lanes, C_TXN, i)} $channel ${text_at(lanes, C_LANDING, i)} ${ts + number_at(lanes, C_RECEIVED, i)} $client_ts $props $rare")
     }
 }
 

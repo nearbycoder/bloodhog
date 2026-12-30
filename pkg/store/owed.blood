@@ -1,0 +1,81 @@
+/// What may wait a moment before it is written, so that signing in and reading need no room on the disk.
+namespace store
+
+/// A sign-in from when the disk was full. It counts from memory until it can be written.
+priv struct HeldLogin { hash: str, user: u32, created: i64, expires: i64 }
+
+priv struct Owed {
+    /// When a token was last used, by its id.
+    used: Map<u32, i64>
+    logins: Vec<HeldLogin>
+}
+
+/// The oldest go first. Each of these cost a right password.
+priv const MAX_HELD_LOGINS: u64 = 1_000
+
+priv fn no_debts() -> Owed { Owed { used: Map.new(), logins: [] } }
+
+priv fn hold_login(s: view Store, move one: HeldLogin) {
+    s.owed.with { mut o =>
+        if o.logins.len() >= MAX_HELD_LOGINS { let _ = o.logins.try_remove(0) }
+        o.logins.push(one.clone())
+    }
+}
+
+/// The user behind a sign-in that is not in the file.
+priv fn held_login(s: view Store, hash: str, now: i64) -> Option<u32> {
+    s.owed.with { mut o =>
+        let at = o.logins.find_index({ l => l.hash == hash && l.expires > now })
+        match at { .Some(i) => .Some(o.logins[i].user), .None => .None }
+    }
+}
+
+/// Whether the sign-in was here. Holds the writer, because `pay_debts` could be writing the same one down.
+priv fn drop_login(s: view Store, hash: str) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let w = take_writer(s)?
+    let was = s.owed.with { mut o =>
+        let had = o.logins.len()
+        o.logins.retain { l => l.hash != hash }
+        o.logins.len() < had
+    }
+    give_writer(s, move w)
+    was
+}
+
+/// Call it while holding the writer.
+priv fn drop_logins_of(s: view Store, user: u32) { s.owed.with { mut o => o.logins.retain { l => l.user != user } } }
+
+/// Writes down what waited, also what was counted since the last commit. On a full disk it goes on waiting.
+priv fn pay_debts(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let nothing = s.owed.with { mut o => o.used.is_empty() && o.logins.is_empty() } && s.counts.with { mut all => all.is_empty() }
+    if nothing { return }
+    with_writer<(), core.Error>(s) { mut w =>
+        if w.full { return }
+        let (used, logins) = s.owed.with { mut o => (o.used.entries(), o.logins.clone()) }
+        let counts = s.counts.with { mut all => all.clone() }
+        let today = std.num.max(core.floor_div(now_ms(), core.DAY_MS), w.state.dedupe.day)
+        let done = try conn_tx<(), core.Error>(mut w.conn) { mut c =>
+            for (token, at) in used { let _ = conn_run(mut c, "UPDATE token SET used=max(used, ?) WHERE id=?", [int(at), int(token.to_i64())])? }
+            for l in logins {
+                insert_login(mut c, l)?
+                add_entry(mut c, login_entry(l.user), l.created)?
+            }
+            save_counts(mut c, counts, today)?
+        }
+        if done is .Err(e) {
+            if e.code is .DiskFull { set_full(s, mut w) }
+            fail e
+        }
+        settle_counts(s, counts.entries())
+        s.owed.with { mut o =>
+            for (token, at) in used { if o.used.lookup(token) == .Some(at) { let _ = o.used.remove(token) } }
+            o.logins.retain { l => !logins.any({ x => x.hash == l.hash }) }
+        }
+    }?
+}
+
+priv fn login_entry(user: u32) -> Log { log_of("user $user", "user.login", "user $user") }
+
+priv fn insert_login(mut c: Conn, l: HeldLogin) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "INSERT INTO login(hash,user,created,expires) VALUES(?,?,?,?)", [text(l.hash), int(l.user.to_i64()), int(l.created), int(l.expires)])?
+}

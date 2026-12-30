@@ -1,7 +1,6 @@
 /// Turns a report into the compact table agents, the CLI and exports show.
 namespace core
 
-const OTHER_TEXT: str = "(other)"
 const MISSING_TEXT: str = "(none)"
 
 /// `*` marks a period that is not complete.
@@ -14,7 +13,7 @@ pub fn Slice.text(k: Slice, buckets: Vec<Bucket>) -> str {
         .Period(i) => if i < buckets.len() { period_text(buckets[i]) } else { "" },
         .Is(s) => s.clone(),
         .Missing => MISSING_TEXT.clone(),
-        .Other => OTHER_TEXT.clone(),
+        .Other => OTHER_NAME.clone(),
     }
 }
 
@@ -101,7 +100,7 @@ priv fn trend_table(t: Trend, a: About, p: Plan) -> Table {
 }
 
 priv fn push_capped(mut t: Table, values: u64, name: str) {
-    if values > MAX_GROUPS { t.notes.push("$name has $values values. The largest $MAX_GROUPS are listed, the others are together in $OTHER_TEXT") }
+    if values > MAX_GROUPS { t.notes.push("$name has $values values. The largest $MAX_GROUPS are listed, the others are together in $OTHER_NAME") }
 }
 
 priv fn funnel_table(f: Funnel, p: Plan) -> Table {
@@ -293,7 +292,7 @@ priv fn overlap_table(o: Overlap) -> Table {
     // With the total, a hidden count could be worked out from the others.
     let hidden = o.by_count.any({ n => n > 0 && n < MIN_SHARED })
     let people = if hidden { "" } else if o.people == 1 { "1 person: " } else { "${o.people} people: " }
-    out.notes.push("link group ${o.group}, $people${std.text.join(parts, ", ")}")
+    out.notes.push("link group${if o.group.is_empty() { "" } else { " ${o.group}" }}, $people${std.text.join(parts, ", ")}")
     out
 }
 

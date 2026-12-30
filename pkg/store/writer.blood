@@ -1,0 +1,48 @@
+/// The one thread that commits.
+///
+/// What the writer keeps between commits is small: pages of the file, ids, visits. Blood's allocator
+/// gives each thread blocks of its own, and a block stays as long as anything in it does. When every
+/// ingest worker commits in turn, each of them ends up holding blocks that are nearly empty, and memory
+/// grows for hours. With one thread the same places are used again.
+namespace store
+
+/// Commits what `Store.ingest` is given until `Store.end_writing`. Run it as one task of its own. Without
+/// it the callers of `Store.ingest` commit themselves, one at a time.
+pub fn Store.write_loop(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    s.load.with { mut q => q.served = true }
+    loop {
+        if (try s.wake.recv()).is_err() { break }
+        loop {
+            let .Ok(w) = try s.writer.recv() else { return }
+            store_group(s, mut w)
+            give_writer(s, move w)
+            step_aside(s)
+            let waiting: view std.sync.Channel<Waiting> = s.waiting
+            let ended = s.load.with { mut q => end_lead(mut q, waiting) }
+            if ended { break }
+        }
+    }
+}
+
+/// Ends `write_loop` after what waits is stored. Later batches are committed by whoever brings them.
+pub fn Store.end_writing(s: view Store) {
+    s.load.with { mut q => q.served = false }
+    s.wake.close()
+}
+
+/// Whether the task that commits has been told. If not, the caller has to do it.
+priv fn wake_writer(s: view Store) -> bool {
+    let served = s.load.with { mut q => q.served }
+    if !served { return false }
+    match s.wake.try_send(()) { .Ok(_) | .Err(.Full { .. }) => true, .Err(.Closed { .. }) => false }
+}
+
+/// Lets one of those that wait for the writer have it. Without this a busy loop takes it back before
+/// they wake up, and a sign-in or a flush waits for as long as events arrive.
+priv fn step_aside(s: view Store) needs { std.sys.Clock } {
+    let before = count_now(s.turns)
+    for _ in 0..200 {
+        if count_now(s.wanted) == 0 || count_now(s.turns) != before { return }
+        std.sys.Clock.sleep(std.time.nanos(50_000))
+    }
+}

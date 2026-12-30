@@ -59,6 +59,7 @@ priv fn actor_of(mut c: Conn, mut b: Book, mut f: Folk, raw: str, kind: core.IdK
                 let since = conn_first(mut c, "SELECT at FROM erased_key WHERE k=?", [blob(k)])?
                 Known { id: 0, kind, person: 0, first: ts, last: ts, since: match since { .Some(r) => as_int(r[0]), .None => std.i64.MIN }, dirty: false }
             }
+            b.texts += text_cost(raw)
             let at = b.actors.put(raw.clone(), known)
             if known.id != 0 { b.actor_at.insert(known.id, at) }
             at

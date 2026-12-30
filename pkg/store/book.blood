@@ -52,17 +52,18 @@ priv struct Book {
     visits: Map<u64, Held>
     visit_at: std.SecureMap<str, u64>
     dirty_visits: Vec<u64>
+    /// Bytes of the texts in all of the above, but not those of properties.
+    texts: u64
+    /// Bytes of `persons` and `group_props`.
+    traits: u64
 }
 
 /// A cached visit. `key` is its row in `session_key`, `prev` the visit before it with the same key.
 priv struct Held { visit: Visit, key: Vec<u8>, prev: u64, dirty: bool }
 
-/// Names past this share one entry. A client that puts an id into its event names would else fill the dictionary.
+/// Names past this share one entry, and their events carry the name themselves. A client that puts an id into its
+/// event names would else fill the dictionary.
 pub const MAX_NAMES: u64 = 5_000
-pub const OTHER_NAME: str = "(other)"
-
-/// Above this many cached ids or visits a book is thrown away between two commits.
-priv const MAX_CACHED: u64 = 200_000
 
 /// Times that only show recent activity are written again after this long.
 priv const COARSE_MS: i64 = 3_600_000
@@ -94,16 +95,20 @@ priv fn load_book(mut c: Conn, dataset: u32, sip: std.crypto.SipKey) -> Book nee
         visits: Map.new(),
         visit_at: std.SecureMap.with_key<str, u64>(sip),
         dirty_visits: [],
+        texts: 0,
+        traits: 0,
     }
     let range = [int(first_row(dataset, 0)), int(first_row(dataset + 1, 0))]
     conn_each<core.Error>(mut c, "SELECT text, first_ts, last_ts, events FROM name WHERE id>=? AND id<? ORDER BY id", range) { st =>
         let text = as_text(cell(st, 0)?)
+        b.texts += 2 * text_cost(text)
         b.name_at.insert(text.clone(), b.names.len().to_u32() + 1)
         b.names.push(Name { text, first: as_int(cell(st, 1)?), last: as_int(cell(st, 2)?), events: as_uint(cell(st, 3)?), dirty: false })
         true
     }?
     conn_each<core.Error>(mut c, "SELECT text, first_ts, last_ts, kinds FROM prop WHERE id>=? AND id<? ORDER BY id", range) { st =>
         let text = as_text(cell(st, 0)?)
+        b.texts += 2 * text_cost(text)
         b.prop_at.insert(text.clone(), b.props.len().to_u32() + 1)
         b.props.push(PropKey { text, first: as_int(cell(st, 1)?), last: as_int(cell(st, 2)?), kinds: as_u32(cell(st, 3)?), dirty: false })
         true
@@ -120,12 +125,9 @@ priv fn load_slots(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.E
     }?
 }
 
-priv fn is_large(b: Book) -> bool {
-    b.actors.len() > MAX_CACHED || b.visits.len() > MAX_CACHED || b.visit_at.len() > MAX_CACHED || b.persons.len() > MAX_CACHED || b.groups.len() > MAX_CACHED
-}
 
 priv fn name_text(b: Book, id: u32) -> str {
-    if id == 0 || id.to_u64() > b.names.len() { OTHER_NAME } else { b.names[id.to_u64() - 1].text.clone() }
+    if id == 0 || id.to_u64() > b.names.len() { core.OTHER_NAME } else { b.names[id.to_u64() - 1].text.clone() }
 }
 
 priv fn prop_text(b: Book, id: u32) -> str {
@@ -136,17 +138,19 @@ priv fn kind_bit(v: core.Value) -> u32 {
     match v { .Null => 0, .Bool(_) => 1, .Int(_) => 2, .Num(_) => 4, .Str(_) => 8, .Json(_) => 16 }
 }
 
-/// The id of an event name, and whether it is the shared one for names past the cap.
+/// The id of an event name, and whether it is the shared one for names past the cap. The names that reports know by
+/// themselves always get an entry.
 priv fn name_id(mut b: Book, name: str, ts: i64) -> (u32, bool) {
     let known = b.name_at.get_cloned_str(name)
-    let over = known.is_none() && b.names.len() >= MAX_NAMES
+    let over = known.is_none() && b.names.len() >= MAX_NAMES && !core.is_view(name) && !core.is_passive(name)
     let id = match known {
         .Some(id) => id,
         .None => {
-            let text = if over { OTHER_NAME } else { name }
+            let text = if over { core.OTHER_NAME } else { name }
             match b.name_at.get_cloned_str(text) {
                 .Some(id) => id,
                 .None => {
+                    b.texts += 2 * text_cost(text)
                     b.names.push(Name { text: text.clone(), first: ts, last: ts, events: 0, dirty: true })
                     let id = b.names.len().to_u32()
                     b.name_at.insert(text.clone(), id)
@@ -169,6 +173,7 @@ priv fn prop_id(mut b: Book, key: str, v: core.Value, ts: i64) -> u32 {
         .Some(id) => id,
         .None => {
             if b.props.len() >= core.MAX_PROP_KEYS { return core.PROP_OVERFLOW }
+            b.texts += 2 * text_cost(key)
             b.props.push(PropKey { text: key.clone(), first: ts, last: ts, kinds: 0, dirty: true })
             let id = b.props.len().to_u32()
             b.prop_at.insert(key.clone(), id)

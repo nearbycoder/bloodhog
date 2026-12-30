@@ -39,6 +39,9 @@ pub fn Pulse.set(p: Pulse, h: Health) needs { std.sys.Clock } {
     p.at.store(now_ms(), .Release)
 }
 
+/// Not ready from now on, until the next round of upkeep has looked.
+pub fn Pulse.trip(p: Pulse, why: str) { p.health.with { mut h => h.ready = false; h.why = why.clone() } }
+
 pub fn Pulse.now(p: Pulse) -> Health needs { std.sys.Clock } {
     let h = p.health.with { mut old => old.clone() }
     if h.ready && p.at.load(.Acquire) + STALE_MS < now_ms() {

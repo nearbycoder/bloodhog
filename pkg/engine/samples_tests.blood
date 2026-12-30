@@ -1,0 +1,39 @@
+namespace engine
+
+/// The percentile by its definition: all numbers in order, and the straight line between the two nearest.
+priv fn plain_percentile(xs: Vec<f64>, p: u8) -> f64 {
+    if xs.is_empty() { return std.f64.NAN }
+    let all = xs.clone()
+    all.sort_by { a, b => order_reals(a, b) }
+    let at = p.to_u64() * (all.len() - 1)
+    let low = all[at / 100]
+    if at % 100 == 0 { return low }
+    low + (all[at / 100 + 1] - low) * (at % 100).to_f64() / 100.0
+}
+
+test "percentiles are exact, whether numbers repeat or not" {
+    let r = std.rand.seeded(77)
+    for different in [3u64, 900, 1 << 40] {
+        let s = Samples.new()
+        let want: Vec<Vec<f64>> = [[], [], []]
+        for i in 0u64..200_000 {
+            // Cell 2 stays empty.
+            let cell = r.below(2)
+            let x = (r.below(different).to_f64() - 1.0) / if different == 900 { 4.0 } else { 1.0 }
+            s.add(cell.to_u32(), x)
+            want[cell].push(x)
+        }
+        for p in [0u8, 50, 95, 99, 100] {
+            let whole: Vec<bool> = [true, true, true]
+            let got = percentiles(s, 1, [0, 1, 2], 1, 3, p, mut whole)
+            for cell in 0..2 { assert got[cell] == plain_percentile(want[cell], p) }
+            assert got[2].is_nan() && whole == [different != 900, different != 900, true]
+            // Two series in one place.
+            let both = want[0].clone()
+            for x in want[1] { both.push(x) }
+            let one: Vec<bool> = [true]
+            assert percentiles(s, 1, [0, 0, NOWHERE], 1, 1, p, mut one)[0] == plain_percentile(both, p)
+        }
+        if different < 1_000 { assert s.size() <= 4 * FEW_SAMPLES * 16 } else { assert s.size() >= 200_000 * 16 }
+    }
+}

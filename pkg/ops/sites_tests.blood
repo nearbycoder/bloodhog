@@ -135,3 +135,26 @@ test "sites are linked by who sees them all, and taken apart again" {
         assert code_of(try d.sites_write(s, admin(), act(.Unlink, "app-b"))) == "not_found"
     }
 }
+
+test "a link group does not tell of sites the token may not see" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        for name in ["app-a", "app-b", "hush"] { let _ = d.sites_write(s, admin(), core.SitesWriteArgs { controller: .Some("Acme"), tags: if name == "hush" { [] } else { ["mine"] }, id_mode: .Some(.Persistent), ..act(.Create, name) })? }
+        // The group gets the name of the hidden site.
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { link_with: ["app-a", "app-b"], ..act(.Link, "hush") })?
+        assert s.link_groups()[0].0 == "hush"
+        let few = core.Access { sites: [.Tag("mine")], ..admin() }
+        let shared = core.Query { kind: .Overlap, sites: ["app-a", "app-b"] }
+        for ask in [core.SitesArgs { site: .Some("app-a") }, core.SitesArgs {}] { assert !d.sites(s, few, ask)?.to_text().contains("hush") }
+        assert !d.query(s, few, shared)?.to_text().contains("hush")
+        assert d.query_report(s, few, shared)?.data is .Overlap(o) && o.group == "" && o.sites.len() == 2
+        assert !d.sites_write(s, few, core.SitesWriteArgs { name: .Some("A"), ..act(.Update, "app-a") })?.to_text().contains("hush")
+        assert row(d.sites(s, few, core.SitesArgs { site: .Some("app-a") })?, "link group") == "link group|app-a app-b and sites this token may not see"
+
+        assert note(d.query(s, admin(), shared)?, "link group hush")
+        assert d.query_report(s, admin(), shared)?.data is .Overlap(o) && o.group == "hush"
+        assert row(d.sites(s, admin(), core.SitesArgs { site: .Some("app-a") })?, "link group").starts_with("link group|hush: ")
+    }
+}

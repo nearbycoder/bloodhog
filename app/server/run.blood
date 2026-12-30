@@ -78,12 +78,15 @@ priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
         scope {
             let upkeep = fork { run_upkeep(app) }
             let backups = fork { run_backups(app) }
+            let commits = fork { app.store.write_loop() }
             let writers = fork { ingest.run() }
             let readers = fork { query.run() }
             let why = provide { WorkerLane.Two(ingest, query), Exchange.Main(app), Ticker.Main, http.PipeLane.None } { react(move server, signals) }
             ingest.close()
             query.close()
             writers.join_ok()
+            app.store.end_writing()
+            commits.join_ok()
             readers.join_ok()
             app.pulse.end()
             upkeep.join_ok()

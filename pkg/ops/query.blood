@@ -2,22 +2,26 @@
 namespace ops
 
 pub fn Desk.query(d: view Desk, s: view store.Store, who: core.Access, q: core.Query) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let plan = q.check(now_ms())?
-    need_all(who, plan.scopes())?
-    let at = pick(s, who, plan.sites, plan.env)?
-    let r = admitted<core.Report, core.Error>(d) { t => report(s, t, ids_of(at), plan)? }?
-    for n in at.notes { r.about.notes.push(n.clone()) }
+    let (r, plan) = run_query(d, s, who, q)?
     r.answer(plan)?
 }
 
 /// The same numbers without a table, for charts.
-pub fn Desk.query_report(d: view Desk, s: view store.Store, who: core.Access, q: core.Query) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Desk.query_report(d: view Desk, s: view store.Store, who: core.Access, q: core.Query) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { run_query(d, s, who, q)?.0 }
+
+priv fn run_query(d: view Desk, s: view store.Store, who: core.Access, q: core.Query) -> (core.Report, core.Plan) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let plan = q.check(now_ms())?
     need_all(who, plan.scopes())?
     let at = pick(s, who, plan.sites, plan.env)?
     let r = admitted<core.Report, core.Error>(d) { t => report(s, t, ids_of(at), plan)? }?
     for n in at.notes { r.about.notes.push(n.clone()) }
-    r
+    if r.data is .Overlap(o) {
+        let all = s.catalog()
+        // A group is named after one of its sites, maybe one the caller may not see.
+        let shown = s.link_groups().any({ g => g.0 == o.group && !g.1.any({ y => !sees_slug(who, all, y) }) })
+        if !shown { r.data = .Overlap(core.Overlap { group: "", ..o.clone() }) }
+    }
+    (r, plan)
 }
 
 priv fn need_all(who: core.Access, asked: core.Scopes) fails { core.Error } {

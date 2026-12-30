@@ -141,8 +141,8 @@ priv fn strip(mut e: core.Event) {
     e.change = .None
 }
 
-/// Property keys and the event name are left out: `ids` and the dictionaries give them back. The key
-/// of a property past the cap has no id and is written.
+/// Property keys and the event name are left out: `ids` and the dictionaries give them back. A name and
+/// a key past their caps have no id and are written.
 priv fn put_row(mut b: std.bytes.Bytes, dataset: u32, ids: core.Ids, e: core.Event) {
     b.push_byte(ROW_FORMAT)
     put_uint(mut b, dataset.to_u64())
@@ -152,7 +152,7 @@ priv fn put_row(mut b: std.bytes.Bytes, dataset: u32, ids: core.Ids, e: core.Eve
     put_uint(mut b, ids.session)
     for g in ids.groups { put_uint(mut b, g.to_u64()) }
     put_int(mut b, e.ts)
-    let bits: u8 = if e.client_ts.is_some() { 1 } else { 0 } | if e.trusted { 2 } else { 0 } | if e.amount.is_some() { 4 } else { 0 } | if e.entry.is_some() { 8 } else { 0 }
+    let bits: u8 = if e.client_ts.is_some() { 1 } else { 0 } | if e.trusted { 2 } else { 0 } | if e.amount.is_some() { 4 } else { 0 } | if e.entry.is_some() { 8 } else { 0 } | if ids.spelled { 16 } else { 0 }
     b.push_byte(bits)
     if e.client_ts is .Some(t) { put_int(mut b, t - e.ts) }
     put_int(mut b, e.received_at - e.ts)
@@ -166,6 +166,7 @@ priv fn put_row(mut b: std.bytes.Bytes, dataset: u32, ids: core.Ids, e: core.Eve
     }
     if e.amount is .Some(n) { put_int(mut b, n) }
     if e.entry is .Some(x) { put_entry(mut b, x) }
+    if ids.spelled { put_text(mut b, e.name) }
     put_uint(mut b, e.props.len())
     for i in 0..e.props.len() {
         put_uint(mut b, ids.props[i].to_u64())
@@ -174,7 +175,7 @@ priv fn put_row(mut b: std.bytes.Bytes, dataset: u32, ids: core.Ids, e: core.Eve
     }
 }
 
-/// The event name and the keys of properties with an id stay empty.
+/// An event name and the keys of properties stay empty when they have an id.
 priv fn read_row(move data: Vec<u8>) -> core.Row fails { core.Error } {
     let c = Cut { data }
     if cut_byte(mut c)? != ROW_FORMAT { fail core.Error.new(.Corrupt, "a stored row has a layout this program does not know", "run the newer version again") }
@@ -220,6 +221,10 @@ priv fn read_row(move data: Vec<u8>) -> core.Row fails { core.Error } {
     }
     if bits & 4 != 0 { e.amount = .Some(cut_int(mut c)?) }
     if bits & 8 != 0 { e.entry = .Some(cut_entry(mut c)?) }
+    if bits & 16 != 0 {
+        ids.spelled = true
+        e.name = cut_text(mut c)?
+    }
     for _ in 0..cut_uint(mut c)? {
         let id = cut_small(mut c)?
         let key = if id == core.PROP_OVERFLOW { cut_text(mut c)? } else { "" }

@@ -6,8 +6,12 @@ priv const NOON: i64 = 1_791_201_600_000
 
 /// Moves the test clock to noon and opens a store with datasets 1 (persistent) and 2 (views mode).
 priv fn open_test(limits: engine.Limits = engine.Limits {}, reserve: u64 = 65_536) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { core.Error } {
+    open_with(Options { path: "/bloodhog.db", limits, reserve })?
+}
+
+priv fn open_with(o: Options) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { core.Error } {
     if now_ms() < NOON { std.sys.Clock.Test.advance(std.time.millis(NOON - now_ms())) }
-    let s = reopen_test(limits, reserve)?
+    let s = Store.open(o)?
     errdefer Store.close(move s)
     let w = take_writer(s)?
     let r = try seed_datasets(mut w.conn)

@@ -18,7 +18,7 @@ pub fn list_events(ask: Ask, aids: Vec<u32>, after: core.Cursor, limit: u64) -> 
     let part = ask.parts[0]
     let range = p.frame(part.zone, part.site.week_start, ask.now)?.range
     let end = match after { .Event { ts, seq: _ } => std.num.min(range.to, ts.saturating_add(1)), .Start | .Row(_) => range.to }
-    let r = new_reader(ask)
+    let r = new_reader(ask)?
     let facts = plan_facts(p, part)?
     let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
     let s = plain_scan(part, range.from, end, p.traffic)
@@ -73,6 +73,7 @@ priv fn last_rows(times: Vec<i64>, pick: Vec<u32>, limit: u64, after: core.Curso
 priv fn seq_of(x: core.Row) -> u64 {
     let e = x.event
     let text = "${x.ids.name} ${x.ids.aid} ${x.ids.session} ${e.received_at} ${e.path} ${e.view} ${e.txn}"
+    if x.ids.spelled { text.push(" ${e.name}") }
     for g in x.ids.groups { text.push(" $g") }
     for p in e.props { text.push(" ${p.key}=${p.value.to_json()}") }
     std.hash.xxh64(std.bytes.of_str(text), 0)
@@ -91,14 +92,15 @@ priv fn read_row(r: Reader, part: Part, row: u64) -> core.Row fails { core.Error
     let ts = lane_int(r, C_TS, row) ?? 0
     let name = lane_id(r, C_NAME, row)
     if name >= part.names.len() { fail unknown_id("event name", name) }
-    let ids = core.Ids { name: name.to_u32(), aid: lane_id(r, C_AID, row).to_u32(), device: lane_id(r, C_DEVICE, row).to_u32(), session: lane_id(r, C_SESSION, row) }
+    let own = lane_text(r, C_SPELLED, row)
+    let ids = core.Ids { name: name.to_u32(), spelled: !own.is_empty(), aid: lane_id(r, C_AID, row).to_u32(), device: lane_id(r, C_DEVICE, row).to_u32(), session: lane_id(r, C_SESSION, row) }
     for i in 0..5 { ids.groups[i] = lane_id(r, C_GROUP + i.to_u32(), row).to_u32() }
     let e = core.Event {
         ts,
         client_ts: match lane_int(r, C_CLIENT, row) { .Some(x) => .Some(ts + x), .None => .None },
         received_at: ts + (lane_int(r, C_RECEIVED, row) ?? 0),
         uuid: std.Uuid.nil(),
-        name: part.names[name].clone(),
+        name: if own.is_empty() { part.names[name].clone() } else { own },
         id_kind: core.IdKind.from_code(lane_id(r, C_ID_KIND, row).to_u8()) ?? .None,
         window: lane_text(r, C_WINDOW, row),
         view: lane_text(r, C_VIEW, row),

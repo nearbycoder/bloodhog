@@ -37,6 +37,15 @@ pub fn Store.flush(s: view Store, force: bool = false) -> bool needs { std.sys.F
 }
 
 priv fn flush_with(s: view Store, mut j: Jobs, force: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    // When the last flush failed, its events go first. `force` means the later ones as well: whoever deletes a person
+    // then looks for them in segments only.
+    let twice = force && s.live.with { mut l => l.old.is_some() }
+    let wrote = flush_once(s, mut j, force)?
+    if twice { let _ = flush_once(s, mut j, true)? }
+    wrote
+}
+
+priv fn flush_once(s: view Store, mut j: Jobs, force: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let due = s.live.with { mut l => l.old.is_some() || l.mem.is_full() || force && l.mem.rows() > 0 }
     if !due { return false }
     clear_litter(s, mut j)?
@@ -118,10 +127,33 @@ priv fn clear_litter(s: view Store, mut j: Jobs) needs { std.sys.Fs, std.sys.Clo
     j.litter = false
 }
 
-/// Empties the write-ahead log. Skipped while a backup copies the main file.
+/// Empties the write-ahead log, unless a backup copies the main file or queries are in the way.
 priv fn tidy_log(mut w: Writer) needs { std.sys.Fs } fails { core.Error } {
-    if !w.pinned { let _ = conn_checkpoint(mut w.conn)? }
+    if w.pinned { return }
+    let done = try conn_trim(mut w.conn)
+    if done is .Err(e) && !(e.code is .Busy) { fail e }
+    w.trim_at = 0
 }
+
+/// Empties the log when it is long: one small commit adds several pages to it, and a flush may be days away.
+priv fn trim_log(s: view Store, mut w: Writer) needs { std.sys.Fs } {
+    if w.pinned || w.stale { return }
+    let size = log_size(s)
+    // On a full disk a deletion has only the room of the reserve.
+    let most = if w.full { std.num.min(s.options.max_log, s.options.reserve / 4) } else { s.options.max_log }
+    if size <= std.num.max(w.trim_at, most) { return }
+    match try conn_trim(mut w.conn) {
+        .Ok(_) => w.trim_at = 0,
+        // Queries read from it. What they left can wait, but not be tried again at each commit.
+        .Err(e) if e.code is .Busy => w.trim_at = size + most,
+        .Err(e) => {
+            w.stale = true
+            if e.code is .DiskFull { set_full(s, mut w) }
+        },
+    }
+}
+
+priv fn log_size(s: view Store) -> u64 needs { std.sys.Fs } { file_size("${s.options.path}-wal") }
 
 /// Joins small segments of one dataset and month. Answers how many sets it joined.
 pub fn Store.merge(s: view Store) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

@@ -204,7 +204,7 @@ pub fn Store.update_user(s: view Store, who: str, id: u32, member: Member) needs
         let _ = user_row(mut c, id)?
         let _ = conn_run(mut c, "UPDATE user SET name=?, role=?, scopes=?, sites=?, disabled=? WHERE id=?", [text(core.clip(core.one_line(member.name), 100)), int(role_code(member.role)), int(member.extra.bits.to_i64()), text(refs_text(member.sites)), flag(member.disabled), int(id.to_i64())])?
         need_owner(mut c)?
-        if member.disabled { sign_out_all(mut c, id)? }
+        if member.disabled { sign_out_all(s, mut c, id)? }
     }?
 }
 
@@ -213,7 +213,7 @@ pub fn Store.delete_user(s: view Store, who: str, id: u32) needs { std.sys.Fs, s
         let _ = user_row(mut c, id)?
         let _ = conn_run(mut c, "DELETE FROM user WHERE id=?", [int(id.to_i64())])?
         need_owner(mut c)?
-        sign_out_all(mut c, id)?
+        sign_out_all(s, mut c, id)?
         let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
     }?
 }
@@ -224,11 +224,14 @@ pub fn Store.set_password(s: view Store, who: str, id: u32, password: str) needs
     change<(), core.Error>(s, log_of(who, "user.password", "user $id"), false) { mut c, mut _ =>
         let _ = user_row(mut c, id)?
         let _ = conn_run(mut c, "UPDATE user SET password=? WHERE id=?", [text(phc), int(id.to_i64())])?
-        sign_out_all(mut c, id)?
+        sign_out_all(s, mut c, id)?
     }?
 }
 
-priv fn sign_out_all(mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } { let _ = conn_run(mut c, "DELETE FROM login WHERE user=?", [int(id.to_i64())])? }
+priv fn sign_out_all(s: view Store, mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } {
+    drop_logins_of(s, id)
+    let _ = conn_run(mut c, "DELETE FROM login WHERE user=?", [int(id.to_i64())])?
+}
 
 priv fn need_owner(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
     if conn_int(mut c, "SELECT count(*) FROM user WHERE role=? AND disabled=0", [int(role_code(.Owner))])? == 0 { fail core.Error.new(.Conflict, "this would leave no owner", "make another user an owner first") }
@@ -251,22 +254,27 @@ pub fn Store.login(s: view Store, email: str, password: str) -> Login needs { st
 priv fn open_login(s: view Store, id: u32) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let token = new_token("bh_login_")?
     let now = now_ms()
-    let user = change<User, core.Error>(s, log_of("user $id", "user.login", "user $id"), false) { mut c, mut _ =>
-        let _ = conn_run(mut c, "INSERT INTO login(hash,user,created,expires) VALUES(?,?,?,?)", [text(token_hash(token)), int(id.to_i64()), int(now), int(now + LOGIN_MS)])?
-        user_row(mut c, id)?
-    }?
+    let user = read<User, core.Error>(s) { mut c => user_row(mut c, id)? }?
+    let one = HeldLogin { hash: token_hash(token), user: id, created: now, expires: now + LOGIN_MS }
+    let written = try change<(), core.Error>(s, login_entry(id), false) { mut c, mut _ => insert_login(mut c, one)? }
+    // Whoever has to make room must be able to sign in.
+    if written is .Err(e) { if e.code is .DiskFull { hold_login(s, one) } else { fail e } }
     Login { user, token, expires: now + LOGIN_MS }
 }
 
 /// The user behind the cookie, if the sign-in is still good.
 pub fn Store.signed_in(s: view Store, token: str) -> Option<User> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let now = now_ms()
-    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE disabled=0 AND id=(SELECT user FROM login WHERE hash=? AND expires>?)", [text(token_hash(token)), int(now)])? }?
+    let hash = token_hash(token)
+    let held: Option<i64> = match held_login(s, hash, now) { .Some(id) => .Some(id.to_i64()), .None => .None }
+    let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE disabled=0 AND id=coalesce(?, (SELECT user FROM login WHERE hash=? AND expires>?))", [opt_int(held), text(hash), int(now)])? }?
     match row { .Some(r) => .Some(user_from(r)?), .None => .None }
 }
 
 pub fn Store.logout(s: view Store, token: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    with_writer<(), core.Error>(s) { mut w => let _ = conn_run(mut w.conn, "DELETE FROM login WHERE hash=?", [text(token_hash(token))])? }?
+    let hash = token_hash(token)
+    if drop_login(s, hash)? { return }
+    with_writer<(), core.Error>(s) { mut w => let _ = conn_run(mut w.conn, "DELETE FROM login WHERE hash=?", [text(hash)])? }?
 }
 
 priv const TOKEN_COLUMNS: str = "SELECT id, name, scopes, sites, user, created, expires, used, revoked FROM token"
@@ -296,7 +304,10 @@ pub fn Store.create_token(s: view Store, who: str, grant: Grant) -> NewToken nee
 
 pub fn Store.tokens(s: view Store) -> Vec<Token> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "$TOKEN_COLUMNS ORDER BY id DESC", [])? }?
-    [token_from(r)? for r in rows]
+    let used = s.owed.with { mut o => o.used.clone() }
+    let out = [token_from(r)? for r in rows]
+    for i in 0..out.len() { out[i].used = used.lookup(out[i].id) ?? out[i].used }
+    out
 }
 
 pub fn Store.revoke_token(s: view Store, who: str, id: u32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -322,7 +333,8 @@ pub fn Store.bearer(s: view Store, token: str) -> Option<core.Access> needs { st
         access.scopes = core.Scopes { bits: access.scopes.bits & owner.scopes.bits }
         access.sites = both_see(s, access.sites, owner.sites)
     }
-    if t.used + core.HOUR_MS < now { with_writer<(), core.Error>(s) { mut w => let _ = conn_run(mut w.conn, "UPDATE token SET used=? WHERE id=?", [int(now), int(t.id.to_i64())])? }? }
+    // Upkeep writes it: a read needs no room on the disk, and does not wait for the writer.
+    if t.used + core.HOUR_MS < now { s.owed.with { mut o => if (o.used.lookup(t.id) ?? 0) + core.HOUR_MS < now { o.used.insert(t.id, now) } } }
     .Some(access)
 }
 

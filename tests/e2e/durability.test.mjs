@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Server, run, tempFolder, wait } from './lib/server.mjs'
 import { sendRaw } from './lib/traffic.mjs'
 
@@ -116,6 +117,76 @@ describe('one data folder', () => {
   test('nobody else on the machine can read it', async () => {
     const server = await start()
     assert.equal(fs.statSync(server.data).mode & 0o777, 0o700)
+  })
+})
+
+describe('what cannot be stored', () => {
+  test('is told to the client, to the log and in the numbers of the site', async () => {
+    const server = await start()
+    await server.login()
+    const key = await server.site('app', { id_mode: 'persistent' })
+    await server.stop()
+    const db = new DatabaseSync(path.join(server.data, 'bloodhog.db'))
+    db.exec("CREATE TRIGGER no BEFORE INSERT ON name WHEN new.text='poison' BEGIN SELECT RAISE(ABORT, 'no'); END")
+    db.close()
+    await server.boot()
+
+    const one = (event, uuid) => ({ uuid, event, id: 'ann', at: Date.now() - 1_000, source: 'ios', props: {} })
+    const bad = crypto.randomUUID()
+    const r = await sendRaw(server, key, [one('fine', crypto.randomUUID()), one('poison', bad)], 'native')
+    assert.equal(r.status, 200)
+    assert.deepEqual((await r.json()).results, { [bad]: { result: 'drop', details: 'not_stored' } })
+    assert.match(server.log, /ERROR an event of app cannot be stored: /)
+    // Upkeep writes the count down, also when no other event comes.
+    await wait(2_500)
+    await server.stop('SIGKILL')
+    await server.boot()
+    const rows = (await server.op('sites', { site: 'app' })).rows
+    assert.ok(rows.some(x => /^prod \d{4}-/.test(x[0]) && x[1] === '1 dropped: cannot be stored'), JSON.stringify(rows))
+    assert.equal((await stored(server, 'app', 'fine')).length, 1)
+  })
+})
+
+describe('the log of the database', () => {
+  test('stays short while small requests come in', async () => {
+    const server = await start()
+    await server.login()
+    const key = await server.site('app', { id_mode: 'persistent' })
+    const w = writers(server, key, 'small', 8)
+    let longest = 0
+    for (let i = 0; i < 600; i++) {
+      longest = Math.max(longest, fs.statSync(path.join(server.data, 'bloodhog.db-wal')).size)
+      await wait(10)
+    }
+    w.stop = true
+    await w.done
+    assert.deepEqual(w.refused, [])
+    assert.ok(w.promised.size > 1_000, `${w.promised.size} events`)
+    assert.ok(longest < 80 * 1024 * 1024, `the log had ${longest} bytes`)
+  })
+})
+
+describe('files', () => {
+  test('are for the user of the server alone, also those that were open to others', async () => {
+    const server = await start()
+    await server.login()
+    const key = await server.site('app', { id_mode: 'cookieless' })
+    const send = async () => assert.equal((await sendRaw(server, key, [{ uuid: crypto.randomUUID(), event: 'click', id: 'ann', at: Date.now() - 1_000, source: 'ios', props: {} }], 'native')).status, 200)
+    const backups = path.join(server.data, 'backups')
+    const files = () => [server.data, backups].flatMap(dir => fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isFile()).map(e => path.join(dir, e.name)))
+    const open = () => files().filter(f => (fs.statSync(f).mode & 0o777) !== 0o600)
+    await send()
+    assert.equal((await server.cli(['backup'])).code, 0)
+    assert.ok(files().length >= 5, files().join())
+    assert.deepEqual(open(), [])
+    assert.equal(fs.statSync(backups).mode & 0o777, 0o700)
+
+    // An earlier version left them like this. A killed server also leaves its log.
+    await server.stop('SIGKILL')
+    for (const f of files()) fs.chmodSync(f, 0o644)
+    await server.boot()
+    await send()
+    assert.deepEqual(open(), [])
   })
 })
 

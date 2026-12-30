@@ -51,6 +51,9 @@ priv fn from_number(text: str) -> Value {
     if x.is_finite() { .Num(x) } else { .Json(raw) }
 }
 
+/// Bytes of its text, which the value holds besides itself.
+pub fn Value.text_bytes(v: Value) -> u64 { match v { .Str(s) | .Json(s) => s.len(), _ => 0 } }
+
 pub fn Value.push_json(v: Value, mut out: std.bytes.Bytes) {
     match v {
         .Null => out.push_str("null"),

@@ -92,6 +92,7 @@ priv fn hold_event(mut m: MemTable, row: core.Row, e: core.Event) {
     m.dataset.push(row.dataset)
     m.ts.push(e.ts)
     hold_id(mut m, C_NAME, row.ids.name.to_u64())
+    if row.ids.spelled { hold_text(mut m, C_SPELLED, e.name) }
     if !(e.id_kind is .None) { hold_id(mut m, C_AID, row.ids.aid.to_u64()) }
     hold_id(mut m, C_DEVICE, row.ids.device.to_u64())
     hold_id(mut m, C_SESSION, row.ids.session)
@@ -164,6 +165,11 @@ pub struct Fresh {
     mem: MemTable
     order: Vec<u32>
     pub runs: Vec<Run>
+}
+
+fn Fresh.size(f: Fresh) -> u64 {
+    let m: view MemTable = f.mem
+    m.text.len() + m.held.cap() * std.mem.size_of<Held>() + m.rows() * 24 + f.order.cap() * 4
 }
 
 /// Months since year 0, in UTC.

@@ -27,8 +27,11 @@ priv struct NameSum { name: str, events: u64, first: i64, last: i64, sites: u64,
 priv fn event_names(s: view store.Store, at: Picked, a: core.SchemaArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let list: Vec<NameSum> = []
     let places: Map<str, u64> = Map.new()
+    let past: u64 = 0
     for i in 0..at.sites.len() {
-        for n in s.names(at.datasets[i].id)? {
+        let names = s.names(at.datasets[i].id)?
+        for n in names {
+            if n.name == core.OTHER_NAME && names.len() >= store.MAX_NAMES { past += n.events }
             if n.events == 0 || !matches(n.name, a.search) { continue }
             let here = places.lookup(n.name) ?? list.len()
             if here == list.len() {
@@ -50,11 +53,13 @@ priv fn event_names(s: view store.Store, at: Picked, a: core.SchemaArgs) -> core
     for x in list {
         rows.push([.Text(x.name.clone()), core.Cell.count(x.events), .Text(core.clock_text(zone, x.first)), .Text(core.clock_text(zone, x.last)), core.Cell.count(x.sites), text_cell(std.text.join(x.goals, " "))])
     }
+    let notes: Vec<str> = ["schema with event=NAME shows its properties"]
+    if past > 0 { notes.push("$past events have a name past the first ${store.MAX_NAMES} of their site. They are together in ${core.OTHER_NAME} here, but query and goals find each by its name") }
     let where = if at.sites.len() == 1 { at.sites[0].slug.clone() } else { "${at.sites.len()} sites" }
     let several = at.sites.len() > 1
     let answer = core.Answer {
         head: "events of $where${env_text(a.env)}, all time, most frequent first. Times are in ${zone.name}",
-        notes: ["schema with event=NAME shows its properties"],
+        notes,
         cols: ["event", "events", "first", "last", "sites", "goals"],
         rows,
         public: true,
@@ -154,6 +159,7 @@ priv fn unknown_event(s: view store.Store, at: Picked, e: core.EventRef) -> core
     let known: Vec<str> = []
     for d in at.datasets { for n in s.names(d.id)? { if n.events > 0 && !known.contains(n.name) && known.len() < 5_000 { known.push(n.name.clone()) } } }
     let text = core.one_line(core.clip(e.text(), 80))
-    if e is .Name(name) && !known.contains(name) { return core.Error.new(.NotFound, "no event '$text' on these sites", core.hint(name, known, "schema without event lists the names")) }
+    // Names past the cap are in no list.
+    if e is .Name(name) && !known.contains(name) && !known.contains(core.OTHER_NAME) { return core.Error.new(.NotFound, "no event '$text' on these sites", core.hint(name, known, "schema without event lists the names")) }
     core.Error.new(.NotFound, "no event '$text' in the last 90 days", "schema without event shows when each was last seen")
 }

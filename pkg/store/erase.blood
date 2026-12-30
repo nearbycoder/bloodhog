@@ -46,7 +46,7 @@ priv fn keys_of_person(mut w: Writer, dataset: u32, raw: str) -> Vec<Vec<u8>> ne
 
 /// One line for each deletion: format, dataset, time, keys.
 priv fn add_line(path: str, dataset: u32, at: i64, keys: Vec<Vec<u8>>) needs { std.sys.Fs } fails { core.Error } {
-    let fd = std.sys.Fs.open(path, .Append) catch { e => fail io_error(e) }
+    let fd = open_private(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
     let line = "1 $dataset $at ${std.text.join([std.enc.hex_str(k) for k in keys], ",")}\n"
     std.sys.Fs.write_all(fd, std.bytes.of_str(line)) catch { e => fail io_error(e) }
@@ -84,7 +84,7 @@ priv fn begin_erase(s: view Store, who: str, dataset: u32, keys: Vec<Vec<u8>>, a
     let ids = with_writer<Vec<u32>, core.Error>(s) { mut w =>
         let ids = conn_tx<Vec<u32>, core.Error>(mut w.conn) { mut c =>
             let ids = erase_rows(mut c, dataset, keys, at)?
-            add_entry(mut c, log_of(who, "person.erase", "dataset $dataset", "${ids.len()} ids"))?
+            add_entry(mut c, log_of(who, "person.erase", "dataset $dataset", "${ids.len()} ids"), now_ms())?
             ids
         }?
         forget_books(mut w)

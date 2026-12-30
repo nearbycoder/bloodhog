@@ -31,6 +31,8 @@ pub const C_DEVICE_TYPE: u32 = 29
 pub const C_RELEASE: u32 = 30
 pub const C_CURRENCY: u32 = 31
 pub const C_TXN: u32 = 32
+/// The name of an event whose name has no id of its own. `C_NAME` then has the id of `core.OTHER_NAME`.
+pub const C_SPELLED: u32 = 33
 /// 1 on events that carry the facts of `core.Entry`, also when all of those are empty.
 pub const C_ENTRY: u32 = 40
 pub const C_REFERRER: u32 = 41
