@@ -198,7 +198,7 @@ priv fn bunch_card(mut v: web.View<web.Empty>, s: Scene, b: Bunch) {
     let lines: Vec<charts.Mini> = []
     for i in b.sites {
         let x = s.board.sites[i]
-        lines.push(charts.Mini { slot: picks.slot_of(x.site.slug) ?? 1, values: if weeks { s.board.site_weeks(x, b.metric) } else { x.points(b.metric) } })
+        lines.push(charts.Mini { slot: picks.slot_of(x.site.slug) ?? 1, values: if weeks { s.board.site_weeks(x, b.metric) } else { x.points(b.metric) }, end: if weeks { .None } else { s.end_of(i) } })
     }
     v.li { v =>
         v.link(s.with(picks), class: "bunch") { v =>
@@ -206,7 +206,7 @@ priv fn bunch_card(mut v: web.View<web.Empty>, s: Scene, b: Bunch) {
                 v.h3 { v => v.text(b.title()) }
                 say(mut v, "p", "soft", b.how)
             }
-            markup(mut v, "lines", charts.mini(lines, s.board.is_open() && !weeks, if b.metric is .Rate { 0.0 } else { charts.FLOOR }))
+            markup(mut v, "lines", charts.mini(lines, false, if b.metric is .Rate { 0.0 } else { charts.FLOOR }))
             v.ul { v =>
                 for i in b.sites {
                     let key = "key c${picks.slot_of(s.board.sites[i].site.slug) ?? 1}"

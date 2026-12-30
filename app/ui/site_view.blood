@@ -296,7 +296,10 @@ priv fn notes(mut v: web.View<web.Empty>, a: core.About) {
 }
 
 /// How the start of a note tells that it only explains the way of counting, which is the same every day.
-priv const EXPLAINS: [str; 8] = ["the rate of a day", "a dotted line is", "visitors without a lasting id", "left out ", "conversions are ", "a goal that is a link", "each site uses its own days", "somebody who used two sites"]
+priv const EXPLAINS: [str; 9] = ["the rate of a day", "a dotted line is", "visitors without a lasting id", "left out ", "conversions are ", "a goal that is a link", "each site uses its own days", "somebody who used two sites", "somebody who came from two places"]
+
+/// Of shares that are more than 100% together.
+priv const TWO_PLACES: str = "somebody who came from two places counts for both, and is one visitor in what a share is of"
 
 priv fn explains(note: str) -> bool { EXPLAINS.any({ e => note.starts_with(e) }) || note.contains("links followed from pages") }
 

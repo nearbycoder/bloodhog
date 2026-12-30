@@ -11,6 +11,10 @@ pub const PICKED: u64 = 8
 /// The same time before.
 pub const BEFORE: u64 = 9
 
+/// The last point of a line, and whether that is a period which is not over.
+@derive(Copy, Eq, Show)
+pub struct End { pub at: u64, pub open: bool }
+
 /// A line with a colour and a name.
 @derive(Eq, Show)
 pub struct Track {
@@ -25,6 +29,8 @@ pub struct Track {
     pub off: str = ""
     /// See `mark_class`.
     pub mark: Option<u64> = .None
+    /// Where its time ends, when that is not as `Many.open` says: in another time zone it is another day.
+    pub end: Option<End> = .None
 }
 
 /// A site that is not picked.
@@ -53,7 +59,7 @@ pub struct Many {
     /// The address of the page with one more site on the chart, with `PLACE` where its slug goes. Empty when no more fit.
     pub put: str = ""
     pub unit: Unit = .Count
-    /// The last point is a period that is not over.
+    /// The last point is a period that is not over. A line can say otherwise for itself.
     pub open: bool = false
     pub title: str = ""
     pub size: Size = .Mid
@@ -123,11 +129,54 @@ pub fn Many.is_empty(p: Many) -> bool {
     !some
 }
 
-/// The last point whose period is over. The names beside the plot say its value.
+/// Where line `t` ends.
+priv fn Many.end_of(p: Many, t: Track) -> End { t.end ?? End { at: p.labels.len().saturating_sub(1), open: p.open } }
+
+/// The last point of the line whose period is over. The names beside the plot say its value.
+priv fn Many.full_of(p: Many, t: Track) -> u64 {
+    let end = p.end_of(t)
+    if end.open { end.at.saturating_sub(1) } else { end.at }
+}
+
+/// The last point whose period is over for one of the lines.
 pub fn Many.last_full(p: Many) -> u64 {
     let n = p.labels.len()
-    if n == 0 { 0 } else if p.open && n > 1 { n - 2 } else { n - 1 }
+    if p.tracks.is_empty() { return n.saturating_sub(if p.open && n > 1 { 2 } else { 1 }) }
+    let out: u64 = 0
+    for t in p.tracks { out = std.num.max(out, p.full_of(t)) }
+    out
 }
+
+/// Whether the value of the line at point `i` is that of a period which is not over.
+priv fn Many.is_open_at(p: Many, t: Track, i: u64) -> bool { p.end_of(t) == End { at: i, open: true } }
+
+/// Whether that is so for every line with a value there. Else each line says it for itself.
+priv fn Many.all_open(p: Many, i: u64) -> bool {
+    if p.tracks.is_empty() { return p.open && i + 1 == p.labels.len() }
+    p.tracks.any({ t => p.is_open_at(t, i) }) && p.tracks.all({ t => p.is_open_at(t, i) || value_at(t.values, i) is .None })
+}
+
+/// The points from `from` up to `to`, without it. Lines that all end at the last one need no end of their own then.
+pub fn Many.cut(p: Many, from: u64, to: u64) -> Many {
+    let ends = [p.end_of(t) for t in p.tracks]
+    let open = if ends.is_empty() { p.open && to == p.labels.len() } else { ends.all({ e => e.open && e.at + 1 == to }) }
+    let whole = End { at: to.saturating_sub(1), open }
+    Many {
+        labels: [p.labels[i].clone() for i in from..to],
+        ticks: [p.ticks[i].clone() for i in from..to],
+        tracks: [Track {
+            values: points_in(p.tracks[k].values, from, to),
+            end: if ends[k] == whole { .None } else { .Some(End { at: ends[k].at.saturating_sub(from), open: ends[k].open }) },
+            ..p.tracks[k].clone()
+        } for k in 0..ends.len()],
+        crowd: [Ghost { values: points_in(g.values, from, to), ..g.clone() } for g in p.crowd],
+        open,
+        since: match p.since { .Some(i) if i > from && i < to => .Some(i - from), _ => .None },
+        ..p.clone()
+    }
+}
+
+priv fn points_in(values: Vec<Option<f64>>, from: u64, to: u64) -> Vec<Option<f64>> { [value_at(values, i) for i in from..to] }
 
 priv fn value_at(values: Vec<Option<f64>>, i: u64) -> Option<f64> { if i < values.len() { values[i] } else { .None } }
 
@@ -210,15 +259,17 @@ pub fn Many.draw(p: Many) -> str {
 priv fn push_track(mut out: str, p: Many, a: Axis, t: Track) {
     let n = p.labels.len()
     open_svg(mut out, "pl tr c${t.slot} v${t.slot}")
-    let end = if p.open && n > 1 { n - 1 } else { n }
+    let last = p.end_of(t)
+    let open = last.open && last.at > 0
+    let end = if open { last.at } else { last.at + 1 }
     let mark = match t.mark { .Some(m) if m < MARKS => " g$m", _ => "" }
     if t.slot == ALL && end > 1 && !p.growth { push_area(mut out, a, t.values, n, end) }
     out.push("<path class=\"l$mark\" d=\"")
     push_line(mut out, a, t.values, n, 0, end)
     out.push("\"/>")
-    if end < n && value_at(t.values, n - 2) is .Some(_) && value_at(t.values, n - 1) is .Some(_) {
+    if open && value_at(t.values, end - 1) is .Some(_) && value_at(t.values, end) is .Some(_) {
         out.push("<path class=\"l open$mark\" d=\"")
-        push_line(mut out, a, t.values, n, n - 2, n)
+        push_line(mut out, a, t.values, n, end - 1, end + 1)
         out.push("\"/>")
     }
     out.push("</svg>")
@@ -274,20 +325,18 @@ priv const NAME_GAP: f64 = 19.0
 /// leads from each to the point it is about.
 priv fn push_names(mut out: str, p: Many, a: Axis) {
     let n = p.labels.len()
-    let end = p.last_full()
     if n == 0 { return }
     let list: Vec<(u64, f64, f64)> = []
     for i in 0..p.tracks.len() {
-        if value_at(p.tracks[i].values, end) is .Some(x) { list.push((i, a.y(x), x)) }
+        if value_at(p.tracks[i].values, p.full_of(p.tracks[i])) is .Some(x) { list.push((i, a.y(x), x)) }
     }
     list.sort_by { x, y => if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater } else { x.0.cmp(y.0) } }
     let places = apart([x.1 for x in list], NAME_GAP / p.size.px())
-    let x = ""
-    put_num(mut x, x_of(end, n), 2)
     out.push("<svg class=\"lead\" aria-hidden=\"true\">")
     for i in 0..list.len() {
         let slot = p.tracks[list[i].0].slot
-        let (from, to) = ("", "")
+        let (x, from, to) = ("", "", "")
+        put_num(mut x, x_of(p.full_of(p.tracks[list[i].0]), n), 2)
         put_num(mut from, list[i].1 * 100.0, 2)
         put_num(mut to, places[i] * 100.0, 1)
         out.push("<line x1=\"$x%\" y1=\"$from%\" x2=\"102%\" y2=\"$to%\"/><circle class=\"c$slot\" r=\"3.5\" cx=\"$x%\" cy=\"$from%\"/>")
@@ -390,7 +439,7 @@ pub fn Many.tip(p: Many, at: u64, near: Option<Nearest> = .None) -> str {
     if at >= p.labels.len() { return "" }
     let out = "<b>"
     esc(mut out, p.labels[at])
-    if p.open && at + 1 == p.labels.len() { out.push(" <i>so far</i>") }
+    if p.all_open(at) { out.push(" <i>so far</i>") }
     out.push("</b>")
     if p.is_left_out(at) {
         out.push("<i>$LEFT_OUT</i>")
@@ -400,7 +449,7 @@ pub fn Many.tip(p: Many, at: u64, near: Option<Nearest> = .None) -> str {
         push_tip(mut out, "c$INK hot", p.crowd[g].name, p.said(value_at(p.crowd[g].values, at)))
         if !p.put_href(g).is_empty() { out.push("<i>Click to put it on the chart</i>") }
     }
-    for i in p.order_at(at) { push_tip(mut out, "c${p.tracks[i].slot}${if near is .Some(.Track(t)) && t == i { " hot" } else { "" }}", p.tracks[i].name, p.said(value_at(p.tracks[i].values, at))) }
+    for i in p.order_at(at) { push_tip(mut out, "c${p.tracks[i].slot}${if near is .Some(.Track(t)) && t == i { " hot" } else { "" }}", p.tracks[i].name, p.said_of(p.tracks[i], at)) }
     out
 }
 
@@ -414,6 +463,12 @@ priv fn push_tip(mut out: str, class: str, name: str, value: str) {
 
 priv fn Many.said(p: Many, v: Option<f64>) -> str { match v { .Some(x) => p.text(x), .None => "no data" } }
 
+/// What line `t` has at point `at`, and why it has nothing there.
+priv fn Many.said_of(p: Many, t: Track, at: u64) -> str {
+    if p.is_paused(t, at) { return "not over yet" }
+    "${p.said(value_at(t.values, at))}${if p.is_open_at(t, at) && !p.all_open(at) { " so far" } else { "" }}"
+}
+
 priv fn Many.order_at(p: Many, at: u64) -> Vec<u64> {
     let size = [value_at(t.values, at) ?? -1.0e300 for t in p.tracks]
     let out = [i for i in 0..p.tracks.len()]
@@ -423,17 +478,18 @@ priv fn Many.order_at(p: Many, at: u64) -> Vec<u64> {
 
 priv const LEFT_OUT: str = "Not over yet, so it is in no average"
 
-/// The last period where the lines are averages and end before it.
-priv fn Many.is_left_out(p: Many, at: u64) -> bool {
-    p.open && at + 1 == p.labels.len() && at > 0 && p.tracks.all({ t => value_at(t.values, at) is .None }) && p.tracks.any({ t => value_at(t.values, at - 1) is .Some(_) })
-}
+/// The last period of a line of averages, which ends before it.
+priv fn Many.is_paused(p: Many, t: Track, at: u64) -> bool { at > 0 && p.is_open_at(t, at) && value_at(t.values, at) is .None && value_at(t.values, at - 1) is .Some(_) }
+
+/// The same when no line has a value there.
+priv fn Many.is_left_out(p: Many, at: u64) -> bool { p.tracks.all({ t => value_at(t.values, at) is .None }) && p.tracks.any({ t => p.is_paused(t, at) }) }
 
 /// `tip` as one sentence, for a screen reader.
 pub fn Many.spoken(p: Many, at: u64) -> str {
     if at >= p.labels.len() { return "" }
     if p.is_left_out(at) { return "${p.labels[at]}: $LEFT_OUT" }
     let out = p.labels[at].clone()
-    for i in p.order_at(at) { out.push(": ${p.said(value_at(p.tracks[i].values, at))} ${p.tracks[i].name}") }
+    for i in p.order_at(at) { out.push(": ${p.said_of(p.tracks[i], at)} ${p.tracks[i].name}") }
     out
 }
 
@@ -468,10 +524,9 @@ pub enum Nearest { Track(u64), Ghost(u64) }
 /// Names, values and ways to take a line away, for screens without room beside the plot.
 pub fn Many.legend(p: Many) -> str {
     let out = "<ul class=\"names-below\">"
-    let end = p.last_full()
     for t in p.tracks {
         out.push("<li class=\"key c${t.slot}\">")
-        push_name(mut out, t, p.said(value_at(t.values, end)))
+        push_name(mut out, t, p.said(value_at(t.values, p.full_of(t))))
         out.push("</li>")
     }
     out.push("</ul>")
@@ -493,11 +548,14 @@ pub fn Many.table(p: Many, first: str) -> str {
     for i in 0..p.labels.len() {
         out.push("<tr><th scope=\"row\">")
         esc(mut out, p.labels[i])
-        if p.open && i + 1 == p.labels.len() { out.push(" so far") }
+        if p.all_open(i) { out.push(" so far") }
         out.push("</th>")
         for t in p.tracks {
             out.push("<td>")
-            if value_at(t.values, i) is .Some(x) { esc(mut out, p.text(x)) }
+            if value_at(t.values, i) is .Some(x) {
+                esc(mut out, p.text(x))
+                if p.is_open_at(t, i) && !p.all_open(i) { out.push(" so far") }
+            }
             out.push("</td>")
         }
         out.push("</tr>")
@@ -527,7 +585,7 @@ pub fn Many.strips(p: Many) -> str {
         out.push("\">")
         for i in 0..n {
             let .Some(x) = value_at(t.values, i) else { continue }
-            let half = p.open && i + 1 == n
+            let half = p.is_open_at(t, i)
             out.push("<rect class=\"d${depth(x, full)}\" x=\"${i * 20}\" width=\"19\" ${if half { "y=\"6\" height=\"6\"" } else { "height=\"12\"" }}/>")
         }
         out.push("</svg></li>")
@@ -547,6 +605,8 @@ pub struct Mini {
     /// As in `Track`. `INK` is the colour of text, for a site that is not picked.
     pub slot: u64
     pub values: Vec<Option<f64>>
+    /// As in `Track`, where the lines do not all end in the same way.
+    pub end: Option<End> = .None
 }
 
 pub const INK: u64 = 10
@@ -566,7 +626,8 @@ pub fn mini(lines: Vec<Mini>, open: bool, floor: f64 = FLOOR, wash: bool = false
         for l in lines {
             let n = l.values.len()
             if (l.slot == BEFORE) != behind || n < 2 { continue }
-            let end = if open && n > 2 { n - 1 } else { n }
+            let last = l.end ?? End { at: n - 1, open: open && n > 2 }
+            let end = if last.open && last.at > 0 { last.at } else { last.at + 1 }
             if wash && !behind && l.values.all({ v => v is .Some(_) }) {
                 out.push("<path class=\"a c${l.slot}\" d=\"")
                 push_mini(mut out, l.values, 0, end, max)
@@ -577,9 +638,9 @@ pub fn mini(lines: Vec<Mini>, open: bool, floor: f64 = FLOOR, wash: bool = false
             out.push("<path class=\"l c${l.slot}\" d=\"")
             push_mini(mut out, l.values, 0, end, max)
             out.push("\"/>")
-            if end < n {
+            if last.open && last.at > 0 {
                 out.push("<path class=\"l open c${l.slot}\" d=\"")
-                push_mini(mut out, l.values, end - 1, n, max)
+                push_mini(mut out, l.values, end - 1, end + 1, max)
                 out.push("\"/>")
             }
         }

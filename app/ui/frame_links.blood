@@ -118,9 +118,9 @@ pub fn find_numbers(move b: core.Board) -> str {
         let n = x.of_range(m) ?? 0.0
         if n == 0.0 { continue }
         let d = s.delta(i, m)
-        let points = x.points(m)
+        let points = s.own(i, x.points(m))
         // Without the day that is not over: there is no room to draw it as such.
-        points.truncate(s.board.last_full() + 1)
+        if s.is_open(i) && points.len() > 1 { points.truncate(points.len() - 1) }
         out.push("${x.site.slug}\t${n.to_u64()}\t${charts.Unit.Count.full(n)}${if x.counts_views { " views" } else { "" }}\t${d.text}\t${d.way}\t${values_text(points)}\n")
     }
     out

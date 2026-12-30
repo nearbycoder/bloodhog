@@ -15,6 +15,9 @@ pub struct ManyLine {
     pub slug: str = ""
     /// One more than its mark, or 0.
     pub mark: u32 = 0
+    /// One more than the point where it ends, or 0 where that is as the plot says. Then `open` is about that point.
+    pub end: u32 = 0
+    pub open: bool = false
 }
 
 @derive(Eq, Show, Default, web.Wire)
@@ -81,7 +84,7 @@ pub fn ManyProps.of(m: charts.Many, main: bool = false) -> ManyProps {
     ManyProps {
         labels: m.labels.clone(),
         ticks: m.ticks.clone(),
-        tracks: [ManyLine { name: t.name.clone(), slot: t.slot.to_u8(), values: values_text(t.values), href: t.href.clone(), off: t.off.clone(), mark: mark_number(t.mark) } for t in m.tracks],
+        tracks: [ManyLine { name: t.name.clone(), slot: t.slot.to_u8(), values: values_text(t.values), href: t.href.clone(), off: t.off.clone(), mark: mark_number(t.mark), end: mark_number(match t.end { .Some(e) => .Some(e.at), .None => .None }), open: t.end is .Some(e) && e.open } for t in m.tracks],
         crowd: [ManyLine { name: g.name.clone(), values: values_text(g.values), slug: g.slug.clone(), mark: mark_number(g.mark) } for g in m.crowd],
         put: m.put.clone(),
         unit: match m.unit { .Count => 0, .Share => 1, .Seconds => 2, .Plain => 3 },
@@ -102,7 +105,7 @@ priv fn ManyState.many(s: ManyState) -> charts.Many {
     charts.Many {
         labels: p.labels.clone(),
         ticks: p.ticks.clone(),
-        tracks: [charts.Track { name: p.tracks[i].name.clone(), slot: p.tracks[i].slot.to_u64(), values: s.values[i].clone(), href: p.tracks[i].href.clone(), off: p.tracks[i].off.clone(), mark: number_of(p.tracks[i].mark) } for i in 0..n],
+        tracks: [charts.Track { name: p.tracks[i].name.clone(), slot: p.tracks[i].slot.to_u64(), values: s.values[i].clone(), href: p.tracks[i].href.clone(), off: p.tracks[i].off.clone(), mark: number_of(p.tracks[i].mark), end: match number_of(p.tracks[i].end) { .Some(at) => .Some(charts.End { at, open: p.tracks[i].open }), .None => .None } } for i in 0..n],
         crowd: [charts.Ghost { name: p.crowd[i].name.clone(), values: s.values[n + i].clone(), slug: p.crowd[i].slug.clone(), mark: number_of(p.crowd[i].mark) } for i in 0..p.crowd.len()],
         put: p.put.clone(),
         unit: match p.unit { 0 => .Count, 1 => .Share, 2 => .Seconds, _ => .Plain },

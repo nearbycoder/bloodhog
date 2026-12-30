@@ -6,6 +6,7 @@ priv fn some_site(slug: str, people: u64, before: u64, orders: u64, tags: str = 
     let x = shop(slug, people, before, orders)
     x.site.tags = [t.clone() for t in tags.split(" ") if !t.is_empty()]
     x.origins = [core.Origin { name: if name.is_empty() { core.Slice.Missing } else { core.Slice.Is(name.clone()) }, visitors: n } for (name, n) in from]
+    for (_, n) in from { x.crowd = std.num.max(x.crowd, n) }
     x
 }
 
@@ -61,16 +62,38 @@ test "sites of the address that are not there are named, and their names are tex
 }
 
 test "the origins of a few visitors are numbers and have no say in which rows there are" {
-    let big = mix_of(some_site("a", 1, 1, 1, "", [("x.example", 60), ("", 40)]).origins)
-    let small = mix_of(some_site("b", 1, 1, 1, "", [("only.example", 1)]).origins)
+    let big = Mix { list: some_site("a", 1, 1, 1, "", [("x.example", 60), ("", 40)]).origins, total: 100 }
+    let small = Mix { list: some_site("b", 1, 1, 1, "", [("only.example", 1)]).origins, total: 1 }
     assert mix_rows([big.clone(), small.clone()]) == [core.Slice.Is("x.example"), core.Slice.Missing] && mix_rows([small.clone()]) == [core.Slice.Is("only.example")]
-    assert outside(big, [core.Slice.Missing]) == 60
+    assert names_outside([big.clone(), small.clone()], [core.Slice.Missing]) == 2
     assert share_of(0, 10) == "0" && share_of(1, 1000) == "<1%" && share_of(16, 1000) == "2%" && share_of(1, 0) == "0"
     // What is shown as 2% has the colour of 2%.
     assert tone_of(0.016) == 1 && tone_of(0.014) == 0 && tone_of(0.1) == 2 && tone_of(0.4) == 5 && tone_of(0.0) == 0
     let s = scene("s=a.1~b.2", [some_site("a", 100, 5, 1, "", [("x.example", 60), ("", 40)]), some_site("b", 1, 0, 1, "", [("only.example", 1)])])
     let page = html_of(s)
-    assert page.contains("<td class=\"w5\">60%</td>") && page.contains("<small>1 visitor</small>") && page.contains(">only.example</th>") == false && page.contains(">All others</th>")
+    assert page.contains("<td class=\"w5\">60%</td>") && page.contains("<small>1 visitor</small>") && page.contains(">only.example</th>") == false && page.contains(">and 1 more</p>")
+}
+
+test "who came from three places is all of them in each, on both pages about many sites" {
+    let x = some_site("shop", 30, 0, 0, "", [("bing.com", 30), ("github.com", 30), ("google.com", 30)])
+    x.countries = [core.Origin { name: .Is(c.clone()), visitors: 30 } for c in ["DE", "FR", "NL"]]
+    let page = html_of(scene("s=shop.1", [x.clone()]))
+    assert page.count("<td class=\"w5\">100%</td>") == 6 && !page.contains("33%")
+    let home = home_of("", [x])
+    assert home.count("<span class=\"part\">100%</span>") == 6 && !home.contains("33.3%")
+}
+
+test "sites that count views have their countries and sources on both pages, and all of them have a number" {
+    let list = [some_site(slug, 0, 0, 0, "", [("google.com", 60)]) for slug in ["shop", "blog"]]
+    for i in 0..2 {
+        list[i].counts_views = true
+        list[i].total.views = 60
+        list[i].countries = [core.Origin { name: .Is("NL"), visitors: 60 }]
+    }
+    let page = html_of(scene("s=shop.1~blog.2&metric=views", list))
+    assert page.contains("Share of each site&#39;s views") && page.count(">100%</td>") == 6 && !page.contains("<td class=\"all\">0</td>")
+    let home = home_of("metric=views", list)
+    assert home.contains("Where they are") && home.contains("Views by country") && home.contains("Netherlands")
 }
 
 test "sites stand among all only where there are enough of them" {
