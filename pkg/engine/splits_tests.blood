@@ -75,6 +75,37 @@ test "a list without a row for the others needs no second pass, and says how man
     assert few.total == full.total
 }
 
+test "the values that are listed are the largest by what the list shows, and the best of a goal are never missing" {
+    let ways: Vec<Option<bool>> = [.None, .Some(true), .Some(false)]
+    for (seed, count) in [(41u64, 1_200u64), (77, 4_000)] {
+        let c = new_case(seed, count, 3, 30)?
+        for by in ["channel", "page", "props.url"] {
+            for views in [Vec.new<u64>(), [1], [0, 1, 2]] {
+                for by_views in ways {
+                    let ask = test_ask(c, core.Query { kind: .Web, events: ["play"], by: .Some(by.clone()), from: "30d" }, views)?
+                    ask.rest = false
+                    ask.by_views = by_views
+                    let .Visits(v) = ask_engine(c, ask)?.data else { assert false; return }
+                    let shows = by_views ?? (views.len() == 3)
+                    let sizes = [if shows { x.now.views } else { x.now.visitors + x.now.loads } for x in v.rows]
+                    for i in 1..sizes.len() { assert sizes[i - 1] >= sizes[i] }
+                    let hits = [x.now.converted for x in v.rows if x.now.converted > 0]
+                    hits.sort_by { a, b => b.cmp(a) }
+                    hits.truncate(core.GOAL_ROWS)
+                    let best = [x.1.converted for x in v.best]
+                    if v.rows.len() == v.values {
+                        assert best == hits
+                        assert v.sized == [x for x in 0..v.rows.len() if sizes[x] > 0 || v.rows[x].now.converted > 0].len()
+                    } else {
+                        assert v.sized <= v.values && best.len() == core.GOAL_ROWS
+                        for i in 0..hits.len() { assert best[i] >= hits[i] }
+                    }
+                }
+            }
+        }
+    }
+}
+
 test "only plans that ask about the same visits share a pass" {
     let base = core.Query { kind: .Web, sites: ["a"], by: .Some("page") }
     let plan = base.check(START)?

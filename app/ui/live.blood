@@ -57,6 +57,8 @@ pub fn live_html(l: Live) -> str {
         v.div(class: "pair") { v =>
             event_table(mut v, all, "Event")
             let seen = [(slice_text(r.key, "Without a page"), r.count) for r in pages if r.count > 0]
+            // Who is known in this half hour came with the same answers, so the report could not be ranked by it.
+            seen.sort_by { a, b => if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) } }
             seen.truncate(LIVE_ROWS)
             if !seen.is_empty() { event_table(mut v, seen, "Page") }
         }

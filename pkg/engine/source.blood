@@ -54,6 +54,9 @@ pub struct Ask {
     /// Whether the values past the first `core.MAX_GROUPS` are added up in a last row. That can take a second pass, and
     /// a list on a page only says how many there are.
     pub rest: bool = true
+    /// Whether the values of visits are ranked by their views, or by their visitors and page loads without one. Who
+    /// shows a list says what it shows. Otherwise it is by views where nobody is told apart.
+    pub by_views: Option<bool> = .None
     /// Random, because visitors choose the texts that are hashed with it.
     pub seed: u64
 }

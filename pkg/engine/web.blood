@@ -79,7 +79,8 @@ priv fn web(mut r: Reader, ask: Ask, axis: Axis, fields: Vec<Option<core.Field>>
     }
     let now = add_up(mut r, ask, axis, false, true, mut cuts)?
     for (slug, n) in now.loose { notes.push(loose_note(slug, n)) }
-    let ranks = [rank_values(c, ask.rest) for c in cuts]
+    let by_views = ask.by_views ?? (now.all.visitors == 0)
+    let ranks = [rank_values(c, ask.rest, by_views) for c in cuts]
     let rows: Vec<Vec<core.Visit>> = []
     for i in 0..cuts.len() {
         // Nobody remembers which visits had several of the values that share the last row, so they are read again.
@@ -105,6 +106,8 @@ priv fn web(mut r: Reader, ask: Ask, axis: Axis, fields: Vec<Option<core.Field>>
         let one = core.Visits { buckets: axis.buckets.clone(), rows: [], total: total.clone(), goal: goal.clone() }
         if cuts[i].by is .Some(_) {
             one.values = ranks[i].values
+            one.sized = ranks[i].sized
+            one.best = ranks[i].best.clone()
             one.rows = value_rows(ranks[i], rows[i], if before is .None { .None } else { .Some(cuts[i].sums.list.clone()) })
         } else if p.interval is .Total {
             one.rows.push(total.clone())
@@ -130,19 +133,22 @@ priv fn loose_note(slug: str, n: u64) -> str {
 
 priv fn splits_sites(p: core.Plan) -> bool { p.by is .Some(f) && is_site(f) }
 
-/// Which values of a cut get a row, most visitors first.
+/// Which values of a cut get a row, the largest first.
 priv struct Rank {
     keys: Vec<core.Slice>
     slots: Slots
     /// Values there are in all.
     values: u64
+    /// See `core.Visits`.
+    sized: u64
+    best: Vec<(core.Slice, core.Visit)>
     /// The last row is for all values without one of their own.
     more: bool
 }
 
 /// `rest` asks for that last row.
-priv fn rank_values(c: Cut, rest: bool) -> Rank {
-    if c.by is .None { return Rank { keys: [], slots: Slots { list: [], rest: NOWHERE }, values: 0, more: false } }
+priv fn rank_values(c: Cut, rest: bool, by_views: bool) -> Rank {
+    if c.by is .None { return Rank { keys: [], slots: Slots { list: [], rest: NOWHERE }, values: 0, sized: 0, best: [], more: false } }
     let by_site = c.by is .Some(f) && is_site(f)
     let count = c.words.len() + 1
     let found = c.sums.list.clone()
@@ -151,18 +157,36 @@ priv fn rank_values(c: Cut, rest: bool) -> Rank {
     let list = [i for i in 0..count if (by_site && i > 0) || found[i] != core.Visit {}]
     list.sort_by { a, b =>
         let (x, y) = (found[a], found[b])
-        if x.visitors != y.visitors { return y.visitors.cmp(x.visitors) }
-        if x.views != y.views { y.views.cmp(x.views) } else { texts[a].cmp(texts[b]) }
+        let (m, n) = (weight_of(x, by_views), weight_of(y, by_views))
+        if m != n { return n.cmp(m) }
+        if x.views != y.views { return y.views.cmp(x.views) }
+        if x.converted != y.converted { y.converted.cmp(x.converted) } else { texts[a].cmp(texts[b]) }
     }
+    // Places in `list`, so that the larger one comes first among equals.
+    let did = [i for i in 0..list.len() if found[list[i]].converted > 0]
+    did.sort_by { a, b =>
+        let (m, n) = (found[list[a]].converted, found[list[b]].converted)
+        if m != n { n.cmp(m) } else { a.cmp(b) }
+    }
+    did.truncate(core.GOAL_ROWS)
+    let best = [(slice_of(texts, list[k]), found[list[k]]) for k in did]
+    let sized: u64 = 0
+    for i in list { if weight_of(found[i], by_views) > 0 || found[i].converted > 0 { sized += 1 } }
     let kept = std.num.min(list.len(), core.MAX_GROUPS)
     let more = rest && list.len() > kept
     let last = if more { kept.to_u32() } else { NOWHERE }
     let slots = Slots { list: Vec.filled<u32>(count, last), rest: last }
     for i in 0..kept { slots.list[list[i]] = i.to_u32() }
-    let keys: Vec<core.Slice> = [if i == 0 { core.Slice.Missing } else { core.Slice.Is(texts[i].clone()) } for i in list.slice(0, kept)]
+    let keys: Vec<core.Slice> = [slice_of(texts, i) for i in list.slice(0, kept)]
     if more { keys.push(.Other) }
-    Rank { keys, slots, values: list.len(), more }
+    Rank { keys, slots, values: list.len(), sized, best, more }
 }
+
+/// The value with code `i`. No value has code 0.
+priv fn slice_of(texts: Vec<str>, i: u64) -> core.Slice { if i == 0 { .Missing } else { .Is(texts[i].clone()) } }
+
+/// How large a value is. The number a list shows for it.
+priv fn weight_of(x: core.Visit, by_views: bool) -> u64 { if by_views { x.views } else { x.visitors + x.loads } }
 
 /// One row for each value, now and in the range before.
 priv fn value_rows(x: Rank, now: Vec<core.Visit>, before: Option<Vec<core.Visit>>) -> Vec<core.VisitRow> {

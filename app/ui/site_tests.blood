@@ -9,7 +9,7 @@ priv fn count_of(name: str, n: i64) -> core.Report { report_of(.Trend(core.Trend
 
 priv fn visits_with(v: core.Visit, key: core.Slice) -> core.Report {
     let row = core.VisitRow { key: key.clone(), now: v }
-    report_of(.Visits(core.Visits { buckets: [], rows: [row.clone()], total: row, values: 1 }))
+    report_of(.Visits(core.Visits { buckets: [], rows: [row.clone()], total: row, values: 1, sized: 1, best: if v.converted > 0 { [(key.clone(), v)] } else { [] } }))
 }
 
 priv fn page_of(mode: core.IdMode, first: Answers, rest: Answers) -> str fails { core.Error } {

@@ -238,14 +238,20 @@ priv fn is_mixed(mode: core.IdMode, first: Answers) -> bool {
 @derive(Eq, Show)
 priv struct Row { key: core.Slice, count: u64, hits: u64 }
 
-/// Every row of a split of views, or of visitors and page loads without one, the largest first, and how many values
-/// there are in all. A value that only has something else, such as time from the day before, is none.
+/// The rows of a split of views, or of visitors and page loads without one, the largest first, and how many there are
+/// in all, also those past the end of the report. The report has to be ranked the same way for that.
 priv fn rows_of(r: Option<core.Report>, blind: bool) -> (Vec<Row>, u64) {
     let .Some(v) = visits_of(r) else { return ([], 0) }
-    let all = [Row { key: x.key.clone(), count: if blind { x.now.views } else { x.now.visitors + x.now.loads }, hits: x.now.converted } for x in v.rows]
-    let rows = [x.clone() for x in all if x.count > 0 || x.hits > 0]
-    let empty = all.len() - rows.len()
-    (rows, v.values - empty)
+    let all = [row_with(x.key, x.now, blind) for x in v.rows]
+    ([x.clone() for x in all if x.count > 0 || x.hits > 0], v.sized)
+}
+
+priv fn row_with(key: core.Slice, v: core.Visit, blind: bool) -> Row { Row { key: key.clone(), count: if blind { v.views } else { v.visitors + v.loads }, hits: v.converted } }
+
+/// The values of a split that most of those who did the goal came from, the largest first.
+priv fn best_of(r: Option<core.Report>, blind: bool) -> Vec<Row> {
+    let .Some(v) = visits_of(r) else { return [] }
+    [row_with(key, now, blind) for (key, now) in v.best]
 }
 
 /// Whether anything of a list is known, such as a country behind a proxy that names it.

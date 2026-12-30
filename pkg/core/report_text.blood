@@ -220,6 +220,8 @@ priv fn visits_table(v: Visits, a: About, p: Plan) -> Table {
         let blind = v.total.now.loads
         out.notes.push(if blind == 0 { "converted are visitors that did $g" } else { "converted are visitors that did $g, each once, and page loads without a visitor that led to it. rate is their share of all visitors and of the ${plural(blind, "page load")} without one" })
     }
+    // The order is by a number that no column has.
+    if p.by is .Some(_) && v.rows.len() > 1 && v.total.now.visitors > 0 && v.total.now.loads > 0 { out.notes.push("largest first, by visitors and page loads without a visitor together") }
     push_capped(mut out, v.values, by_name(p))
     out
 }

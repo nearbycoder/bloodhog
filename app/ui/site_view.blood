@@ -540,10 +540,7 @@ priv fn goal_sources(mut v: web.View<web.Empty>, p: SitePage, goal: str) {
         failed(mut v, e)
         return
     }
-    let (rows, _) = rows_of(p.rest.get(.Sources), p.blind())
-    rows = [r.clone() for r in rows if r.hits > 0]
-    rows.sort_by { a, b => b.hits.cmp(a.hits) }
-    rows.truncate(5)
+    let rows = best_of(p.rest.get(.Sources), p.blind())
     if rows.is_empty() {
         let none = goal_figure(p.rest, "@$goal", false).now == .Some(0.0)
         nothing(mut v, if none { "Nobody reached this goal in this range." } else { "Not known: nothing that reached this goal belongs to a visit or a page of this range." })

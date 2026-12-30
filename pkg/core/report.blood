@@ -4,6 +4,8 @@ namespace core
 
 /// Groups a report keeps at most. The rest is one `Other` group.
 pub const MAX_GROUPS: u64 = 1_000
+/// Values in `Visits.best`.
+pub const GOAL_ROWS: u64 = 5
 
 /// Overlaps of fewer people are shown as `<10`.
 pub const MIN_SHARED: u64 = 10
@@ -182,14 +184,19 @@ pub struct VisitRow {
 @derive(Eq, Show)
 pub struct Visits {
     pub buckets: Vec<Bucket>
-    /// Periods in order, or values with the most visitors first and `Other` last. One row with key
-    /// `All` when there is neither.
+    /// Periods in order, or the largest values first and `Other` last. One row with key `All` when there is neither.
+    /// A value is as large as its visitors and page loads without one, or as its views where nobody is told apart.
     pub rows: Vec<VisitRow>
     /// The whole range. Visitors are counted once.
     pub total: VisitRow
     pub values: u64 = 0
+    /// Those of `values` that have a size or did the goal. The others have something else, such as time from the day
+    /// before.
+    pub sized: u64 = 0
     /// The goal `converted` is about, as the query names it.
     pub goal: Option<str> = .None
+    /// The values with the most `converted`, at most `GOAL_ROWS`. They need not be among `rows`.
+    pub best: Vec<(Slice, Visit)> = []
 }
 
 /// Minor units of one currency.
