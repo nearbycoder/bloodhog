@@ -1,0 +1,48 @@
+# bloodhog on any machine with Docker: one container, one volume.
+#
+#   docker compose up -d
+#   docker compose logs bloodhog | grep 'setup token'
+#
+# Settings go into a file named .env beside this one, see .env.example. Never run two copies on one
+# volume: there is one writer, and a second server waits for the first to end.
+#
+# On the branch `production` this file names a tested image by digest. On other branches it builds one.
+name: bloodhog
+services:
+  bloodhog:
+    image: ghcr.io/nearbycoder/bloodhog@sha256:4f833220f04e76d4f24614e3c3e915d5818658df444ecae1850b7f234f94d551
+    restart: unless-stopped
+    # Longer than the 5 seconds the server gives open requests.
+    stop_grace_period: 30s
+    ports:
+      # Only this machine can reach it. Put a proxy that ends TLS in front, see docs/self-hosting.md.
+      - "${BLOODHOG_LISTEN:-127.0.0.1:8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      BLOODHOG_PORT: "8080"
+      BLOODHOG_DATA: /data
+    volumes:
+      - data:/data
+    networks:
+      edge:
+        aliases:
+          - ${BLOODHOG_ALIAS:-bloodhog}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  data:
+
+networks:
+  # To join the network of a proxy that already runs, set BLOODHOG_NETWORK to its name and
+  # BLOODHOG_NETWORK_EXTERNAL to true. The proxy then finds the server at http://bloodhog:8080.
+  edge:
+    name: ${BLOODHOG_NETWORK:-bloodhog}
+    external: ${BLOODHOG_NETWORK_EXTERNAL:-false}

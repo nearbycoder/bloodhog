@@ -1,0 +1,39 @@
+# bloodhog on Coolify: a Docker Compose application that watches the branch `production`, where this
+# file names a tested image by digest. docs/self-hosting.md has the steps.
+#
+# Coolify stops the old container before it starts the new one, which one writer needs. Keep one copy.
+# Every variable set in Coolify reaches the server, so the settings of .env.example work there too.
+services:
+  bloodhog:
+    image: ghcr.io/nearbycoder/bloodhog@sha256:4f833220f04e76d4f24614e3c3e915d5818658df444ecae1850b7f234f94d551
+    restart: unless-stopped
+    # Longer than the 5 seconds the server gives open requests.
+    stop_grace_period: 30s
+    environment:
+      BLOODHOG_PORT: "8080"
+      BLOODHOG_DATA: /data
+      # The address people and apps use, such as https://stats.example.com
+      BLOODHOG_URL: ${BLOODHOG_URL:?}
+    volumes:
+      - data:/data
+    networks:
+      edge:
+        aliases:
+          - ${BLOODHOG_ALIAS:-bloodhog}
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  data:
+
+networks:
+  # `coolify` is on every Coolify server, and Coolify's proxy is in it. For a proxy of your own, set
+  # BLOODHOG_NETWORK to its network. It must exist. The proxy finds the server at http://bloodhog:8080.
+  edge:
+    name: ${BLOODHOG_NETWORK:-coolify}
+    external: true
