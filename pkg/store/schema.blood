@@ -1,0 +1,121 @@
+/// The tables, as numbered migrations. A released migration never changes: add another one.
+namespace store
+
+/// Ids that belong to a dataset are `dataset << 32 | n`, those of sessions `dataset << 40 | n`, so
+/// the rows of one dataset lie together and are found by a range. `actor.person` has the same form.
+priv const MIGRATIONS: [str; 1] = ["""
+CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
+
+CREATE TABLE site(id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, tags TEXT NOT NULL, domains TEXT NOT NULL,
+    zone TEXT NOT NULL, currency TEXT NOT NULL, week_start INTEGER NOT NULL, controller TEXT NOT NULL, preset TEXT NOT NULL,
+    archived INTEGER NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE goal(site INTEGER NOT NULL, name TEXT NOT NULL, rule TEXT NOT NULL, PRIMARY KEY(site, name)) WITHOUT ROWID;
+CREATE TABLE dataset(id INTEGER PRIMARY KEY, site INTEGER NOT NULL, env INTEGER NOT NULL, id_mode INTEGER NOT NULL, keep_days INTEGER NOT NULL,
+    next_id INTEGER NOT NULL DEFAULT 1, next_session INTEGER NOT NULL DEFAULT 1, UNIQUE(site, env));
+CREATE TABLE ingest_key(id INTEGER PRIMARY KEY, dataset INTEGER NOT NULL, kind INTEGER NOT NULL, state INTEGER NOT NULL, hash BLOB NOT NULL UNIQUE,
+    shown TEXT NOT NULL, created INTEGER NOT NULL);
+
+CREATE TABLE hot(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE segment(id INTEGER PRIMARY KEY, dataset INTEGER NOT NULL, month INTEGER NOT NULL, min_ts INTEGER NOT NULL, max_ts INTEGER NOT NULL,
+    rows INTEGER NOT NULL, raw INTEGER NOT NULL, state INTEGER NOT NULL, cols BLOB NOT NULL);
+CREATE TABLE seg_col(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
+CREATE TABLE dedupe_day(day INTEGER PRIMARY KEY, ids INTEGER NOT NULL, bloom BLOB);
+
+CREATE TABLE name(id INTEGER PRIMARY KEY, text TEXT NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL, events INTEGER NOT NULL);
+CREATE TABLE prop(id INTEGER PRIMARY KEY, text TEXT NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL, kinds INTEGER NOT NULL);
+
+CREATE TABLE actor(id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, person INTEGER NOT NULL, first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL,
+    since INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE INDEX actor_person ON actor(person) WHERE person<>id;
+CREATE TABLE actor_key(k BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE person(id INTEGER PRIMARY KEY, props BLOB NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE merge(id INTEGER PRIMARY KEY, dataset INTEGER NOT NULL, gone INTEGER NOT NULL, kept INTEGER NOT NULL, ids BLOB NOT NULL, props BLOB NOT NULL,
+    at INTEGER NOT NULL, undone INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX merge_kept ON merge(dataset, kept);
+CREATE TABLE prop_change(id INTEGER PRIMARY KEY, dataset INTEGER NOT NULL, kind INTEGER NOT NULL, owner INTEGER NOT NULL, key TEXT NOT NULL,
+    old TEXT, new TEXT, ts INTEGER NOT NULL);
+CREATE INDEX prop_change_owner ON prop_change(dataset, kind, owner);
+CREATE TABLE group_type(site INTEGER NOT NULL, slot INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(site, slot)) WITHOUT ROWID;
+CREATE TABLE grp(id INTEGER PRIMARY KEY, slot INTEGER NOT NULL, key TEXT NOT NULL, props BLOB NOT NULL, first_ts INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE grp_key(k BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
+
+CREATE TABLE session(id INTEGER PRIMARY KEY, prev INTEGER NOT NULL, data BLOB NOT NULL);
+CREATE TABLE session_key(k BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE session_block(id INTEGER PRIMARY KEY, lo INTEGER NOT NULL, hi INTEGER NOT NULL);
+
+CREATE TABLE erased(id INTEGER PRIMARY KEY, dataset INTEGER NOT NULL, at INTEGER NOT NULL, keys BLOB NOT NULL, ids BLOB NOT NULL, done INTEGER NOT NULL);
+CREATE TABLE erased_key(k BLOB PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
+
+CREATE TABLE link_group(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, secret BLOB NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE link_site(site INTEGER PRIMARY KEY, grp INTEGER NOT NULL);
+CREATE TABLE link(k BLOB PRIMARY KEY, member INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE link_actor(id INTEGER PRIMARY KEY, member INTEGER NOT NULL);
+
+CREATE TABLE health(dataset INTEGER NOT NULL, day INTEGER NOT NULL, what TEXT NOT NULL, n INTEGER NOT NULL, last INTEGER NOT NULL,
+    PRIMARY KEY(dataset, day, what)) WITHOUT ROWID;
+
+CREATE TABLE user(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT NOT NULL, password TEXT NOT NULL, scopes INTEGER NOT NULL,
+    sites TEXT NOT NULL, role INTEGER NOT NULL, disabled INTEGER NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE login(hash BLOB PRIMARY KEY, user INTEGER NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE token(id INTEGER PRIMARY KEY, name TEXT NOT NULL, hash BLOB NOT NULL UNIQUE, scopes INTEGER NOT NULL, sites TEXT NOT NULL, user INTEGER,
+    created INTEGER NOT NULL, expires INTEGER NOT NULL, used INTEGER NOT NULL, revoked INTEGER NOT NULL);
+CREATE TABLE audit(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL);
+
+CREATE TABLE annotation(id INTEGER PRIMARY KEY, site INTEGER, env INTEGER, ts INTEGER NOT NULL, text TEXT NOT NULL, author TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE doc(id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, site INTEGER, name TEXT NOT NULL, body TEXT NOT NULL, author TEXT NOT NULL,
+    created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE feature(id INTEGER PRIMARY KEY, dataset INTEGER NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL, rollout INTEGER NOT NULL,
+    variants TEXT NOT NULL, rules TEXT NOT NULL, actor TEXT NOT NULL, version INTEGER NOT NULL, updated INTEGER NOT NULL, UNIQUE(dataset, name));
+"""]
+
+/// "bhog". Tells our files from other SQLite files.
+priv const APPLICATION_ID: i64 = 0x6268_6f67
+
+/// Brings the file to this version. Each step is one transaction, so a crash leaves a whole version.
+priv fn migrate(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
+    let have = conn_int(mut c, "PRAGMA user_version", [])?
+    let mark = conn_int(mut c, "PRAGMA application_id", [])?
+    let tables = conn_int(mut c, "SELECT count(*) FROM sqlite_schema", [])?
+    if tables > 0 && mark != APPLICATION_ID {
+        fail core.Error.new(.Conflict, "the file is a database of another program", "point the data folder somewhere else")
+    }
+    let want = MIGRATIONS.len().to_i64()
+    if have > want {
+        fail core.Error.new(.Conflict, "the database has version $have and this program knows only $want", "run the newer version again, or restore a backup made before the upgrade")
+    }
+    for v in have..want {
+        conn_tx<(), core.Error>(mut c) { mut c =>
+            for sql in statements(MIGRATIONS[v.to_u64()]) { let _ = conn_run(mut c, sql, [])? }
+            let _ = conn_run(mut c, "PRAGMA application_id=$APPLICATION_ID", [])?
+            let _ = conn_run(mut c, "PRAGMA user_version=${v + 1}", [])?
+        }?
+    }
+}
+
+priv fn statements(script: str) -> Vec<str> { [s.trim() for s in script.split(";") if !s.trim().is_empty()] }
+
+priv fn meta_get(mut c: Conn, key: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { core.Error } {
+    let row = conn_first(mut c, "SELECT v FROM meta WHERE k=?", [text(key)])?
+    match row { .Some(r) => .Some(as_bytes(r[0])), .None => .None }
+}
+
+priv fn meta_put(mut c: Conn, key: str, v: [u8]) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", [text(key), blob(v)])?
+}
+
+priv fn meta_int(mut c: Conn, key: str) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    let b = meta_get(mut c, key)? ?? []
+    if b.len() == 8 { std.bytes.load_i64_le(b, 0) } else { 0 }
+}
+
+priv fn meta_put_int(mut c: Conn, key: str, n: i64) needs { std.sys.Fs } fails { core.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(n.to_u64())
+    meta_put(mut c, key, b.view_of())?
+}
+
+/// The first row id of a dataset, and with `dataset + 1` the first one past it.
+priv fn first_row(dataset: u32, n: u32) -> i64 { (dataset.to_u64() << 32 | n.to_u64()).to_i64() }
+priv fn first_session(dataset: u32, n: u64) -> i64 { (dataset.to_u64() << 40 | n).to_i64() }
+priv fn low_id(row: i64) -> u32 { (row.to_u64() & 0xffff_ffff).to_u32() }
+priv fn session_low(row: i64) -> u64 { row.to_u64() & 0xff_ffff_ffff }

@@ -1,0 +1,170 @@
+/// Turns accepted events into rows, inside one transaction.
+namespace store
+
+/// One event on its way in. `at` is its position in the batch of request `job`.
+priv struct Item { job: u64, at: u64, row: core.Row }
+
+/// What became of an event.
+priv enum Fate {
+    /// Not decided yet.
+    Open
+    Stored
+    Duplicate
+    /// Will never be stored, and why.
+    Dropped(str)
+}
+
+/// Everything the writer keeps besides its connection.
+priv struct State {
+    sip: std.crypto.SipKey
+    books: Vec<Book>
+    book_at: Map<u32, u64>
+    folk: Folk
+    dedupe: Dedupe
+    /// The id of the next row of `hot`.
+    next_hot: i64
+    next_segment: u64
+}
+
+/// One row of `hot` holds many events, up to about this many bytes.
+priv const HOT_CHUNK: u64 = 262_144
+
+priv const OLDEST_TS: i64 = 946_684_800_000
+
+priv fn load_state(mut c: Conn, sip: std.crypto.SipKey) -> State needs { std.sys.Fs, std.sys.Random } fails { core.Error } {
+    let secret = meta_get(mut c, "secret")? ?? []
+    if secret.len() != 32 {
+        secret = random_bytes(32)?
+        meta_put(mut c, "secret", secret)?
+    }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = secret[i] }
+    let top_hot = conn_int(mut c, "SELECT max(id) FROM hot", [])?
+    State {
+        sip,
+        books: [],
+        book_at: Map.new(),
+        folk: Folk { secret: key, moved: [], counts: Map.new() },
+        dedupe: load_dedupe(mut c)?,
+        next_hot: std.num.max(top_hot, meta_int(mut c, "flushed_to")?) + 1,
+        next_segment: std.num.max(conn_int(mut c, "SELECT max(id) FROM segment", [])?, meta_int(mut c, "segment_to")?).to_u64() + 1,
+    }
+}
+
+priv fn book_of(mut c: Conn, mut s: State, dataset: u32) -> u64 needs { std.sys.Fs } fails { core.Error } {
+    if s.book_at.lookup(dataset) is .Some(at) {
+        if !is_large(s.books[at]) { return at }
+        s.books[at] = load_book(mut c, dataset, s.sip)?
+        return at
+    }
+    let b = load_book(mut c, dataset, s.sip)?
+    s.books.push(b)
+    s.book_at.insert(dataset, s.books.len() - 1)
+    s.books.len() - 1
+}
+
+/// Why an event is refused for good, or `.None`.
+priv fn refusal(e: core.Event, keep_days: u32) -> Option<str> {
+    if e.name.trim().is_empty() { return .Some("no event name") }
+    if e.name.len() > core.MAX_NAME_BYTES { return .Some("event name over ${core.MAX_NAME_BYTES} bytes") }
+    if e.distinct_id.len() > core.MAX_ID_BYTES || e.device.len() > core.MAX_ID_BYTES || e.session.len() > core.MAX_ID_BYTES { return .Some("id over ${core.MAX_ID_BYTES} bytes") }
+    if e.size() > core.max_event_bytes(e.name) + 1_024 { return .Some("event over ${core.max_event_bytes(e.name) / 1_024} KiB") }
+    if e.ts > e.received_at + core.DAY_MS { return .Some("time more than a day in the future") }
+    if e.ts < OLDEST_TS { return .Some("time before the year 2000") }
+    if keep_days > 0 && e.ts < e.received_at - keep_days.to_i64() * core.DAY_MS { return .Some("older than the $keep_days days this dataset keeps") }
+    .None
+}
+
+/// A dataset in views mode has no ids of any kind, whatever the client sends.
+priv fn forget_ids(mut e: core.Event) {
+    strip(mut e)
+    e.id_kind = .None
+}
+
+/// Stores `items[from..to]`. The caller holds the transaction and gives up everything on a failure.
+priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u64, today: i64) -> Vec<Fate> needs { std.sys.Fs } fails { core.Error } {
+    let fates: Vec<Fate> = []
+    let touched = Set.new<u64>()
+    let chunk = std.bytes.Bytes.new()
+    let one = std.bytes.Bytes.new()
+    for i in from..to {
+        let found = try book_of(mut c, mut s, items[i].row.dataset)
+        if found is .Err(e) && e.code == .NotFound {
+            fates.push(.Dropped("no such dataset"))
+            continue
+        }
+        let at = found?
+        let _ = touched.insert(at)
+        if s.books[at].mode == .Views { forget_ids(mut items[i].row.event) }
+        let fate = place_one(mut c, mut s.books[at], mut s.folk, s.dedupe, mut items[i].row)?
+        match fate {
+            .Stored => {
+                one.clear()
+                put_row(mut one, items[i].row.dataset, items[i].row.ids, items[i].row.event)
+                put_uint(mut chunk, one.len())
+                chunk.push_bytes(one)
+                if chunk.len() >= HOT_CHUNK { save_chunk(mut c, mut s, mut chunk)? }
+            },
+            .Duplicate => count_one(mut s.folk, items[i].row.dataset, "duplicate"),
+            .Dropped(why) => count_one(mut s.folk, items[i].row.dataset, "dropped: $why"),
+            .Open => {},
+        }
+        fates.push(fate)
+    }
+    if chunk.len() > 0 { save_chunk(mut c, mut s, mut chunk)? }
+    for at in touched.items_view() {
+        save_actors(mut c, mut s.books[at], mut s.folk)?
+        save_book(mut c, mut s.books[at])?
+    }
+    save_counts(mut c, s.folk.counts, today)?
+    s.folk.counts.clear()
+    fates
+}
+
+priv fn save_chunk(mut c: Conn, mut s: State, mut chunk: std.bytes.Bytes) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "INSERT INTO hot(id,data) VALUES(?,?)", [int(s.next_hot), blob(chunk)])?
+    s.next_hot += 1
+    chunk.clear()
+}
+
+priv fn save_counts(mut c: Conn, counts: Map<(u32, str), u64>, today: i64) needs { std.sys.Fs } fails { core.Error } {
+    for (key, n) in counts.entries() {
+        let _ = conn_run(mut c, "INSERT INTO health(dataset,day,what,n,last) VALUES(?,?,?,?,?) ON CONFLICT(dataset,day,what) DO UPDATE SET n=n+excluded.n", [int(key.0.to_i64()), int(today), text(key.1), uint(n), int(today)])?
+    }
+}
+
+priv fn place_one(mut c: Conn, mut b: Book, mut f: Folk, d: Dedupe, mut row: core.Row) -> Fate needs { std.sys.Fs } fails { core.Error } {
+    let e: view core.Event = row.event
+    if refusal(e, b.keep_days) is .Some(why) { return .Dropped(why) }
+    if !is_first(mut c, d, b.dataset, e.uuid)? { return .Duplicate }
+    let ids = core.Ids { name: 0 }
+    if e.id_kind != .None && !e.distinct_id.is_empty() {
+        let first_new = b.next_id
+        let at = actor_of(mut c, mut b, mut f, e.distinct_id, e.id_kind, e.ts)?
+        if e.ts < b.actors.values_view()[at].since { return .Dropped("the person was erased") }
+        ids.aid = b.actors.values_view()[at].id
+        if e.change is .Some(change) && e.name != "$$exception" {
+            if !change.link.is_empty() { link_ids(mut c, mut b, mut f, at, ids.aid >= first_new, change.link, change.force_link && e.trusted, e.ts)? }
+            if change.group.is_none() { change_person(mut c, mut b, mut f, b.actors.values_view()[at].person, change, e.ts)? }
+        }
+    }
+    if e.device == e.distinct_id { ids.device = ids.aid } else if !e.device.is_empty() {
+        let at = actor_of(mut c, mut b, mut f, e.device, .Device, e.ts)?
+        if e.ts >= b.actors.values_view()[at].since { ids.device = b.actors.values_view()[at].id }
+    }
+    for g in e.groups {
+        if group_of(mut c, mut b, mut f, g, e.ts)? is .Some(found) { ids.groups[found.0.to_u64()] = found.1 }
+    }
+    if e.change is .Some(change) && change.group is .Some(g) { change_group(mut c, mut b, mut f, g, change, e.ts)? }
+    ids.session = visit_of(mut c, mut b, mut f, e, ids.aid)?
+    let (name, over) = name_id(mut b, e.name, e.ts)
+    ids.name = name
+    if over { count_one(mut f, b.dataset, "event name past the first $MAX_NAMES") }
+    for p in e.props {
+        let id = prop_id(mut b, p.key, p.value, e.ts)
+        if id == core.PROP_OVERFLOW { count_one(mut f, b.dataset, "property key past the first ${core.MAX_PROP_KEYS}") }
+        ids.props.push(id)
+    }
+    row.ids = ids
+    .Stored
+}

@@ -1,0 +1,138 @@
+/// Which visit an event belongs to, and what it adds to the facts of that visit.
+///
+/// A visit is found by the session id the client sent, or else by the raw id: then 30 minutes without
+/// an event end it. No visit is longer than 24 hours.
+namespace store
+
+/// Ids of one block share a row that says when its visits began, so that a query reads only the
+/// blocks it needs.
+priv const BLOCK: u64 = 4_096
+
+priv fn fits(v: Visit, by_id: bool, ts: i64) -> bool {
+    let start = std.num.min(v.of.start, ts)
+    let end = std.num.max(v.of.end, ts)
+    if end - start > core.SESSION_MAX_MS { return false }
+    by_id || ts >= v.of.start - core.SESSION_IDLE_MS && ts <= v.of.end + core.SESSION_IDLE_MS
+}
+
+priv fn load_visit(mut c: Conn, mut b: Book, id: u64) -> bool needs { std.sys.Fs } fails { core.Error } {
+    if b.visits.contains(id) { return true }
+    let .Some(r) = conn_first(mut c, "SELECT data, prev FROM session WHERE id=?", [int(first_session(b.dataset, id))])? else { return false }
+    b.visits.insert(id, Held { visit: read_visit(id, as_bytes(r[0]))?, prev: as_uint(r[1]), dirty: false })
+    true
+}
+
+/// The id of the visit `e` belongs to, 0 for none. Counts the event in it.
+priv fn visit_of(mut c: Conn, mut b: Book, mut f: Folk, e: core.Event, aid: u32) -> u64 needs { std.sys.Fs } fails { core.Error } {
+    let opens = e.source.opens_sessions()
+    let by_id = !e.session.is_empty()
+    if !by_id && (aid == 0 || !opens) { return 0 }
+    let name = if by_id { "s${e.session}" } else { "a$aid" }
+    let last = match b.visit_at.get_cloned_str(name) {
+        .Some(id) => id,
+        .None => session_low(conn_int(mut c, "SELECT id FROM session_key WHERE k=?", [blob(key_of(f.secret, b.dataset, KEY_SESSION, name))])?),
+    }
+    // A late event may belong to an earlier visit of the same key: it goes to the nearest one.
+    let best: u64 = 0
+    let least = std.i64.MAX
+    let id = last
+    for _ in 0..8 {
+        if id == 0 || !load_visit(mut c, mut b, id)? { break }
+        let held: view Held = b.visits.get_view(id) ?? { return 0 }
+        let gap = std.num.max(held.visit.of.start - e.ts, e.ts - held.visit.of.end)
+        if gap < least && fits(held.visit, by_id, e.ts) {
+            best = id
+            least = gap
+        }
+        if held.visit.of.start <= e.ts { break }
+        id = held.prev
+    }
+    if best != 0 {
+        add_event(mut b, best, e, aid)
+        b.visit_at.insert(name, last)
+        return best
+    }
+    // Something that happens without the person, such as a page leave hours later, is no new visit.
+    if !opens || !by_id && core.is_passive(e.name) { return 0 }
+    let fresh = b.next_session
+    b.next_session += 1
+    b.moved = true
+    let newest = last == 0 || !b.visits.contains(last) || starts_before(b, last, e.ts)
+    b.visits.insert(fresh, Held { visit: new_visit(fresh, e, aid), prev: if newest { last } else { 0 }, dirty: false })
+    if newest {
+        b.visit_at.insert(name.clone(), fresh)
+        let _ = conn_run(mut c, "INSERT INTO session_key(k,id) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET id=excluded.id", [blob(key_of(f.secret, b.dataset, KEY_SESSION, name)), int(first_session(b.dataset, fresh))])?
+    }
+    add_event(mut b, fresh, e, aid)
+    fresh
+}
+
+priv fn starts_before(b: Book, id: u64, ts: i64) -> bool {
+    match b.visits.get_view(id) { .Some(h) => h.visit.of.start < ts, .None => true }
+}
+
+priv fn new_visit(id: u64, e: core.Event, aid: u32) -> Visit {
+    let of = core.Session { id, aid, start: e.ts, end: e.ts, views: 0, events: 0, actions: 0, engaged_ms: 0, entry: core.Entry {}, source: e.source }
+    Visit { of, entry_ts: .None, exit_ts: .None, id_kind: e.id_kind }
+}
+
+priv fn fill(mut slot: str, s: str) { if slot.is_empty() && !s.is_empty() { slot = s.clone() } }
+
+priv fn add_event(mut b: Book, id: u64, e: core.Event, aid: u32) {
+    let .Some(at) = b.visits.index_of_opt(id) else { return }
+    if !b.visits.values_view()[at].dirty { b.dirty_visits.push(id) }
+    b.visits.with_value_mut(at) { mut h =>
+        h.dirty = true
+        add_to_visit(mut h.visit, e, aid)
+    }
+}
+
+priv fn add_to_visit(mut v: Visit, e: core.Event, aid: u32) {
+    v.of.events += 1
+    let view_ = core.is_view(e.name)
+    if view_ { v.of.views += 1 } else if !core.is_passive(e.name) { v.of.actions += 1 }
+    if e.prop(core.P_ENGAGED_MS) is .Int(ms) && ms > 0 { v.of.engaged_ms += std.num.min(ms, core.SESSION_MAX_MS).to_u64() }
+    if e.source.opens_sessions() {
+        v.of.start = std.num.min(v.of.start, e.ts)
+        // A crash report may be sent at the next start of the app.
+        if e.name != "$$exception" { v.of.end = std.num.max(v.of.end, e.ts) }
+        fill(mut v.of.country, e.country)
+        fill(mut v.of.browser, e.browser)
+        fill(mut v.of.os, e.os)
+        fill(mut v.of.device_type, e.device_type)
+        fill(mut v.of.release, e.release)
+        fill(mut v.of.host, e.host)
+        if e.entry is .Some(x) && e.ts < (v.entry_ts ?? std.i64.MAX) {
+            v.of.entry = x.clone()
+            v.entry_ts = .Some(e.ts)
+            if !e.host.is_empty() { v.of.host = e.host.clone() }
+        }
+        if view_ && e.ts >= (v.exit_ts ?? std.i64.MIN) {
+            v.of.exit = if e.path.is_empty() { e.screen.clone() } else { e.path.clone() }
+            v.exit_ts = .Some(e.ts)
+        }
+    }
+    if v.of.traffic == .Normal { v.of.traffic = e.traffic }
+    if aid != 0 && (v.of.aid == 0 || rank(e.id_kind) > rank(v.id_kind)) {
+        v.of.aid = aid
+        v.id_kind = e.id_kind
+    }
+}
+
+priv fn save_visits(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.Error } {
+    let blocks = Map.new<u64, (i64, i64)>()
+    for id in b.dirty_visits {
+        let .Some(at) = b.visits.index_of_opt(id) else { continue }
+        let held: view Held = b.visits.values_view()[at]
+        let start = held.visit.of.start
+        let _ = conn_run(mut c, "INSERT INTO session(id,prev,data) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [int(first_session(b.dataset, id)), uint(held.prev), blob(visit_bytes(held.visit))])?
+        b.visits.with_value_mut(at) { mut x => x.dirty = false }
+        let have = blocks.lookup(id / BLOCK) ?? (start, start)
+        blocks.insert(id / BLOCK, (std.num.min(have.0, start), std.num.max(have.1, start)))
+    }
+    b.dirty_visits.clear()
+    for block in blocks.keys() {
+        let (lo, hi) = blocks.lookup(block) ?? (0, 0)
+        let _ = conn_run(mut c, "INSERT INTO session_block(id,lo,hi) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET lo=min(lo, excluded.lo), hi=max(hi, excluded.hi) WHERE lo>excluded.lo OR hi<excluded.hi", [int(first_session(b.dataset, block)), int(lo), int(hi)])?
+    }
+}

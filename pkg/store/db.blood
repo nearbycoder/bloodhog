@@ -1,0 +1,197 @@
+/// One connection with its prepared statements, and the way from SQLite failures to `core.Error`.
+namespace store
+
+/// A connection keeps every statement it has prepared: the program has a fixed set of them.
+priv linear struct Conn {
+    db: bsqlite.Database
+    at: Map<str, u64>
+    stmts: Vec<Option<bsqlite.Statement>>
+}
+
+priv fn int(n: i64) -> bsqlite.OwnedVal { .Int(n) }
+priv fn uint(n: u64) -> bsqlite.OwnedVal { .Int(n.to_i64()) }
+priv fn text(s: str) -> bsqlite.OwnedVal { .Text(std.bytes.of_str(s)) }
+priv fn blob(b: [u8]) -> bsqlite.OwnedVal { .Blob(b.to_vec()) }
+priv fn flag(b: bool) -> bsqlite.OwnedVal { .Int(if b { 1 } else { 0 }) }
+
+priv fn opt_int(n: Option<i64>) -> bsqlite.OwnedVal {
+    match n { .Some(x) => .Int(x), .None => .Null }
+}
+
+priv fn opt_text(s: Option<str>) -> bsqlite.OwnedVal {
+    match s { .Some(x) => text(x), .None => .Null }
+}
+
+/// Cells read as the type the schema gives them; anything else is the zero of that type.
+priv fn as_int(v: bsqlite.OwnedVal) -> i64 { v.as_i64() ?? 0 }
+priv fn as_uint(v: bsqlite.OwnedVal) -> u64 { std.num.max(as_int(v), 0).to_u64() }
+priv fn as_u32(v: bsqlite.OwnedVal) -> u32 { as_int(v).to_u32() }
+
+priv fn as_text(v: bsqlite.OwnedVal) -> str {
+    match v { .Text(b) => std.text.from_utf8_lossy(b), _ => "" }
+}
+
+priv fn as_bytes(v: bsqlite.OwnedVal) -> Vec<u8> {
+    match v { .Blob(b) | .Text(b) => b.clone(), _ => [] }
+}
+
+priv fn as_opt_int(v: bsqlite.OwnedVal) -> Option<i64> { v.as_i64() }
+
+/// The settings every connection has. `FULL` is what makes an answered event a stored one, and
+/// checkpoints happen only where this package asks for them.
+priv const WRITER_SETTINGS: str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; PRAGMA cache_size=-32768"
+priv const READER_SETTINGS: str = "PRAGMA cache_size=-8192"
+
+priv fn conn_open(path: str, write: bool, key: std.crypto.SipKey) -> Conn needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let tries: u64 = 0
+    let db = loop {
+        let got = if write { try bsqlite.Database.open_rw_trusted_with_key(path, key) } else { try bsqlite.Database.open_with_key(path, key) }
+        match move got {
+            .Ok(d) => break d,
+            .Err(e) => {
+                // Opening beside a busy writer fails at once: a busy timeout exists only after it.
+                if e != .Busy || tries >= 400 { fail db_error(e) }
+                tries += 1
+                std.sys.Clock.sleep(std.time.millis(5))
+            },
+        }
+    }
+    db.set_busy_timeout(std.time.seconds(5))
+    let c = Conn { db, at: Map.new(), stmts: Vec.new_linear() }
+    match try c.db.exec(if write { WRITER_SETTINGS } else { READER_SETTINGS }) {
+        .Ok(_) => c,
+        .Err(e) => {
+            conn_close(move c)
+            fail db_error(e)
+        },
+    }
+}
+
+priv fn end_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move bsqlite.Statement.cancel(move st, mut db) {
+        .Closed | .Failed(_) => {},
+        .WrongOwner(back) => stray(move back),
+    }
+}
+
+priv fn end_held(move held: Option<bsqlite.Statement>, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match move held {
+        .Some(st) => end_stmt(move st, mut db),
+        .None => {},
+    }
+}
+
+/// A statement of another connection. Statements never leave their `Conn`, so this never runs.
+priv fn stray(move st: bsqlite.Statement) {
+    if bsqlite.Statement.release_closed(move st) is .Some(again) { stray(move again) }
+}
+
+priv fn conn_close(move c: Conn) needs { std.sys.Fs } {
+    let Conn { db, stmts, .. } = move c
+    for held in move stmts { end_held(move held, mut db) }
+    bsqlite.Database.close(move db)
+}
+
+/// Runs `sql` and gives each row to `each`, which answers whether it wants another one.
+priv fn conn_each<E>(mut c: Conn, sql: str, params: [bsqlite.OwnedVal], each: (bsqlite.Statement) -> bool from { each } fails E) needs { std.sys.Fs } fails { core.Error, E } {
+    let slot = match c.at.index_of_str_opt(sql) {
+        .Some(i) => i,
+        .None => {
+            c.stmts.push_linear(.None)
+            c.at.put(sql.clone(), 0)
+        },
+    }
+    let st = match move std.mem.replace<Option<bsqlite.Statement>>(mut c.stmts[slot], .None) {
+        .Some(held) => move held,
+        .None => try { c.db.prepare(sql)? } catch { e => fail db_error(e) },
+    }
+    errdefer end_stmt(move st, mut c.db)
+    for i in 0..params.len() { st.bind(i.to_u32() + 1, params[i]) catch { e => fail db_error(e) } }
+    while step(mut st, mut c.db)? {
+        if !each(st)? { break }
+    }
+    st.reset(mut c.db) catch { e => fail db_error(e) }
+    let twin = std.mem.replace<Option<bsqlite.Statement>>(mut c.stmts[slot], .Some(move st))
+    end_held(move twin, mut c.db)
+}
+
+priv fn step(mut st: bsqlite.Statement, mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let r = st.step(mut db) catch { e => fail db_error(e) }
+    r is .Row
+}
+
+/// Runs a statement that changes something and answers how many rows it changed.
+priv fn conn_run(mut c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> u64 needs { std.sys.Fs } fails { core.Error } {
+    let before = c.db.total_changes()
+    conn_each<core.Error>(mut c, sql, params) { _ => true }?
+    (c.db.total_changes() - before).to_u64()
+}
+
+/// The cell at `at` of the row `st` stands on.
+priv fn cell(st: bsqlite.Statement, at: u32) -> view bsqlite.OwnedVal from { st } fails { core.Error } {
+    st.column(at) catch { e => fail db_error(e) }
+}
+
+/// The cells of the first row.
+priv fn conn_first(mut c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> Option<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } fails { core.Error } {
+    let out: Option<Vec<bsqlite.OwnedVal>> = .None
+    conn_each<core.Error>(mut c, sql, params) { st =>
+        out = .Some([cell(st, i)?.to_owned() for i in 0..st.column_count()])
+        false
+    }?
+    out
+}
+
+priv fn conn_rows(mut c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> Vec<Vec<bsqlite.OwnedVal>> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<Vec<bsqlite.OwnedVal>> = []
+    conn_each<core.Error>(mut c, sql, params) { st =>
+        out.push([cell(st, i)?.to_owned() for i in 0..st.column_count()])
+        true
+    }?
+    out
+}
+
+priv fn conn_int(mut c: Conn, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { core.Error } {
+    let n: i64 = 0
+    conn_each<core.Error>(mut c, sql, params) { st =>
+        n = as_int(cell(st, 0)?)
+        false
+    }?
+    n
+}
+
+/// `body` in one transaction: when this returns, all of it is on disk. After a failed commit nobody
+/// knows, so the caller has to read the file again before it trusts what it holds in memory.
+priv fn conn_tx<R, E>(mut c: Conn, body: (mut Conn) -> R from { body } fails E) -> R needs { std.sys.Fs } fails { core.Error, E } {
+    let _ = conn_run(mut c, "BEGIN IMMEDIATE", [])?
+    errdefer roll_back(mut c)
+    let out = body(mut c)?
+    let _ = conn_run(mut c, "COMMIT", [])?
+    out
+}
+
+priv fn roll_back(mut c: Conn) needs { std.sys.Fs } {
+    if c.db.is_in_transaction() { let _ = try conn_run(mut c, "ROLLBACK", []) }
+}
+
+/// Moves the log into the main file and empties it. Answers whether nothing was left behind.
+priv fn conn_checkpoint(mut c: Conn) -> bool needs { std.sys.Fs } fails { core.Error } {
+    conn_int(mut c, "PRAGMA wal_checkpoint(TRUNCATE)", [])? == 0
+}
+
+priv fn db_error(e: bsqlite.Error) -> core.Error {
+    match e {
+        .Full => core.Error.new(.DiskFull, "the disk is full", "free space or enlarge the volume. Deleting data still works"),
+        .Busy => core.Error.new(.Busy, "the database is busy", "retry in a second"),
+        .Corrupt | .Truncated | .InvalidHeader => core.Error.new(.Corrupt, "the database file is damaged: ${bsqlite.error_text(e)}", "restore the newest backup"),
+        // The log or one statement outgrew a fixed limit. A checkpoint cures the first.
+        .ResourceLimit => core.Error.new(.TooExpensive, "the database hit a size limit", "retry with less data at once"),
+        .Constraint => core.Error.new(.Conflict, "that name is taken", "choose another one"),
+        _ => core.Error.new(.Internal, "the database failed: ${bsqlite.error_text(e)}", "retry, and look at the server log if it stays"),
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> core.Error {
+    if e.kind is .Other { code } && code == std.os.ENOSPC { return db_error(.Full) }
+    core.Error.new(.Internal, "cannot use ${e.path}: ${e.kind}", "check the data folder and its owner")
+}

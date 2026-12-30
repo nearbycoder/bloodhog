@@ -1,0 +1,140 @@
+namespace store
+
+priv fn identify(n: u64, who: str, anon: str, ts: i64) -> core.Event {
+    let e = event(n, "$$identify", who, ts)
+    e.change = .Some(core.Change { link: anon.clone() })
+    e
+}
+
+priv fn anon(n: u64, name: str, who: str, ts: i64) -> core.Event {
+    let e = event(n, name, who, ts)
+    e.id_kind = .Device
+    e
+}
+
+priv fn send(s: view Store, events: Vec<core.Event>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let n = events.len()
+    let r = s.ingest(Batch { dataset: 1, events: events.clone() })?
+    assert r == Receipt { stored: n }
+}
+
+/// The person number behind a raw id, from the file.
+priv fn person(s: view Store, raw: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    ask(s, "SELECT person & 4294967295 FROM actor WHERE text='$raw'")?
+}
+
+/// What a query is told about people must be what the file says.
+priv fn check_people(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot([1], 1_000)?
+    let seen: view People = snap.people[0]
+    let good: bool = true
+    for aid in 1..seen.person.len() {
+        let held = ask(s, "SELECT person & 4294967295 FROM actor WHERE id=${first_row(1, aid.to_u32())}") ?? -1
+        if held != seen.person[aid].to_i64() { good = false }
+    }
+    for p in 1..seen.first.len() {
+        let first = ask(s, "SELECT coalesce(min(first_ts), ${std.i64.MAX}) FROM actor WHERE person=${first_row(1, p.to_u32())}") ?? -1
+        if first != seen.first[p] { good = false }
+    }
+    s.release(move snap)
+    assert good
+}
+
+test "a login joins the browser to the user, in one commit or over several" {
+    for together in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let s = open_test()?
+            defer Store.close(move s)
+            let events: Vec<core.Event> = [anon(1, "view", "a1", NOON - 50), identify(2, "ann", "a1", NOON), event(3, "click", "ann", NOON + 1), anon(4, "view", "a2", NOON - 99), identify(5, "ann", "a2", NOON + 2)]
+            if together { send(s, events)? } else { for e in events { send(s, [e.clone()])? } }
+            assert person(s, "a1")? == person(s, "ann")? && person(s, "a2")? == person(s, "ann")?
+            // `ann` was new at the first login and an old user at the second one.
+            assert ask(s, "SELECT count(*) FROM merge")? == 1
+            check_people(s)?
+            let ann = person(s, "ann")?.to_u64()
+            let snap = s.snapshot([1], 1_000)?
+            let first = snap.people[0].first[ann]
+            s.release(move snap)
+            assert first == NOON - 99
+        }
+    }
+}
+
+test "two known users on one device stay two people unless a secret key insists" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        send(s, [anon(1, "view", "dev", NOON), identify(2, "ann", "dev", NOON), identify(3, "bob", "dev", NOON + 1)])?
+        assert person(s, "bob")? != person(s, "ann")? && person(s, "dev")? == person(s, "ann")?
+        assert ask(s, "SELECT n FROM health WHERE what='link refused: both are known users'")? == 1
+
+        let force = identify(4, "bob", "ann", NOON + 2)
+        force.change = .Some(core.Change { link: "ann", force_link: true })
+        send(s, [force.clone()])?
+        assert person(s, "bob")? != person(s, "ann")?
+        force.uuid = uuid(5)
+        force.trusted = true
+        send(s, [force])?
+        assert person(s, "bob")? == person(s, "ann")? && person(s, "dev")? == person(s, "bob")?
+        check_people(s)?
+    }
+}
+
+test "ids that broken clients send for everybody join nobody" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let bad = ["null", "None", "\"undefined\"", "[object Object]", " ", "Anonymous", "00000000-0000-0000-0000-000000000000", "$$posthog_cookieless", "0"]
+        for i in 0..bad.len() { send(s, [identify(i, "user-$i", bad[i], NOON), identify(100 + i, bad[i], "x$i", NOON)])? }
+        assert ask(s, "SELECT count(*) FROM actor WHERE person<>id")? == 0
+        assert ask(s, "SELECT count(*) FROM merge")? == 0
+    }
+}
+
+priv fn set(n: u64, ts: i64, v: str, once: bool) -> core.Event {
+    let e = event(n, "$$set", "ann", ts)
+    let list: Vec<core.Prop> = [prop("plan", .Str(v.clone())), prop("$$browser", .Str(v.clone()))]
+    e.change = .Some(if once { core.Change { set_once: list } } else { core.Change { set: list } })
+    e
+}
+
+test "later set wins, earlier set_once wins, and both keep their history" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let plan = "SELECT new FROM prop_change WHERE key='plan' ORDER BY id DESC LIMIT 1"
+        send(s, [set(1, NOON, "b", true)])?
+        send(s, [set(2, NOON - 10, "a", true)])?
+        assert ask_text(s, plan)? == "\"a\""
+        send(s, [set(3, NOON + 5, "never", true)])?
+        send(s, [set(4, NOON, "free", false), set(5, NOON + 9, "pro", false), set(6, NOON + 3, "old", false), set(7, NOON + 9, "pro", false)])?
+        assert ask_text(s, plan)? == "\"pro\""
+        assert ask(s, "SELECT count(*) FROM prop_change")? == 4
+        assert ask(s, "SELECT count(*) FROM prop_change WHERE key LIKE '$$%'")? == 0
+        let crash = set(8, NOON + 20, "crashed", false)
+        crash.name = "$$exception"
+        send(s, [crash])?
+        assert ask_text(s, plan)? == "\"pro\""
+    }
+}
+
+test "group types get a slot each, up to five" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        for i in 0u64..6 {
+            let e = event(i, "x", "ann", NOON - i.to_i64())
+            e.groups = [core.GroupKey { kind: "type$i", key: "acme" }, core.GroupKey { kind: "type0", key: "acme" }]
+            send(s, [e])?
+        }
+        assert ask(s, "SELECT count(*) FROM group_type")? == 5
+        assert ask(s, "SELECT count(*) FROM grp")? == 5
+        assert ask(s, "SELECT first_ts FROM grp WHERE slot=0")? == NOON - 5
+        assert ask(s, "SELECT n FROM health WHERE what LIKE 'group dropped%'")? == 1
+        let e = event(9, "$$groupidentify", "ann", NOON)
+        e.change = .Some(core.Change { set: [prop("seats", .Int(5))], group: .Some(core.GroupKey { kind: "type0", key: "acme" }) })
+        send(s, [e])?
+        assert ask(s, "SELECT count(*) FROM prop_change WHERE kind=1 AND new='5'")? == 1
+        assert ask(s, "SELECT count(*) FROM person")? == 0
+    }
+}

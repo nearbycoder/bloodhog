@@ -1,0 +1,104 @@
+namespace store
+
+priv const MINUTE: i64 = 60_000
+
+priv fn page(n: u64, session: str, at: i64) -> core.Event {
+    let e = event(n, "$$pageview", "ann", NOON + at * MINUTE)
+    e.session = session.clone()
+    e.path = "/p$n"
+    e.entry = .Some(core.Entry { landing: "/p$n", referrer: "ref$n.example" })
+    e
+}
+
+priv fn visits(s: view Store) -> Vec<core.Session> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let c = take_reader(s)?
+    let r = try conn_rows(mut c, "SELECT id, data FROM session ORDER BY id", [])
+    give_reader(s, move c)
+    let out: Vec<core.Session> = []
+    for row in r? { out.push(read_visit(session_low(as_int(row[0])), as_bytes(row[1]))?.of.clone()) }
+    out
+}
+
+test "events of one session id are one visit, in any order and over any number of commits" {
+    for order in [[0u64, 1, 2, 3], [3, 1, 2, 0], [2, 3, 0, 1]] {
+        for restart in [false, true] {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+                let events = [page(1, "s", 0), page(2, "s", 50), event(3, "buy", "ann", NOON + 51 * MINUTE), event(4, "$$pageleave", "ann", NOON + 52 * MINUTE)]
+                for i in 2..4 { events[i].session = "s" }
+                events[3].props = [prop(core.P_ENGAGED_MS, .Int(4_000))]
+                { Store.close(move open_test()?) }
+                if restart {
+                    for i in order {
+                        let s = reopen_test()?
+                        defer Store.close(move s)
+                        send(s, [events[i].clone()])?
+                    }
+                }
+                let s = reopen_test()?
+                defer Store.close(move s)
+                if !restart { send(s, [events[i].clone() for i in order])? }
+                let all = visits(s)?
+                assert all.len() == 1
+                let v: view core.Session = all[0]
+                assert v.start == NOON && v.end == NOON + 52 * MINUTE
+                assert (v.views, v.events, v.actions, v.engaged_ms) == (2, 4, 1, 4_000)
+                assert v.entry.landing == "/p1" && v.exit == "/p2"
+            }
+        }
+    }
+}
+
+test "without a session id thirty quiet minutes end a visit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        send(s, [page(1, "", 0), page(2, "", 29), page(3, "", 60)])?
+        assert [v.views for v in visits(s)?] == [2, 1]
+        // A late event finds the earlier visit, and a page leave at night starts none.
+        let leave = event(4, "$$pageleave", "ann", NOON + 10 * 60 * MINUTE)
+        send(s, [page(5, "", 10), leave])?
+        assert [v.views for v in visits(s)?] == [3, 1]
+        // An event of its own long before both is a visit of its own, and the newest stays the newest.
+        send(s, [page(6, "", -500), page(7, "", 61)])?
+        assert [v.views for v in visits(s)?] == [3, 2, 1]
+    }
+}
+
+test "a day is the longest visit" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        send(s, [page(1, "tab", -1_440), page(2, "tab", -10), page(3, "tab", 1), page(4, "tab", -1_000)])?
+        assert [v.views for v in visits(s)?] == [3, 1]
+    }
+}
+
+test "servers join a visit but never open or stretch one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let paid = event(1, "paid", "ann", NOON)
+        paid.source = .Server
+        paid.session = "s"
+        send(s, [paid.clone()])?
+        assert visits(s)?.is_empty()
+        send(s, [page(2, "s", 0)])?
+        paid.uuid = uuid(3)
+        paid.ts = NOON + 90 * MINUTE
+        send(s, [paid])?
+        let v = visits(s)?[0].clone()
+        assert v.events == 2 && v.actions == 1 && v.end == NOON
+    }
+}
+
+test "a visit belongs to the best id it has seen" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let first = page(1, "s", 0)
+        first.distinct_id = "device-1"
+        first.id_kind = .Device
+        send(s, [first, page(2, "s", 1)])?
+        assert visits(s)?[0].aid.to_i64() == ask(s, "SELECT id & 4294967295 FROM actor WHERE text='ann'")?
+    }
+}

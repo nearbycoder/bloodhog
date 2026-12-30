@@ -1,0 +1,96 @@
+namespace store
+
+test "a stored event is there after a restart, and sending it again changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let events = [event(n, "click", "ann", NOON - n.to_i64()) for n in 1..201]
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            assert s.ingest(Batch { dataset: 1, events: events.clone() })? == Receipt { stored: 200 }
+            assert s.ingest(Batch { dataset: 1, events: events.clone() })? == Receipt { duplicates: 200 }
+            assert visible(s, 1)? == 200 && visible(s, 2)? == 0
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        assert visible(s, 1)? == 200
+        events.push(event(500, "click", "ann", NOON))
+        assert s.ingest(Batch { dataset: 1, events })? == Receipt { stored: 1, duplicates: 200 }
+        assert ask(s, "SELECT events FROM name")? == 201
+        assert ask(s, "SELECT count(*) FROM actor")? == 1
+    }
+}
+
+test "bad events are dropped by reason and the rest of the batch is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let huge = event(4, "big", "ann", NOON)
+        huge.props.push(prop("text", .Str("x".repeat(70_000))))
+        let late = event(3, "late", "ann", NOON + 2 * core.DAY_MS)
+        late.received_at = NOON
+        let events: Vec<core.Event> = [event(1, "", "ann", NOON), event(2, "ok", "ann", NOON), late, huge, event(5, "ok", "ann", 5), event(6, "ok", "x".repeat(500), NOON)]
+        let r = s.ingest(Batch { dataset: 1, events })?
+        assert r.stored == 1
+        assert r.dropped[0] == Drop { at: 0, why: "no event name" }
+        assert [d.at for d in r.dropped] == [0, 2, 3, 4, 5]
+        assert ask(s, "SELECT count(*) FROM health WHERE dataset=1 AND n=1")? == 5
+        assert s.ingest(Batch { dataset: 9, events: [event(9, "ok", "ann", NOON)] })? == Receipt { dropped: [Drop { at: 0, why: "no such dataset" }] }
+    }
+}
+
+test "one event the database refuses does not block the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            let w = take_writer(s)?
+            let made = try conn_run(mut w.conn, "CREATE TRIGGER poison BEFORE INSERT ON name WHEN new.text='poison' BEGIN SELECT RAISE(ABORT, 'no'); END", [])
+            give_writer(s, move w)
+            assert made.is_ok()
+            let events = [event(n, if n == 77 { "poison" } else { "fine" }, "u$n", NOON) for n in 1..101]
+            let r = s.ingest(Batch { dataset: 1, events: events.clone() })?
+            assert r.stored == 99 && r.dropped.len() == 1 && r.dropped[0].at == 76
+            assert visible(s, 1)? == 99
+            assert s.ingest(Batch { dataset: 1, events: [event(1_000, "fine", "u1", NOON)] })?.stored == 1
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        assert visible(s, 1)? == 100
+        assert ask(s, "SELECT count(*) FROM actor")? == 99
+        assert ask(s, "SELECT n FROM health WHERE what='dropped: cannot be stored'")? == 1
+    }
+}
+
+test "views mode keeps no id of any kind" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let e = event(1, "$$pageview", "someone@example.com", NOON)
+        e.device = "dev"
+        e.session = "sess"
+        e.groups = [core.GroupKey { kind: "company", key: "acme" }]
+        e.change = .Some(core.Change { link: "anon", set: [prop("plan", .Str("pro"))] })
+        assert s.ingest(Batch { dataset: 2, events: [e] })?.stored == 1
+        for table in ["actor", "actor_key", "person", "session", "grp", "group_type"] { assert ask(s, "SELECT count(*) FROM $table")? == 0 }
+        assert visible(s, 2)? == 1
+    }
+}
+
+test "names and keys past their caps share one entry and are counted" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let events: Vec<core.Event> = []
+        for n in 0u64..1_100 {
+            let e = event(n, "name $n", "ann", NOON)
+            e.props = [prop("key $n", .Int(1))]
+            events.push(e)
+        }
+        assert s.ingest(Batch { dataset: 1, events })?.stored == 1_100
+        assert ask(s, "SELECT count(*) FROM prop")? == 1_000
+        assert ask(s, "SELECT n FROM health WHERE what LIKE 'property key past%'")? == 100
+        assert s.ingest(Batch { dataset: 1, events: [event(n, "name $n", "ann", NOON) for n in 2_000..6_100] })?.stored == 4_100
+        assert ask(s, "SELECT count(*) FROM name")? == 5_001
+        assert ask(s, "SELECT events FROM name WHERE text='(other)'")? == 200
+    }
+}

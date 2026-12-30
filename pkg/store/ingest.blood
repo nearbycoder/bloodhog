@@ -1,0 +1,196 @@
+/// The way of events into the file.
+///
+/// Requests that wait while another one is being written share the next commit: whoever gets the
+/// writer first stores the events of all of them. An answer without an error means the events are on
+/// disk.
+namespace store
+
+/// Accepted events of one request.
+pub struct Batch {
+    pub dataset: u32
+    pub events: Vec<core.Event>
+}
+
+/// An event that will never be stored. Sending it again does not help.
+@derive(Eq, Show)
+pub struct Drop {
+    /// Its position in the batch.
+    pub at: u64
+    pub why: str
+}
+
+@derive(Eq, Show)
+pub struct Receipt {
+    pub stored: u64 = 0
+    /// Events that were on disk before.
+    pub duplicates: u64 = 0
+    pub dropped: Vec<Drop> = []
+}
+
+priv struct Waiting { ticket: u64, bytes: u64, batch: Batch }
+
+/// Batches waiting for the writer, in bytes, and how many tickets there were.
+@derive(Copy)
+priv struct Load { bytes: u64, tickets: u64 }
+
+/// One commit takes at most about this much.
+priv const GROUP_EVENTS: u64 = 5_000
+priv const GROUP_BYTES: u64 = 8_388_608
+
+/// Stores a batch. Blocks for the disk, so call it from a worker. On a failure nothing is promised
+/// and the client should retry: events that did reach the disk are recognised.
+pub fn Store.ingest(s: view Store, move batch: Batch) -> Receipt needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if batch.events.is_empty() { return Receipt {} }
+    let size: u64 = 0
+    for e in batch.events { size += e.size() }
+    let full = core.Error.new(.Busy, "too many events are waiting for the disk", "retry in a few seconds")
+    let max = s.options.max_waiting
+    let ticket: u64 = s.load.with { mut q => enter(mut q, size, max) }
+    if ticket == 0 { fail full }
+    if s.waiting.try_send(Waiting { ticket, bytes: size, batch }) is .Err(_) { fail full }
+    let w = take_writer(s)?
+    // Every round takes the oldest tickets, so ours is done after a few of them.
+    while !is_done(s, ticket) { store_group(s, mut w) }
+    give_writer(s, move w)
+    match take_answer(s, ticket) {
+        .Some(.Ok(r)) => r,
+        .Some(.Err(e)) => fail e,
+        .None => fail full,
+    }
+}
+
+priv fn take_answer(s: view Store, ticket: u64) -> Option<Result<Receipt, core.Error>> { s.done.with { mut all => all.remove(ticket) } }
+
+/// The number of the next ticket, 0 when there is no room.
+priv fn enter(mut q: Load, bytes: u64, max: u64) -> u64 {
+    if q.bytes > 0 && q.bytes + bytes > max { return 0 }
+    q.bytes += bytes
+    q.tickets += 1
+    q.tickets
+}
+
+priv fn is_done(s: view Store, ticket: u64) -> bool { s.done.with { mut all => all.contains(ticket) } }
+
+/// Counts something about a dataset that no stored event shows, such as events refused before they
+/// got here. Written with the next commit.
+pub fn Store.count(s: view Store, dataset: u32, what: str, n: u64) { s.counts.with { mut all => count_in(mut all, dataset, what, n) } }
+
+priv fn store_group(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let tickets: Vec<u64> = []
+    let items: Vec<Item> = []
+    let bytes: u64 = 0
+    while items.len() < GROUP_EVENTS && bytes < GROUP_BYTES {
+        let .Ok(one) = s.waiting.try_recv() else { break }
+        let Waiting { ticket, bytes: size, batch } = one
+        bytes += size
+        let Batch { dataset, events } = batch
+        let at: u64 = 0
+        for e in move events {
+            items.push(Item { job: tickets.len(), at, row: core.Row { dataset, ids: core.Ids { name: 0 }, event: e } })
+            at += 1
+        }
+        tickets.push(ticket)
+    }
+    s.load.with { mut q => q.bytes -= bytes }
+    let fates: Vec<Fate> = [Fate.Open for _ in items]
+    let r = try store_items(s, mut w, mut items, mut fates)
+    let why = match r {
+        .Ok(_) => core.Error.new(.Internal, "the events were not stored", "retry"),
+        .Err(e) => e,
+    }
+    let receipts: Vec<Receipt> = [Receipt {} for _ in tickets]
+    let open: Vec<bool> = Vec.filled<bool>(tickets.len(), false)
+    for i in 0..items.len() {
+        let job = items[i].job
+        match fates[i] {
+            .Open => open[job] = true,
+            .Stored => receipts[job].stored += 1,
+            .Duplicate => receipts[job].duplicates += 1,
+            .Dropped(why) => receipts[job].dropped.push(Drop { at: items[i].at, why: why.clone() }),
+        }
+    }
+    s.done.with { mut all =>
+        for i in 0..tickets.len() {
+            let answer: Result<Receipt, core.Error> = if open[i] { .Err(why.clone()) } else { .Ok(receipts[i].clone()) }
+            all.insert(tickets[i], answer)
+        }
+    }
+}
+
+priv fn store_items(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if w.full { fail db_error(.Full) }
+    if w.stale { reload(s, mut w)? }
+    let bytes: u64 = 0
+    for i in items { bytes += i.row.event.size() }
+    let room = s.live.with { mut l => l.mem.has_room(items.len(), bytes) }
+    if !room { fail core.Error.new(.Busy, "events arrive faster than they can be written to segments", "retry in a few seconds") }
+    s.counts.with { mut all =>
+        for (key, n) in all.entries() { count_in(mut w.state.folk.counts, key.0, key.1, n) }
+        all.clear()
+    }
+    store_range(s, mut w, mut items, mut fates, 0, items.len())?
+}
+
+/// Stores `items[from..to]`. When they fail for a reason of their own they are split until the event
+/// at fault is alone and can be dropped.
+priv fn store_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>, from: u64, to: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let first = try commit_range(s, mut w, mut items, mut fates, from, to)
+    let .Err(why) = first else { return }
+    if why.code is .DiskFull { set_full(s, mut w) }
+    reload(s, mut w)?
+    if why.code is .DiskFull | .Busy | .Corrupt { fail why }
+    if why.code is .TooExpensive { let _ = conn_checkpoint(mut w.conn)? }
+    if to - from > 1 {
+        let half = from + (to - from) / 2
+        store_range(s, mut w, mut items, mut fates, from, half)?
+        store_range(s, mut w, mut items, mut fates, half, to)?
+        return
+    }
+    // One more try, and then a write of something else: only when that works is the event at fault.
+    let second = try commit_range(s, mut w, mut items, mut fates, from, to)
+    let .Err(again) = second else { return }
+    reload(s, mut w)?
+    conn_tx<(), core.Error>(mut w.conn) { mut c => meta_put_int(mut c, "probe", now_ms())? }?
+    count_in(mut w.state.folk.counts, items[from].row.dataset, "dropped: cannot be stored", 1)
+    fates[from] = .Dropped("cannot be stored: ${again.message}")
+}
+
+priv fn commit_range(s: view Store, mut w: Writer, mut items: Vec<Item>, mut fates: Vec<Fate>, from: u64, to: u64) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let got = place_range(mut w.conn, mut w.state, mut items, from, to, core.floor_div(now_ms(), core.DAY_MS))?
+    s.live.with { mut l =>
+        for i in from..to {
+            if !(got[i - from] is .Stored) { continue }
+            strip(mut items[i].row.event)
+            l.mem.add(items[i].row)
+        }
+        l.tail_to = w.state.next_hot - 1
+        for m in w.state.folk.moved { note_actor(mut l.crowds, m.dataset, m.aid, m.person, m.first) }
+    }
+    w.state.folk.moved.clear()
+    for i in from..to { fates[i] = got[i - from].clone() }
+}
+
+priv fn place_range(mut c: Conn, mut state: State, mut items: Vec<Item>, from: u64, to: u64, today: i64) -> Vec<Fate> needs { std.sys.Fs } fails { core.Error } {
+    if today > state.dedupe.day {
+        conn_tx<(), core.Error>(mut c) { mut c => roll_dedupe(mut c, mut state.dedupe, today)? }?
+    }
+    conn_tx<Vec<Fate>, core.Error>(mut c) { mut c => place(mut c, mut state, mut items, from, to, std.num.max(today, state.dedupe.day))? }?
+}
+
+/// After a failure nobody knows whether the last commit is on disk. Opens the file again and reads
+/// what it says.
+priv fn reload(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    w.stale = true
+    let sip = w.state.sip
+    let fresh = conn_open(s.options.path, true, sip)?
+    conn_close(move std.mem.replace<Conn>(mut w.conn, move fresh))
+    w.state = load_state(mut w.conn, sip)?
+    let r = s.live.with { mut l => try refresh(mut w.conn, mut l) }
+    r?
+    w.stale = false
+}
+
+priv fn refresh(mut c: Conn, mut l: Live) needs { std.sys.Fs } fails { core.Error } {
+    load_crowds(mut c, mut l)?
+    catch_up(mut c, mut l)?
+}

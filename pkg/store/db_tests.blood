@@ -1,0 +1,23 @@
+namespace store
+
+test "rows, reuse of a statement, and a transaction that fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = conn_open("/t.db", true, std.crypto.SipKey.from_bytes([7; 16]))?
+        defer conn_close(move c)
+        let _ = conn_run(mut c, "CREATE TABLE t(id INTEGER PRIMARY KEY, s TEXT)", [])?
+        for i in 0i64..5 { assert conn_run(mut c, "INSERT INTO t VALUES(?,?)", [int(i), text("n$i")])? == 1 }
+        assert conn_int(mut c, "SELECT count(*) FROM t", [])? == 5
+        assert conn_rows(mut c, "SELECT id, s FROM t WHERE id > ? ORDER BY id", [int(2)])?.len() == 2
+        let row = conn_first(mut c, "SELECT s FROM t WHERE id = ?", [int(3)])? ?? []
+        assert as_text(row[0]) == "n3"
+        assert conn_first(mut c, "SELECT s FROM t WHERE id = ?", [int(33)])? is .None
+
+        let r: Result<(), core.Error> = try conn_tx<(), core.Error>(mut c) { mut c =>
+            let _ = conn_run(mut c, "INSERT INTO t VALUES(9,'x')", [])?
+            let _ = conn_run(mut c, "INSERT INTO t VALUES(1,'x')", [])?
+        }
+        assert r is .Err(e) && e.code == .Conflict
+        assert conn_int(mut c, "SELECT count(*) FROM t", [])? == 5
+        assert conn_checkpoint(mut c)?
+    }
+}

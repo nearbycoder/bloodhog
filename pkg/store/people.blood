@@ -1,0 +1,225 @@
+/// Raw ids, the people behind them, and their properties.
+///
+/// A person is a set of raw ids. Its number is the id of the first of them, so most people need no
+/// row of their own. Only `actor.person` says who belongs together: a merge changes that column and
+/// nothing on any event.
+namespace store
+
+/// What the live tables learn after a commit: this raw id now belongs to `person`.
+@derive(Copy)
+priv struct Moved { dataset: u32, aid: u32, person: u32, first: i64 }
+
+/// The parts of the writer that deal with ids. `secret` keys the hashes, so that a stolen file does
+/// not tell whether a guessed id is in it.
+priv struct Folk {
+    secret: [u8; 32]
+    moved: Vec<Moved>
+    counts: Map<(u32, str), u64>
+}
+
+priv fn count_one(mut f: Folk, dataset: u32, what: str) { count_in(mut f.counts, dataset, what, 1) }
+
+priv fn count_in(mut counts: Map<(u32, str), u64>, dataset: u32, what: str, n: u64) {
+    let at = counts.ensure((dataset, what.clone()), 0)
+    counts.with_value_mut(at) { mut x => x += n }
+}
+
+/// Which table a hashed key is for.
+priv const KEY_ACTOR: u8 = 1
+priv const KEY_GROUP: u8 = 2
+priv const KEY_SESSION: u8 = 3
+priv const KEY_LINK: u8 = 4
+
+priv fn key_of(secret: [u8; 32], dataset: u32, kind: u8, raw: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    b.push_u32_le(dataset)
+    b.push_byte(kind)
+    b.push_str(raw)
+    let whole = std.hash.blake3_keyed(secret, b)
+    let out: Vec<u8> = Vec.with_capacity_u8(16)
+    for i in 0..16 { out.push(whole[i]) }
+    out
+}
+
+/// A better kind of id replaces a worse one: a browser id that turns out to be a user id is one.
+priv fn rank(k: core.IdKind) -> u8 {
+    match k { .None => 0, .Cookieless => 1, .Device => 2, .User => 3 }
+}
+
+priv fn kind_from(code: i64) -> core.IdKind { core.IdKind.from_code(code.to_u8()) ?? .None }
+
+/// The place of `raw` in `b.actors`. A new id gets a row. An erased one has `id` 0 until an event
+/// after the erasure comes.
+priv fn actor_of(mut c: Conn, mut b: Book, mut f: Folk, raw: str, kind: core.IdKind, ts: i64) -> u64 needs { std.sys.Fs } fails { core.Error } {
+    let at = match b.actors.index_of_str_opt(raw) {
+        .Some(at) => at,
+        .None => {
+            let k = key_of(f.secret, b.dataset, KEY_ACTOR, raw)
+            let id = conn_int(mut c, "SELECT id FROM actor_key WHERE k=?", [blob(k)])?
+            let known = if id != 0 { read_actor(mut c, id)? } else {
+                let since = conn_first(mut c, "SELECT at FROM erased_key WHERE k=?", [blob(k)])?
+                Known { id: 0, kind, person: 0, first: ts, last: ts, since: match since { .Some(r) => as_int(r[0]), .None => std.i64.MIN }, dirty: false }
+            }
+            let at = b.actors.put(raw.clone(), known)
+            if known.id != 0 { b.actor_at.insert(known.id, at) }
+            at
+        },
+    }
+    let k = b.actors.values_view()[at]
+    if ts < k.since { return at }
+    if k.id == 0 {
+        let id = take_id(mut b)?
+        let row = first_row(b.dataset, id)
+        let _ = conn_run(mut c, "INSERT INTO actor(id,kind,person,first_ts,last_ts,since,text) VALUES(?,?,?,?,?,?,?)", [int(row), int(kind.code().to_i64()), int(row), int(ts), int(ts), int(k.since), text(raw)])?
+        let _ = conn_run(mut c, "INSERT INTO actor_key(k,id) VALUES(?,?)", [blob(key_of(f.secret, b.dataset, KEY_ACTOR, raw)), int(row)])?
+        b.actors.with_value_mut(at) { mut x => x = Known { id, kind, person: id, first: ts, last: ts, since: k.since, dirty: false } }
+        b.actor_at.insert(id, at)
+        if kind == .User { b.users.insert(id, true) } else { b.users.insert(id, false) }
+        f.moved.push(Moved { dataset: b.dataset, aid: id, person: id, first: ts })
+        return at
+    }
+    let better = rank(kind) > rank(k.kind)
+    if better || ts < k.first || ts > k.last + COARSE_MS {
+        let now = Known { kind: if better { kind } else { k.kind }, first: std.num.min(k.first, ts), last: std.num.max(k.last, ts), dirty: true, ..k }
+        b.actors.with_value_mut(at) { mut x => x = now }
+        if !k.dirty { b.dirty_actors.push(at) }
+        if better && kind == .User { b.users.insert(k.person, true) }
+    }
+    at
+}
+
+priv fn read_actor(mut c: Conn, row: i64) -> Known needs { std.sys.Fs } fails { core.Error } {
+    let found = conn_first(mut c, "SELECT kind, person, first_ts, last_ts, since FROM actor WHERE id=?", [int(row)])?
+    let .Some(r) = found else { fail damaged("id") }
+    Known { id: low_id(row), kind: kind_from(as_int(r[0])), person: low_id(as_int(r[1])), first: as_int(r[2]), last: as_int(r[3]), since: as_int(r[4]), dirty: false }
+}
+
+/// Writes the changed raw ids. Needed before any question to the file about who belongs to whom.
+priv fn save_actors(mut c: Conn, mut b: Book, mut f: Folk) needs { std.sys.Fs } fails { core.Error } {
+    for at in b.dirty_actors {
+        let k = b.actors.values_view()[at]
+        let _ = conn_run(mut c, "UPDATE actor SET kind=?, person=?, first_ts=?, last_ts=? WHERE id=?", [int(k.kind.code().to_i64()), int(first_row(b.dataset, k.person)), int(k.first), int(k.last), int(first_row(b.dataset, k.id))])?
+        b.actors.with_value_mut(at) { mut x => x.dirty = false }
+        f.moved.push(Moved { dataset: b.dataset, aid: k.id, person: k.person, first: k.first })
+    }
+    b.dirty_actors.clear()
+}
+
+/// All raw ids of a person. The file must be up to date, see `save_actors`.
+priv fn ids_of(mut c: Conn, dataset: u32, person: u32) -> Vec<u32> needs { std.sys.Fs } fails { core.Error } {
+    let row = first_row(dataset, person)
+    let out: Vec<u32> = []
+    if conn_int(mut c, "SELECT person FROM actor WHERE id=?", [int(row)])? == row { out.push(person) }
+    conn_each<core.Error>(mut c, "SELECT id FROM actor WHERE person=? AND person<>id", [int(row)]) { st =>
+        out.push(low_id(as_int(cell(st, 0)?)))
+        true
+    }?
+    out
+}
+
+/// Whether one of the person's ids is that of a known user.
+priv fn is_user(mut c: Conn, mut b: Book, mut f: Folk, person: u32) -> bool needs { std.sys.Fs } fails { core.Error } {
+    if b.users.lookup(person) is .Some(known) { return known }
+    save_actors(mut c, mut b, mut f)?
+    let found: bool = false
+    for id in ids_of(mut c, b.dataset, person)? {
+        if conn_int(mut c, "SELECT kind FROM actor WHERE id=?", [int(first_row(b.dataset, id))])? == core.IdKind.code(.User).to_i64() {
+            found = true
+            break
+        }
+    }
+    b.users.insert(person, found)
+    found
+}
+
+priv const NEVER_LINK: [str; 21] = ["anonymous", "guest", "distinctid", "distinct_id", "id", "not_authenticated", "email", "undefined", "true", "false", "nan", "none", "null", "0", "[object object]", "$$posthog_cookieless", "anonymous-user", "backend", "system", "user", "00000000-0000-0000-0000-000000000000"]
+
+/// Ids that broken clients send for everybody. To link one would join strangers.
+priv fn can_link(raw: str) -> bool {
+    let t = raw.trim()
+    while t.len() >= 2 && (t.starts_with("\"") && t.ends_with("\"") || t.starts_with("'") && t.ends_with("'")) { t = t[1..t.len() - 1].trim() }
+    if t.is_empty() || raw.len() > core.MAX_ID_BYTES { return false }
+    let low = std.text.ascii_lower_str(t)
+    !NEVER_LINK.to_vec().contains(low)
+}
+
+/// `link` is another id of the person behind `at`. The person of `link` goes into that of `at`, or the
+/// other way round when `at` is `fresh`, an id seen for the first time.
+///
+/// Two people who are both known users stay apart unless `force`: they are two accounts on one device.
+priv fn link_ids(mut c: Conn, mut b: Book, mut f: Folk, at: u64, fresh: bool, link: str, force: bool, ts: i64) needs { std.sys.Fs } fails { core.Error } {
+    let me = b.actors.values_view()[at]
+    let mine = b.actors.keys_view()[at].clone()
+    if link == mine { return }
+    if !can_link(link) || !can_link(mine) || me.kind == .Cookieless {
+        count_one(mut f, b.dataset, "link refused: id not usable")
+        return
+    }
+    let first_new = b.next_id
+    let other_at = actor_of(mut c, mut b, mut f, link, .Device, ts)?
+    let other = b.actors.values_view()[other_at]
+    if other.id == 0 || other.person == me.person { return }
+    if other.kind == .Cookieless {
+        count_one(mut f, b.dataset, "link refused: id not usable")
+        return
+    }
+    if other.id >= first_new {
+        set_person(mut b, other_at, me.person)
+        return
+    }
+    if !force && is_user(mut c, mut b, mut f, other.person)? && is_user(mut c, mut b, mut f, me.person)? {
+        count_one(mut f, b.dataset, "link refused: both are known users")
+        return
+    }
+    if fresh {
+        if is_user(mut c, mut b, mut f, me.person)? { b.users.insert(other.person, true) }
+        set_person(mut b, at, other.person)
+        return
+    }
+    merge_people(mut c, mut b, mut f, other.person, me.person, ts)?
+}
+
+priv fn set_person(mut b: Book, at: u64, person: u32) {
+    let was = b.actors.values_view()[at].dirty
+    b.actors.with_value_mut(at) { mut x => x.person = person }
+    b.actors.with_value_mut(at) { mut x => x.dirty = true }
+    if !was { b.dirty_actors.push(at) }
+}
+
+/// Gives these ids to `person`. The file must be up to date, see `save_actors`.
+priv fn move_ids(mut c: Conn, mut b: Book, mut f: Folk, ids: Vec<u32>, person: u32) needs { std.sys.Fs } fails { core.Error } {
+    for id in ids {
+        let row = first_row(b.dataset, id)
+        let k = read_actor(mut c, row)?
+        let _ = conn_run(mut c, "UPDATE actor SET person=? WHERE id=?", [int(first_row(b.dataset, person)), int(row)])?
+        if b.actor_at.lookup(id) is .Some(at) { b.actors.with_value_mut(at) { mut x => x.person = person } }
+        f.moved.push(Moved { dataset: b.dataset, aid: id, person, first: k.first })
+    }
+}
+
+/// Moves every id of `gone` to `kept` and stores what is needed to undo it.
+priv fn merge_people(mut c: Conn, mut b: Book, mut f: Folk, gone: u32, kept: u32, ts: i64) needs { std.sys.Fs } fails { core.Error } {
+    save_actors(mut c, mut b, mut f)?
+    let known = is_user(mut c, mut b, mut f, gone)? || is_user(mut c, mut b, mut f, kept)?
+    let ids = ids_of(mut c, b.dataset, gone)?
+    move_ids(mut c, mut b, mut f, ids, kept)?
+    let old = person_traits(mut c, mut b, gone)?
+    let traits = person_traits(mut c, mut b, kept)?
+    let _ = conn_run(mut c, "INSERT INTO merge(dataset,gone,kept,ids,props,at) VALUES(?,?,?,?,?,?)", [int(b.dataset.to_i64()), int(gone.to_i64()), int(kept.to_i64()), blob(id_bytes(ids)), blob(trait_bytes(old)), int(ts)])?
+    let had = traits.len()
+    for t in old {
+        if !traits.any({ x => x.key == t.key }) { traits.push(t.clone()) }
+    }
+    if traits.len() != had { save_person(mut c, mut b, kept, traits, ts)? }
+    drop_person(mut c, mut b, gone)?
+    b.users.insert(kept, known)
+    let _ = b.users.remove(gone)
+}
+
+priv fn id_bytes(ids: Vec<u32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for id in ids { b.push_u32_le(id) }
+    b.into_vec()
+}
+
+priv fn read_ids(data: Vec<u8>) -> Vec<u32> { [std.bytes.load_u32_le(data, i * 4) for i in 0..data.len() / 4] }

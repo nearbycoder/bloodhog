@@ -1,0 +1,202 @@
+/// Opening and closing the one database, and the locks that order the work on it.
+///
+/// Locks are always taken in this order: `jobs`, `writer`, `live`. A query takes `live` only for the
+/// moment it needs to copy what it will read.
+namespace store
+
+pub struct Options {
+    /// The database file. The lock and the reserve file are next to it.
+    pub path: str
+    /// When to move events from the hot log into segments.
+    pub limits: engine.Limits = engine.Limits {}
+    /// Bytes of events that may wait for the disk. More are refused with `Busy`.
+    pub max_waiting: u64 = 67_108_864
+    /// Room kept free for deletes on a full disk.
+    pub reserve: u64 = 67_108_864
+}
+
+pub struct Store {
+    options: Options
+    lock: std.os.Fd
+    /// Holds one value, and who takes it out may work: flush, merge, retention, erasure and backup
+    /// go one at a time.
+    jobs: std.sync.Channel<engine.Writer>
+    /// The same for the one connection that writes.
+    writer: std.sync.Channel<Writer>
+    live: std.sync.Mutex<Live>
+    waiting: std.sync.Channel<Waiting>
+    load: std.sync.Mutex<Load>
+    /// Answers nobody has picked up yet, by ticket.
+    done: std.sync.Mutex<Map<u64, Result<Receipt, core.Error>>>
+    /// Idle connections for queries.
+    readers: std.sync.Channel<Conn>
+    counts: std.sync.Mutex<Map<(u32, str), u64>>
+}
+
+priv linear struct Writer {
+    conn: Conn
+    state: State
+    /// The disk is full. Ingest is refused until the reserve file is back.
+    full: bool
+    /// The file changed in a way `state` does not know. Read it again before the next write.
+    stale: bool
+    /// A backup copies the main file, which must not change meanwhile.
+    pinned: bool
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { core.Error } {
+    std.sys.Random.bytes(n) catch { _ => fail core.Error.new(.Internal, "the system gives no random numbers", "check the host") }
+}
+
+/// Opens or creates the database. Waits up to `wait_ms` for another process to let go of it.
+pub fn Store.open(options: Options, wait_ms: i64 = 0) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let lock = take_lock(lock_path(options.path), wait_ms)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    let raw = random_bytes(24)?
+    let seed: [u8; 16] = [0; 16]
+    for i in 0..16 { seed[i] = raw[i] }
+    let sip = std.crypto.SipKey.from_bytes(seed)
+    let conn = conn_open(options.path, true, sip)?
+    errdefer conn_close(move conn)
+    let (state, live) = prepare(mut conn, options, sip)?
+    let jobs = std.sync.Channel.new<engine.Writer>(1)
+    let _ = jobs.try_send(engine.Writer.new(std.bytes.load_u64_le(raw, 16)))
+    Store {
+        options: options.clone(),
+        lock: move lock,
+        jobs: move jobs,
+        writer: hold_writer(Writer { conn: move conn, state: move state, full: false, stale: false, pinned: false }),
+        live: std.sync.Mutex.new(move live),
+        waiting: std.sync.Channel.unbounded<Waiting>(),
+        load: std.sync.Mutex.new(Load { bytes: 0, tickets: 0 }),
+        done: std.sync.Mutex.new(Map.new<u64, Result<Receipt, core.Error>>()),
+        readers: std.sync.Channel.new<Conn>(IDLE_READERS),
+        counts: std.sync.Mutex.new(Map.new<(u32, str), u64>()),
+    }
+}
+
+priv fn prepare(mut c: Conn, options: Options, sip: std.crypto.SipKey) -> (State, Live) needs { std.sys.Fs, std.sys.Random } fails { core.Error } {
+    migrate(mut c)?
+    let _ = conn_checkpoint(mut c)?
+    let state = load_state(mut c, sip)?
+    let live = load_live(mut c, options.limits)?
+    (state, live)
+}
+
+priv fn lock_path(path: str) -> str {
+    if path.ends_with(".db") { "${path[..path.len() - 3]}.lock" } else { "$path.lock" }
+}
+
+/// Two processes on one file would each cache what the other one changes.
+priv fn take_lock(path: str, wait_ms: i64) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { e => fail io_error(e) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let until = now_ms() + wait_ms
+    loop {
+        match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+            .Ok(_) => break,
+            .Err(e) => {
+                if e.kind != .WouldBlock { fail io_error(e) }
+                if now_ms() >= until { fail core.Error.new(.Conflict, "another bloodhog uses $path", "stop it first: exactly one may run on a data folder") }
+                std.sys.Clock.sleep(std.time.millis(100))
+            },
+        }
+    }
+    move fd
+}
+
+/// Everything accepted is on disk already; this only leaves the file tidy.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    let Store { lock, jobs, writer, live, waiting, load, done, readers, counts, .. } = move s
+    std.sync.Channel.release(move jobs)
+    let _ = std.sync.Mutex.into_inner(move live)
+    let _ = std.sync.Mutex.into_inner(move load)
+    let _ = std.sync.Mutex.into_inner(move done)
+    std.sync.Channel.release(move waiting)
+    let _ = std.sync.Mutex.into_inner(move counts)
+    std.sync.Channel.close_drain(move readers) { move c => conn_close(move c) }
+    std.sync.Channel.close_drain(move writer) { move w =>
+        let Writer { conn, .. } = move w
+        let _ = try conn_checkpoint(mut conn)
+        conn_close(move conn)
+    }
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn hold_writer(move w: Writer) -> std.sync.Channel<Writer> needs { std.sys.Fs } {
+    let ch = std.sync.Channel.new<Writer>(1)
+    put_writer(ch, move w)
+    move ch
+}
+
+priv fn put_writer(ch: std.sync.Channel<Writer>, move w: Writer) needs { std.sys.Fs } {
+    match move ch.try_send(move w) {
+        .Ok(_) => {},
+        // Only after `close`, which nobody calls while work goes on.
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let Writer { conn, .. } = move item
+            conn_close(move conn)
+        },
+    }
+}
+
+/// Waits for the writer. Give it back on every path.
+priv fn take_writer(s: view Store) -> Writer fails { core.Error } {
+    s.writer.recv() catch { _ => fail core.Error.new(.Internal, "the store is closed", "restart bloodhog") }
+}
+
+priv fn give_writer(s: view Store, move w: Writer) needs { std.sys.Fs } { put_writer(s.writer, move w) }
+
+/// A view of these datasets for a query that has `budget_ms`.
+pub fn Store.snapshot(s: view Store, datasets: Vec<u32>, budget_ms: i64) -> Snapshot needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let conn = take_reader(s)?
+    let deadline = now_ms() + budget_ms
+    s.live.with { mut l =>
+        let fresh: Vec<engine.Fresh> = []
+        if l.old is .Some(old) { fresh.push(old.snapshot(datasets)) }
+        fresh.push(l.mem.snapshot(datasets))
+        let holders = l.held.lookup(l.version) ?? 0
+        l.held.insert(l.version, holders + 1)
+        Snapshot {
+            segments: [g.clone() for g in l.segments if datasets.contains(g.dataset)],
+            fresh,
+            people: [people_of(l, d) for d in datasets],
+            version: l.version,
+            deadline,
+            conn: std.sync.Mutex.new(move conn),
+        }
+    }
+}
+
+pub fn Store.release(s: view Store, move snap: Snapshot) needs { std.sys.Fs } {
+    let Snapshot { version, conn, .. } = move snap
+    s.live.with { mut l =>
+        let left = (l.held.lookup(version) ?? 1) - 1
+        if left == 0 { let _ = l.held.remove(version) } else { l.held.insert(version, left) }
+    }
+    give_reader(s, std.sync.Mutex.into_inner(move conn))
+}
+
+/// Idle connections kept for the next query.
+priv const IDLE_READERS: u64 = 4
+
+priv fn take_reader(s: view Store) -> Conn needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    match move s.readers.try_recv() {
+        .Ok(c) => move c,
+        .Err(_) => {
+            let raw = random_bytes(16)?
+            let seed: [u8; 16] = [0; 16]
+            for i in 0..16 { seed[i] = raw[i] }
+            conn_open(s.options.path, false, std.crypto.SipKey.from_bytes(seed))?
+        },
+    }
+}
+
+priv fn give_reader(s: view Store, move c: Conn) needs { std.sys.Fs } {
+    match move s.readers.try_send(move c) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => conn_close(move item),
+    }
+}

@@ -1,0 +1,164 @@
+/// What queries see: events that are in no segment yet, the segment directory, and who belongs to whom.
+///
+/// `Live` is changed only after a commit, so a query never sees an event that a crash could take back.
+namespace store
+
+/// Who a raw id belongs to, and when that person was first seen.
+@derive(Eq, Show)
+pub struct People {
+    pub dataset: u32
+    /// The person of each raw id. 0 for an id that is not in use.
+    pub person: Vec<u32>
+    /// The first event of each person, by person number. `i64.MAX` when there is none.
+    pub first: Vec<i64>
+}
+
+/// The same by raw id only, which is cheap to change.
+priv struct Crowd { person: Vec<u32>, first: Vec<i64> }
+
+/// A segment no new query sees. It is deleted when the queries that may still read it are done.
+@derive(Copy)
+priv struct Dead { id: u64, version: u64 }
+
+priv struct Live {
+    limits: engine.Limits
+    mem: engine.MemTable
+    /// The events a flush is writing out.
+    old: Option<engine.MemTable>
+    old_to: i64
+    /// Rows of `hot` up to this id are in the tables above or in a segment.
+    tail_to: i64
+    crowds: Map<u32, Crowd>
+    segments: Vec<engine.Segment>
+    version: u64
+    /// How many snapshots read each version of the directory.
+    held: Map<u64, u64>
+    dead: Vec<Dead>
+}
+
+priv fn load_live(mut c: Conn, limits: engine.Limits) -> Live needs { std.sys.Fs } fails { core.Error } {
+    let l = Live {
+        limits,
+        mem: engine.MemTable.new(limits),
+        old: .None,
+        old_to: 0,
+        tail_to: meta_int(mut c, "flushed_to")?,
+        crowds: Map.new(),
+        segments: load_segments(mut c)?,
+        version: 1,
+        held: Map.new(),
+        dead: [],
+    }
+    load_crowds(mut c, mut l)?
+    catch_up(mut c, mut l)?
+    l
+}
+
+priv fn load_crowds(mut c: Conn, mut l: Live) needs { std.sys.Fs } fails { core.Error } {
+    l.crowds.clear()
+    conn_each<core.Error>(mut c, "SELECT id, person, first_ts FROM actor ORDER BY id", []) { st =>
+        let row = as_int(cell(st, 0)?)
+        note_actor(mut l.crowds, (row >> 32).to_u32(), low_id(row), low_id(as_int(cell(st, 1)?)), as_int(cell(st, 2)?))
+        true
+    }?
+}
+
+priv fn note_actor(mut crowds: Map<u32, Crowd>, dataset: u32, aid: u32, person: u32, first: i64) {
+    let at = crowds.ensure(dataset, Crowd { person: [], first: [] })
+    crowds.with_value_mut(at) { mut x =>
+        while x.person.len() <= aid.to_u64() {
+            x.person.push(0)
+            x.first.push(std.i64.MAX)
+        }
+        x.person[aid.to_u64()] = person
+        x.first[aid.to_u64()] = first
+    }
+}
+
+priv const SEG_LIVE: i64 = 1
+
+priv fn load_segments(mut c: Conn) -> Vec<engine.Segment> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<engine.Segment> = []
+    conn_each<core.Error>(mut c, "SELECT id, dataset, month, min_ts, max_ts, rows, raw, cols FROM segment WHERE state=1 ORDER BY id", []) { st =>
+        out.push(engine.Segment {
+            id: as_uint(cell(st, 0)?),
+            dataset: as_u32(cell(st, 1)?),
+            month: as_int(cell(st, 2)?).to_i32(),
+            first: as_int(cell(st, 3)?),
+            last: as_int(cell(st, 4)?),
+            rows: as_uint(cell(st, 5)?),
+            bytes: as_uint(cell(st, 6)?),
+            columns: read_ids(as_bytes(cell(st, 7)?)),
+        })
+        true
+    }?
+    out
+}
+
+/// Takes in the rows of `hot` that are in no table yet: at the start, and after a commit nobody knows
+/// the outcome of.
+priv fn catch_up(mut c: Conn, mut l: Live) needs { std.sys.Fs } fails { core.Error } {
+    conn_each<core.Error>(mut c, "SELECT id, data FROM hot WHERE id>? ORDER BY id", [int(l.tail_to)]) { st =>
+        let chunk = Cut { data: as_bytes(cell(st, 1)?) }
+        while chunk.at < chunk.data.len() {
+            let n = cut_uint(mut chunk)?
+            if n > chunk.data.len() - chunk.at { fail damaged("row") }
+            l.mem.add(read_row(chunk.data.slice(chunk.at, chunk.at + n))?)
+            chunk.at += n
+        }
+        l.tail_to = as_int(cell(st, 0)?)
+        true
+    }?
+}
+
+priv fn people_of(l: Live, dataset: u32) -> People {
+    let out = People { dataset, person: [], first: [] }
+    let .Some(c) = l.crowds.get_view(dataset) else { return out }
+    out.person = c.person.clone()
+    out.first = Vec.filled<i64>(c.person.len(), std.i64.MAX)
+    for i in 0..c.person.len() {
+        let p = c.person[i].to_u64()
+        if p == 0 { continue }
+        while p >= out.first.len() { out.first.push(std.i64.MAX) }
+        if c.first[i] < out.first[p] { out.first[p] = c.first[i] }
+    }
+    out
+}
+
+/// A steady view for one query. Give it back with `Store.release`, or old segments are never deleted.
+pub linear struct Snapshot {
+    pub segments: Vec<engine.Segment>
+    /// Events in no segment yet, sorted.
+    pub fresh: Vec<engine.Fresh>
+    /// One for each dataset asked for, in that order.
+    pub people: Vec<People>
+    version: u64
+    /// When to give up, in milliseconds since 1970.
+    deadline: i64
+    conn: std.sync.Mutex<Conn>
+}
+
+/// What the engine reads stored columns with.
+pub layer StoredShelf(snap: view Snapshot): engine.Shelf needs { std.sys.Fs, std.sys.Clock } {
+    fn read(segment: u64, column: u32, mut out: std.bytes.Bytes) fails { core.Error } {
+        let r = snap.conn.with { mut c => try read_blob(mut c, segment, column, mut out) }
+        r?
+    }
+    fn check() fails { core.Error } {
+        if now_ms() > snap.deadline { fail core.Error.new(.Timeout, "the query took too long", "ask for fewer days or sites, or for fewer values") }
+    }
+}
+
+priv fn blob_row(segment: u64, column: u32) -> i64 { (segment << 11 | column.to_u64()).to_i64() }
+
+priv fn read_blob(mut c: Conn, segment: u64, column: u32, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { core.Error } {
+    let found: bool = false
+    conn_each<core.Error>(mut c, "SELECT data FROM seg_col WHERE id=?", [int(blob_row(segment, column))]) { st =>
+        if cell(st, 0)? is .Blob(b) {
+            out.push_bytes(b)
+            found = true
+        }
+        false
+    }?
+    if !found { fail core.Error.new(.Corrupt, "segment $segment lacks its column $column", "restore the newest backup") }
+}

@@ -1,0 +1,93 @@
+/// Which events were stored already, by the day they were received.
+///
+/// Each day has its own table, so that forgetting a day is one `DROP`. A new event is looked up in
+/// today's table by the insert itself, and in an older one only when that day's filter says maybe.
+namespace store
+
+/// A client that retries later than this stores its event twice.
+pub const DEDUPE_DAYS: i64 = 30
+
+priv struct OldDay { day: i64, bloom: Vec<u8> }
+
+priv struct Dedupe {
+    /// Days since 1970 in UTC. Never goes back, whatever the clock does.
+    day: i64
+    ids: u64
+    older: Vec<OldDay>
+}
+
+priv fn load_dedupe(mut c: Conn) -> Dedupe needs { std.sys.Fs } fails { core.Error } {
+    let d = Dedupe { day: -1, ids: 0, older: [] }
+    conn_each<core.Error>(mut c, "SELECT day, ids, bloom FROM dedupe_day ORDER BY day", []) { st =>
+        let bloom = cell(st, 2)?.to_owned()
+        if bloom is .Null {
+            d.day = as_int(cell(st, 0)?)
+            d.ids = as_uint(cell(st, 1)?)
+        } else {
+            d.older.push(OldDay { day: as_int(cell(st, 0)?), bloom: as_bytes(bloom) })
+        }
+        true
+    }?
+    d
+}
+
+/// Opens the table of `today` and closes the one before. Runs in a transaction of its own.
+priv fn roll_dedupe(mut c: Conn, mut d: Dedupe, today: i64) needs { std.sys.Fs } fails { core.Error } {
+    if today <= d.day { return }
+    if d.day >= 0 {
+        let count = conn_int(mut c, "SELECT count(*) FROM dedupe_${d.day}", [])?.to_u64()
+        let bloom: Vec<u8> = Vec.filled<u8>(std.num.max(count * 10 / 8, 8), 0)
+        conn_each<core.Error>(mut c, "SELECT k FROM dedupe_${d.day}", []) { st =>
+            bloom_add(mut bloom, as_bytes(cell(st, 0)?))
+            true
+        }?
+        let _ = conn_run(mut c, "UPDATE dedupe_day SET ids=?, bloom=? WHERE day=?", [uint(count), blob(bloom), int(d.day)])?
+        d.older.push(OldDay { day: d.day, bloom })
+    }
+    let _ = conn_run(mut c, "CREATE TABLE IF NOT EXISTS dedupe_$today(k BLOB PRIMARY KEY) WITHOUT ROWID", [])?
+    let _ = conn_run(mut c, "INSERT INTO dedupe_day(day,ids,bloom) VALUES(?,0,NULL)", [int(today)])?
+    for o in d.older {
+        if o.day > today - DEDUPE_DAYS { continue }
+        let _ = conn_run(mut c, "DROP TABLE dedupe_${o.day}", [])?
+        let _ = conn_run(mut c, "DELETE FROM dedupe_day WHERE day=?", [int(o.day)])?
+    }
+    d.older.retain { o => o.day > today - DEDUPE_DAYS }
+    d.day = today
+    d.ids = 0
+}
+
+/// Remembers the event. False when it was stored before.
+priv fn is_first(mut c: Conn, d: Dedupe, dataset: u32, id: std.Uuid) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let b = std.bytes.Bytes.with_capacity(20)
+    b.push_u32_be(dataset)
+    b.push_u64_be(id.hi)
+    b.push_u64_be(id.lo)
+    let k = b.into_vec()
+    for o in d.older {
+        if bloom_has(o.bloom, k) && conn_int(mut c, "SELECT count(*) FROM dedupe_${o.day} WHERE k=?", [blob(k)])? > 0 { return false }
+    }
+    conn_run(mut c, "INSERT OR IGNORE INTO dedupe_${d.day}(k) VALUES(?)", [blob(k)])? == 1
+}
+
+/// Seven bits for each id in ten bits of room: about one false alarm in a hundred.
+priv const PROBES: u64 = 7
+
+priv fn bloom_bit(size: u64, k: Vec<u8>, probe: u64) -> u64 {
+    let h = std.hash.xxh64(k, 0)
+    (h & 0xffff_ffff).wrapping_add(probe.wrapping_mul(h >> 32 | 1)) % (size * 8)
+}
+
+priv fn bloom_add(mut bits: Vec<u8>, k: Vec<u8>) {
+    for p in 0..PROBES {
+        let at = bloom_bit(bits.len(), k, p)
+        bits[at / 8] = bits[at / 8] | 1u8 << (at % 8).to_u8()
+    }
+}
+
+priv fn bloom_has(bits: Vec<u8>, k: Vec<u8>) -> bool {
+    for p in 0..PROBES {
+        let at = bloom_bit(bits.len(), k, p)
+        if bits[at / 8] & 1u8 << (at % 8).to_u8() == 0 { return false }
+    }
+    true
+}

@@ -1,0 +1,72 @@
+namespace store
+
+priv fn sample_event() -> core.Event {
+    core.Event {
+        ts: 1_790_000_000_123,
+        client_ts: .Some(1_790_000_009_000),
+        received_at: 1_790_000_001_000,
+        uuid: std.Uuid { hi: 1, lo: std.u64.MAX },
+        name: "purchase",
+        id_kind: .User,
+        source: .Ios,
+        trusted: true,
+        traffic: .Ci,
+        privacy: core.Privacy { consent: .Granted, opt_out: true },
+        window: "w",
+        host: "app.example.com",
+        path: "/ü/%20",
+        country: "DE",
+        r#region: "BY",
+        amount: .Some(-1_999),
+        currency: "EUR",
+        txn: "t-1",
+        props: [
+            core.Prop { key: "plan", value: .Str("pro") },
+            core.Prop { key: "rare", value: .Json("[1,2]") },
+            core.Prop { key: "n", value: .Int(std.i64.MIN) },
+            core.Prop { key: "x", value: .Num(0.1) },
+            core.Prop { key: "yes", value: .Bool(true) },
+            core.Prop { key: "none", value: .Null },
+        ],
+        entry: .Some(core.Entry { referrer: "example.org", channel: "Referral" }),
+    }
+}
+
+test "a row comes back as it was" {
+    let event = sample_event()
+    let ids = core.Ids { name: 7, aid: 4_000_000_000, device: 2, session: 1u64 << 39, groups: [0, 3, 0, 0, 9], props: [1, core.PROP_OVERFLOW, 2, 3, 4, 5] }
+    let b = std.bytes.Bytes.new()
+    put_row(mut b, 12, ids, event)
+    let back = read_row(b.view_of().to_vec())?
+    let want = event.clone()
+    want.name = ""
+    for i in 0..want.props.len() { if ids.props[i] != core.PROP_OVERFLOW { want.props[i].key = "" } }
+    assert back == core.Row { dataset: 12, ids, event: want }
+
+    for n in 0..b.len() {
+        let cut = try read_row(b.view_of()[..n].to_vec())
+        assert cut is .Err(e) && e.code == .Corrupt
+    }
+}
+
+test "raw ids are not in a stored row" {
+    let e = sample_event()
+    e.distinct_id = "someone@example.com"
+    e.session = "raw-session"
+    e.device = "raw-device"
+    e.change = .Some(core.Change { link: "raw-link" })
+    e.groups = [core.GroupKey { kind: "company", key: "raw-group" }]
+    let b = std.bytes.Bytes.new()
+    put_row(mut b, 1, core.Ids { name: 1, props: [1, 0, 2, 3, 4, 5] }, e)
+    let held = std.text.from_utf8_lossy(b)
+    assert !held.contains("raw-") && !held.contains("someone")
+    strip(mut e)
+    assert e == sample_event()
+}
+
+test "a visit comes back as it was" {
+    let of = core.Session { id: 5, aid: 3, start: -20, end: 99, views: 2, events: 900, actions: 1, engaged_ms: 1_000_000, entry: core.Entry { landing: "/" }, exit: "/end", source: .Desktop, traffic: .Bot }
+    let v = Visit { of, entry_ts: .Some(-20), exit_ts: .None, id_kind: .Cookieless }
+    assert read_visit(5, visit_bytes(v))? == v
+    assert (try read_visit(5, [])) is .Err(e) && e.code == .Corrupt
+}

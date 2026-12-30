@@ -1,0 +1,31 @@
+namespace store
+
+test "a new file gets every migration once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = conn_open("/t.db", true, std.crypto.SipKey.from_bytes([7; 16]))?
+        defer conn_close(move c)
+        migrate(mut c)?
+        migrate(mut c)?
+        assert conn_int(mut c, "PRAGMA user_version", [])? == MIGRATIONS.len().to_i64()
+        assert conn_int(mut c, "SELECT count(*) FROM meta", [])? == 0
+        meta_put_int(mut c, "n", -5)?
+        meta_put_int(mut c, "n", -6)?
+        assert meta_int(mut c, "n")? == -6
+    }
+}
+
+test "a file from a newer version or another program is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = conn_open("/t.db", true, std.crypto.SipKey.from_bytes([7; 16]))?
+        defer conn_close(move c)
+        migrate(mut c)?
+        let _ = conn_run(mut c, "PRAGMA user_version=99", [])?
+        assert (try migrate(mut c)) is .Err(e) && e.message.contains("99")
+
+        let other = conn_open("/o.db", true, std.crypto.SipKey.from_bytes([7; 16]))?
+        defer conn_close(move other)
+        let _ = conn_run(mut other, "CREATE TABLE x(a)", [])?
+        assert (try migrate(mut other)) is .Err(e) && e.message.contains("another program")
+        assert conn_int(mut other, "SELECT count(*) FROM sqlite_schema", [])? == 1
+    }
+}

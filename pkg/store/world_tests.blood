@@ -1,0 +1,59 @@
+/// What the tests of this package share.
+namespace store
+
+/// 2026-10-05T12:00:00Z
+priv const NOON: i64 = 1_791_201_600_000
+
+/// Moves the test clock to noon and opens a store with datasets 1 (persistent) and 2 (views mode).
+priv fn open_test(limits: engine.Limits = engine.Limits {}) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Clock.TestControl } fails { core.Error } {
+    if now_ms() < NOON { std.sys.Clock.Test.advance(std.time.millis(NOON - now_ms())) }
+    let s = reopen_test(limits)?
+    errdefer Store.close(move s)
+    let w = take_writer(s)?
+    let r = try seed_datasets(mut w.conn)
+    give_writer(s, move w)
+    r?
+    move s
+}
+
+priv fn reopen_test(limits: engine.Limits = engine.Limits {}) -> Store needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    Store.open(Options { path: "/bloodhog.db", limits, reserve: 1_048_576 })?
+}
+
+priv fn seed_datasets(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
+    for d in 1i64..3 {
+        let _ = conn_run(mut c, "INSERT INTO dataset(id,site,env,id_mode,keep_days) VALUES(?,?,0,?,0)", [int(d), int(d), int(if d == 1 { 1 } else { 3 })])?
+    }
+}
+
+/// An event of a known user in the browser. `n` makes the uuid.
+priv fn event(n: u64, name: str, who: str, ts: i64) -> core.Event {
+    core.Event { ts, received_at: std.num.max(ts, NOON), uuid: uuid(n), name: name.clone(), distinct_id: who.clone(), id_kind: .User, source: .Web, path: "/" }
+}
+
+priv fn prop(key: str, value: core.Value) -> core.Prop { core.Prop { key: key.clone(), value: value.clone() } }
+
+/// The first number a query gives.
+priv fn ask(s: view Store, sql: str) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let c = take_reader(s)?
+    let r = try conn_int(mut c, sql, [])
+    give_reader(s, move c)
+    r?
+}
+
+priv fn ask_text(s: view Store, sql: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let c = take_reader(s)?
+    let r = try conn_first(mut c, sql, [])
+    give_reader(s, move c)
+    match r? { .Some(row) => as_text(row[0]), .None => "" }
+}
+
+/// Rows a query of dataset `d` would read, from segments and from memory.
+priv fn visible(s: view Store, d: u32) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot([d], 1_000)?
+    let n: u64 = 0
+    for g in snap.segments { n += g.rows }
+    for f in snap.fresh { n += f.rows() }
+    s.release(move snap)
+    n
+}

@@ -1,0 +1,222 @@
+/// What the writer remembers about one dataset, so that most events need no lookup in the file.
+///
+/// Everything here can be read again from the file. After a failure the books are thrown away.
+namespace store
+
+priv struct Name { text: str, first: i64, last: i64, events: u64, dirty: bool }
+
+/// `kinds` has a bit for each kind of value seen, see `kind_bit`.
+priv struct PropKey { text: str, first: i64, last: i64, kinds: u32, dirty: bool }
+
+/// A raw id. `id` 0 means it has no row: the person was erased and only events after `since` count.
+@derive(Copy)
+priv struct Known { id: u32, kind: core.IdKind, person: u32, first: i64, last: i64, since: i64, dirty: bool }
+
+@derive(Copy)
+priv struct GroupInfo { id: u32, first: i64 }
+
+/// A property of a person or group. `once` marks a value that `$set_once` wrote.
+@derive(Eq, Show)
+priv struct Trait { key: str, value: core.Value, ts: i64, once: bool }
+
+priv struct Person {
+    traits: Vec<Trait>
+    /// The last change and when it was applied: clients repeat the same one with every event.
+    mark: u64
+    marked: i64
+}
+
+priv struct Book {
+    dataset: u32
+    site: u32
+    mode: core.IdMode
+    keep_days: u32
+    next_id: u32
+    next_session: u64
+    moved: bool
+    names: Vec<Name>
+    name_at: std.SecureMap<str, u32>
+    props: Vec<PropKey>
+    prop_at: std.SecureMap<str, u32>
+    slots: Vec<(u32, str)>
+    actors: std.SecureMap<str, Known>
+    /// Where the actor with this id is in `actors`.
+    actor_at: Map<u32, u64>
+    dirty_actors: Vec<u64>
+    persons: Map<u32, Person>
+    /// Whether a person has an id of a known user.
+    users: Map<u32, bool>
+    groups: std.SecureMap<str, GroupInfo>
+    group_props: Map<u32, Person>
+    visits: Map<u64, Held>
+    visit_at: std.SecureMap<str, u64>
+    dirty_visits: Vec<u64>
+}
+
+/// A cached visit. `prev` is the one before it with the same key.
+priv struct Held { visit: Visit, prev: u64, dirty: bool }
+
+/// Names past this share one entry. A client that puts an id into its event names would else fill the dictionary.
+pub const MAX_NAMES: u64 = 5_000
+pub const OTHER_NAME: str = "(other)"
+
+/// Above this many cached ids or visits a book is thrown away between two commits.
+priv const MAX_CACHED: u64 = 200_000
+
+/// Times that only show recent activity are written again after this long.
+priv const COARSE_MS: i64 = 3_600_000
+
+priv fn load_book(mut c: Conn, dataset: u32, sip: std.crypto.SipKey) -> Book needs { std.sys.Fs } fails { core.Error } {
+    let row = conn_first(mut c, "SELECT site, id_mode, keep_days, next_id, next_session FROM dataset WHERE id=?", [int(dataset.to_i64())])?
+    let .Some(d) = row else { fail core.Error.new(.NotFound, "no dataset $dataset", "create the site first") }
+    let b = Book {
+        dataset,
+        site: as_u32(d[0]),
+        mode: id_mode(as_int(d[1])),
+        keep_days: as_u32(d[2]),
+        next_id: as_u32(d[3]),
+        next_session: as_uint(d[4]),
+        moved: false,
+        names: [],
+        name_at: std.SecureMap.with_key<str, u32>(sip),
+        props: [],
+        prop_at: std.SecureMap.with_key<str, u32>(sip),
+        slots: [],
+        actors: std.SecureMap.with_key<str, Known>(sip),
+        actor_at: Map.new(),
+        dirty_actors: [],
+        persons: Map.new(),
+        users: Map.new(),
+        groups: std.SecureMap.with_key<str, GroupInfo>(sip),
+        group_props: Map.new(),
+        visits: Map.new(),
+        visit_at: std.SecureMap.with_key<str, u64>(sip),
+        dirty_visits: [],
+    }
+    let range = [int(first_row(dataset, 0)), int(first_row(dataset + 1, 0))]
+    conn_each<core.Error>(mut c, "SELECT text, first_ts, last_ts, events FROM name WHERE id>=? AND id<? ORDER BY id", range) { st =>
+        let text = as_text(cell(st, 0)?)
+        b.name_at.insert(text.clone(), b.names.len().to_u32() + 1)
+        b.names.push(Name { text, first: as_int(cell(st, 1)?), last: as_int(cell(st, 2)?), events: as_uint(cell(st, 3)?), dirty: false })
+        true
+    }?
+    conn_each<core.Error>(mut c, "SELECT text, first_ts, last_ts, kinds FROM prop WHERE id>=? AND id<? ORDER BY id", range) { st =>
+        let text = as_text(cell(st, 0)?)
+        b.prop_at.insert(text.clone(), b.props.len().to_u32() + 1)
+        b.props.push(PropKey { text, first: as_int(cell(st, 1)?), last: as_int(cell(st, 2)?), kinds: as_u32(cell(st, 3)?), dirty: false })
+        true
+    }?
+    load_slots(mut c, mut b)?
+    b
+}
+
+priv fn load_slots(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.Error } {
+    b.slots.clear()
+    conn_each<core.Error>(mut c, "SELECT slot, name FROM group_type WHERE site=? ORDER BY slot", [int(b.site.to_i64())]) { st =>
+        b.slots.push((as_u32(cell(st, 0)?), as_text(cell(st, 1)?)))
+        true
+    }?
+}
+
+priv fn is_large(b: Book) -> bool {
+    b.actors.len() > MAX_CACHED || b.visits.len() > MAX_CACHED || b.visit_at.len() > MAX_CACHED || b.persons.len() > MAX_CACHED || b.groups.len() > MAX_CACHED
+}
+
+priv fn name_text(b: Book, id: u32) -> str {
+    if id == 0 || id.to_u64() > b.names.len() { OTHER_NAME } else { b.names[id.to_u64() - 1].text.clone() }
+}
+
+priv fn prop_text(b: Book, id: u32) -> str {
+    if id == 0 || id.to_u64() > b.props.len() { "" } else { b.props[id.to_u64() - 1].text.clone() }
+}
+
+priv fn kind_bit(v: core.Value) -> u32 {
+    match v { .Null => 0, .Bool(_) => 1, .Int(_) => 2, .Num(_) => 4, .Str(_) => 8, .Json(_) => 16 }
+}
+
+/// The id of an event name, and whether it is the shared one for names past the cap.
+priv fn name_id(mut b: Book, name: str, ts: i64) -> (u32, bool) {
+    let known = b.name_at.get_cloned_str(name)
+    let over = known.is_none() && b.names.len() >= MAX_NAMES
+    let id = match known {
+        .Some(id) => id,
+        .None => {
+            let text = if over { OTHER_NAME } else { name }
+            match b.name_at.get_cloned_str(text) {
+                .Some(id) => id,
+                .None => {
+                    b.names.push(Name { text: text.clone(), first: ts, last: ts, events: 0, dirty: true })
+                    let id = b.names.len().to_u32()
+                    b.name_at.insert(text.clone(), id)
+                    id
+                },
+            }
+        },
+    }
+    let at = id.to_u64() - 1
+    b.names[at].events += 1
+    b.names[at].first = std.num.min(b.names[at].first, ts)
+    b.names[at].last = std.num.max(b.names[at].last, ts)
+    b.names[at].dirty = true
+    (id, over)
+}
+
+/// The id of a property key, `PROP_OVERFLOW` for one past the cap.
+priv fn prop_id(mut b: Book, key: str, v: core.Value, ts: i64) -> u32 {
+    let id = match b.prop_at.get_cloned_str(key) {
+        .Some(id) => id,
+        .None => {
+            if b.props.len() >= core.MAX_PROP_KEYS { return core.PROP_OVERFLOW }
+            b.props.push(PropKey { text: key.clone(), first: ts, last: ts, kinds: 0, dirty: true })
+            let id = b.props.len().to_u32()
+            b.prop_at.insert(key.clone(), id)
+            id
+        },
+    }
+    let at = id.to_u64() - 1
+    let kinds = b.props[at].kinds | kind_bit(v)
+    if kinds != b.props[at].kinds || ts < b.props[at].first || ts > b.props[at].last + COARSE_MS {
+        b.props[at].kinds = kinds
+        b.props[at].first = std.num.min(b.props[at].first, ts)
+        b.props[at].last = std.num.max(b.props[at].last, ts)
+        b.props[at].dirty = true
+    }
+    id
+}
+
+/// Writes everything that changed since the last call.
+priv fn save_book(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.Error } {
+    for i in 0..b.names.len() {
+        if !b.names[i].dirty { continue }
+        let n: view Name = b.names[i]
+        let _ = conn_run(mut c, "INSERT INTO name(id,text,first_ts,last_ts,events) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET first_ts=excluded.first_ts, last_ts=excluded.last_ts, events=excluded.events", [int(first_row(b.dataset, i.to_u32() + 1)), text(n.text), int(n.first), int(n.last), uint(n.events)])?
+        b.names[i].dirty = false
+    }
+    for i in 0..b.props.len() {
+        if !b.props[i].dirty { continue }
+        let _ = conn_run(mut c, "INSERT INTO prop(id,text,first_ts,last_ts,kinds) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET first_ts=excluded.first_ts, last_ts=excluded.last_ts, kinds=excluded.kinds", [int(first_row(b.dataset, i.to_u32() + 1)), text(b.props[i].text), int(b.props[i].first), int(b.props[i].last), int(b.props[i].kinds.to_i64())])?
+        b.props[i].dirty = false
+    }
+    save_visits(mut c, mut b)?
+    if b.moved {
+        let _ = conn_run(mut c, "UPDATE dataset SET next_id=?, next_session=? WHERE id=?", [int(b.next_id.to_i64()), uint(b.next_session), int(b.dataset.to_i64())])?
+        b.moved = false
+    }
+}
+
+priv fn take_id(mut b: Book) -> u32 fails { core.Error } {
+    if b.next_id == std.u32.MAX { fail core.Error.new(.TooLarge, "this dataset has used all of its 4 billion ids", "send new events to a new site") }
+    b.moved = true
+    b.next_id += 1
+    b.next_id - 1
+}
+
+/// The number each mode has in the file.
+priv fn id_mode_code(m: core.IdMode) -> i64 {
+    match m { .Consent => 0, .Persistent => 1, .Cookieless => 2, .Views => 3 }
+}
+
+/// An unknown number keeps the least: no ids at all.
+priv fn id_mode(code: i64) -> core.IdMode {
+    match code { 0 => .Consent, 1 => .Persistent, 2 => .Cookieless, _ => .Views }
+}

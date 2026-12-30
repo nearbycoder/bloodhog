@@ -1,0 +1,42 @@
+namespace store
+
+priv fn uuid(n: u64) -> std.Uuid { std.Uuid { hi: std.hash.xxh64(std.bytes.of_str("$n"), 1), lo: n } }
+
+test "an event is known for 30 receive days, across restarts and in its own dataset only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = conn_open("/t.db", true, std.crypto.SipKey.from_bytes([7; 16]))?
+        defer conn_close(move c)
+        migrate(mut c)?
+        let d = load_dedupe(mut c)?
+        roll_dedupe(mut c, mut d, 100)?
+        for n in 0..500 { assert is_first(mut c, d, 1, uuid(n))? }
+        assert !is_first(mut c, d, 1, uuid(3))?
+        assert is_first(mut c, d, 2, uuid(3))?
+        // A clock that goes back does not reopen an old day.
+        roll_dedupe(mut c, mut d, 99)?
+        assert d.day == 100
+
+        for day in 101i64..130 {
+            roll_dedupe(mut c, mut d, day)?
+            assert !is_first(mut c, d, 1, uuid(day.to_u64()))?
+        }
+        let again = load_dedupe(mut c)?
+        assert again.day == 129 && again.older.len() == 29
+        for n in 0..500 { assert !is_first(mut c, again, 1, uuid(n))? }
+
+        roll_dedupe(mut c, mut d, 130)?
+        assert conn_int(mut c, "SELECT count(*) FROM sqlite_schema WHERE name='dedupe_100'", [])? == 0
+        assert is_first(mut c, d, 1, uuid(3))?
+    }
+}
+
+test "the filter never forgets and seldom errs" {
+    let bits: Vec<u8> = Vec.filled<u8>(10_000 * 10 / 8, 0)
+    for n in 0u64..10_000 { bloom_add(mut bits, std.bytes.of_str("in $n")) }
+    let wrong: u64 = 0
+    for n in 0u64..10_000 {
+        assert bloom_has(bits, std.bytes.of_str("in $n"))
+        if bloom_has(bits, std.bytes.of_str("out $n")) { wrong += 1 }
+    }
+    assert wrong < 200
+}

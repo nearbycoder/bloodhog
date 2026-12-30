@@ -1,0 +1,299 @@
+/// Rows of the hot log and visits as bytes.
+///
+/// A stored row has ids where the event had raw ids, so the text that names a person is in one place,
+/// the `actor` table, and can be deleted there. `strip` removes it from a row that stays in memory.
+namespace store
+
+/// The first byte of every row. A new layout gets a new number and `read_row` keeps the old ones.
+priv const ROW_FORMAT: u8 = 1
+priv const SESSION_FORMAT: u8 = 1
+
+priv fn put_uint(mut b: std.bytes.Bytes, x: u64) {
+    let left = x
+    while left >= 128 {
+        b.push_byte((left & 127 | 128).to_u8())
+        left = left >> 7
+    }
+    b.push_byte(left.to_u8())
+}
+
+/// Small numbers of either sign stay short.
+priv fn put_int(mut b: std.bytes.Bytes, x: i64) {
+    let twice = x.to_u64() << 1
+    put_uint(mut b, if x < 0 { ~twice } else { twice })
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, s: str) {
+    put_uint(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Reads what the `put_` functions wrote. Fails with `Corrupt` instead of reading past the end.
+priv struct Cut {
+    data: Vec<u8>
+    at: u64 = 0
+}
+
+priv fn damaged(what: str) -> core.Error { core.Error.new(.Corrupt, "a stored $what cannot be read", "run `bloodhog check`, then restore the newest backup") }
+
+priv fn cut_byte(mut c: Cut) -> u8 fails { core.Error } {
+    if c.at >= c.data.len() { fail damaged("row") }
+    c.at += 1
+    c.data[c.at - 1]
+}
+
+priv fn cut_uint(mut c: Cut) -> u64 fails { core.Error } {
+    let x: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = cut_byte(mut c)?.to_u64()
+        if shift > 63 { fail damaged("row") }
+        x = x | (b & 127) << shift
+        if b < 128 { return x }
+        shift += 7
+    }
+}
+
+priv fn cut_small(mut c: Cut) -> u32 fails { core.Error } {
+    let x = cut_uint(mut c)?
+    if x > std.u32.MAX.to_u64() { fail damaged("row") }
+    x.to_u32()
+}
+
+priv fn cut_int(mut c: Cut) -> i64 fails { core.Error } {
+    let x = cut_uint(mut c)?
+    if x & 1 == 1 { (~(x >> 1)).to_i64() } else { (x >> 1).to_i64() }
+}
+
+priv fn cut_text(mut c: Cut) -> str fails { core.Error } {
+    let n = cut_uint(mut c)?
+    if n > c.data.len() - c.at { fail damaged("row") }
+    c.at += n
+    std.text.from_utf8_lossy(c.data.view_range(c.at - n, c.at))
+}
+
+priv fn put_value(mut b: std.bytes.Bytes, v: core.Value) {
+    match v {
+        .Null => b.push_byte(0),
+        .Bool(x) => b.push_byte(if x { 2 } else { 1 }),
+        .Int(n) => {
+            b.push_byte(3)
+            put_int(mut b, n)
+        },
+        .Num(x) => {
+            b.push_byte(4)
+            b.push_u64_le(x.to_bits())
+        },
+        .Str(s) => {
+            b.push_byte(5)
+            put_text(mut b, s)
+        },
+        .Json(s) => {
+            b.push_byte(6)
+            put_text(mut b, s)
+        },
+    }
+}
+
+priv fn cut_value(mut c: Cut) -> core.Value fails { core.Error } {
+    match cut_byte(mut c)? {
+        0 => .Null,
+        1 => .Bool(false),
+        2 => .Bool(true),
+        3 => .Int(cut_int(mut c)?),
+        4 => {
+            if c.data.len() - c.at < 8 { fail damaged("row") }
+            c.at += 8
+            .Num(std.f64.from_bits(std.bytes.load_u64_le(c.data, c.at - 8)))
+        },
+        5 => .Str(cut_text(mut c)?),
+        6 => .Json(cut_text(mut c)?),
+        _ => fail damaged("row"),
+    }
+}
+
+priv fn put_entry(mut b: std.bytes.Bytes, e: core.Entry) {
+    for s in [e.referrer.clone(), e.utm_source.clone(), e.utm_medium.clone(), e.utm_campaign.clone(), e.utm_term.clone(), e.utm_content.clone(), e.click.clone(), e.landing.clone(), e.channel.clone()] {
+        put_text(mut b, s)
+    }
+}
+
+priv fn cut_entry(mut c: Cut) -> core.Entry fails { core.Error } {
+    core.Entry {
+        referrer: cut_text(mut c)?,
+        utm_source: cut_text(mut c)?,
+        utm_medium: cut_text(mut c)?,
+        utm_campaign: cut_text(mut c)?,
+        utm_term: cut_text(mut c)?,
+        utm_content: cut_text(mut c)?,
+        click: cut_text(mut c)?,
+        landing: cut_text(mut c)?,
+        channel: cut_text(mut c)?,
+    }
+}
+
+/// Removes what a stored row does not have: raw ids and what the event said about a person.
+priv fn strip(mut e: core.Event) {
+    e.distinct_id = ""
+    e.device = ""
+    e.session = ""
+    e.groups = []
+    e.change = .None
+}
+
+/// Property keys and the event name are left out: `ids` and the dictionaries give them back. The key
+/// of a property past the cap has no id and is written.
+priv fn put_row(mut b: std.bytes.Bytes, dataset: u32, ids: core.Ids, e: core.Event) {
+    b.push_byte(ROW_FORMAT)
+    put_uint(mut b, dataset.to_u64())
+    put_uint(mut b, ids.name.to_u64())
+    put_uint(mut b, ids.aid.to_u64())
+    put_uint(mut b, ids.device.to_u64())
+    put_uint(mut b, ids.session)
+    for g in ids.groups { put_uint(mut b, g.to_u64()) }
+    put_int(mut b, e.ts)
+    let bits: u8 = if e.client_ts.is_some() { 1 } else { 0 } | if e.trusted { 2 } else { 0 } | if e.amount.is_some() { 4 } else { 0 } | if e.entry.is_some() { 8 } else { 0 }
+    b.push_byte(bits)
+    if e.client_ts is .Some(t) { put_int(mut b, t - e.ts) }
+    put_int(mut b, e.received_at - e.ts)
+    b.push_u64_be(e.uuid.hi)
+    b.push_u64_be(e.uuid.lo)
+    b.push_byte(e.id_kind.code() | e.traffic.code() << 4)
+    b.push_byte(e.source.code())
+    b.push_byte(e.privacy.bits())
+    for s in [e.window.clone(), e.view.clone(), e.host.clone(), e.path.clone(), e.screen.clone(), e.country.clone(), e.r#region.clone(), e.browser.clone(), e.os.clone(), e.device_type.clone(), e.release.clone(), e.currency.clone(), e.txn.clone()] {
+        put_text(mut b, s)
+    }
+    if e.amount is .Some(n) { put_int(mut b, n) }
+    if e.entry is .Some(x) { put_entry(mut b, x) }
+    put_uint(mut b, e.props.len())
+    for i in 0..e.props.len() {
+        put_uint(mut b, ids.props[i].to_u64())
+        if ids.props[i] == core.PROP_OVERFLOW { put_text(mut b, e.props[i].key) }
+        put_value(mut b, e.props[i].value)
+    }
+}
+
+/// The event name and the keys of properties with an id stay empty.
+priv fn read_row(move data: Vec<u8>) -> core.Row fails { core.Error } {
+    let c = Cut { data }
+    if cut_byte(mut c)? != ROW_FORMAT { fail core.Error.new(.Corrupt, "a stored row has a layout this program does not know", "run the newer version again") }
+    let dataset = cut_small(mut c)?
+    let ids = core.Ids { name: cut_small(mut c)?, aid: cut_small(mut c)?, device: cut_small(mut c)?, session: cut_uint(mut c)? }
+    for i in 0..5 { ids.groups[i] = cut_small(mut c)? }
+    let ts = cut_int(mut c)?
+    let bits = cut_byte(mut c)?
+    let client_ts: Option<i64> = if bits & 1 != 0 { .Some(cut_int(mut c)? + ts) } else { .None }
+    let received_at = cut_int(mut c)? + ts
+    if c.data.len() - c.at < 16 { fail damaged("row") }
+    c.at += 16
+    let uuid = std.Uuid { hi: std.bytes.load_u64_be(c.data, c.at - 16), lo: std.bytes.load_u64_be(c.data, c.at - 8) }
+    let kinds = cut_byte(mut c)?
+    let .Some(id_kind) = core.IdKind.from_code(kinds & 15) else { fail damaged("row") }
+    let .Some(traffic) = core.Traffic.from_code(kinds >> 4) else { fail damaged("row") }
+    let .Some(source) = core.Source.from_code(cut_byte(mut c)?) else { fail damaged("row") }
+    let .Some(privacy) = core.Privacy.from_bits(cut_byte(mut c)?) else { fail damaged("row") }
+    let e = core.Event {
+        ts,
+        client_ts,
+        received_at,
+        uuid,
+        name: "",
+        id_kind,
+        traffic,
+        source,
+        privacy,
+        trusted: bits & 2 != 0,
+        window: cut_text(mut c)?,
+        view: cut_text(mut c)?,
+        host: cut_text(mut c)?,
+        path: cut_text(mut c)?,
+        screen: cut_text(mut c)?,
+        country: cut_text(mut c)?,
+        r#region: cut_text(mut c)?,
+        browser: cut_text(mut c)?,
+        os: cut_text(mut c)?,
+        device_type: cut_text(mut c)?,
+        release: cut_text(mut c)?,
+        currency: cut_text(mut c)?,
+        txn: cut_text(mut c)?,
+    }
+    if bits & 4 != 0 { e.amount = .Some(cut_int(mut c)?) }
+    if bits & 8 != 0 { e.entry = .Some(cut_entry(mut c)?) }
+    for _ in 0..cut_uint(mut c)? {
+        let id = cut_small(mut c)?
+        let key = if id == core.PROP_OVERFLOW { cut_text(mut c)? } else { "" }
+        ids.props.push(id)
+        e.props.push(core.Prop { key, value: cut_value(mut c)? })
+    }
+    if c.at != c.data.len() { fail damaged("row") }
+    core.Row { dataset, ids, event: e }
+}
+
+/// A visit as the writer needs it: `core.Session` and what decides about the next event.
+@derive(Eq, Show)
+priv struct Visit {
+    of: core.Session
+    /// When the event was that gave the entry facts. An earlier one with facts replaces them.
+    entry_ts: Option<i64>
+    /// When the last view was, whose path is the exit.
+    exit_ts: Option<i64>
+    id_kind: core.IdKind
+}
+
+priv fn visit_bytes(v: Visit) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let s: view core.Session = v.of
+    b.push_byte(SESSION_FORMAT)
+    put_int(mut b, s.start)
+    put_int(mut b, s.end - s.start)
+    put_uint(mut b, s.aid.to_u64())
+    for n in [s.views, s.events, s.actions, s.engaged_ms] { put_uint(mut b, n) }
+    b.push_byte(s.source.code() << 4 | s.traffic.code() << 2 | v.id_kind.code())
+    b.push_byte(if v.entry_ts.is_some() { 1 } else { 0 } | if v.exit_ts.is_some() { 2 } else { 0 })
+    if v.entry_ts is .Some(t) { put_int(mut b, t - s.start) }
+    if v.exit_ts is .Some(t) { put_int(mut b, t - s.start) }
+    put_entry(mut b, s.entry)
+    for x in [s.host.clone(), s.exit.clone(), s.country.clone(), s.browser.clone(), s.os.clone(), s.device_type.clone(), s.release.clone()] { put_text(mut b, x) }
+    b.into_vec()
+}
+
+priv fn read_visit(id: u64, move data: Vec<u8>) -> Visit fails { core.Error } {
+    let c = Cut { data }
+    if cut_byte(mut c)? != SESSION_FORMAT { fail damaged("visit") }
+    let start = cut_int(mut c)?
+    let end = cut_int(mut c)? + start
+    let aid = cut_small(mut c)?
+    let views = cut_uint(mut c)?
+    let events = cut_uint(mut c)?
+    let actions = cut_uint(mut c)?
+    let engaged_ms = cut_uint(mut c)?
+    let bits = cut_byte(mut c)?
+    let .Some(source) = core.Source.from_code(bits >> 4) else { fail damaged("visit") }
+    let .Some(traffic) = core.Traffic.from_code(bits >> 2 & 3) else { fail damaged("visit") }
+    let .Some(id_kind) = core.IdKind.from_code(bits & 3) else { fail damaged("visit") }
+    let has = cut_byte(mut c)?
+    let entry_ts: Option<i64> = if has & 1 != 0 { .Some(cut_int(mut c)? + start) } else { .None }
+    let exit_ts: Option<i64> = if has & 2 != 0 { .Some(cut_int(mut c)? + start) } else { .None }
+    let of = core.Session {
+        id,
+        aid,
+        start,
+        end,
+        views,
+        events,
+        actions,
+        engaged_ms,
+        entry: cut_entry(mut c)?,
+        host: cut_text(mut c)?,
+        exit: cut_text(mut c)?,
+        country: cut_text(mut c)?,
+        browser: cut_text(mut c)?,
+        os: cut_text(mut c)?,
+        device_type: cut_text(mut c)?,
+        release: cut_text(mut c)?,
+        source,
+        traffic,
+    }
+    Visit { of, entry_ts, exit_ts, id_kind }
+}

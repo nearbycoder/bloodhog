@@ -1,0 +1,215 @@
+/// Properties of people and groups, and the history of their changes.
+namespace store
+
+/// A person or group keeps this many properties. Later keys are dropped and counted.
+priv const MAX_TRAITS: u64 = 500
+
+priv const TRAITS_FORMAT: u8 = 1
+
+/// Says which table a row of `prop_change` is about.
+priv const OWNER_PERSON: i64 = 0
+priv const OWNER_GROUP: i64 = 1
+
+priv fn trait_bytes(traits: Vec<Trait>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(TRAITS_FORMAT)
+    put_uint(mut b, traits.len())
+    for t in traits {
+        put_text(mut b, t.key)
+        put_int(mut b, t.ts)
+        b.push_byte(if t.once { 1 } else { 0 })
+        put_value(mut b, t.value)
+    }
+    b.into_vec()
+}
+
+priv fn read_traits(move data: Vec<u8>) -> Vec<Trait> fails { core.Error } {
+    let c = Cut { data }
+    if cut_byte(mut c)? != TRAITS_FORMAT { fail damaged("property list") }
+    let out: Vec<Trait> = []
+    for _ in 0..cut_uint(mut c)? {
+        let key = cut_text(mut c)?
+        let ts = cut_int(mut c)?
+        let once = cut_byte(mut c)? == 1
+        out.push(Trait { key, ts, once, value: cut_value(mut c)? })
+    }
+    out
+}
+
+priv struct Diff { key: str, old: Option<core.Value>, new: Option<core.Value> }
+
+/// Applies one change that happened at `ts`. `$set` beats `$set_once`. Between two of the same sort the
+/// later one wins for `$set` and the earlier one for `$set_once`, whatever order they arrive in.
+/// Answers what changed and how many keys did not fit.
+priv fn apply_change(mut traits: Vec<Trait>, change: core.Change, ts: i64) -> (Vec<Diff>, u64) {
+    let diffs: Vec<Diff> = []
+    let over: u64 = 0
+    for p in change.set { if !put_trait(mut traits, mut diffs, p, ts, false) { over += 1 } }
+    for p in change.set_once { if !put_trait(mut traits, mut diffs, p, ts, true) { over += 1 } }
+    for key in change.unset {
+        if traits.find_index({ t => t.key == key && t.ts <= ts }) is .Some(i) {
+            let gone = traits.try_remove(i)
+            if move gone is .Some(t) { diffs.push(Diff { key: key.clone(), old: .Some(t.value), new: .None }) }
+        }
+    }
+    (diffs, over)
+}
+
+/// False when there is no room for a new key.
+priv fn put_trait(mut traits: Vec<Trait>, mut diffs: Vec<Diff>, p: core.Prop, ts: i64, once: bool) -> bool {
+    let at = traits.find_index({ t => t.key == p.key })
+    let .Some(i) = at else {
+        if traits.len() >= MAX_TRAITS { return false }
+        traits.push(Trait { key: p.key.clone(), value: p.value.clone(), ts, once })
+        diffs.push(Diff { key: p.key.clone(), old: .None, new: .Some(p.value.clone()) })
+        return true
+    }
+    let had_once = traits[i].once
+    let wins = if once { had_once && ts < traits[i].ts } else { had_once || ts >= traits[i].ts }
+    if !wins { return true }
+    if traits[i].value != p.value { diffs.push(Diff { key: p.key.clone(), old: .Some(traits[i].value.clone()), new: .Some(p.value.clone()) }) }
+    traits[i] = Trait { key: p.key.clone(), value: p.value.clone(), ts, once }
+    true
+}
+
+/// Clients repeat the same change with every event. This tells a repeated one.
+priv fn change_mark(change: core.Change) -> u64 {
+    let b = std.bytes.Bytes.new()
+    for list in [change.set.clone(), change.set_once.clone()] {
+        put_uint(mut b, list.len())
+        for p in list {
+            put_text(mut b, p.key)
+            put_value(mut b, p.value)
+        }
+    }
+    for key in change.unset { put_text(mut b, key) }
+    std.hash.xxh64(b, 0)
+}
+
+priv fn load_owner(mut c: Conn, sql: str, row: i64) -> Person needs { std.sys.Fs } fails { core.Error } {
+    let traits = match conn_first(mut c, sql, [int(row)])? { .Some(r) => read_traits(as_bytes(r[0]))?, .None => [] }
+    Person { traits, mark: 0, marked: std.i64.MIN }
+}
+
+priv fn person_traits(mut c: Conn, mut b: Book, person: u32) -> Vec<Trait> needs { std.sys.Fs } fails { core.Error } {
+    if !b.persons.contains(person) { b.persons.insert(person, load_owner(mut c, "SELECT props FROM person WHERE id=?", first_row(b.dataset, person))?) }
+    match b.persons.get_view(person) { .Some(p) => p.traits.clone(), .None => [] }
+}
+
+priv fn save_person(mut c: Conn, mut b: Book, person: u32, traits: Vec<Trait>, ts: i64) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "INSERT INTO person(id,props,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET props=excluded.props, updated=max(updated, excluded.updated)", [int(first_row(b.dataset, person)), blob(trait_bytes(traits)), int(ts)])?
+    b.persons.insert(person, Person { traits: traits.clone(), mark: 0, marked: std.i64.MIN })
+}
+
+priv fn drop_person(mut c: Conn, mut b: Book, person: u32) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "DELETE FROM person WHERE id=?", [int(first_row(b.dataset, person))])?
+    let _ = b.persons.remove(person)
+}
+
+/// Whether the owner's last change was this one, less than an hour before.
+priv fn is_repeat(owners: Map<u32, Person>, id: u32, mark: u64, ts: i64) -> bool {
+    match owners.get_view(id) {
+        .Some(p) => p.mark == mark && p.marked != std.i64.MIN && ts < p.marked + COARSE_MS,
+        .None => false,
+    }
+}
+
+priv fn set_mark(mut owners: Map<u32, Person>, id: u32, mark: u64, ts: i64) {
+    if owners.index_of_opt(id) is .Some(at) {
+        owners.with_value_mut(at) { mut x => x.mark = mark }
+        owners.with_value_mut(at) { mut x => x.marked = ts }
+    }
+}
+
+/// What an event says about its person.
+priv fn change_person(mut c: Conn, mut b: Book, mut f: Folk, person: u32, change: core.Change, ts: i64) needs { std.sys.Fs } fails { core.Error } {
+    if change.set.is_empty() && change.set_once.is_empty() && change.unset.is_empty() { return }
+    let mark = change_mark(change)
+    if is_repeat(b.persons, person, mark, ts) { return }
+    let traits = person_traits(mut c, mut b, person)?
+    let before = traits.clone()
+    let (diffs, over) = apply_change(mut traits, change, ts)
+    if over > 0 { count_in(mut f.counts, b.dataset, "person property dropped: over $MAX_TRAITS", over) }
+    if traits != before { save_person(mut c, mut b, person, traits, ts)? }
+    set_mark(mut b.persons, person, mark, ts)
+    save_diffs(mut c, b.dataset, OWNER_PERSON, person, diffs, ts)?
+}
+
+/// Keys that clients set by themselves, such as `$browser`, change all the time and are not history.
+priv fn save_diffs(mut c: Conn, dataset: u32, kind: i64, owner: u32, diffs: Vec<Diff>, ts: i64) needs { std.sys.Fs } fails { core.Error } {
+    for d in diffs {
+        if d.key.starts_with("$$") { continue }
+        let _ = conn_run(mut c, "INSERT INTO prop_change(dataset,kind,owner,key,old,new,ts) VALUES(?,?,?,?,?,?,?)", [int(dataset.to_i64()), int(kind), int(owner.to_i64()), text(d.key), opt_json(d.old), opt_json(d.new), int(ts)])?
+    }
+}
+
+/// History keeps the start of a long value.
+priv fn opt_json(v: Option<core.Value>) -> bsqlite.OwnedVal {
+    match v {
+        .None => .Null,
+        .Some(x) => {
+            let whole = x.to_json()
+            if whole.len() <= 1_024 { text(whole) } else { text(core.Value.Str(core.clip(whole, 1_000)).to_json()) }
+        },
+    }
+}
+
+/// The slot of a group type, `.None` when the site has used all of them.
+priv fn slot_of(mut c: Conn, mut b: Book, kind: str) -> Option<u32> needs { std.sys.Fs } fails { core.Error } {
+    if b.slots.find_index({ s => s.1 == kind }) is .Some(i) { return .Some(b.slots[i].0) }
+    // Another environment of the same site may have added one since.
+    load_slots(mut c, mut b)?
+    if b.slots.find_index({ s => s.1 == kind }) is .Some(i) { return .Some(b.slots[i].0) }
+    let slot = b.slots.len()
+    if slot >= core.GROUP_SLOTS { return .None }
+    let _ = conn_run(mut c, "INSERT INTO group_type(site,slot,name) VALUES(?,?,?)", [int(b.site.to_i64()), uint(slot), text(kind)])?
+    b.slots.push((slot.to_u32(), kind.clone()))
+    .Some(slot.to_u32())
+}
+
+/// Slot and id of a group, which gets a row when it is new.
+priv fn group_of(mut c: Conn, mut b: Book, mut f: Folk, g: core.GroupKey, ts: i64) -> Option<(u32, u32)> needs { std.sys.Fs } fails { core.Error } {
+    if g.kind.is_empty() || g.key.is_empty() { return .None }
+    let .Some(slot) = slot_of(mut c, mut b, g.kind)? else {
+        count_one(mut f, b.dataset, "group dropped: over ${core.GROUP_SLOTS} group types")
+        return .None
+    }
+    let name = "$slot:${g.key}"
+    if b.groups.index_of_str_opt(name) is .Some(at) {
+        let have: view GroupInfo = b.groups.values_view()[at]
+        if ts >= have.first { return .Some((slot, have.id)) }
+        let id = have.id
+        let _ = conn_run(mut c, "UPDATE grp SET first_ts=min(first_ts, ?) WHERE id=?", [int(ts), int(first_row(b.dataset, id))])?
+        b.groups.insert(name, GroupInfo { id, first: ts })
+        return .Some((slot, id))
+    }
+    let k = key_of(f.secret, b.dataset, KEY_GROUP, name)
+    let row = conn_int(mut c, "SELECT id FROM grp_key WHERE k=?", [blob(k)])?
+    let first = ts
+    if row == 0 {
+        row = first_row(b.dataset, take_id(mut b)?)
+        let _ = conn_run(mut c, "INSERT INTO grp(id,slot,key,props,first_ts,updated) VALUES(?,?,?,?,?,?)", [int(row), int(slot.to_i64()), text(g.key), blob(trait_bytes([])), int(ts), int(ts)])?
+        let _ = conn_run(mut c, "INSERT INTO grp_key(k,id) VALUES(?,?)", [blob(k), int(row)])?
+    } else {
+        let _ = conn_run(mut c, "UPDATE grp SET first_ts=min(first_ts, ?) WHERE id=?", [int(ts), int(row)])?
+        first = conn_int(mut c, "SELECT first_ts FROM grp WHERE id=?", [int(row)])?
+    }
+    b.groups.insert(name, GroupInfo { id: low_id(row), first })
+    .Some((slot, low_id(row)))
+}
+
+/// What an event says about one of its groups.
+priv fn change_group(mut c: Conn, mut b: Book, mut f: Folk, group: core.GroupKey, change: core.Change, ts: i64) needs { std.sys.Fs } fails { core.Error } {
+    let .Some(found) = group_of(mut c, mut b, mut f, group, ts)? else { return }
+    let id = found.1
+    let mark = change_mark(change)
+    if is_repeat(b.group_props, id, mark, ts) { return }
+    let row = first_row(b.dataset, id)
+    if !b.group_props.contains(id) { b.group_props.insert(id, load_owner(mut c, "SELECT props FROM grp WHERE id=?", row)?) }
+    let traits = match b.group_props.get_view(id) { .Some(p) => p.traits.clone(), .None => [] }
+    let (diffs, over) = apply_change(mut traits, change, ts)
+    if over > 0 { count_in(mut f.counts, b.dataset, "group property dropped: over $MAX_TRAITS", over) }
+    let _ = conn_run(mut c, "UPDATE grp SET props=?, updated=max(updated, ?) WHERE id=?", [blob(trait_bytes(traits)), int(ts), int(row)])?
+    b.group_props.insert(id, Person { traits, mark, marked: ts })
+    save_diffs(mut c, b.dataset, OWNER_GROUP, id, diffs, ts)?
+}

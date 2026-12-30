@@ -1,0 +1,10 @@
+/// A full disk. A file of zeros next to the database is given up so that deletes still have room.
+namespace store
+
+priv fn reserve_path(path: str) -> str { "$path.reserve" }
+
+/// Refuses ingest from now on and frees the reserve.
+priv fn set_full(s: view Store, mut w: Writer) needs { std.sys.Fs } {
+    w.full = true
+    let _ = try std.sys.Fs.remove(reserve_path(s.options.path))
+}
