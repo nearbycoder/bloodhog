@@ -246,12 +246,19 @@ priv fn find_gap(text: str, from: u64) -> u64 {
     i
 }
 
+/// Where `mark` stands at or after `from`, or the end of the text.
+priv fn next_of(text: str, mark: str, from: u64) -> u64 { (try text.find_from(mark, from)).ok() ?? text.len() }
+
+/// Reads the text once. Each mark is looked for again only when it was passed: a mark that is far
+/// away, or missing, would otherwise cost the whole rest of the text at every URL.
 priv fn cut_queries(text: str) -> str {
     let out = ""
     let from: u64 = 0
+    let scheme = next_of(text, "://", 0)
+    let link = next_of(text, "href=\"", 0)
     while from < text.len() {
-        let scheme: u64 = (try text.find_from("://", from)).ok() ?? text.len()
-        let link: u64 = (try text.find_from("href=\"", from)).ok() ?? text.len()
+        if scheme < from { scheme = next_of(text, "://", from) }
+        if link < from { link = next_of(text, "href=\"", from) }
         let at = std.num.min(scheme, link)
         if at == text.len() { break }
         let start = at + if scheme < link { 3 } else { 6 }

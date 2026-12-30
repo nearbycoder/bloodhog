@@ -123,20 +123,68 @@ test "people with large properties do not fill the memory, not even within one b
         defer Store.close(move s)
         let d = persistent(s, "shop")?
         for key in ["bio", "notes", "address"] {
-            assert s.ingest(Batch { dataset: d, events: [about(n + 1_000 * key.len(), key, 30_000) for n in 0u64..100] })?.stored == 100
+            assert s.ingest(Batch { dataset: d, events: [about(n + 1_000 * key.len(), key, 20_000) for n in 0u64..100] })?.stored == 100
         }
-        // These events are small, but each one is about somebody with 90 KB of properties: 9 MB in all.
+        // These events are small, but each one is about somebody with 60 KB of properties: 6 MB in all.
         assert s.ingest(Batch { dataset: d, events: [about(n + 9_000, "plan", 3) for n in 0u64..100] })?.stored == 100
         // What was known before stays, half as much may come in, and the last one goes over it.
         assert cached_now(s)? < 1_600_000
         let props = s.person(d, "u7")?.props
         props.sort_by { a, b => a.key.cmp(b.key) }
-        assert ["${p.key} ${p.value.text_bytes()}" for p in props] == ["address 30000", "bio 30000", "notes 30000", "plan 3"]
+        assert ["${p.key} ${p.value.text_bytes()}" for p in props] == ["address 20000", "bio 20000", "notes 20000", "plan 3"]
 
         // A query that needs them says so before it has read them all.
         let plan = trend("person.bio").check(now_ms())?
         assert values_asked(s, d, plan, 268_435_456)? == 1
-        assert (try values_asked(s, d, plan, 50_000)) is .Err(e) && e.code == .TooExpensive
+        assert (try values_asked(s, d, plan, 30_000)) is .Err(e) && e.code == .TooExpensive
+    }
+}
+
+/// Counts how often the rows of these tables are written.
+priv fn watch_writes(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    with_writer<(), core.Error>(s) { mut w =>
+        let _ = conn_run(mut w.conn, "CREATE TABLE written(what TEXT)", [])?
+        for t in ["person", "grp"] {
+            let _ = conn_run(mut w.conn, "CREATE TRIGGER new_$t AFTER INSERT ON $t BEGIN INSERT INTO written VALUES('$t'); END", [])?
+            let _ = conn_run(mut w.conn, "CREATE TRIGGER old_$t AFTER UPDATE ON $t BEGIN INSERT INTO written VALUES('$t'); END", [])?
+        }
+    }?
+}
+
+/// Changes one property of the person `ann` or of a group.
+priv fn to_owner(n: u64, group: bool, key: str, value: str) -> core.Event {
+    let e = event(n, if group { "$$groupidentify" } else { "$$set" }, "ann", NOON + n.to_i64())
+    e.change = .Some(core.Change { set: [prop(key, .Str(value.clone()))], group: if group { .Some(core.GroupKey { kind: "team", key: "acme" }) } else { .None } })
+    e
+}
+
+test "a person or group is written once for each commit, and never has more than 64 KiB of properties" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        for group in [false, true] {
+            let base: u64 = if group { 10_000 } else { 0 }
+            // 80 KB in ten parts. Eight of them fit.
+            for i in 0u64..10 { send(s, [to_owner(base + i, group, "part$i", "v".repeat(8_000))])? }
+            // A larger value for one that is there does not fit either, a smaller one does.
+            send(s, [to_owner(base + 20, group, "part0", "w".repeat(9_900)), to_owner(base + 21, group, "part1", "short")])?
+        }
+        watch_writes(s)?
+        for group in [false, true] {
+            let base: u64 = if group { 20_000 } else { 15_000 }
+            let r = s.ingest(Batch { dataset: 1, events: [to_owner(base + n, group, "plan", "p$n") for n in 0u64..1_000] })?
+            assert r.stored == 1_000
+        }
+        assert ask(s, "SELECT count(*) FROM written WHERE what='person'")? == 1
+        // The second one is the row of its first event, which only moves the time it was first seen.
+        assert ask(s, "SELECT count(*) FROM written WHERE what='grp'")? <= 2
+        for sql in ["SELECT length(props) FROM person", "SELECT length(props) FROM grp"] { assert ask(s, sql)? < 66_000 && ask(s, sql)? > 56_000 }
+        assert ask(s, "SELECT n FROM health WHERE what LIKE 'person property dropped%'")? == 3
+        assert ask(s, "SELECT n FROM health WHERE what LIKE 'group property dropped%'")? == 3
+        let props = s.person(1, "ann")?.props
+        assert props.find_index({ x => x.key == "plan" && x.value.text() == "p999" }).is_some()
+        assert props.find_index({ x => x.key == "part0" && x.value.text_bytes() == 8_000 }).is_some()
+        assert ask(s, "SELECT count(*) FROM prop_change WHERE key='plan'")? == 2_000
     }
 }
 

@@ -75,6 +75,21 @@ test "URLs inside longer texts lose their query" {
     assert scrub("a:href=\"/reset?code=9\"text=\"why?\"", keep) == "a:href=\"/reset\"text=\"why?\""
     assert scrub("is it 5? yes", keep) == "is it 5? yes"
     assert scrub("/search?q=1", keep) == "/search"
+    assert scrub("<a href=\"/a?b=1\">http://c.d/?e=1</a> href=\"x?y\" ftp://q@z?w", keep) == "<a href=\"/a\">http://c.d/</a> href=\"x\" ftp://z"
+}
+
+test "a text of a megabyte full of URLs is read once, not once for each URL" {
+    let keep: [str; 0] = []
+    let text = "http://x/?a=b ".repeat(75_000)
+    let best: u64 = std.u64.MAX
+    provide { std.sys.Clock.Live } {
+        for _ in 0..3 {
+            let began = std.sys.Clock.now()
+            assert scrub(text, keep).len() == 75_000 * 10
+            best = std.num.min(best, std.sys.Clock.now() - began)
+        }
+    }
+    assert best < 200_000_000
 }
 
 test "clocks" {

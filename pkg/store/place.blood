@@ -117,7 +117,7 @@ priv fn place(mut c: Conn, mut s: State, mut items: Vec<Item>, from: u64, to: u6
         let fate = place_one(mut c, mut s.books[at], mut s.folk, s.dedupe, mut items[i].row)?
         brought += std.num.max(s.books[at].traits, had) - had
         if brought > s.max_cached / 2 {
-            for k in 0..s.books.len() { forget_traits(mut s.books[k]) }
+            for k in 0..s.books.len() { forget_traits(mut c, mut s.books[k])? }
             brought = 0
         }
         match fate {

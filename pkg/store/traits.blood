@@ -1,8 +1,15 @@
 /// Properties of people and groups, and the history of their changes.
+///
+/// They are changed in memory and written once for each commit, however many events change them: see `save_owners`.
 namespace store
 
-/// A person or group keeps this many properties. Later keys are dropped and counted.
+/// A person or group keeps this many properties, and this many bytes of them, which is what one event may have.
+/// What does not fit is dropped and counted. Without the second limit one public key could give a person megabytes,
+/// and each small change would read and write them all while every other site waits.
 priv const MAX_TRAITS: u64 = 500
+priv const MAX_TRAIT_BYTES: u64 = 65_536
+
+priv const TRAITS_OVER: str = "property dropped: over $MAX_TRAITS or ${MAX_TRAIT_BYTES / 1_024} KiB"
 
 priv const TRAITS_FORMAT: u8 = 1
 
@@ -38,37 +45,79 @@ priv fn read_traits(move data: Vec<u8>) -> Vec<Trait> fails { core.Error } {
 
 priv struct Diff { key: str, old: Option<core.Value>, new: Option<core.Value> }
 
+/// What a property counts for `MAX_TRAIT_BYTES`.
+priv fn trait_size(key: str, value: core.Value) -> u64 { key.len() + value.text_bytes() + 8 }
+
+priv fn traits_size(traits: Vec<Trait>) -> u64 {
+    let n: u64 = 0
+    for t in traits { n += trait_size(t.key, t.value) }
+    n
+}
+
+priv fn person_of(move traits: Vec<Trait>) -> Person {
+    let size = traits_size(traits)
+    Person { traits, size, mark: 0, marked: std.i64.MIN, dirty: false, updated: 0 }
+}
+
+/// Where a property stands. Clients send the same ones in the same order, so the search begins at `near`.
+priv fn trait_at(traits: Vec<Trait>, key: str, near: u64) -> Option<u64> {
+    let n = traits.len()
+    for i in 0..n {
+        let at = if near + i < n { near + i } else { (near + i) % n }
+        if traits[at].key == key { return .Some(at) }
+    }
+    .None
+}
+
 /// Applies one change that happened at `ts`. `$set` beats `$set_once`. Between two of the same sort the
 /// later one wins for `$set` and the earlier one for `$set_once`, whatever order they arrive in.
-/// Answers what changed and how many keys did not fit.
-priv fn apply_change(mut traits: Vec<Trait>, change: core.Change, ts: i64) -> (Vec<Diff>, u64) {
+/// Answers what changed and how many properties did not fit.
+priv fn apply_change(mut p: Person, change: core.Change, ts: i64) -> (Vec<Diff>, u64) {
     let diffs: Vec<Diff> = []
     let over: u64 = 0
-    for p in change.set { if !put_trait(mut traits, mut diffs, p, ts, false) { over += 1 } }
-    for p in change.set_once { if !put_trait(mut traits, mut diffs, p, ts, true) { over += 1 } }
+    let near: u64 = 0
+    for x in change.set { if !put_trait(mut p, mut diffs, mut near, x, ts, false) { over += 1 } }
+    for x in change.set_once { if !put_trait(mut p, mut diffs, mut near, x, ts, true) { over += 1 } }
     for key in change.unset {
-        if traits.find_index({ t => t.key == key && t.ts <= ts }) is .Some(i) {
-            let gone = traits.try_remove(i)
-            if move gone is .Some(t) { diffs.push(Diff { key: key.clone(), old: .Some(t.value), new: .None }) }
+        let .Some(i) = trait_at(p.traits, key, near) else { continue }
+        if p.traits[i].ts > ts { continue }
+        let gone = p.traits.try_remove(i)
+        if move gone is .Some(t) {
+            p.size -= trait_size(t.key, t.value)
+            p.dirty = true
+            diffs.push(Diff { key: key.clone(), old: .Some(t.value), new: .None })
         }
     }
     (diffs, over)
 }
 
-/// False when there is no room for a new key.
-priv fn put_trait(mut traits: Vec<Trait>, mut diffs: Vec<Diff>, p: core.Prop, ts: i64, once: bool) -> bool {
-    let at = traits.find_index({ t => t.key == p.key })
-    let .Some(i) = at else {
-        if traits.len() >= MAX_TRAITS { return false }
-        traits.push(Trait { key: p.key.clone(), value: p.value.clone(), ts, once })
-        diffs.push(Diff { key: p.key.clone(), old: .None, new: .Some(p.value.clone()) })
+/// False when there is no room for it. What the property was before then stays.
+priv fn put_trait(mut p: Person, mut diffs: Vec<Diff>, mut near: u64, x: core.Prop, ts: i64, once: bool) -> bool {
+    let size = trait_size(x.key, x.value)
+    let .Some(i) = trait_at(p.traits, x.key, near) else {
+        if p.traits.len() >= MAX_TRAITS || p.size + size > MAX_TRAIT_BYTES { return false }
+        p.traits.push(Trait { key: x.key.clone(), value: x.value.clone(), ts, once })
+        p.size += size
+        p.dirty = true
+        near = p.traits.len()
+        diffs.push(Diff { key: x.key.clone(), old: .None, new: .Some(x.value.clone()) })
         return true
     }
-    let had_once = traits[i].once
-    let wins = if once { had_once && ts < traits[i].ts } else { had_once || ts >= traits[i].ts }
+    near = i + 1
+    let had_once = p.traits[i].once
+    let wins = if once { had_once && ts < p.traits[i].ts } else { had_once || ts >= p.traits[i].ts }
     if !wins { return true }
-    if traits[i].value != p.value { diffs.push(Diff { key: p.key.clone(), old: .Some(traits[i].value.clone()), new: .Some(p.value.clone()) }) }
-    traits[i] = Trait { key: p.key.clone(), value: p.value.clone(), ts, once }
+    if p.traits[i].value != x.value {
+        let was = trait_size(x.key, p.traits[i].value)
+        if size > was && p.size - was + size > MAX_TRAIT_BYTES { return false }
+        p.size = p.size - was + size
+        diffs.push(Diff { key: x.key.clone(), old: .Some(p.traits[i].value.clone()), new: .Some(x.value.clone()) })
+        p.traits[i].value = x.value.clone()
+    }
+    // The time decides which change wins later, so it is kept even when the value is the same.
+    p.dirty = p.dirty || !diffs.is_empty() || p.traits[i].ts != ts || had_once != once
+    p.traits[i].ts = ts
+    p.traits[i].once = once
     true
 }
 
@@ -87,23 +136,58 @@ priv fn change_mark(change: core.Change) -> u64 {
 }
 
 priv fn load_owner(mut c: Conn, sql: str, row: i64) -> Person needs { std.sys.Fs } fails { core.Error } {
-    let traits = match conn_first(mut c, sql, [int(row)])? { .Some(r) => read_traits(as_bytes(r[0]))?, .None => [] }
-    Person { traits, mark: 0, marked: std.i64.MIN }
+    person_of(match conn_first(mut c, sql, [int(row)])? { .Some(r) => read_traits(as_bytes(r[0]))?, .None => [] })
 }
 
+priv const PERSON_PROPS: str = "SELECT props FROM person WHERE id=?"
+priv const GROUP_PROPS: str = "SELECT props FROM grp WHERE id=?"
+
 priv fn person_traits(mut c: Conn, mut b: Book, person: u32) -> Vec<Trait> needs { std.sys.Fs } fails { core.Error } {
-    if !b.persons.contains(person) { put_owner(mut b.persons, mut b.traits, person, load_owner(mut c, "SELECT props FROM person WHERE id=?", first_row(b.dataset, person))?) }
+    if !b.persons.contains(person) { put_owner(mut b.persons, mut b.traits, person, load_owner(mut c, PERSON_PROPS, first_row(b.dataset, person))?) }
     match b.persons.get_view(person) { .Some(p) => p.traits.clone(), .None => [] }
 }
 
+/// Gives a person these properties, written with the next `save_owners`.
+priv fn set_traits(mut b: Book, person: u32, move traits: Vec<Trait>, ts: i64) {
+    let p = person_of(traits)
+    p.dirty = true
+    p.updated = ts
+    b.dirty_people.push(person)
+    put_owner(mut b.persons, mut b.traits, person, move p)
+}
+
+/// The same, written now.
 priv fn save_person(mut c: Conn, mut b: Book, person: u32, traits: Vec<Trait>, ts: i64) needs { std.sys.Fs } fails { core.Error } {
-    let _ = conn_run(mut c, "INSERT INTO person(id,props,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET props=excluded.props, updated=max(updated, excluded.updated)", [int(first_row(b.dataset, person)), blob(trait_bytes(traits)), int(ts)])?
-    put_owner(mut b.persons, mut b.traits, person, Person { traits: traits.clone(), mark: 0, marked: std.i64.MIN })
+    set_traits(mut b, person, traits.clone(), ts)
+    save_owners(mut c, mut b)?
 }
 
 priv fn drop_person(mut c: Conn, mut b: Book, person: u32) needs { std.sys.Fs } fails { core.Error } {
     let _ = conn_run(mut c, "DELETE FROM person WHERE id=?", [int(first_row(b.dataset, person))])?
     drop_owner(mut b.persons, mut b.traits, person)
+}
+
+/// Writes the people and groups whose properties changed, each one once.
+priv fn save_owners(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.Error } {
+    for id in b.dirty_people {
+        // Dropped since, or written already because it is in the list twice.
+        let .Some(p) = b.persons.get_view(id) else { continue }
+        if !p.dirty { continue }
+        let _ = conn_run(mut c, "INSERT INTO person(id,props,updated) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET props=excluded.props, updated=max(updated, excluded.updated)", [int(first_row(b.dataset, id)), blob(trait_bytes(p.traits)), int(p.updated)])?
+        set_clean(mut b.persons, id)
+    }
+    for id in b.dirty_groups {
+        let .Some(p) = b.group_props.get_view(id) else { continue }
+        if !p.dirty { continue }
+        let _ = conn_run(mut c, "UPDATE grp SET props=?, updated=max(updated, ?) WHERE id=?", [blob(trait_bytes(p.traits)), int(p.updated), int(first_row(b.dataset, id))])?
+        set_clean(mut b.group_props, id)
+    }
+    b.dirty_people.clear()
+    b.dirty_groups.clear()
+}
+
+priv fn set_clean(mut owners: Map<u32, Person>, id: u32) {
+    if owners.index_of_opt(id) is .Some(at) { owners.with_value_mut(at) { mut x => x.dirty = false } }
 }
 
 /// Whether the owner's last change was this one, less than an hour before.
@@ -114,24 +198,29 @@ priv fn is_repeat(owners: Map<u32, Person>, id: u32, mark: u64, ts: i64) -> bool
     }
 }
 
-priv fn set_mark(mut owners: Map<u32, Person>, id: u32, mark: u64, ts: i64) {
-    if owners.index_of_opt(id) is .Some(at) {
-        owners.with_value_mut(at) { mut x => x.mark = mark }
-        owners.with_value_mut(at) { mut x => x.marked = ts }
+/// Changes the properties of one owner where they are, without a copy. Answers what changed and how many did not
+/// fit. `sql` finds them in the file, and `dirty` gets the owner when it has to be written.
+priv fn change_owner(mut c: Conn, mut owners: Map<u32, Person>, mut sum: u64, mut dirty: Vec<u32>, sql: str, dataset: u32, id: u32, change: core.Change, ts: i64) -> (Vec<Diff>, u64) needs { std.sys.Fs } fails { core.Error } {
+    let mark = change_mark(change)
+    if is_repeat(owners, id, mark, ts) { return ([], 0) }
+    let p = match move take_owner(mut owners, mut sum, id) { .Some(p) => p, .None => load_owner(mut c, sql, first_row(dataset, id))? }
+    let was = p.dirty
+    let (diffs, over) = apply_change(mut p, change, ts)
+    p.mark = mark
+    p.marked = ts
+    if p.dirty {
+        p.updated = std.num.max(p.updated, ts)
+        if !was { dirty.push(id) }
     }
+    put_owner(mut owners, mut sum, id, move p)
+    (diffs, over)
 }
 
 /// What an event says about its person.
 priv fn change_person(mut c: Conn, mut b: Book, mut f: Folk, person: u32, change: core.Change, ts: i64) needs { std.sys.Fs } fails { core.Error } {
     if change.set.is_empty() && change.set_once.is_empty() && change.unset.is_empty() { return }
-    let mark = change_mark(change)
-    if is_repeat(b.persons, person, mark, ts) { return }
-    let traits = person_traits(mut c, mut b, person)?
-    let before = traits.clone()
-    let (diffs, over) = apply_change(mut traits, change, ts)
-    if over > 0 { count_in(mut f.counts, b.dataset, "person property dropped: over $MAX_TRAITS", over) }
-    if traits != before { save_person(mut c, mut b, person, traits, ts)? }
-    set_mark(mut b.persons, person, mark, ts)
+    let (diffs, over) = change_owner(mut c, mut b.persons, mut b.traits, mut b.dirty_people, PERSON_PROPS, b.dataset, person, change, ts)?
+    if over > 0 { count_in(mut f.counts, b.dataset, "person $TRAITS_OVER", over) }
     save_diffs(mut c, b.dataset, OWNER_PERSON, person, diffs, ts)?
 }
 
@@ -203,14 +292,7 @@ priv fn group_of(mut c: Conn, mut b: Book, mut f: Folk, g: core.GroupKey, ts: i6
 priv fn change_group(mut c: Conn, mut b: Book, mut f: Folk, group: core.GroupKey, change: core.Change, ts: i64) needs { std.sys.Fs } fails { core.Error } {
     let .Some(found) = group_of(mut c, mut b, mut f, group, ts)? else { return }
     let id = found.1
-    let mark = change_mark(change)
-    if is_repeat(b.group_props, id, mark, ts) { return }
-    let row = first_row(b.dataset, id)
-    if !b.group_props.contains(id) { put_owner(mut b.group_props, mut b.traits, id, load_owner(mut c, "SELECT props FROM grp WHERE id=?", row)?) }
-    let traits = match b.group_props.get_view(id) { .Some(p) => p.traits.clone(), .None => [] }
-    let (diffs, over) = apply_change(mut traits, change, ts)
-    if over > 0 { count_in(mut f.counts, b.dataset, "group property dropped: over $MAX_TRAITS", over) }
-    let _ = conn_run(mut c, "UPDATE grp SET props=?, updated=max(updated, ?) WHERE id=?", [blob(trait_bytes(traits)), int(ts), int(row)])?
-    put_owner(mut b.group_props, mut b.traits, id, Person { traits, mark, marked: ts })
+    let (diffs, over) = change_owner(mut c, mut b.group_props, mut b.traits, mut b.dirty_groups, GROUP_PROPS, b.dataset, id, change, ts)?
+    if over > 0 { count_in(mut f.counts, b.dataset, "group $TRAITS_OVER", over) }
     save_diffs(mut c, b.dataset, OWNER_GROUP, id, diffs, ts)?
 }

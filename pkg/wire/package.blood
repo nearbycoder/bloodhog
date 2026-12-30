@@ -1,5 +1,6 @@
 Package {
     name: "wire"
     caps: []
+    test_caps: [.Clock]
     deps: [Dep { name: "core" }, Dep { name: "brotli", source: .Blood }]
 }

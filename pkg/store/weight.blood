@@ -43,9 +43,13 @@ priv fn put_owner(mut owners: Map<u32, Person>, mut sum: u64, id: u32, move p: P
     owners.insert(id, move p)
 }
 
-priv fn drop_owner(mut owners: Map<u32, Person>, mut sum: u64, id: u32) {
-    if owners.get_view(id) is .Some(old) { sum -= person_cost(old) }
-    let _ = owners.remove(id)
+priv fn drop_owner(mut owners: Map<u32, Person>, mut sum: u64, id: u32) { let _ = take_owner(mut owners, mut sum, id) }
+
+/// The owner itself, to be changed and put back.
+priv fn take_owner(mut owners: Map<u32, Person>, mut sum: u64, id: u32) -> Option<Person> {
+    let got = owners.remove(id)
+    if got is .Some(p) { sum -= person_cost(p) }
+    move got
 }
 
 priv fn put_visit(mut b: Book, id: u64, move h: Held) {
@@ -58,9 +62,10 @@ priv fn put_visit_at(mut b: Book, name: str, id: u64) {
     b.visit_at.insert(name.clone(), id)
 }
 
-/// Properties are written as soon as they change, so they can be forgotten at any time. One small event can bring in
-/// megabytes of them.
-priv fn forget_traits(mut b: Book) {
+/// Writes the properties that changed and forgets them all, which is safe at any time. One small event can bring in
+/// as many of them as a large one.
+priv fn forget_traits(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.Error } {
+    save_owners(mut c, mut b)?
     b.persons = Map.new()
     b.group_props = Map.new()
     b.traits = 0

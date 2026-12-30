@@ -54,7 +54,7 @@ priv fn is_larger(mut c: Conn, dataset: u32, x: u32, y: u32) -> bool needs { std
 }
 
 /// Makes one person of `other` and `me`, and stores what is needed to undo it. Where both have a property, that
-/// of `me` wins.
+/// of `me` wins. What is over the limits comes back with `Store.unmerge`.
 priv fn join_people(mut c: Conn, mut b: Book, mut f: Folk, other: u32, me: u32, ts: i64) needs { std.sys.Fs } fails { core.Error } {
     save_actors(mut c, mut b, mut f)?
     let known = is_user(mut c, mut b, mut f, other)? || is_user(mut c, mut b, mut f, me)?
@@ -66,14 +66,27 @@ priv fn join_people(mut c: Conn, mut b: Book, mut f: Folk, other: u32, me: u32, 
     let mine = if kept == me { had.clone() } else { old.clone() }
     let traits = mine.clone()
     let hid: Vec<Trait> = []
-    for t in if kept == me { old.clone() } else { had.clone() } { if mine.any({ x => x.key == t.key }) { hid.push(t.clone()) } else { traits.push(t.clone()) } }
+    let size = traits_size(traits)
+    let over: u64 = 0
+    for t in if kept == me { old.clone() } else { had.clone() } {
+        if mine.any({ x => x.key == t.key }) {
+            hid.push(t.clone())
+        } else if traits.len() >= MAX_TRAITS || size + trait_size(t.key, t.value) > MAX_TRAIT_BYTES {
+            over += 1
+            hid.push(t.clone())
+        } else {
+            size += trait_size(t.key, t.value)
+            traits.push(t.clone())
+        }
+    }
+    if over > 0 { count_in(mut f.counts, b.dataset, "person $TRAITS_OVER", over) }
     // What goes with `gone` is stored whole, so only what `kept` loses has to be written down.
     if kept == me { hid.clear() }
     // Earlier merges into `gone` can still be undone: what they moved is with `kept` now.
     for m in open_merges(mut c, b.dataset, gone)? { let _ = conn_run(mut c, "UPDATE merge SET kept=? WHERE id=?", [int(kept.to_i64()), int(m)])? }
     let _ = conn_run(mut c, "INSERT INTO merge(dataset,gone,kept,ids,props,hid,at) VALUES(?,?,?,?,?,?,?)", [int(b.dataset.to_i64()), int(gone.to_i64()), int(kept.to_i64()), blob(id_bytes(ids)), blob(trait_bytes(old)), blob(trait_bytes(hid)), int(ts)])?
     for x in apart_from(mut c, b.dataset, gone)? { keep_apart(mut c, b.dataset, kept, x)? }
-    if traits != had { save_person(mut c, mut b, kept, traits, ts)? }
+    if traits != had { set_traits(mut b, kept, traits, ts) }
     drop_person(mut c, mut b, gone)?
     b.users.insert(kept, known)
     let _ = b.users.remove(gone)

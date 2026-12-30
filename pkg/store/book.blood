@@ -21,9 +21,14 @@ priv struct Trait { key: str, value: core.Value, ts: i64, once: bool }
 
 priv struct Person {
     traits: Vec<Trait>
+    /// See `MAX_TRAIT_BYTES`.
+    size: u64
     /// The last change and when it was applied: clients repeat the same one with every event.
     mark: u64
     marked: i64
+    /// Changed since it was written, and the latest time of such a change.
+    dirty: bool
+    updated: i64
 }
 
 priv struct Book {
@@ -49,6 +54,8 @@ priv struct Book {
     users: Map<u32, bool>
     groups: std.SecureMap<str, GroupInfo>
     group_props: Map<u32, Person>
+    dirty_people: Vec<u32>
+    dirty_groups: Vec<u32>
     visits: Map<u64, Held>
     visit_at: std.SecureMap<str, u64>
     dirty_visits: Vec<u64>
@@ -92,6 +99,8 @@ priv fn load_book(mut c: Conn, dataset: u32, sip: std.crypto.SipKey) -> Book nee
         users: Map.new(),
         groups: std.SecureMap.with_key<str, GroupInfo>(sip),
         group_props: Map.new(),
+        dirty_people: [],
+        dirty_groups: [],
         visits: Map.new(),
         visit_at: std.SecureMap.with_key<str, u64>(sip),
         dirty_visits: [],
@@ -204,6 +213,7 @@ priv fn save_book(mut c: Conn, mut b: Book) needs { std.sys.Fs } fails { core.Er
         let _ = conn_run(mut c, "INSERT INTO prop(id,text,first_ts,last_ts,kinds) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET first_ts=excluded.first_ts, last_ts=excluded.last_ts, kinds=excluded.kinds", [int(first_row(b.dataset, i.to_u32() + 1)), text(b.props[i].text), int(b.props[i].first), int(b.props[i].last), int(b.props[i].kinds.to_i64())])?
         b.props[i].dirty = false
     }
+    save_owners(mut c, mut b)?
     save_visits(mut c, mut b)?
     if b.moved {
         let _ = conn_run(mut c, "UPDATE dataset SET next_id=?, next_session=? WHERE id=?", [int(b.next_id.to_i64()), uint(b.next_session), int(b.dataset.to_i64())])?
