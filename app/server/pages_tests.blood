@@ -53,6 +53,21 @@ test "without a session a page leads to the sign-in and back, and a part of a pa
     }
 }
 
+test "a range that starts in a wrong century is named, and the server lives on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        for from in ["99999d", "9999w", "0202-12-01", "0001-01-01", "0001-01-01T00%3A00%3A00Z", "1969-12-01"] {
+            let res = play(app, [page_get("/sites/shop?from=$from", k.cookie), page_get("/sites/shop?from=$from&to=1980-01-01&env=dev", k.cookie), page_get("/sites/shop", k.cookie)])?
+            assert statuses(res) == [400, 400, 200]
+            // Such a time of day cannot be read at all.
+            assert body_of(res[0]).contains(if from.contains("T") { "annot read from" } else { "he range starts before 1970" })
+        }
+        assert statuses(play(app, [page_get("/sites/shop?from=1970-01-01", k.cookie)])?)[0] < 500
+    }
+}
+
 test "a page may load nothing from elsewhere, is not kept, and cannot be framed" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
         let app = open_app(test_config())?
