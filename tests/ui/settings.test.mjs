@@ -106,6 +106,33 @@ test('a goal is added, gets another name, is removed and put back', async () => 
   clean(page)
 })
 
+test('a key is replaced only after a question that can be read', async () => {
+  for (const width of [1440, 320]) {
+    await page.look({ width })
+    await page.go(s.url + KITE)
+    const old = await page.text('#key-dev-public code')
+    await page.after(() => page.run(`document.querySelector('[aria-label="Replace the public key of Development"]').click()`))
+    assert.ok(await page.run(`document.querySelector('#key-dev-public .quest').clientWidth > Math.min(400, innerWidth * .7)`), `room for the question at ${width}`)
+    assert.equal(await page.text('#key-dev-public code'), old, 'nothing has changed yet')
+    await page.after(() => page.click('#key-dev-public .quest .button'))
+    assert.match(await page.text('#key-dev-public'), /The new key works/)
+    assert.notEqual(await page.text('#key-dev-public code'), old)
+  }
+  await page.look()
+  clean(page)
+})
+
+test('a wrong password is said at the field it was typed into', async () => {
+  await page.go(`${s.url}/settings/account?open=password`)
+  await page.fill('#f-password-current', 'not my password')
+  await page.fill('#f-password-password', 'a new long password')
+  await page.after(() => page.click('#password .button'))
+  assert.match(await page.text('#password .err'), /current password is wrong/)
+  await page.until(`document.activeElement.id === 'f-password-current'`)
+  assert.deepEqual(await page.run(`[...document.querySelectorAll('#password input[type=password]')].map(e => e.value)`), ['', ''])
+  page.problems.length = 0
+})
+
 test('a name that another goal has is refused', async () => {
   await page.go(`${s.url}/sites/fieldnotes/settings?open=goal-new`)
   await page.fill('#f-goal-new-goal', 'signup')
