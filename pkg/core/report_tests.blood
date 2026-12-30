@@ -82,6 +82,16 @@ test "retention leaves unfinished periods empty and weighs the average" {
     assert b.to_text().ends_with("site|size|d1|d7\nshop|405|25%|0%")
 }
 
+test "a period that only groups of nobody have finished is empty, not 0%" {
+    // The site is two weeks old and the range is longer.
+    let g = CohortGroup { key: .All, rows: [
+        CohortRow { label: "2026-10-01", partial: false, size: 0, kept: [.Some(0), .Some(0), .Some(0)] },
+        CohortRow { label: "2026-11-01", partial: false, size: 40, kept: [.Some(10), .Some(0), .None] },
+        CohortRow { label: "2026-12-01", partial: true, size: 7, kept: [.None, .None, .None] },
+    ] }
+    assert g.kept(0) == .Some((10, 40)) && g.kept(1) == .Some((0, 40)) && g.kept(2) == .None && g.kept(3) == .None
+}
+
 test "visits show averages for each session and a conversion rate" {
     let one = Visit { visitors: 10, views: 30, sessions: 20, bounced: 5, duration_ms: 600_000, engaged_ms: 90_000, converted: 2 }
     let v = Visits { buckets: [], rows: [VisitRow { key: .Is("/"), now: one, before: .Some(Visit { visitors: 8 }) }, VisitRow { key: .Is("/new"), now: Visit {} }], total: VisitRow { key: .All, now: one }, goal: .Some("@signup") }

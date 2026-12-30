@@ -2,6 +2,8 @@
 namespace ui
 
 pub const LIVE_MINUTES: i64 = 30
+/// Rows of each list. The panel is next to others and is read at a glance.
+priv const LIVE_ROWS: u64 = 5
 
 pub struct Live {
     pub mode: core.IdMode
@@ -16,7 +18,7 @@ pub struct Live {
 
 pub fn live_questions(slug: str, mode: core.IdMode, env: core.Env, now: i64) -> Vec<(Ask, core.Query)> {
     let blind = mode is .Views
-    let base = core.Query { kind: .Trend, sites: [slug.clone()], env, from: moment(now - LIVE_MINUTES * 60_000), interval: .Total, limit: 5 }
+    let base = core.Query { kind: .Trend, sites: [slug.clone()], env, from: moment(now - LIVE_MINUTES * 60_000), interval: .Total, limit: LIVE_ROWS }
     let out: Vec<(Ask, core.Query)> = [
         (.Events, core.Query { measure: "events", by: .Some("event"), ..base.clone() }),
         (.Pages, core.Query { kind: .Web, by: .Some("page"), ..base.clone() }),
@@ -32,7 +34,7 @@ pub fn live_html(l: Live) -> str {
         let views: u64 = match visits_of(l.answers.get(.Pages)) { .Some(x) => x.total.now.views, .None => 0 }
         // Visitors whose address did not arrive are only views.
         let blind = l.mode is .Views || (count_people == 0.0 && views > 0)
-        let all = event_rows(trend_of(l.answers.get(.Events)))
+        let all = event_rows(trend_of(l.answers.get(.Events)), LIVE_ROWS)
         let (pages, _) = rows_of(l.answers.get(.Pages), blind)
         let count = if blind { views } else { count_people.to_u64() }
         if l.answers.error(.Events) is .Some(e) {
@@ -55,6 +57,7 @@ pub fn live_html(l: Live) -> str {
         v.div(class: "pair") { v =>
             event_table(mut v, all, "Event")
             let seen = [(slice_text(r.key, "Without a page"), r.count) for r in pages if r.count > 0]
+            seen.truncate(LIVE_ROWS)
             if !seen.is_empty() { event_table(mut v, seen, "Page") }
         }
         match l.raw {

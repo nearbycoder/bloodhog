@@ -16,6 +16,50 @@ test "several reports run at once and a refused one costs only itself" {
     }
 }
 
+test "splits of a page are read together and answer like each alone, also with little memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let d = Desk.new(Limits {}, "")?
+        fill(d, s)?
+        let list: Vec<core.Event> = []
+        for i in 0..2_000 {
+            let e = event(100 + i, if i % 9 == 0 { "sign_up" } else { "$$pageview" }, "w${i % 700}", NOON - 60_000 - i.to_i64() * 1_000)
+            e.country = ["DE", "US", "BR"][i % 3].clone()
+            list.push(e)
+        }
+        put(s, dataset_of(s.catalog(), "shop", .Prod)?.id, list)?
+        let q = core.Query { kind: .Web, sites: ["shop"], from: "7d", events: ["@convert"] }
+        // With other questions between them, one that is refused, and one that may not be asked.
+        let asked: Vec<core.Query> = [
+            core.Query { by: .Some("country"), ..q.clone() },
+            core.Query { kind: .Trend, events: [], ..q.clone() },
+            core.Query { by: .Some("page"), ..q.clone() },
+            core.Query { by: .Some("nonsense"), ..q.clone() },
+            core.Query { by: .Some("channel"), ..q.clone() },
+            core.Query { by: .Some("person.plan"), ..q.clone() },
+        ]
+        let few: u64 = 0
+        for kb in [262_144u64, 1_300, 1_200, 1_150, 1_100, 1_000, 900, 800, 700, 100] {
+            let desk = Desk.new(Limits { memory: kb * 1_024 }, "")?
+            let got = desk.query_reports(s, admin(), asked)?
+            assert got.len() == asked.len() && code_of(got[3]) == "bad_argument"
+            for i in 0..asked.len() {
+                let alone = desk.query_reports(s, admin(), [asked[i].clone()])?
+                assert code_of(got[i]) == code_of(alone[0])
+                if got[i] is .Ok(a) && alone[0] is .Ok(b) { assert a.data == b.data && a.about.notes == b.about.notes }
+                if code_of(got[i]) == "too_expensive" { few += 1 }
+            }
+            if kb == 262_144 {
+                assert got[2] is .Ok(r) && r.data is .Visits(v) && v.values > core.MAX_GROUPS && v.rows.len() == core.MAX_GROUPS
+            }
+        }
+        assert few > 0
+        let agents = d.query_reports(s, agent([.Slug("shop")]), asked)?
+        assert [code_of(r) for r in agents] == ["ok", "ok", "ok", "bad_argument", "ok", "forbidden"]
+    }
+}
+
 test "a reader sees only their sites, and archived ones only when asked" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let s = open_world()?

@@ -175,7 +175,7 @@ priv fn retention_table(r: Retention, p: Plan) -> Table {
             out.rows.push(row)
         }
     }
-    out.notes.push("an empty cell is a period that is not over yet. Averages are weighted and use finished periods only")
+    out.notes.push("an empty cell is a period that is not over yet, or a cohort of nobody. Averages are weighted and use finished periods only")
     if p.by is .Some(_) { out.notes.push("leave by out and name one site to see each cohort") }
     out
 }

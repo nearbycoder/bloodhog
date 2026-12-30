@@ -12,10 +12,10 @@ const GOALS = Array.from({ length: 12 }, (_, i) => `goal_${String(i + 1).padStar
 
 let b, s, page
 
-/** `n` events of as many visitors, all within the last hours. */
-async function send(key, events) {
+/** Events a second apart, the newest `ago` milliseconds old. */
+async function send(key, events, ago = 3_600_000) {
   const batch = events.map(([event, properties = {}, who = 'visitor-1'], i) => ({
-    event, properties, distinct_id: who, session_id: `session-of-${who}`, source: 'web', timestamp: new Date(Date.now() - 3_600_000 - i * 1_000).toISOString(),
+    event, properties, distinct_id: who, session_id: `session-of-${who}`, source: 'web', timestamp: new Date(Date.now() - ago - i * 1_000).toISOString(),
   }))
   const r = await s.post('/v1/events', { batch }, { authorization: `Bearer ${key}` })
   const said = await r.json()
@@ -133,6 +133,49 @@ test('how many more there are and the link to a report stand on lines of their o
     assert.ok(link)
     assert.match(events.text, /^and \d+ more$/)
     assert.ok(link.top >= events.bottom, `the link starts at ${link.top}, the count ends at ${events.bottom}, at ${width}`)
+  })
+})
+
+test('a list shows its ten largest rows and says how many more there are, the live panel its five', async () => {
+  await page.go(`${s.url}/sites/big-shop`)
+  const lists = await page.run(`[...document.querySelectorAll('.tab, .live-panel .pair > *')].map(e => ({
+    head: e.querySelector('thead th')?.textContent, rows: e.querySelectorAll('tbody tr').length, more: e.querySelector('.more')?.textContent ?? '', live: !!e.closest('.live-panel') }))`)
+  const pages = lists.find(x => x.head === 'Page' && !x.live)
+  assert.deepEqual([pages.rows, pages.more], [10, 'and 8 more'], '18 pages were seen')
+  for (const x of lists) assert.ok(x.rows <= (x.live ? 5 : 10), JSON.stringify(x))
+  // The same for what came in just now.
+  const key = await s.site('busy-now', { id_mode: 'views' })
+  await send(key, Array.from({ length: 24 }, (_, i) => [i % 2 ? `now_${i}` : '$pageview', { $current_url: `https://now.example/page-${i}` }]), 60_000)
+  await page.go(`${s.url}/sites/busy-now`)
+  assert.deepEqual(await page.run(`[...document.querySelectorAll('.live-panel .list')].map(e => e.querySelectorAll('tbody tr').length)`), [5, 5])
+  assert.deepEqual(page.problems.splice(0), [])
+})
+
+test('a number in a list is never cut, however large it is', async () => {
+  // Sending millions of events takes too long here, so the numbers of a real page are made larger.
+  const grow = `(() => {
+    for (const e of document.querySelectorAll('.list tbody td')) {
+      const at = e.cellIndex, goals = e.closest('.goals')
+      if (goals && at === 2) e.textContent = '▲ 12,345.6%'
+      else if (e.matches('.of')) e.textContent = 'of 12,106,601'
+      else if (e.matches('.soft')) e.textContent = '100.0%'
+      else e.textContent = at === 1 ? '12,106,601' : '1,087,306'
+    }
+    return [...document.querySelectorAll('.list')].filter(e => e.getClientRects().length).flatMap(t => {
+      const box = t.parentElement.getBoundingClientRect(), bad = []
+      for (const row of t.tBodies[0].rows) for (const cell of row.cells) {
+        const r = document.createRange(), c = cell.getBoundingClientRect()
+        if (cell.tagName === 'TH') { if (c.width < 40) bad.push('a name has ' + Math.round(c.width) + ' px'); continue }
+        r.selectNodeContents(cell)
+        const text = r.getBoundingClientRect()
+        if (text.left < c.left - 0.5 || text.right > c.right + 0.5 || text.right > box.right + 0.5 || cell.scrollWidth > cell.clientWidth) bad.push(cell.textContent + ' is cut')
+      }
+      return bad.slice(0, 2)
+    })
+  })()`
+  await atEach([...WIDTHS, 1101, 360, 320], '/sites/big-shop', async width => {
+    assert.deepEqual(await page.run(grow), [], `at ${width}`)
+    assert.deepEqual(await page.run(STICKS_OUT), [], `at ${width}`)
   })
 })
 

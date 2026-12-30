@@ -143,19 +143,18 @@ pub struct Retention {
 }
 
 /// Actors kept in period number `at`, and the size of the cohorts that have finished it. Weighted, so
-/// a small cohort counts little. `.None` when no cohort has finished it.
+/// a small cohort counts little. `.None` when no cohort with anybody in it has finished it: periods from before the
+/// first event are over too, and 0 of nobody is no answer.
 pub fn CohortGroup.kept(g: CohortGroup, at: u64) -> Option<(u64, u64)> {
     let kept: u64 = 0
     let size: u64 = 0
-    let any = false
     for row in g.rows {
         if at < row.kept.len() && row.kept[at] is .Some(n) {
             kept += n
             size += row.size
-            any = true
         }
     }
-    if any { .Some((kept, size)) } else { .None }
+    if size == 0 { .None } else { .Some((kept, size)) }
 }
 
 /// Sums over sessions, so averages of any set of rows stay exact.

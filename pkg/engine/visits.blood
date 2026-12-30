@@ -43,18 +43,25 @@ struct Visits {
     /// Visits of each person in order of time: those of person `p` are `order[heads[p]..heads[p + 1]]`.
     order: Vec<u32>
     heads: Vec<u32>
+    /// By `row_key` of a piece's first row, for those who asked for it.
+    traces: Map<u64, Trace>
+    traced: u64
 }
+
+/// Which visit each event of a piece belongs to, plus 1, from row `from` on. Later passes over the same events need not
+/// read the ids again, which is most of the work where every page load has one of its own.
+priv struct Trace { from: u64, visits: Vec<u32> }
 
 priv fn new_fact(column: core.Column) -> Fact { Fact { column, codes: [], at: [] } }
 
 fn Visits.none() -> Visits { new_visits([], 0) }
 
 priv fn new_visits(facts: Vec<core.Column>, seed: u64) -> Visits {
-    Visits { index: Index.new(), stays: [], facts: [new_fact(c) for c in facts], words: Words.new(seed), first_view: new_fact(.Landing), order: [], heads: [] }
+    Visits { index: Index.new(), stays: [], facts: [new_fact(c) for c in facts], words: Words.new(seed), first_view: new_fact(.Landing), order: [], heads: [], traces: Map.new(), traced: 0 }
 }
 
 fn Visits.size(v: Visits) -> u64 {
-    v.index.size() + v.stays.len() * (72 + 12 * (v.facts.len() + 1)) + v.words.size() + v.order.len() * 4 + v.heads.len() * 4
+    v.index.size() + v.stays.len() * (72 + 12 * (v.facts.len() + 1)) + v.words.size() + (v.order.len() + v.heads.len() + v.traced) * 4
 }
 
 /// The visit columns a plan reads: its filters, those of its goals and, for `by`, one more.
@@ -165,6 +172,24 @@ priv const BATCH_BYTES: u64 = 640
 
 priv fn day_back(end: i64, ts: i64, day: i64, days: u64) -> u64 { if ts >= end { 0 } else { std.num.min(((end - 1 - ts) / day).to_u64(), days + 1) } }
 
+/// Puts the visit of every selected row into `r.who`: `NOBODY` where it has none, or none of these.
+priv fn read_own(mut r: Reader, ask: Ask, part: Part, v: Visits) needs { Shelf } fails { core.Error } {
+    r.who.clear()
+    if v.traces.get_view(row_key(r.piece, 0)) is .Some(t) {
+        for row in r.pick {
+            let at = row.to_u64().wrapping_sub(t.from)
+            r.who.push(if at < t.visits.len() && t.visits[at] != 0 { t.visits[at] - 1 } else { NOBODY })
+        }
+        return
+    }
+    load_visit_columns(mut r, ask, part)?
+    let of = visit_lanes(r)
+    for row in r.pick {
+        let id = visit_id(part, r.lanes, of, row.to_u64())
+        r.who.push(if id != 0 && v.index.find(id) is .Some(at) { at.to_u32() } else { NOBODY })
+    }
+}
+
 /// The event's own visit, or else the last one its person began before it.
 priv fn visit_of(v: Visits, part: Part, lanes: Vec<Lane>, of: VisitLanes, row: u64) -> Option<u64> fails { core.Error } {
     let id = visit_id(part, lanes, of, row)
@@ -189,8 +214,9 @@ fn Visits.last_of(v: Visits, person: u64, ts: i64) -> Option<u64> {
 }
 
 /// Reads the visits that began in `[from, to)`. Their events may lie a day further out on both sides, the
-/// longest a visit can last. Visits that began earlier or later are there too but may be cut short.
-priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>, tell: Option<core.Range> = .None, batch: Batch = Batch { from: 0, to: 0, until: std.i64.MAX }) -> Visits needs { Shelf } fails { core.Error } {
+/// longest a visit can last. Visits that began earlier or later are there too but may be cut short. `trace` keeps which
+/// visit each event belongs to, for `read_own`.
+priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, facts: Vec<core.Column>, tell: Option<core.Range> = .None, batch: Batch = Batch { from: 0, to: 0, until: std.i64.MAX }, trace: bool = false) -> Visits needs { Shelf } fails { core.Error } {
     let v = new_visits(facts, ask.seed)
     let s = plain_scan(part, from - core.SESSION_MAX_MS, to + core.SESSION_MAX_MS, ask.plan.traffic)
     s.tell = tell
@@ -206,17 +232,26 @@ priv fn read_visits(mut r: Reader, ask: Ask, part: Part, from: i64, to: i64, fac
         let of = visit_lanes(r)
         rows.clear()
         let kept: u64 = 0
+        // A share of a very busy day would keep a place for the events of all shares.
+        let keep = trace && batch.of == 1
+        let path = Trace { from: r.pick[0].to_u64(), visits: [] }
+        if keep { path.visits = Vec.filled<u32>((r.pick[r.pick.len() - 1] - r.pick[0]).to_u64() + 1, 0) }
         for i in 0..r.pick.len() {
             let id = visit_id(part, r.lanes, of, r.pick[i].to_u64())
             if id == 0 || (batch.of > 1 && (std.rand.splitmix_mix(id) >> 32) % batch.of != batch.share) { continue }
             r.pick[kept] = r.pick[i]
             kept += 1
             let at = v.index.add(id)
+            if keep { path.visits[r.pick[kept - 1].to_u64() - path.from] = at.to_u32() + 1 }
             if !views && id & LOOSE != 0 && id_at(r.lanes[of.session], r.pick[i].to_u64()) == 0 { loose.push(at) }
             rows.push(at.to_u32())
         }
         r.pick.truncate(kept)
         r.mask.truncate(kept)
+        if keep {
+            v.traced += path.visits.len()
+            v.traces.insert(row_key(piece, 0), move path)
+        }
         grow_visits(mut v)
         for at in loose { v.stays[at].loose = true }
         loose.clear()

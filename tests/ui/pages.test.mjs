@@ -118,6 +118,20 @@ test('a table that goes on beyond its box fades out there, until its end is in v
   for (const x of await page.run(fades)) assert.ok(x.hidden <= 1 && x.right === 0, JSON.stringify(x))
 })
 
+test('retention of everybody is empty for periods that no group has finished', async () => {
+  // Sixty days of traffic in a range of twelve months: most weeks are from before the first event.
+  await page.go(`${s.url}/reports?kind=retention&site=fieldnotes&e=$pageview&interval=week&from=365d`)
+  const [head, all, ...groups] = await page.run(`[...document.querySelector('table.heat').rows].map(r => [...r.cells].map(c => c.textContent.trim()))`)
+  assert.equal(all[0], 'Everybody')
+  assert.ok(groups.length >= 2 && head.length >= 3, 'there is something to weigh')
+  for (let i = 2; i < head.length; i++) {
+    const over = groups.filter(g => /%$/.test(g[i]))
+    assert.ok(over.length, `${head[i]} is there although no group has finished it`)
+    assert.match(all[i], /%$/)
+  }
+  clean(page)
+})
+
 test('every range can be read and pressed on the narrowest phone', async () => {
   for (const width of [390, 375, 360, 320]) {
     await page.look({ width })

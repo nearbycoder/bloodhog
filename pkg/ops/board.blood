@@ -3,22 +3,67 @@
 namespace ops
 
 /// Runs several reports in one slot and one budget of time. One that is refused does not cost the
-/// others. Fails only when nothing could run.
+/// others. Fails only when nothing could run. Reports about visits that differ only in their split are read together,
+/// and list at most `core.MAX_GROUPS` values without a row for the others.
 pub fn Desk.query_reports(d: view Desk, s: view store.Store, who: core.Access, list: Vec<core.Query>) -> Vec<Result<core.Report, core.Error>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     admitted<Vec<Result<core.Report, core.Error>>, core.Error>(d) { t =>
-        let out: Vec<Result<core.Report, core.Error>> = []
-        for q in list { out.push(try { one_report(s, t, who, q)? }) }
+        let plans = [try { asked(s, who, q)? } for q in list]
+        let out: Vec<Result<core.Report, core.Error>> = [Result.Err(core.Error.new(.Internal, "this was not asked", "report this")) for _ in list]
+        let done: Vec<bool> = Vec.filled<bool>(list.len(), false)
+        for i in 0..list.len() {
+            if done[i] { continue }
+            let .Ok(first) = plans[i] else {
+                if plans[i] is .Err(e) { out[i] = .Err(e.clone()) }
+                continue
+            }
+            if !engine.can_share(first.plan, first.plan) {
+                out[i] = try { alone(s, t, first)? }
+                continue
+            }
+            let same = [k for k in i..list.len() if plans[k] is .Ok(p) && engine.can_share(first.plan, p.plan)]
+            let by = [p.plan.by.clone() for k in same if plans[k] is .Ok(p)]
+            let together = try { split_reports(s, t, first, by)? }
+            for n in 0..same.len() {
+                done[same[n]] = true
+                out[same[n]] = match together {
+                    .Ok(all) => .Ok(all[n].clone()),
+                    // Together they can need more memory than each alone.
+                    .Err(e) => if e.code == core.Code.TooExpensive && same.len() > 1 { try { split_reports(s, t, first, [by[n].clone()])?[0].clone() } } else { .Err(e.clone()) },
+                }
+            }
+        }
         out
     }?
 }
 
-priv fn one_report(s: view store.Store, t: Turn, who: core.Access, q: core.Query) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+/// A checked question and where to ask it.
+priv struct Asked { plan: core.Plan, at: Picked }
+
+priv fn asked(s: view store.Store, who: core.Access, q: core.Query) -> Asked needs { std.sys.Clock } fails { core.Error } {
     let plan = q.check(now_ms())?
     need_all(who, plan.scopes())?
     let at = pick(s, who, plan.sites, plan.env)?
-    let r = report(s, t, ids_of(at), plan)?
-    for n in at.notes { r.about.notes.push(n.clone()) }
+    Asked { plan, at }
+}
+
+priv fn alone(s: view store.Store, t: Turn, a: Asked) -> core.Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let r = report(s, t, ids_of(a.at), a.plan)?
+    for n in a.at.notes { r.about.notes.push(n.clone()) }
     r
+}
+
+/// One report for each of `by`, from one pass over the events.
+priv fn split_reports(s: view store.Store, t: Turn, a: Asked, by: Vec<Option<core.Field>>) -> Vec<core.Report> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot(ids_of(a.at), t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, ids_of(a.at), core.Plan { by: .None, ..a.plan.clone() }, t.memory)?
+    ask.rest = false
+    let out = provide { store.StoredShelf(snap) } { engine.run_splits(ask, by)? }
+    for r in mut out {
+        if link_note([p.site.clone() for p in ask.parts], a.plan.events) is .Some(n) { r.about.notes.push(n) }
+        for n in a.at.notes { r.about.notes.push(n.clone()) }
+    }
+    out
 }
 
 /// A site as a list shows it.

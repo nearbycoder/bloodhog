@@ -329,7 +329,7 @@ priv fn funnel_groups(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel)
                             v.text(slice_text(g.key, "Not known"))
                         }
                         for s in g.steps { say(mut v, "td", "", charts.grouped(s.actors)) }
-                        say(mut v, "td", "", if last == 0 { "" } else { charts.Unit.Share.full(share(g.steps[last - 1].actors, g.steps[0].actors)) })
+                        say(mut v, "td", "", if last == 0 { "" } else { rate_text(g.steps[last - 1].actors, g.steps[0].actors) })
                     }
                 }
             }
@@ -341,7 +341,7 @@ priv fn retention_result(mut v: web.View<web.Empty>, x: core.Retention) {
     let unit = match x.interval { .Week => "Week", .Month => "Month", _ => "Day" }
     // Periods that are over for nobody yet have nothing to show.
     let known: u64 = 0
-    for g in x.groups { for c in g.rows { for i in 0..c.kept.len() { if c.kept[i] is .Some(_) { known = std.num.max(known, i + 1) } } } }
+    for g in x.groups { for i in 0..x.periods.len() { if g.kept(i) is .Some(_) { known = i + 1 } } }
     let heads = ["$unit ${x.periods[i]}" for i in 0..std.num.min(known, x.periods.len())]
     for g in x.groups {
         let rows: Vec<charts.Cohort> = []

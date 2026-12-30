@@ -1,0 +1,93 @@
+/// Several splits of the same visits from one pass: the same numbers as one by one, for the price of about one.
+namespace engine
+
+/// Splits by a field that is stored with the events.
+priv const STORED_SPLITS: [str; 12] = ["site", "channel", "landing", "exit", "country", "os", "source", "utm_source", "page", "event", "props.plan", "props.rare"]
+
+priv fn field_of(by: str) -> Option<core.Field> fails { core.Error } { if by.is_empty() { .None } else { .Some(core.Field.parse(by)?) } }
+
+priv fn count_read(n: std.sync.Atomic<u64>) { let _ = n.fetch_add(1, .Relaxed) }
+
+/// Counts what is read from the disk.
+priv layer Shelf.Counted(blobs: view Blobs, reads: view std.sync.Atomic<u64>): Shelf {
+    fn read(segment: u64, column: u32, mut out: std.bytes.Bytes) fails { core.Error } {
+        count_read(reads)
+        let .Some(data) = blobs.held.get_view(blob_key(segment, column)) else { fail core.Error.new(.Corrupt, "no blob", "") }
+        out.push_bytes(data.view_of())
+    }
+    fn check() fails { core.Error } {}
+}
+
+test "splits that are asked together answer what each answers alone" {
+    for seed in 21..25 {
+        let c = new_case(seed, 1200, 3, 45)?
+        let r = std.rand.seeded(seed + 300)
+        for _ in 0..12 {
+            let (from, to) = random_dates(mut r, 45)
+            let q = core.Query {
+                kind: .Web,
+                events: match r.below(5) { 0 => ["@buy"], 1 => ["@mix"], 2 => ["play"], 3 => ["@mail"], _ => [] },
+                where: random_filters(mut r),
+                from,
+                to,
+                compare: if chance(mut r, 40) { .Previous } else { .None },
+            }
+            let views: Vec<u64> = if chance(mut r, 30) { [0, 1, 2] } else if chance(mut r, 50) { [1] } else { [] }
+            let batch = if chance(mut r, 40) { 400_000 } else { 20 + r.below(200) }
+            let by = ["", pick(mut r, STORED_SPLITS), pick(mut r, STORED_SPLITS), "page", pick(mut r, STORED_SPLITS)]
+            let together = provide { Shelf.Memory(c.stored.blobs) } { run_splits(test_ask(c, q, views, false, batch)?, [field_of(x)? for x in by])? }
+            assert together.len() == by.len()
+            for i in 0..by.len() {
+                let one = core.Query { by: if by[i].is_empty() { .None } else { .Some(by[i].clone()) }, ..q.clone() }
+                let alone = ask_engine(c, test_ask(c, one, views, false, batch)?)?
+                if together[i] != alone { std.test.assert_eq_str("seed $seed by ${by[i]} of $q batch $batch", std.text.show(together[i]), std.text.show(alone)) }
+            }
+        }
+    }
+}
+
+test "more splits do not read the events again" {
+    let c = new_case(31, 6_000, 1, 45)?
+    let q = core.Query { kind: .Web, events: ["play"], from: "30d" }
+    for views in [Vec.new<u64>(), [0]] {
+        for f in mut c.stored.fresh { f = MemTable.new().freeze() }
+        let reads = std.sync.Atomic.new<u64>(0)
+        let ask = test_ask(c, q, views)?
+        let _ = provide { Shelf.Counted(c.stored.blobs, reads) } { run_splits(ask, [field_of("channel")?])? }
+        let one = reads.load(.Relaxed)
+        assert one > 20
+        let _ = provide { Shelf.Counted(c.stored.blobs, reads) } { run_splits(ask, [field_of(x)? for x in ["channel", "referrer", "utm_campaign", "landing", "page", "device_type", "browser", "os", "country"]])? }
+        let nine = reads.load(.Relaxed) - one
+        // Each split adds its own columns, and those that events have are read in a second pass.
+        assert nine < one * 2
+    }
+}
+
+test "a list without a row for the others needs no second pass, and says how many there are" {
+    let c = new_case(77, 4_000, 2, 30)?
+    let q = core.Query { kind: .Web, events: ["play"], by: .Some("props.url"), from: "30d", compare: .Previous }
+    let ask = test_ask(c, q)?
+    let .Visits(full) = ask_engine(c, ask)?.data else { assert false; return }
+    ask.rest = false
+    let .Visits(few) = ask_engine(c, ask)?.data else { assert false; return }
+    assert few.values == full.values && few.values > core.MAX_GROUPS
+    assert few.rows.len() == core.MAX_GROUPS && few.rows == full.rows.slice(0, core.MAX_GROUPS)
+    assert few.total == full.total
+}
+
+test "only plans that ask about the same visits share a pass" {
+    let base = core.Query { kind: .Web, sites: ["a"], by: .Some("page") }
+    let plan = base.check(START)?
+    for by in ["channel", "country", "props.plan", "site"] { assert can_share(plan, core.Query { by: .Some(by.clone()), ..base.clone() }.check(START)?) }
+    let others = [
+        core.Query { by: .None, ..base.clone() },
+        core.Query { by: .Some("person.tier"), ..base.clone() },
+        core.Query { sites: ["b"], ..base.clone() },
+        core.Query { where: ["country=DE"], ..base.clone() },
+        core.Query { from: "30d", ..base.clone() },
+        core.Query { events: ["buy"], ..base.clone() },
+        core.Query { compare: .Previous, ..base.clone() },
+        core.Query { kind: .Revenue, ..base.clone() },
+    ]
+    for q in others { assert !can_share(plan, q.check(START)?) }
+}

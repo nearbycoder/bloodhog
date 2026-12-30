@@ -4,13 +4,11 @@ namespace engine
 /// Answers a checked plan from the segments and the unflushed events of `ask`. The caller has already
 /// decided which sites may be asked. Fails instead of giving a number that misses something.
 pub fn run(ask: Ask) -> core.Report needs { Shelf } fails { core.Error } {
-    if ask.parts.is_empty() { fail core.Error.new(.NotFound, "no site to answer about", "sites lists the sites you may see") }
-    let axis = new_axis(ask)?
-    let r = new_reader(ask)?
+    let (axis, r) = open(ask)?
     let notes: Vec<str> = []
     let data: core.Data = match ask.plan.kind {
         .Trend => .Trend(trend(mut r, ask, axis, mut notes)?),
-        .Sessions | .Web => .Visits(web(mut r, ask, axis, mut notes)?),
+        .Sessions | .Web => .Visits(web(mut r, ask, axis, [ask.plan.by.clone()], mut notes)?[0].clone()),
         .Funnel => .Funnel(funnel(mut r, ask, axis, mut notes)?),
         .Retention => .Retention(retention(mut r, ask, axis, mut notes)?),
         .Lifecycle => .Lifecycle(lifecycle(mut r, ask, axis, mut notes)?),
@@ -18,13 +16,39 @@ pub fn run(ask: Ask) -> core.Report needs { Shelf } fails { core.Error } {
         .Revenue => .Revenue(revenue(mut r, ask, axis)?),
         .Errors => .Errors(errors(mut r, ask, axis)?),
     }
-    if r.daily && daily_note(ask.plan, axis) is .Some(n) { notes.push(n) }
+    core.Report { about: about_of(ask, axis, r, notes), data }
+}
+
+/// The same as `run` for each of `by`, with the rest of the plan as it is. They share every pass over the events, so
+/// many cost little more than one. `can_share` says for which plans it works.
+pub fn run_splits(ask: Ask, by: Vec<Option<core.Field>>) -> Vec<core.Report> needs { Shelf } fails { core.Error } {
+    let (axis, r) = open(ask)?
+    let notes: Vec<str> = []
+    let all = web(mut r, ask, axis, by, mut notes)?
+    let about = about_of(ask, axis, r, notes)
+    [core.Report { about: about.clone(), data: .Visits(v.clone()) } for v in all]
+}
+
+/// Whether two plans about visits differ only in how they are split, by fields that are stored with the events.
+pub fn can_share(a: core.Plan, b: core.Plan) -> bool {
+    is_plain_split(a) && is_plain_split(b) && core.Plan { by: .None, tag: "", ..a.clone() } == core.Plan { by: .None, tag: "", ..b.clone() }
+}
+
+priv fn is_plain_split(p: core.Plan) -> bool { p.kind is .Web | .Sessions && p.by is .Some(f) && !is_outside(f) }
+
+priv fn open(ask: Ask) -> (Axis, Reader) fails { core.Error } {
+    if ask.parts.is_empty() { fail core.Error.new(.NotFound, "no site to answer about", "sites lists the sites you may see") }
+    (new_axis(ask)?, new_reader(ask)?)
+}
+
+priv fn about_of(ask: Ask, axis: Axis, r: Reader, notes: Vec<str>) -> core.About {
     let zone = ask.parts[0].zone
     let mixed = ask.parts.any({ p => p.zone.name != zone.name })
     let about = core.About.new([p.site.slug.clone() for p in ask.parts], zone, mixed, axis.frames[0])
     about.excluded = r.excluded
-    about.notes = move notes
-    core.Report { about, data }
+    about.notes = notes.clone()
+    if r.daily && daily_note(ask.plan, axis) is .Some(n) { about.notes.push(n) }
+    about
 }
 
 /// Visitors who did not agree to be recognised have a new id every day.

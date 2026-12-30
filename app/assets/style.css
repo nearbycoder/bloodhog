@@ -200,13 +200,16 @@ thead th { color: var(--soft); font-size: 12px; font-weight: 500; }
 .nums td, .nums thead th:not(:first-child) { text-align: right; } .nums .left, .texts thead th, .raw th, .raw td { text-align: left !important; }
 .nums .left { white-space: normal; } .texts td.left { white-space: nowrap; } .nums .left code { overflow-wrap: anywhere; }
 .scroll thead th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
-.list { table-layout: fixed; font-size: 13.5px; margin-top: 2px; }
+/* The widths are the least a column has. A longer number makes its column wider and only the name beside it gets shorter:
+   a number without its end is a wrong number. Headings never widen a column. */
+.list { font-size: 13.5px; margin-top: 2px; }
 .list th, .list td { padding: 4px 0; height: 29px; }
-.list td, .list thead th:not(:first-child) { text-align: right; width: 72px; padding-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.list td, .list thead th:not(:first-child) { text-align: right; width: 72px; padding-left: 6px; white-space: nowrap; }
+.list thead th:not(:first-child) { max-width: 72px; overflow: hidden; text-overflow: ellipsis; }
 .list td:last-child:not(:nth-child(2)), .list thead th:last-child:not(:nth-child(2)) { width: 58px; }
 .list .of { width: 74px !important; }
 .goals td:nth-child(3), .goals thead th:nth-child(3) { width: 88px !important; }
-.list tbody th { position: relative; }
+.list tbody th { position: relative; max-width: 0; }
 .bar { position: absolute; inset: 2px 0; pointer-events: none; }
 .br { width: 100%; height: 100%; display: block; } .br rect { fill: var(--wash); rx: 3px; }
 .cut { position: relative; display: block; padding: 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

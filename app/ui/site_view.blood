@@ -363,6 +363,7 @@ priv fn split_list(mut v: web.View<web.Empty>, p: SitePage, s: Split) {
         nothing(mut v, "Not known for these ${if p.blind() { "views" } else { "visitors" }}.")
         return
     }
+    rows.truncate(LIST_ROWS)
     list_table(mut v, p, s, rows)
     if values > rows.len() { say(mut v, "p", "more", "and ${charts.grouped(values - rows.len())} more") }
 }
@@ -370,6 +371,9 @@ priv fn split_list(mut v: web.View<web.Empty>, p: SitePage, s: Split) {
 priv fn slice_text(k: core.Slice, missing: str) -> str {
     match k { .Is(s) => s.clone(), .Missing => missing.clone(), .Other => "Everything else", _ => "All" }
 }
+
+/// A share as text. A share of nobody is not known, which is not the same as 0%.
+priv fn rate_text(part: u64, whole: u64) -> str { if whole == 0 { "–" } else { charts.Unit.Share.full(share(part, whole)) } }
 
 priv fn share(part: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() } }
 
@@ -390,7 +394,6 @@ priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<
         }
         v.el("tbody") { v =>
             for r in rows {
-                if r.count == 0 && r.hits == 0 { continue }
                 v.el("tr") { v =>
                     v.el("th") { v =>
                         v.attr("scope", "row")
@@ -400,7 +403,7 @@ priv fn list_table(mut v: web.View<web.Empty>, p: SitePage, s: Split, rows: Vec<
                     say(mut v, "td", "", charts.grouped(r.count))
                     if !goal.is_empty() {
                         say(mut v, "td", "", charts.grouped(r.hits))
-                        say(mut v, "td", "soft", charts.Unit.Share.full(share(r.hits, r.count)))
+                        say(mut v, "td", "soft", rate_text(r.hits, r.count))
                     }
                 }
             }
@@ -572,7 +575,7 @@ priv fn events(mut v: web.View<web.Empty>, p: SitePage) {
             return
         }
         let t = trend_of(p.rest.get(.Events))
-        let all: Vec<(str, u64)> = event_rows(t)
+        let all: Vec<(str, u64)> = event_rows(t, LIST_ROWS)
         event_table(mut v, all, "Event")
         if t is .Some(x) && x.values > all.len() { say(mut v, "p", "more", "and ${charts.grouped(x.values - all.len())} more") }
         // The same events, over the same range, conditions and environment.
@@ -581,12 +584,12 @@ priv fn events(mut v: web.View<web.Empty>, p: SitePage) {
     }
 }
 
-/// The largest groups of a trend that is split by one field.
-priv fn event_rows(t: Option<core.Trend>) -> Vec<(str, u64)> {
+/// The `most` largest groups of a trend that is split by one field.
+priv fn event_rows(t: Option<core.Trend>, most: u64) -> Vec<(str, u64)> {
     let .Some(x) = t else { return [] }
     let out: Vec<(str, u64)> = []
     for s in x.series {
-        if out.len() == LIST_ROWS { break }
+        if out.len() == most { break }
         if s.total is .Int(n) && n > 0 { out.push((slice_text(s.key, "Without a name"), n.to_u64())) }
     }
     out

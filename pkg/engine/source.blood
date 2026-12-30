@@ -51,6 +51,9 @@ pub struct Ask {
     pub memory: u64 = 268_435_456
     /// Visits are read in batches of about this many events, fewer with little `memory`.
     pub batch: u64 = 400_000
+    /// Whether the values past the first `core.MAX_GROUPS` are added up in a last row. That can take a second pass, and
+    /// a list on a page only says how many there are.
+    pub rest: bool = true
     /// Random, because visitors choose the texts that are hashed with it.
     pub seed: u64
 }

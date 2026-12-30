@@ -1,13 +1,14 @@
-// What one request costs must not depend on how many ids a site has collected.
+// What one request costs must not depend on how many ids a site has collected, and what a page costs not on how many
+// lists it has.
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { after, test } from 'node:test'
-import { Server, wait } from './lib/server.mjs'
+import { OWNER, PASSWORD, Server, wait } from './lib/server.mjs'
 
 const IDS = 60_000, LOGINS = 1_000
 
-let s
-after(() => s?.remove())
+let s, big
+after(async () => { await s?.remove(); await big?.remove() })
 
 test('a thousand people sign in at once on a site with sixty thousand ids', async () => {
   s = await Server.start()
@@ -42,4 +43,49 @@ test('a thousand people sign in at once on a site with sixty thousand ids', asyn
   assert.deepEqual(await count('events', 'seen'), [2 * LOGINS])
   assert.deepEqual(await count('users', 'seen'), [LOGINS])
   assert.deepEqual(await count('users', 'visit'), [IDS])
+})
+
+test('the page of a site with many page loads takes the time of a few reports, not of one for each list', async () => {
+  big = await Server.start()
+  await big.login()
+  const key = await big.site('big', { id_mode: 'views', goals: ['convert=buy'] })
+  const LOADS = 200_000, DAYS = 300, now = Date.now()
+  const loads = Array.from({ length: LOADS / 500 }, (_, i) => i)
+  const load = n => {
+    const base = { view_id: crypto.randomUUID(), timestamp: new Date(now - 60_000 - Math.floor(n / LOADS * DAYS * 86_400_000)).toISOString() }
+    const properties = { $lib: 'web', $current_url: `https://big.example/page-${n % 1_300}`, $referrer: n % 3 ? `https://from-${n % 40}.example/` : '' }
+    return [{ event: '$pageview', uuid: crypto.randomUUID(), ...base, properties }, ...(n % 10 ? [] : [{ event: 'buy', uuid: crypto.randomUUID(), ...base, properties }])]
+  }
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    for (let i = loads.pop(); i !== undefined; i = loads.pop()) {
+      const batch = Array.from({ length: 500 }, (_, k) => load(i * 500 + k)).flat()
+      for (;;) {
+        const r = await big.post('/batch/', { api_key: key, batch })
+        await r.text()
+        if (r.status === 200) break
+        assert.ok([429, 503].includes(r.status), String(r.status))
+        await wait(50)
+      }
+    }
+  }))
+  const login = await fetch(`${big.url}/login`, { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded', origin: big.url }, body: new URLSearchParams({ email: OWNER, password: PASSWORD }) })
+  const cookie = login.headers.getSetCookie().map(c => c.split(';')[0]).join('; ')
+  const page = async () => {
+    const r = await fetch(`${big.url}/sites/big?from=365d`, { headers: { cookie } })
+    assert.equal(r.status, 200)
+    return r.text()
+  }
+  // The fastest of several runs, so that other work on the machine does not count.
+  const best = async f => {
+    let least = Infinity
+    for (let i = 0; i < 7; i++) { const at = performance.now(); await f(); least = Math.min(least, performance.now() - at) }
+    return least
+  }
+  const one = await best(() => big.op('query', { kind: 'web', sites: ['big'], from: '365d', by: 'channel', events: ['@convert'] }))
+  const all = await best(page)
+  // It was twelve times as long when each list went through all page loads by itself.
+  assert.ok(all < one * 7, `the page took ${Math.round(all)} ms, one report ${Math.round(one)} ms`)
+  const html = await page()
+  for (const text of ['Where they come from', 'What they look at', 'What they use', 'Sources of @convert', '200,000', '20,000', 'and 1,290 more']) assert.ok(html.includes(text), text)
+  assert.ok(!html.includes('took too long') && !html.includes('MiB of memory'))
 })
