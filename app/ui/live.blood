@@ -1,0 +1,154 @@
+/// What happened on a site in the last half hour, and whether a new site sends anything at all.
+namespace ui
+
+pub const LIVE_MINUTES: i64 = 30
+
+pub struct Live {
+    pub mode: core.IdMode
+    pub answers: Answers
+    /// `14:05:09` in the site's zone, when this was asked.
+    pub at: str
+    /// The newest raw events, for readers with `persons:read`.
+    pub raw: Option<core.Answer> = .None
+    /// The site's settings, or nothing for readers who could not grant it to themselves.
+    pub grant: bool = false
+}
+
+pub fn live_questions(slug: str, mode: core.IdMode, env: core.Env, now: i64) -> Vec<(Ask, core.Query)> {
+    let blind = mode is .Views
+    let base = core.Query { kind: .Trend, sites: [slug.clone()], env, from: moment(now - LIVE_MINUTES * 60_000), interval: .Total, limit: 5 }
+    let out: Vec<(Ask, core.Query)> = [
+        (.Events, core.Query { measure: "events", by: .Some("event"), ..base.clone() }),
+        (.Pages, core.Query { kind: .Web, by: .Some("page"), ..base.clone() }),
+    ]
+    if !blind { out.push((.People, base.clone())) }
+    out
+}
+
+/// The inside of the live panel. The browser asks for it again every few seconds.
+pub fn live_html(l: Live) -> str {
+    web.render_html { v =>
+        let blind = l.mode is .Views
+        let all = event_rows(trend_of(l.answers.get(.Events)))
+        let (pages, _) = rows_of(l.answers.get(.Pages), blind)
+        let count = if blind {
+            match visits_of(l.answers.get(.Pages)) { .Some(x) => x.total.now.views, .None => 0 }
+        } else { (trend_figure(trend_of(l.answers.get(.People)), false).now ?? 0.0).to_u64() }
+        if l.answers.error(.Events) is .Some(e) {
+            failed(mut v, e)
+            return
+        }
+        // A backend has events and nobody who visits.
+        let quiet = count == 0 && !all.is_empty()
+        let shown = if quiet { event_sum(trend_of(l.answers.get(.Events))) } else { count }
+        let what = if quiet { "event" } else if blind { "view" } else { "visitor" }
+        v.p(class: "now") { v =>
+            say(mut v, "strong", if all.is_empty() { "" } else { "beat" }, charts.grouped(shown))
+            v.text(" $what${if shown == 1 { "" } else { "s" }}")
+            say(mut v, "span", "soft", "as of ${l.at}")
+        }
+        if all.is_empty() {
+            nothing(mut v, "Nothing in the last $LIVE_MINUTES minutes.")
+            return
+        }
+        v.div(class: "pair") { v =>
+            event_table(mut v, all, "Event")
+            let seen = [(slice_text(r.key, "Without a page"), r.count) for r in pages if r.count > 0]
+            if !seen.is_empty() { event_table(mut v, seen, "Page") }
+        }
+        match l.raw {
+            .Some(a) => raw_events(mut v, a),
+            .None => {
+                if l.grant {
+                    v.p(class: "hint") { v =>
+                        v.text("Single events can show who somebody is, so nobody sees them until it is granted by name. ")
+                        go(mut v, "/settings/people", "Grant persons:read", "")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn event_sum(t: Option<core.Trend>) -> u64 {
+    let n: u64 = 0
+    if t is .Some(x) { for s in x.series { if s.total is .Int(i) && i > 0 { n += i.to_u64() } } }
+    n
+}
+
+priv const RAW_COLUMNS: [str; 5] = ["time", "event", "page", "country", "browser"]
+
+/// The newest events one by one, with the columns that fit.
+priv fn raw_events(mut v: web.View<web.Empty>, a: core.Answer) {
+    if a.rows.is_empty() { return }
+    let cols = [i for i in 0..a.cols.len() if RAW_COLUMNS.any({ c => c == a.cols[i] })]
+    v.h3 { v => v.text("Newest events") }
+    v.div(class: "scroll") { v =>
+        v.el("table", class: "nums raw") { v =>
+            v.el("thead") { v => v.el("tr") { v => for i in cols { column(mut v, sentence_case(a.cols[i])) } } }
+            v.el("tbody") { v =>
+                for r in a.rows {
+                    v.el("tr") { v =>
+                        for i in cols {
+                            let text = r[i].text()
+                            // Today is known, so the time is enough.
+                            say(mut v, "td", "", if a.cols[i] == "time" && text.len() > 11 { text[11..].clone() } else { text })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sentence_case(s: str) -> str {
+    let out = sentence(s.replace("_", " "))
+    out[0..out.len().saturating_sub(1)].clone()
+}
+
+// ── The first event ──────────────────────────────────────────────────────────────────────────────────
+
+/// What has arrived from a site that was just added.
+@derive(Eq, Show)
+pub struct Arrival {
+    pub slug: str
+    /// Newest event of each environment that has one, and how many were stored.
+    pub seen: Vec<(core.Env, i64, u64)> = []
+    /// Reasons for events that were refused, with how often.
+    pub refused: Vec<(str, u64)> = []
+    pub now: i64 = 0
+}
+
+/// Final once an event is there, so that the browser stops asking.
+pub fn arrival_html(a: Arrival) -> str {
+    let html = web.render_html { v =>
+        v.div(class: if a.seen.is_empty() { "wait" } else { "wait done" }) { v =>
+            if a.seen.is_empty() {
+                v.p { v =>
+                    say(mut v, "strong", "beat", "Waiting for the first event")
+                    v.text(" Open your site or app in a browser. This checks every few seconds.")
+                }
+            } else {
+                for (env, at, n) in a.seen {
+                    v.p { v =>
+                        say(mut v, "strong", "", if n == 1 { "The first event is here" } else { "${charts.grouped(n)} events are here" })
+                        v.text(" in ${env_name(env)}, the newest ${ago(at, a.now)}.")
+                    }
+                    if env is .Dev { v.p(class: "hint") { v => v.text("Traffic from localhost goes to Development, so tests never mix with real visitors.") } }
+                }
+                go(mut v, Look { env: a.seen[0].0 }.href("/sites/${a.slug}"), "Show the numbers", "button")
+            }
+            if !a.refused.is_empty() {
+                v.p(class: "bad") { v => v.text("Some events were refused in the last 7 days:") }
+                v.ul { v => for (why, n) in a.refused { say(mut v, "li", "", "${charts.grouped(n)} × ${refusal_name(why)}") } }
+            }
+        }
+    }
+    if a.seen.is_empty() { html } else { "$DONE$html" }
+}
+
+/// `dropped: views_only` as a reader would say it.
+priv fn refusal_name(what: str) -> str {
+    let why = what.replace("dropped", "").replace(":", " ").replace("_", " ").trim()
+    if why.is_empty() { what.clone() } else { why }
+}

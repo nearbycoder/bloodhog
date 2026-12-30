@@ -1,0 +1,257 @@
+/// Values over time: the plot, its axes, and what shows when a point of it is picked.
+namespace charts
+
+priv const W: f64 = 1000.0
+priv const H: f64 = 240.0
+/// Lines with a colour of their own. More would not be told apart.
+pub const MAX_LINES: u64 = 8
+
+@derive(Eq, Show)
+pub struct Line {
+    pub name: str
+    /// One for each label. `.None` where nothing was measured.
+    pub values: Vec<Option<f64>>
+    /// Drawn in grey behind the others, such as the period before.
+    pub faint: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Plot {
+    /// What each point is called when it is picked.
+    pub labels: Vec<str>
+    /// The same for the axis, short.
+    pub ticks: Vec<str>
+    pub lines: Vec<Line>
+    pub unit: Unit = .Count
+    /// The last point is a period that is not over.
+    pub open: bool = false
+    /// What a reader who cannot see it is told.
+    pub title: str = ""
+}
+
+/// Centre of column `i` of `n`, in percent of the width. Lines and the columns that catch the pointer share it.
+pub fn x_of(i: u64, n: u64) -> f64 { if n == 0 { 0.0 } else { (i.to_f64() + 0.5) * 100.0 / n.to_f64() } }
+
+/// The colour a line has: its place among those that are not faint. 0 for a faint one.
+pub fn Plot.colour(p: Plot, at: u64) -> u64 {
+    if p.lines[at].faint { return 0 }
+    let n: u64 = 0
+    for i in 0..at + 1 { if !p.lines[i].faint { n += 1 } }
+    std.num.min(n, MAX_LINES)
+}
+
+/// The top of the axis: four round steps, or steps of whole minutes for times.
+pub fn nice_top(max: f64, unit: Unit) -> f64 {
+    if !(max > 0.0) || !max.is_finite() { return if unit is .Share { 0.04 } else { 4.0 } }
+    if unit is .Share && max > 0.8 && max <= 1.0 { return 1.0 }
+    let raw = max / 4.0
+    if unit is .Seconds && raw > 10.0 {
+        for step in [15.0f64, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1_800.0, 3_600.0] { if raw <= step { return step * 4.0 } }
+    }
+    let p: f64 = 1.0
+    while p * 10.0 <= raw { p = p * 10.0 }
+    while p > raw { p = p / 10.0 }
+    let m = raw / p
+    for step in [1.0f64, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0] {
+        let size = step * p
+        // A quarter of a visitor is no step.
+        if m <= step && (!(unit is .Count) || size == size.floor()) { return size * 4.0 }
+    }
+    4.0
+}
+
+pub fn Plot.top(p: Plot) -> f64 {
+    let max: f64 = 0.0
+    for l in p.lines { for v in l.values { if v is .Some(x) && x > max { max = x } } }
+    nice_top(max, p.unit)
+}
+
+pub fn Plot.is_empty(p: Plot) -> bool { !p.lines.any({ l => l.values.any({ v => v is .Some(x) && x != 0.0 }) }) }
+
+priv fn y_of(x: f64, top: f64) -> f64 {
+    let y = 1.0 - x / top
+    if y < 0.0 { 0.0 } else if y > 1.0 { 1.0 } else { y }
+}
+
+priv fn push_path(mut out: str, p: Plot, at: u64, from: u64, to: u64, top: f64) {
+    let n = p.labels.len()
+    let pen = false
+    for i in from..to {
+        let v: Option<f64> = if i < p.lines[at].values.len() { p.lines[at].values[i] } else { .None }
+        let .Some(x) = v else {
+            pen = false
+            continue
+        }
+        out.push(if pen { "L" } else { "M" })
+        put_num(mut out, x_of(i, n) * W / 100.0)
+        out.push(" ")
+        put_num(mut out, y_of(x, top) * H)
+        pen = true
+    }
+}
+
+/// The plot with both axes. Everything scales with the width of what holds it.
+pub fn Plot.draw(p: Plot) -> str {
+    let top = p.top()
+    let n = p.labels.len()
+    let out = std.text.with_capacity(4_096)
+    out.push("<div class=\"ya\" aria-hidden=\"true\">")
+    for i in 0..5 {
+        out.push("<span>")
+        esc(mut out, p.unit.short(top * (4 - i).to_f64() / 4.0))
+        out.push("</span>")
+    }
+    out.push("</div><svg class=\"pl\" viewBox=\"0 0 1000 240\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"")
+    esc(mut out, p.title)
+    out.push("\">")
+    for i in 0..5 {
+        out.push(if i == 4 { "<path class=\"g0\" d=\"M0 " } else { "<path class=\"g\" d=\"M0 " })
+        put_num(mut out, H * i.to_f64() / 4.0)
+        out.push("H1000\"/>")
+    }
+    let solid = p.lines.filter({ l => !l.faint }).len()
+    // Faint lines first, so that they lie behind.
+    for faint in [true, false] {
+        for at in 0..p.lines.len() {
+            if p.lines[at].faint != faint { continue }
+            let c = p.colour(at)
+            let broken = p.open && n > 1
+            let end = if broken { n - 1 } else { n }
+            if solid == 1 && !faint { push_wash(mut out, p, at, end, top) }
+            out.push("<path class=\"l s$c\" d=\"")
+            push_path(mut out, p, at, 0, end, top)
+            out.push("\"/>")
+            if broken {
+                out.push("<path class=\"l s$c open\" d=\"")
+                push_path(mut out, p, at, n - 2, n, top)
+                out.push("\"/>")
+            }
+        }
+    }
+    out.push("</svg>")
+    push_ticks(mut out, p.ticks)
+    out
+}
+
+/// A light fill below the one line of a plot.
+priv fn push_wash(mut out: str, p: Plot, at: u64, end: u64, top: f64) {
+    if end < 2 || p.lines[at].values.len() < end || p.lines[at].values.any({ v => v is .None }) { return }
+    let n = p.labels.len()
+    out.push("<path class=\"wash\" d=\"")
+    push_path(mut out, p, at, 0, end, top)
+    out.push("L")
+    put_num(mut out, x_of(end - 1, n) * W / 100.0)
+    out.push(" 240L")
+    put_num(mut out, x_of(0, n) * W / 100.0)
+    out.push(" 240z\"/>")
+}
+
+/// At most seven labels, at even distances, with the last point always named when there is room.
+priv fn push_ticks(mut out: str, ticks: Vec<str>) {
+    let n = ticks.len()
+    out.push("<svg class=\"xa\" aria-hidden=\"true\">")
+    let step = if n <= 7 { 1 } else { (n + 5) / 6 }
+    let i: u64 = if n == 0 { 0 } else { (n - 1) % step }
+    while i < n {
+        // Half of them would not fit on a phone.
+        let odd = n > 4 && ((n - 1 - i) / step) % 2 == 1
+        // The last one of many would stick out.
+        let last = n > 12 && i + 1 == n
+        out.push(if odd { "<text class=\"odd\" x=\"" } else if last { "<text class=\"end\" x=\"" } else { "<text x=\"" })
+        put_num(mut out, if last { 100.0 } else { x_of(i, n) }, 2)
+        out.push("%\" y=\"14\">")
+        esc(mut out, ticks[i])
+        out.push("</text>")
+        i += step
+    }
+    out.push("</svg>")
+}
+
+/// The line and the dots at point `at`. It lies over the plot.
+pub fn Plot.cursor(p: Plot, at: u64) -> str {
+    let n = p.labels.len()
+    let out = ""
+    if at >= n { return out }
+    let top = p.top()
+    let x = ""
+    put_num(mut x, x_of(at, n), 2)
+    out.push("<svg class=\"cu\" aria-hidden=\"true\"><line x1=\"$x%\" x2=\"$x%\" y1=\"0\" y2=\"100%\"/>")
+    for i in 0..p.lines.len() {
+        if at >= p.lines[i].values.len() { continue }
+        let .Some(v) = p.lines[i].values[at] else { continue }
+        out.push("<circle class=\"s${p.colour(i)}\" r=\"4.5\" cx=\"$x%\" cy=\"")
+        put_num(mut out, y_of(v, top) * 100.0, 2)
+        out.push("%\"/>")
+    }
+    out.push("</svg>")
+    out
+}
+
+/// What the values at point `at` are, one row for each line.
+pub fn Plot.tip(p: Plot, at: u64) -> str {
+    if at >= p.labels.len() { return "" }
+    let out = "<b>"
+    esc(mut out, p.labels[at])
+    if p.open && at + 1 == p.labels.len() { out.push(" <i>so far</i>") }
+    out.push("</b>")
+    for i in 0..p.lines.len() {
+        out.push("<span class=\"k k${p.colour(i)}\"><strong>")
+        let v: Option<f64> = if at < p.lines[i].values.len() { p.lines[i].values[at] } else { .None }
+        esc(mut out, if v is .Some(x) { p.unit.full(x) } else { "no data" })
+        out.push("</strong> ")
+        esc(mut out, p.lines[i].name)
+        out.push("</span>")
+    }
+    out
+}
+
+/// `tip` as one sentence, for a screen reader.
+pub fn Plot.spoken(p: Plot, at: u64) -> str {
+    if at >= p.labels.len() { return "" }
+    let out = p.labels[at].clone()
+    for l in p.lines {
+        let v: Option<f64> = if at < l.values.len() { l.values[at] } else { .None }
+        out.push(": ${if v is .Some(x) { p.unit.full(x) } else { "no data" }} ${l.name}")
+    }
+    out
+}
+
+/// Names and colours. One line needs none: the title says what it is.
+pub fn Plot.legend(p: Plot) -> str {
+    if p.lines.len() < 2 { return "" }
+    let out = ""
+    for i in 0..p.lines.len() {
+        out.push("<span class=\"k k${p.colour(i)}\">")
+        esc(mut out, p.lines[i].name)
+        out.push("</span>")
+    }
+    out
+}
+
+/// The numbers behind the plot. It is how they are read without a pointer or without the script.
+pub fn Plot.table(p: Plot, first: str) -> str {
+    let out = std.text.with_capacity(4_096)
+    out.push("<table class=\"nums\"><thead><tr><th scope=\"col\">")
+    esc(mut out, first)
+    out.push("</th>")
+    for l in p.lines {
+        out.push("<th scope=\"col\">")
+        esc(mut out, l.name)
+        out.push("</th>")
+    }
+    out.push("</tr></thead><tbody>")
+    for i in 0..p.labels.len() {
+        out.push("<tr><th scope=\"row\">")
+        esc(mut out, p.labels[i])
+        if p.open && i + 1 == p.labels.len() { out.push(" so far") }
+        out.push("</th>")
+        for l in p.lines {
+            out.push("<td>")
+            if i < l.values.len() && l.values[i] is .Some(x) { esc(mut out, p.unit.full(x)) }
+            out.push("</td>")
+        }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table>")
+    out
+}

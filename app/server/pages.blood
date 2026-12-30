@@ -1,0 +1,223 @@
+/// The web pages: their addresses, who may see them, and the headers they are sent with. What a page
+/// says is in `app/ui`; the numbers come from the same operations the API has. Runs on the query workers.
+namespace server
+
+/// Pages and everything they load. All of it is above `R_API`, so the query pool answers.
+priv const R_PAGE: u32 = 400
+priv const R_HOME: u32 = 400
+priv const R_LOGIN_PAGE: u32 = 401
+priv const R_LOGIN_FORM: u32 = 402
+priv const R_SETUP_PAGE: u32 = 403
+priv const R_SETUP_FORM: u32 = 404
+priv const R_LOGOUT_FORM: u32 = 405
+priv const R_NEW_PAGE: u32 = 406
+priv const R_NEW_FORM: u32 = 407
+priv const R_SITE: u32 = 408
+priv const R_INSTALL: u32 = 409
+priv const R_SITE_SETTINGS: u32 = 410
+priv const R_SITE_FORM: u32 = 411
+priv const R_REPORTS: u32 = 412
+priv const R_ACCOUNT: u32 = 413
+priv const R_ACCOUNT_FORM: u32 = 414
+priv const R_PEOPLE: u32 = 415
+priv const R_PEOPLE_FORM: u32 = 416
+/// Parts of a page, asked for by its script.
+priv const R_PIECE: u32 = 430
+priv const R_LIVE: u32 = 430
+priv const R_WAIT: u32 = 431
+priv const R_ROWS: u32 = 432
+priv const R_ASSET: u32 = 440
+
+priv const PAGE_PATHS: [(http.Method, str, u32); 21] = [
+    (.Get, "/", R_HOME),
+    (.Get, "/login", R_LOGIN_PAGE),
+    (.Post, "/login", R_LOGIN_FORM),
+    (.Get, "/setup", R_SETUP_PAGE),
+    (.Post, "/setup", R_SETUP_FORM),
+    (.Post, "/logout", R_LOGOUT_FORM),
+    (.Get, "/new", R_NEW_PAGE),
+    (.Post, "/new", R_NEW_FORM),
+    (.Get, "/sites/{site}", R_SITE),
+    (.Get, "/sites/{site}/install", R_INSTALL),
+    (.Get, "/sites/{site}/settings", R_SITE_SETTINGS),
+    (.Post, "/sites/{site}/settings", R_SITE_FORM),
+    (.Get, "/reports", R_REPORTS),
+    (.Get, "/settings", R_ACCOUNT),
+    (.Post, "/settings", R_ACCOUNT_FORM),
+    (.Get, "/settings/people", R_PEOPLE),
+    (.Post, "/settings/people", R_PEOPLE_FORM),
+    (.Get, "/ui/live/{site}", R_LIVE),
+    (.Get, "/ui/wait/{site}", R_WAIT),
+    (.Get, "/ui/sites", R_ROWS),
+    (.Get, "/assets/{hash}/{name}", R_ASSET),
+]
+
+priv fn add_page_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let small = http.BodyPlan.Worker { max_bytes: .Some(65_536) }
+    for i in 0..PAGE_PATHS.len() { b.add_with_plan(PAGE_PATHS[i].0, PAGE_PATHS[i].1, PAGE_PATHS[i].2, small)? }
+}
+
+/// Nothing is loaded from elsewhere, nothing runs that is not a file of ours, and no other site may
+/// frame a page or receive a form. The module needs `wasm-unsafe-eval`, which allows no JavaScript.
+priv const PAGE_RULES: str = "default-src 'none'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+/// Go to another page instead. Not a failure, but it ends the work on this one.
+@derive(Eq, Show)
+priv struct Elsewhere { to: str }
+
+/// A secret on the page keeps it out of compression, whose size could tell it apart.
+priv fn html(req: http.Request, status: u16, move body: Vec<u8>, secret: bool = false) -> http.Response {
+    let packed = !secret && body.len() > 1_024 && accepts_gzip(req.header("Accept-Encoding") ?? "")
+    let base = if packed { http.Response.bytes(status, std.compress.gzip.compress_level(body, 4)).with_header("Content-Encoding", "gzip") } else { http.Response.bytes(status, move body) }
+    base.with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", PAGE_RULES)
+        .with_header("Referrer-Policy", "same-origin")
+        .with_header("Cross-Origin-Opener-Policy", "same-origin")
+        .with_header("X-Frame-Options", "DENY")
+        .with_header("Vary", "Accept-Encoding, Cookie")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn see(to: str) -> http.Response { http.Response.empty(303).with_header("Location", to).with_header("Cache-Control", "no-store") }
+
+priv fn frame(who: str, here: str) -> ui.Frame { ui.Frame { assets: assets.base(), who: who.clone(), here: here.clone() } }
+
+/// Whether a browser asks for a page, and not a program for data.
+priv fn wants_page(req: http.Request) -> bool { req.method() is .Get && (req.header("Accept") ?? "").contains("text/html") }
+
+priv fn lost_page(_app: view App, req: http.Request) -> http.Response {
+    html(req, 404, ui.trouble_page(frame("", ""), core.Error.new(.NotFound, "there is no page at this address", "it may have moved, or the address has a typing mistake")))
+}
+
+/// What is refused before a worker is taken.
+priv fn page_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
+    if meta.route_id != R_LOGIN_FORM && meta.route_id != R_SETUP_FORM { return .None }
+    let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
+    let .Some(secs) = Limits.wait_for_ip(.SignIn, ip, std.sys.Clock.now()) else { return .None }
+    .Some(html(req, 429, ui.trouble_page(frame("", ""), core.Error.new(.Busy, "too many tries to sign in", "wait $secs seconds, then go back and try again"))).with_header("Retry-After", "$secs"))
+}
+
+priv fn query_of(req: http.Request) -> web.Form { web.Form.from_urlencoded(text_of(req.query())) }
+
+priv fn form_of(req: http.Request) -> web.Form { web.Form.from_urlencoded(text_of(req.body_bytes())) }
+
+/// The address clients reach this server at. Without `BLOODHOG_URL` it is the one the reader used.
+priv fn origin_of(app: view App, req: http.Request) -> str {
+    if !app.cfg.origin.is_empty() { return app.cfg.origin.clone() }
+    let host = req.header("Host") ?? ""
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let fine = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+        if !fine { return "" }
+    }
+    // Nothing in front of the program adds TLS when it is asked for on its own machine.
+    let near = ["localhost", "127.0.0.1", "[::1]"].any({ h => host == h || host.starts_with("$h:") })
+    "${if app.cfg.secure_cookies && !near { "https" } else { "http" }}://$host"
+}
+
+/// Who is signed in. Somebody who is not goes to the page that lets them, and comes back afterwards.
+priv fn reader_of(app: view App, req: http.Request) -> store.User needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
+    if cookie_token(req, app.cfg.secure_cookies) is .Some(t) {
+        if app.store.signed_in(t)? is .Some(user) { return user }
+    }
+    if ops.needs_setup(app.store)? { fail Elsewhere { to: "/setup" } }
+    let here = if req.method() is .Get { ui.safe_next(asked_for(req)) } else { "/" }
+    fail Elsewhere { to: ui.address("/login", [("next", if here == "/" { "" } else { here })]) }
+}
+
+/// Path and query as they were asked for.
+priv fn asked_for(req: http.Request) -> str {
+    let q = text_of(req.query())
+    if q.is_empty() { text_of(req.path()) } else { "${text_of(req.path())}?$q" }
+}
+
+/// Answers a page, a part of one, a form or a file.
+priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if meta.route_id == R_ASSET { return asset(req) }
+    let piece = meta.route_id >= R_PIECE
+    route_page(app, meta.route_id, req) catch {
+        // A script cannot follow somebody to the sign-in page.
+        Elsewhere { to } => if piece { html(req, 401, []) } else { see(to) },
+        core.Error { code, message, fix } => {
+            let e = core.Error { code, message, fix }
+            if e.code is .Internal | .Corrupt | .DiskFull { std.Log.error("${text_of(req.path())}: ${e.message}. ${e.fix}") }
+            if piece { html(req, e.code.status(), []) } else { html(req, e.code.status(), ui.trouble_page(frame(name_of(app, req), ""), e)) }
+        }
+    }
+}
+
+/// The address of who is signed in, for a page that only says what went wrong.
+priv fn name_of(app: view App, req: http.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let t = cookie_token(req, app.cfg.secure_cookies) ?? return ""
+    let user: Option<store.User> = app.store.signed_in(t) ?? .None
+    match user { .Some(u) => u.email.clone(), .None => "" }
+}
+
+priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
+    // A form must come from one of our own pages, also before anybody is signed in.
+    if req.method() is .Post && !same_origin(req) { fail cross_site() }
+    match route {
+        R_LOGIN_PAGE => return login_view(app, req)?,
+        R_LOGIN_FORM => return login_form(app, req)?,
+        R_SETUP_PAGE => return setup_view(app, req)?,
+        R_SETUP_FORM => return setup_form(app, req)?,
+        R_LOGOUT_FORM => {
+            if cookie_token(req, app.cfg.secure_cookies) is .Some(t) { app.store.logout(t)? }
+            return see("/login").with_header("Set-Cookie", session_cookie("", app.cfg.secure_cookies))
+        }
+        _ => {}
+    }
+    let user = reader_of(app, req)?
+    match route {
+        R_HOME => home_view(app, req, user)?,
+        R_ROWS => rows_view(app, req, user)?,
+        R_NEW_PAGE => new_view(req, user)?,
+        R_NEW_FORM => new_form(app, req, user)?,
+        R_SITE => site_view(app, req, user)?,
+        R_LIVE => live_view(app, req, user)?,
+        R_INSTALL => install_view(app, req, user)?,
+        R_WAIT => wait_view(app, req, user)?,
+        R_SITE_SETTINGS => site_settings_view(app, req, user, said(req), "", .None, 200)?,
+        R_SITE_FORM => site_form(app, req, user)?,
+        R_REPORTS => report_view(app, req, user)?,
+        R_ACCOUNT => tokens_view(app, req, user, said(req), "", "", 200)?,
+        R_ACCOUNT_FORM => tokens_form(app, req, user)?,
+        R_PEOPLE => people_view(app, req, user, said(req), 200)?,
+        R_PEOPLE_FORM => people_form(app, req, user)?,
+        _ => fail core.Error.new(.NotFound, "there is no page at this address", "go to all sites"),
+    }
+}
+
+/// What a form did, told on the page after it. The address holds only a word of this list.
+priv const DONE: [(str, str); 12] = [
+    ("saved", "Saved."),
+    ("goal", "The goal is saved. Reports count it for all events, also earlier ones."),
+    ("goal-off", "The goal is removed. Its events are still there."),
+    ("archived", "The site is archived and takes no more events."),
+    ("restored", "The site takes events again."),
+    ("deleted", "The site and all its data are deleted."),
+    ("revoked", "The token is revoked and stops working now."),
+    ("added", "They can sign in now."),
+    ("person", "Saved. It applies from their next click."),
+    ("key", "The new key works. Put it into your site; the old one is still accepted until then."),
+    ("site", "The site is added."),
+    ("out", "You are signed out."),
+]
+
+priv fn said(req: http.Request) -> Option<ui.Note> {
+    let word = query_of(req).get("ok") ?? return .None
+    for i in 0..DONE.len() { if DONE[i].0 == word { return .Some(ui.Note { good: true, text: DONE[i].1.clone() }) } }
+    .None
+}
+
+/// A style sheet, a script, the icon or the module. Its address names its content, so it never changes.
+priv fn asset(req: http.Request) -> http.Response {
+    let found: Option<assets.File> = if "/assets/${req.param(0) ?? ""}" == assets.base() { assets.find(req.param(1) ?? "") } else { .None }
+    let .Some(f) = found else { return http.Response.text(404, "not found") }
+    let base = if accepts_gzip(req.header("Accept-Encoding") ?? "") {
+        http.Response.bytes(200, f.gz.clone()).with_header("Content-Encoding", "gzip")
+    } else {
+        http.Response.bytes(200, std.compress.gzip.decompress(f.gz, 4_194_304) ?? [])
+    }
+    base.with_content_type(f.kind).with_header("Cache-Control", "public, max-age=31536000, immutable").with_header("Vary", "Accept-Encoding").with_header("Cross-Origin-Resource-Policy", "same-origin")
+}

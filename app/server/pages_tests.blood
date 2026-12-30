@@ -1,0 +1,185 @@
+/// Who gets which page, what a form may do, and the headers pages are sent with.
+namespace server
+
+priv fn page_get(path: str, cookie: str = "") -> http.TestReq {
+    let r = http.TestReq.get(path).host(HOST).header("Accept", "text/html")
+    if cookie.is_empty() { r } else { r.header("Cookie", cookie) }
+}
+
+priv fn page_post(path: str, body: str, cookie: str = "", from: str = "https://stats.example") -> http.TestReq {
+    let r = http.TestReq.post(path).host(HOST).body_text(body).header("Content-Type", "application/x-www-form-urlencoded").header("Origin", from)
+    if cookie.is_empty() { r } else { r.header("Cookie", cookie) }
+}
+
+priv fn where_to(r: http.TestRes) -> str { r.header("Location") ?? "" }
+
+test "before anybody signed up every page leads to the setup, which works once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let _ = app.store.setup_token(app.cfg.setup_token)?
+        let body = "email=ann%40example.com&password=a+long+password&token="
+        let res = play(app, [page_get("/"), page_get("/login"), page_get("/setup"), page_post("/setup", "${body}wrong"), page_post("/setup", "$body$SETUP", "", "https://evil.example"), page_post("/setup", "$body$SETUP"), page_get("/setup"), page_post("/setup", "$body$SETUP")])?
+        assert statuses(res) == [303, 303, 200, 401, 403, 303, 303, 401]
+        assert [where_to(res[i]) for i in [0u64, 1, 5, 6]] == ["/setup", "/setup", "/new?first=1", "/login"]
+        assert body_of(res[3]).contains("ann@example.com") && !body_of(res[3]).contains("a long password")
+        let set = res[5].header("Set-Cookie") ?? ""
+        for part in ["__Host-bh_session=", "HttpOnly", "Secure", "SameSite=Lax"] { assert set.contains(part) }
+    }
+}
+
+test "without a session a page leads to the sign-in and back, and a part of a page says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let good = "email=ann%40example.com&password=a+long+password"
+        let res = play(app, [
+            page_get("/sites/shop?from=7d"),
+            page_get("/ui/live/shop"),
+            page_get("/sites/shop", "__Host-bh_session=bh_login_wrong"),
+            page_post("/sites/shop/settings", "do=archive"),
+            page_post("/login", "$good&next=%2Fsites%2Fshop%3Ffrom%3D7d"),
+            page_post("/login", "$good&next=https%3A%2F%2Fevil.example"),
+            page_post("/login", "email=ann%40example.com&password=wrong+password"),
+            page_get("/login", k.cookie),
+            page_get("/sites/shop", k.cookie),
+        ])?
+        assert statuses(res) == [303, 401, 303, 303, 303, 303, 401, 303, 200]
+        assert where_to(res[0]) == "/login?next=%2Fsites%2Fshop%3Ffrom%3D7d"
+        assert where_to(res[4]) == "/sites/shop?from=7d" && where_to(res[5]) == "/" && where_to(res[7]) == "/"
+        assert !body_of(res[6]).contains("wrong password")
+        assert !app.store.catalog().sites[0].archived
+    }
+}
+
+test "a page may load nothing from elsewhere, is not kept, and cannot be framed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        for r in play(app, [page_get("/", k.cookie), page_get("/login"), page_get("/sites/none", k.cookie), page_get("/nothing/here"), page_get("/ui/live/shop", k.cookie)])? {
+            let rules = r.header("Content-Security-Policy") ?? ""
+            assert rules.starts_with("default-src 'none'") && rules.contains("frame-ancestors 'none'") && rules.contains("form-action 'self'")
+            assert !rules.contains("unsafe-inline") && !rules.contains("http") && !rules.contains("'unsafe-eval'")
+            if r.status != 303 { assert r.header("Cache-Control") == .Some("no-store") }
+        }
+    }
+}
+
+test "a form from another site changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let bare = http.TestReq.post("/sites/shop/settings").host(HOST).header("Cookie", k.cookie).body_text("do=archive")
+        let res = play(app, [page_post("/sites/shop/settings", "do=archive", k.cookie, "https://evil.example"), bare, page_post("/logout", "", k.cookie, "null"), page_post("/settings", "do=token&name=x&scope=query%3Aread", k.cookie, "https://evil.example")])?
+        assert statuses(res) == [403, 403, 403, 403]
+        assert !app.store.catalog().sites[0].archived
+        assert statuses(play(app, [page_get("/", k.cookie)])?) == [200]
+    }
+}
+
+test "a site is added, set up, and deleted only after one more question" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [
+            page_post("/new", "name=My+App&domain=my.example%2C+*.my.example&id_mode=views&preset=", k.cookie),
+            page_post("/new", "name=My+App&domain=&id_mode=views&preset=", k.cookie),
+            page_post("/new", "name=%E6%9D%B1&id_mode=views", k.cookie),
+            page_get("/sites/my-app/install", k.cookie),
+            page_post("/sites/my-app/settings", "do=goal&goal=play&event=play_click%7Cstart", k.cookie),
+            page_post("/sites/my-app/settings", "do=goal&goal=play&event=", k.cookie),
+            page_post("/sites/my-app/settings", "do=privacy&id_mode=cookieless&keep_days=abc", k.cookie),
+            page_post("/sites/my-app/settings", "do=something", k.cookie),
+            page_post("/sites/my-app/settings", "do=delete", k.cookie),
+            page_post("/sites/my-app/settings", "do=delete&confirm=wrong", k.cookie),
+        ])?
+        assert statuses(res) == [303, 409, 400, 200, 303, 400, 400, 400, 200, 409]
+        assert where_to(res[0]) == "/sites/my-app/install?ok=site"
+        assert body_of(res[1]).contains("value=\"my-app\"")
+        assert body_of(res[3]).contains("api_host: &#39;https://stats.example&#39;") || body_of(res[3]).contains("api_host: 'https://stats.example'")
+        let all = app.store.catalog()
+        let site = all.sites.find({ x => x.slug == "my-app" }) ?? return assert false
+        assert site.name == "My App" && site.domains.len() == 2 && [g.text() for g in site.goals] == ["play=play_click|start"]
+        let page = body_of(res[8])
+        let at: u64 = page.find("name=\"confirm\" value=\"")? + 22
+        let rest: str = page[at..].clone()
+        let done = play(app, [page_post("/sites/my-app/settings", "do=delete&confirm=${ui.url_part(rest.split("\"")[0])}", k.cookie)])?
+        assert statuses(done) == [303]
+        assert app.store.catalog().sites.len() == 1
+    }
+}
+
+test "a new token is on one page only, unpacked, and does what it says" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let res = play(app, [
+            page_post("/settings", "do=token&name=agent&scope=query%3Aread&sites=&days=", k.cookie).header("Accept-Encoding", "gzip"),
+            page_get("/settings", k.cookie),
+            page_post("/settings", "do=token&name=agent&sites=&days=", k.cookie),
+            page_post("/settings", "do=token&name=agent&scope=query%3Aread&days=soon", k.cookie),
+            page_get("/settings", k.cookie).header("Accept-Encoding", "gzip"),
+        ])?
+        assert statuses(res) == [200, 200, 400, 400, 200]
+        assert res[0].header("Content-Encoding") is .None && res[4].header("Content-Encoding") == .Some("gzip")
+        let page = body_of(res[0])
+        let at: u64 = page.find("Authorization: Bearer bh_")? + 22
+        let rest: str = page[at..].clone()
+        let token = rest.split("&")[0].split("\"")[0].clone()
+        assert !body_of(res[1]).contains(token)
+        assert statuses(play(app, [call("/api/v1/query", token, "{\"kind\":\"trend\",\"sites\":[\"shop\"]}"), call("/api/v1/sites_write", token, "{\"action\":\"archive\",\"site\":\"shop\"}")])?) == [200, 403]
+    }
+}
+
+test "somebody who may read one site gets that one and changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: "blog", id_mode: .Some(.Views) })?
+        let made = play(app, [page_post("/settings/people", "do=add&email=Bob%40example.com&password=another+long+one&role=viewer&sites=blog", k.cookie), page_post("/settings/people", "do=add&email=bob%40example.com&password=another+long+one&role=owner&sites=*", k.cookie), page_post("/login", "email=bob%40example.com&password=another+long+one")])?
+        assert statuses(made) == [303, 409, 303]
+        let set = (made[2].header("Set-Cookie") ?? "").to_owned()
+        let bob = set.split(";")[0].clone()
+        let res = play(app, [
+            page_get("/", bob), page_get("/sites/blog", bob), page_get("/sites/shop", bob), page_get("/ui/live/shop", bob), page_get("/ui/wait/shop", bob),
+            page_get("/reports?site=shop", bob), page_get("/new", bob), page_post("/new", "name=x&id_mode=views", bob), page_post("/sites/blog/settings", "do=archive", bob),
+            page_get("/settings/people", bob), page_post("/settings/people", "do=save&email=bob%40example.com&role=owner&sites=*", bob),
+        ])?
+        assert statuses(res) == [200, 200, 404, 404, 404, 404, 403, 403, 403, 403, 403]
+        assert !body_of(res[0]).contains("/sites/shop") && !body_of(res[0]).contains("Add a site")
+        let site = body_of(res[1])
+        assert !site.contains("isitors</") && site.contains("counts views only")
+        assert !body_of(res[5]).contains(">Shop<")
+    }
+}
+
+test "files are kept for ever under the hash of their content, and nothing else is served" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let base = assets.base()
+        let res = play(app, [page_get("$base/style.css"), page_get("$base/ui.wasm").header("Accept-Encoding", "gzip"), page_get("$base/files.blood"), page_get("$base/..%2Fstyle.css"), page_get("/assets/000000000000/style.css")])?
+        assert statuses(res) == [200, 200, 404, 400, 404]
+        assert (res[0].header("Cache-Control") ?? "").contains("immutable") && body_of(res[0]).contains(":root")
+        assert res[1].header("Content-Type") == .Some("application/wasm") && res[1].header("Content-Encoding") == .Some("gzip")
+        assert res[0].header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "guessing passwords in the form is slowed down like in the API" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        let tries = [page_post("/login", "email=ann%40example.com&password=guess+number+$i") for i in 0..40]
+        let res = play(app, tries)?
+        assert res[0].status == 401 && res[39].status == 429
+        assert res[39].header("Retry-After") is .Some(_) && body_of(res[39]).contains("Busy")
+    }
+}

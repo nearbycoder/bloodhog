@@ -1,0 +1,358 @@
+/// The report builder: a question put together from fields, and its answer as a chart and a table.
+namespace ui
+
+/// What was asked for. Every field is text, as the form and the address have it.
+@derive(Eq, Show)
+pub struct Wish {
+    pub kind: core.Kind = .Trend
+    /// Empty for every site.
+    pub site: str = ""
+    pub events: Vec<str> = []
+    pub measure: str = "users"
+    pub by: str = ""
+    pub interval: str = "auto"
+    pub window: str = "14d"
+    pub cohort: str = "first_ever"
+    /// Range, conditions and environment.
+    pub look: Look = Look {}
+}
+
+pub struct ReportPage {
+    pub wish: Wish
+    pub sites: Vec<(str, str)>
+    /// How the chosen site counts. `.None` for every site.
+    pub mode: Option<core.IdMode>
+    /// Names of events and goals of the chosen site.
+    pub names: Vec<str>
+    /// Nothing before enough was filled in.
+    pub result: Option<Result<core.Report, core.Error>>
+    /// The question as it was asked, for the API.
+    pub query: Option<core.Query>
+}
+
+priv fn ReportPage.blind(p: ReportPage) -> bool { p.mode is .Some(.Views) }
+
+pub fn Wish.read(f: web.Form) -> Wish {
+    Wish {
+        kind: match given(f, "kind", "") { "funnel" => .Funnel, "retention" => .Retention, _ => .Trend },
+        site: given(f, "site", ""),
+        events: [x.trim() for x in f.all("e") if !x.trim().is_empty()],
+        measure: given(f, "measure", "users"),
+        by: given(f, "by", ""),
+        interval: given(f, "interval", "auto"),
+        window: given(f, "window", "14d"),
+        cohort: given(f, "cohort", "first_ever"),
+        look: Look.read(f),
+    }
+}
+
+priv fn Wish.href(w: Wish) -> str {
+    let all: Vec<(str, str)> = [("kind", if w.kind is .Trend { "" } else { core.wire_name(w.kind) }), ("site", w.site.clone())]
+    for e in w.events { all.push(("e", e.clone())) }
+    if w.kind is .Trend { all.push(("measure", if w.measure == "users" { "" } else { w.measure.clone() })) }
+    if !(w.kind is .Retention) { all.push(("by", w.by.clone())) }
+    if !(w.kind is .Funnel) && w.interval != "auto" { all.push(("interval", w.interval.clone())) }
+    if w.kind is .Funnel && w.window != "14d" { all.push(("window", w.window.clone())) }
+    if w.kind is .Retention && w.cohort != "first_ever" { all.push(("cohort", w.cohort.clone())) }
+    for x in w.look.pairs() { all.push(x.clone()) }
+    address("/reports", all)
+}
+
+/// A site that counts views cannot answer who did what later. Its trend counts events.
+pub fn Wish.fits(w: Wish, mode: Option<core.IdMode>) -> Wish {
+    if !(mode is .Some(.Views)) { return w.clone() }
+    Wish { kind: .Trend, measure: if w.measure == "users" || w.measure == "sessions" { "events" } else { w.measure.clone() }, ..w.clone() }
+}
+
+/// Whether enough is filled in to ask.
+pub fn Wish.ready(w: Wish) -> bool {
+    match w.kind { .Funnel => w.events.len() >= 2, .Retention => !w.events.is_empty(), _ => true }
+}
+
+pub fn Wish.query(w: Wish, now: i64) -> core.Query fails { core.Error } {
+    let span = core.Span.parse(w.look.from, w.look.to)?
+    let asked = interval_of(w.interval)
+    // Split by a value, a query has one number for each unless it is told how long its periods are.
+    let interval = if w.kind is .Trend && asked is .Auto && !w.by.is_empty() { span.interval(now) } else if w.kind is .Funnel { core.Interval.Auto } else { asked }
+    core.Query {
+        kind: w.kind,
+        events: w.events.clone(),
+        sites: if w.site.is_empty() { [] } else { [w.site.clone()] },
+        env: w.look.env,
+        measure: if w.kind is .Trend { w.measure.clone() } else { "users" },
+        where: w.look.where.clone(),
+        by: if w.by.is_empty() || w.kind is .Retention { .None } else { .Some(w.by.clone()) },
+        from: w.look.from.clone(),
+        to: w.look.to.clone(),
+        interval,
+        compare: if w.kind is .Trend && w.look.compare { .Previous } else { .None },
+        window: w.window.clone(),
+        cohort: match w.cohort { "first" => .First, "recurring" => .Recurring, _ => .FirstEver },
+        periods: if w.kind is .Retention { usual_periods(asked) } else { [] },
+    }
+}
+
+priv fn interval_of(s: str) -> core.Interval {
+    match s { "hour" => .Hour, "day" => .Day, "week" => .Week, "month" => .Month, _ => .Auto }
+}
+
+priv fn usual_periods(i: core.Interval) -> Vec<u64> {
+    match i { .Week => [1, 2, 3, 4, 6, 8, 12], .Month => [1, 2, 3, 6, 9, 12], _ => [1, 2, 3, 5, 7, 14, 21, 30] }
+}
+
+/// Only what differs from the defaults, so that it can be read and pasted.
+pub fn query_json(q: core.Query) -> str {
+    let out: Vec<str> = ["\"kind\": \"${core.wire_name(q.kind)}\""]
+    if !q.sites.is_empty() { out.push("\"sites\": ${std.json.encode(q.sites)}") }
+    if !q.events.is_empty() { out.push("\"events\": ${std.json.encode(q.events)}") }
+    if q.measure != "users" { out.push("\"measure\": ${std.json.encode(q.measure)}") }
+    if q.by is .Some(b) { out.push("\"by\": ${std.json.encode(b)}") }
+    if !q.where.is_empty() { out.push("\"where\": ${std.json.encode(q.where)}") }
+    out.push("\"from\": ${std.json.encode(q.from)}")
+    if q.to != "now" { out.push("\"to\": ${std.json.encode(q.to)}") }
+    if !(q.interval is .Auto) { out.push("\"interval\": \"${core.wire_name(q.interval)}\"") }
+    if !(q.compare is .None) { out.push("\"compare\": \"${core.wire_name(q.compare)}\"") }
+    if q.kind is .Funnel { out.push("\"window\": ${std.json.encode(q.window)}") }
+    if q.kind is .Retention {
+        if !(q.cohort is .FirstEver) { out.push("\"cohort\": \"${core.wire_name(q.cohort)}\"") }
+        out.push("\"periods\": ${std.json.encode(q.periods)}")
+    }
+    if q.env != core.Env.Prod { out.push("\"env\": \"${core.wire_name(q.env)}\"") }
+    "{${std.text.join(out, ", ")}}"
+}
+
+pub fn report_page(f: Frame, p: ReportPage) -> Vec<u8> {
+    page(f, "Reports") { v =>
+        heading(mut v, "Reports", "") { _ => }
+        v.div(class: "controls") { v =>
+            let kinds: Vec<Choice> = []
+            for (kind, text) in [(core.Kind.Trend, "Trend"), (.Funnel, "Funnel"), (.Retention, "Retention")] {
+                if p.blind() && !(kind is .Trend) { continue }
+                kinds.push(Choice { text: text.clone(), href: Wish { kind, events: if kind is .Trend { [] } else { p.wish.events.clone() }, ..p.wish.clone() }.href(), on: kind == p.wish.kind })
+            }
+            let src = f.module()
+            v.island(busy_part().with(BusyProps { label: "Kind of report", choices: kinds }), src: src)
+            v.p(class: "hint") { v => v.text(match p.wish.kind {
+                .Funnel => "How many people go through several steps in order.",
+                .Retention => "How many people come back after they started.",
+                _ => "How often something happens, or how many people do it, over time.",
+            }) }
+        }
+        v.div(class: "builder") { v =>
+            builder_form(mut v, p)
+            v.div(class: "result") { v => result(mut v, f, p) }
+        }
+    }
+}
+
+priv fn builder_form(mut v: web.View<web.Empty>, p: ReportPage) {
+    let w = p.wish
+    ask(mut v, "/reports", "panel ask") { v =>
+        if !(w.kind is .Trend) { hidden(mut v, "kind", core.wire_name(w.kind)) }
+        let sites: Vec<(str, str)> = [("", "All sites")]
+        for s in p.sites { sites.push(s.clone()) }
+        select(mut v, "site", "Site", w.site, sites)
+        if p.blind() { v.p(class: "hint") { v => v.text("This site counts views only, so it cannot say how many people did something, in which order, or who came back.") } }
+        v.el("datalist", id: "names") { v => for n in p.names { v.el("option") { v => v.attr("value", n) } } }
+        v.el("fieldset", class: "steps") { v =>
+            v.el("legend") { v => v.text(match w.kind { .Funnel => "Steps, in order", .Retention => "Events", _ => "Events or goals" }) }
+            let count = match w.kind { .Retention => 2, .Funnel => std.num.min(std.num.max(w.events.len() + 1, 3), core.MAX_STEPS), _ => std.num.min(w.events.len() + 1, 8) }
+            for i in 0..count {
+                let label = match w.kind { .Funnel => "Step ${i + 1}", .Retention => if i == 0 { "They start with" } else { "They come back for" }, _ => if i == 0 { "Event" } else { "And" } }
+                let place = match w.kind { .Funnel => if i == 0 { "@visit" } else { "@signup" }, .Retention => if i == 0 { "@signup" } else { "the same" }, _ => if i == 0 { "everything" } else { "another one" } }
+                input(mut v, "e", label, if i < w.events.len() { w.events[i] } else { "" }, list: "names", place: place)
+            }
+        }
+        if w.kind is .Trend {
+            let measures: Vec<(str, str)> = if p.blind() { [("events", "how often")] } else { [("users", "how many people"), ("events", "how often"), ("sessions", "in how many visits")] }
+            if !measures.any({ m => m.0 == w.measure }) { measures.push((w.measure.clone(), w.measure.clone())) }
+            select(mut v, "measure", "Count", w.measure, measures)
+        }
+        if !(w.kind is .Retention) {
+            let splits: Vec<(str, str)> = [("", "nothing"), ("site", "site"), ("channel", "channel"), ("referrer", "source"), ("utm_campaign", "campaign"), ("page", "page"), ("country", "country"), ("device_type", "device"), ("browser", "browser"), ("os", "system"), ("release", "release")]
+            if !splits.any({ s => s.0 == w.by }) { splits.push((w.by.clone(), w.by.clone())) }
+            select(mut v, "by", "Split by", w.by, splits)
+        }
+        for i in 0..w.look.where.len() + 1 {
+            input(mut v, "where", if i == 0 { "Only where" } else { "and" }, if i < w.look.where.len() { w.look.where[i] } else { "" }, place: "country=DE|AT")
+        }
+        let ranges: Vec<(str, str)> = [(RANGES[i].0.clone(), RANGES[i].1.clone()) for i in 0..RANGES.len()]
+        if !ranges.any({ r => r.0 == w.look.from }) { ranges.push((w.look.from.clone(), if w.look.to == "now" { "since ${w.look.from}" } else { "${w.look.from} to ${w.look.to}" })) }
+        select(mut v, "from", "Range", w.look.from, ranges)
+        if w.look.to != "now" { hidden(mut v, "to", w.look.to) }
+        if !(w.kind is .Funnel) {
+            let steps: Vec<(str, str)> = [("day", "days"), ("week", "weeks"), ("month", "months")]
+            if w.kind is .Trend { for x in [("hour", "hours"), ("auto", "what fits")] { steps.insert(0, x.clone()) ?? () } }
+            select(mut v, "interval", if w.kind is .Retention { "Counted in" } else { "One point for each" }, w.interval, steps)
+        } else {
+            let windows: Vec<(str, str)> = [("30m", "30 minutes"), ("24h", "1 day"), ("7d", "7 days"), ("14d", "14 days"), ("30d", "30 days")]
+            if !windows.any({ x => x.0 == w.window }) { windows.push((w.window.clone(), w.window.clone())) }
+            select(mut v, "window", "Finished within", w.window, windows)
+        }
+        if w.kind is .Retention { select(mut v, "cohort", "Who counts", w.cohort, [("first_ever", "who did it for the first time ever"), ("first", "who did it, once each"), ("recurring", "who did it, in every period anew")]) }
+        if w.look.env != core.Env.Prod { hidden(mut v, "env", core.wire_name(w.look.env)) }
+        v.submit("Show the report", class: "button")
+    }
+}
+
+priv fn result(mut v: web.View<web.Empty>, f: Frame, p: ReportPage) {
+    let title = question(p.wish)
+    panel(mut v, title, "") { v =>
+        match p.result {
+            .None => nothing(mut v, if p.wish.kind is .Funnel { "Name at least two steps." } else { "Name the event people start with." }, "Goals start with @, such as @signup. Suggestions appear once you choose a site.")
+            .Some(.Err(e)) => failed(mut v, e)
+            .Some(.Ok(r)) => {
+                v.p(class: "dates") { v => v.text("${read_days(r.about.dates)}, ${if r.about.mixed_zones { "each site in its own time zone" } else { "times in ${r.about.zone}" }}") }
+                match r.data {
+                    .Trend(t) => trend_result(mut v, f, p, r, t)
+                    .Funnel(x) => funnel_result(mut v, p, x)
+                    .Retention(x) => retention_result(mut v, x)
+                    _ => {}
+                }
+                notes(mut v, r.about)
+            }
+        }
+        if p.query is .Some(q) {
+            v.el("details", class: "twin") { v =>
+                v.el("summary") { v => v.text("Ask this from an agent or a script") }
+                v.p(class: "hint") { v => v.text("The arguments of the operation query, for MCP and for POST /api/v1/query:") }
+                copyable(mut v, query_json(q), "Arguments")
+            }
+        }
+    }
+}
+
+/// The question in words, as the title of its answer.
+priv fn question(w: Wish) -> str {
+    let names = std.text.join([core.one_line(core.clip(e, 60)) for e in w.events], ", ")
+    match w.kind {
+        .Funnel => "Funnel",
+        .Retention => if w.events.is_empty() { "Retention" } else { "Who comes back after ${core.one_line(core.clip(w.events[0], 60))}" },
+        _ => {
+            let who = match w.measure { "users" => "People", "events" => "Events", "sessions" => "Visits", _ => w.measure.clone() }
+            "$who${if names.is_empty() { "" } else { " with $names" }}${if w.by.is_empty() { "" } else { " by ${w.by}" }}"
+        }
+    }
+}
+
+priv fn trend_result(mut v: web.View<web.Empty>, f: Frame, p: ReportPage, r: core.Report, t: core.Trend) {
+    // One line without a split, or the largest values, as many as can be told apart.
+    let shown = [s.clone() for s in t.series if !(s.key is .Other)]
+    shown.truncate(charts.MAX_LINES)
+    let lines: Vec<charts.Line> = [charts.Line { name: series_name(s, p), values: [c.number() for c in s.points] } for s in shown]
+    let weeks = are_weeks(t.buckets)
+    let whole = !p.wish.measure.contains(":")
+    let plot = charts.Plot {
+        labels: [name_of(b, weeks) for b in t.buckets],
+        ticks: [tick_of(b) for b in t.buckets],
+        lines,
+        unit: if whole { .Count } else { .Plain },
+        open: !t.buckets.is_empty() && t.buckets[t.buckets.len() - 1].partial && p.wish.look.to == "now",
+        title: question(p.wish),
+    }
+    draw_plot(mut v, f, plot, "Period")
+    if shown.is_empty() { return }
+    v.div(class: "scroll") { v =>
+        v.el("table", class: "nums") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    column(mut v, if p.wish.by.is_empty() { "Event" } else { sentence_case(p.wish.by) })
+                    column(mut v, "Whole range")
+                    if p.wish.look.compare { column(mut v, "Before") }
+                    if p.wish.look.compare { column(mut v, "Change") }
+                }
+            }
+            v.el("tbody") { v =>
+                for s in t.series {
+                    v.el("tr") { v =>
+                        v.el("th") { v =>
+                            v.attr("scope", "row")
+                            v.text(series_name(s, p))
+                        }
+                        say(mut v, "td", "", value_text(s.total))
+                        if !p.wish.look.compare { return }
+                        say(mut v, "td", "soft", match s.before { .Some(b) => value_text(b), .None => "" })
+                        say(mut v, "td", "soft", change_text(Figure { now: s.total.number(), before: match s.before { .Some(b) => b.number(), .None => .None } }))
+                    }
+                }
+            }
+        }
+    }
+    if t.values > t.series.len() { say(mut v, "p", "more", "${charts.grouped(t.values)} values in all") }
+    if t.series.len() > shown.len() { say(mut v, "p", "more", "The chart shows the largest ${shown.len()}.") }
+    if whole && p.wish.measure != "events" { say(mut v, "p", "hint", "Somebody who comes on several days counts once in the whole range, so it is less than the sum of the days.") }
+}
+
+priv fn series_name(s: core.Series, p: ReportPage) -> str {
+    if p.wish.by.is_empty() || s.key is .All { return if s.name == "all events" { "Everything" } else { s.name.clone() } }
+    let name = slice_text(s.key, "Not known")
+    if p.wish.by == "country" { country_name(name) } else { name }
+}
+
+priv fn value_text(c: core.Cell) -> str {
+    match c { .Int(n) => if n < 0 { "$n" } else { charts.grouped(n.to_u64()) }, _ => c.text() }
+}
+
+priv fn funnel_result(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel) {
+    if x.groups.is_empty() || !x.groups.any({ g => g.steps.any({ s => s.actors > 0 }) }) {
+        nothing(mut v, "Nobody did the first step in this range.", "Check the name of the event, or try a longer range.")
+        return
+    }
+    if p.wish.by.is_empty() {
+        let g = x.groups[0]
+        let stages = [charts.Stage { name: s.name.clone(), count: s.actors, time: match s.median_ms { .Some(ms) => charts.duration(ms.to_f64() / 1_000.0), .None => "" } } for s in g.steps]
+        markup(mut v, "funnel", charts.funnel(stages, "people"))
+    } else { funnel_groups(mut v, p, x) }
+    if x.open > 0 { v.ul(class: "notes") { v => say(mut v, "li", "", "${charts.grouped(x.open)} who did not finish still have time to, so the end of the funnel can grow.") } }
+}
+
+priv fn funnel_groups(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel) {
+    v.div(class: "scroll") { v =>
+        v.el("table", class: "nums") { v =>
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    column(mut v, sentence_case(p.wish.by))
+                    for s in x.groups[0].steps { column(mut v, s.name) }
+                    column(mut v, "Finished")
+                }
+            }
+            v.el("tbody") { v =>
+                for g in x.groups {
+                    let last = g.steps.len()
+                    v.el("tr") { v =>
+                        v.el("th") { v =>
+                            v.attr("scope", "row")
+                            v.text(slice_text(g.key, "Not known"))
+                        }
+                        for s in g.steps { say(mut v, "td", "", charts.grouped(s.actors)) }
+                        say(mut v, "td", "", if last == 0 { "" } else { charts.Unit.Share.full(share(g.steps[last - 1].actors, g.steps[0].actors)) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn retention_result(mut v: web.View<web.Empty>, x: core.Retention) {
+    let unit = match x.interval { .Week => "Week", .Month => "Month", _ => "Day" }
+    // Periods that are over for nobody yet have nothing to show.
+    let known: u64 = 0
+    for g in x.groups { for c in g.rows { for i in 0..c.kept.len() { if c.kept[i] is .Some(_) { known = std.num.max(known, i + 1) } } } }
+    let heads = ["$unit ${x.periods[i]}" for i in 0..std.num.min(known, x.periods.len())]
+    for g in x.groups {
+        let rows: Vec<charts.Cohort> = []
+        let size: u64 = 0
+        for c in g.rows { size += c.size }
+        if size == 0 {
+            nothing(mut v, "Nobody started in this range.", "Check the name of the event, or try a longer range.")
+            return
+        }
+        rows.push(charts.Cohort { label: "Everybody", size, kept: [match g.kept(i) { .Some(pair) => .Some(share(pair.0, pair.1)), .None => Option.None } for i in 0..x.periods.len()] })
+        for c in g.rows {
+            if c.size == 0 { continue }
+            rows.push(charts.Cohort { label: "${short_date(c.label)}${if c.partial { ", so far" } else { "" }}", size: c.size, kept: [match k { .Some(n) => .Some(share(n, c.size)), .None => Option.None } for k in c.kept] })
+        }
+        markup(mut v, "scroll", charts.heat("Started", heads, rows))
+    }
+    say(mut v, "p", "hint", "Empty fields are periods that are not over yet. The first row weighs every group by its size and uses finished periods only.")
+}

@@ -1,0 +1,21 @@
+/// Looks up one file. `scripts/build-ui.mjs` writes the files themselves into `files.blood`.
+namespace assets
+
+pub struct File {
+    pub kind: str
+    /// Packed with gzip.
+    pub gz: Vec<u8>
+}
+
+/// The path all files are under. It names their content, so a browser may keep them for good.
+pub fn base() -> str { "/assets/$HASH" }
+
+pub fn find(name: str) -> Option<File> {
+    for i in 0..FILES.len() {
+        if FILES[i].0 != name { continue }
+        let text = std.text.with_capacity(FILES[i].3 * WIDTH)
+        for k in FILES[i].2..FILES[i].2 + FILES[i].3 { text.push(LINES[k]) }
+        return .Some(File { kind: FILES[i].1.clone(), gz: std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] })
+    }
+    .None
+}

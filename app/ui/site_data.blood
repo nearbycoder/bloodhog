@@ -1,0 +1,204 @@
+/// What the page of one site asks, and what it reads from the answers.
+namespace ui
+
+/// Every report of the page by the place it has there.
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    /// Everybody who was active, over time
+    People
+    /// Every event, over time
+    All
+    /// Visits with their views, bounces and time, over time
+    Visits
+    /// The number the chart shows, over the range before
+    Before
+    /// The chosen goal, over time
+    Goal
+    /// All goals of the site, in total
+    Goals
+    Revenue
+    Channels
+    Sources
+    Campaigns
+    Pages
+    Landings
+    Devices
+    Browsers
+    Systems
+    Countries
+    Events
+}
+
+/// Reports with their place. One that failed is an error there and nowhere else.
+pub struct Answers { list: Vec<(Ask, Result<core.Report, core.Error>)> }
+
+pub fn Answers.new() -> Answers { Answers { list: [] } }
+
+pub fn Answers.add(mut a: Answers, at: Ask, move r: Result<core.Report, core.Error>) { a.list.push((at, move r)) }
+
+pub fn Answers.get(a: Answers, at: Ask) -> Option<core.Report> {
+    for i in 0..a.list.len() { if a.list[i].0 == at && a.list[i].1 is .Ok(r) { return .Some(r.clone()) } }
+    .None
+}
+
+pub fn Answers.error(a: Answers, at: Ask) -> Option<core.Error> {
+    for i in 0..a.list.len() { if a.list[i].0 == at && a.list[i].1 is .Err(e) { return .Some(e.clone()) } }
+    .None
+}
+
+/// Rows a list on the page shows.
+priv const LIST_ROWS: u64 = 10
+
+/// The goal the page is about: the chosen one, else the main one, else the first.
+pub fn goal_of(site: core.Site, l: Look) -> str {
+    for want in [l.goal.clone(), "convert"] { if site.goals.any({ g => g.name == want }) { return want.clone() } }
+    if site.goals.is_empty() { "" } else { site.goals[0].name.clone() }
+}
+
+/// Which number the chart shows: the chosen one, else what the site has. `first` are the answers to
+/// `first_questions`.
+pub fn metric_of(mode: core.IdMode, l: Look, first: Answers) -> str {
+    let blind = mode is .Views
+    let known: Vec<str> = if blind { ["views", "goal", "events"] } else { ["people", "visits", "views", "bounce", "engaged", "goal", "events"] }
+    if known.contains(l.metric) { return l.metric.clone() }
+    if is_quiet(first) { "events" } else if blind { "views" } else { "people" }
+}
+
+/// Events, but no page view and nobody who could be counted: a backend, or a job.
+pub fn is_quiet(first: Answers) -> bool {
+    let people = trend_figure(trend_of(first.get(.People)), false).now ?? 0.0
+    let views = visit_figure(visits_of(first.get(.Visits)), "views").now ?? 0.0
+    let all = trend_figure(trend_of(first.get(.All)), false).now ?? 0.0
+    people == 0.0 && views == 0.0 && all > 0.0
+}
+
+/// The range before that of `l`, as exact moments. Its days line up with those of the range itself.
+pub fn earlier(l: Look, zone: core.Zone, week: core.WeekStart, now: i64) -> Look fails { core.Error } {
+    let r = core.Span.parse(l.from, l.to)?.resolve(zone, week, now)?.previous(zone)
+    l.over(moment(r.from), moment(r.to))
+}
+
+priv fn moment(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+priv fn base_query(site: core.Site, l: Look) -> core.Query {
+    core.Query { kind: .Trend, sites: [site.slug.clone()], env: l.env, where: l.where.clone(), from: l.from.clone(), to: l.to.clone(), limit: LIST_ROWS }
+}
+
+/// What has to be known before the page can say what it is about. A site that counts views is never
+/// asked about people.
+pub fn first_questions(site: core.Site, mode: core.IdMode, l: Look) -> Vec<(Ask, core.Query)> {
+    let compare: core.Compare = if l.compare { .Previous } else { .None }
+    let base = core.Query { compare, ..base_query(site, l) }
+    let out: Vec<(Ask, core.Query)> = [(.Visits, core.Query { kind: .Sessions, ..base.clone() }), (.All, core.Query { measure: "events", ..base.clone() })]
+    if !(mode is .Views) { out.push((.People, base.clone())) }
+    out
+}
+
+/// Everything else the page asks, once it is known which number it shows.
+pub fn more_questions(site: core.Site, mode: core.IdMode, l: Look, metric: str, zone: core.Zone, now: i64) -> Vec<(Ask, core.Query)> fails { core.Error } {
+    let blind = mode is .Views
+    let compare: core.Compare = if l.compare { .Previous } else { .None }
+    let base = base_query(site, l)
+    let goal = goal_of(site, l)
+    let goals: Vec<str> = if goal.is_empty() { [] } else { ["@$goal"] }
+    let actors = if blind { "events" } else { "users" }
+    let hits = core.Query { measure: actors.clone(), events: goals.clone(), ..base.clone() }
+    let out: Vec<(Ask, core.Query)> = [
+        (.Revenue, core.Query { kind: .Revenue, compare, interval: .Total, ..base.clone() }),
+        (.Events, core.Query { measure: "events", by: .Some("event"), ..base.clone() }),
+    ]
+    if !goal.is_empty() {
+        out.push((.Goal, core.Query { compare, ..hits.clone() }))
+        // The page shows as many as one query takes.
+        let names = ["@${site.goals[i].name}" for i in 0..std.num.min(site.goals.len(), 10)]
+        out.push((.Goals, core.Query { measure: actors.clone(), events: names, compare, interval: .Total, ..base.clone() }))
+    }
+    if l.compare {
+        let past = earlier(l, zone, site.week_start, now)?
+        let q = match metric {
+            "people" => base.clone(),
+            "events" => core.Query { measure: "events", ..base.clone() },
+            "goal" => hits.clone(),
+            _ => core.Query { kind: .Sessions, ..base.clone() },
+        }
+        out.push((.Before, core.Query { from: past.from, to: past.to, ..q }))
+    }
+    let web = core.Query { kind: .Web, events: goals.clone(), ..base.clone() }
+    let splits: Vec<(Ask, str)> = [(.Channels, "channel"), (.Sources, "referrer"), (.Campaigns, "utm_campaign"), (.Pages, "page"), (.Devices, "device_type"), (.Browsers, "browser"), (.Systems, "os"), (.Countries, "country")]
+    if !blind { splits.push((.Landings, "landing")) }
+    for (at, by) in splits { out.push((at, core.Query { by: .Some(by.clone()), ..web.clone() })) }
+    out
+}
+
+// ── Reading the answers ──────────────────────────────────────────────────────────────────────────────
+
+/// One number of the page, now and over the range before.
+@derive(Copy, Eq, Show)
+priv struct Figure {
+    now: Option<f64> = .None
+    before: Option<f64> = .None
+}
+
+priv fn trend_of(r: Option<core.Report>) -> Option<core.Trend> {
+    let .Some(x) = r else { return .None }
+    if x.data is .Trend(t) { .Some(t.clone()) } else { .None }
+}
+
+priv fn visits_of(r: Option<core.Report>) -> Option<core.Visits> {
+    let .Some(x) = r else { return .None }
+    if x.data is .Visits(v) { .Some(v.clone()) } else { .None }
+}
+
+/// The total of a trend with one series. No series means nothing happened.
+priv fn trend_figure(t: Option<core.Trend>, compare: bool) -> Figure {
+    let .Some(x) = t else { return Figure {} }
+    if x.series.is_empty() { return Figure { now: .Some(0.0), before: if compare { .Some(0.0) } else { .None } } }
+    let before: Option<f64> = match x.series[0].before { .Some(c) => c.number(), .None => .None }
+    Figure { now: x.series[0].total.number(), before }
+}
+
+/// A number of visits: a count, a share of them or a mean over them.
+priv fn visit_number(v: core.Visit, metric: str) -> Option<f64> {
+    let visits = v.sessions.to_f64()
+    match metric {
+        "visits" => .Some(visits),
+        "views" => .Some(v.views.to_f64()),
+        "bounce" => if v.sessions == 0 { .None } else { .Some(v.bounced.to_f64() / visits) },
+        "engaged" => if v.sessions == 0 { .None } else { .Some(v.engaged_ms.to_f64() / 1_000.0 / visits) },
+        _ => .None,
+    }
+}
+
+priv fn visit_figure(v: Option<core.Visits>, metric: str) -> Figure {
+    let .Some(x) = v else { return Figure {} }
+    let before: Option<f64> = match x.total.before { .Some(b) => visit_number(b, metric), .None => .None }
+    Figure { now: visit_number(x.total.now, metric), before }
+}
+
+priv fn unit_of(metric: str) -> charts.Unit { match metric { "bounce" => .Share, "engaged" => .Seconds, _ => .Count } }
+
+/// One value for each bucket, whichever kind of report it is.
+priv fn points_of(r: core.Report, metric: str) -> Vec<Option<f64>> {
+    match r.data {
+        .Trend(t) => if t.series.is_empty() { [Option.Some(0.0f64) for _ in t.buckets] } else { [c.number() for c in t.series[0].points] },
+        .Visits(v) => [visit_number(row.now, metric) for row in v.rows],
+        _ => [],
+    }
+}
+
+priv fn buckets_of(r: core.Report) -> Vec<core.Bucket> {
+    match r.data { .Trend(t) => t.buckets.clone(), .Visits(v) => v.buckets.clone(), _ => [] }
+}
+
+/// A row of a list: what it is, how much of it, and how many of those did the goal.
+@derive(Eq, Show)
+priv struct Row { key: core.Slice, count: u64, hits: u64 }
+
+/// Rows of a split of views or visitors, largest first, and how many values there are in all.
+priv fn rows_of(r: Option<core.Report>, blind: bool) -> (Vec<Row>, u64) {
+    let .Some(v) = visits_of(r) else { return ([], 0) }
+    ([Row { key: x.key.clone(), count: if blind { x.now.views } else { x.now.visitors }, hits: x.now.converted } for x in v.rows], v.values)
+}
+
+/// Whether anything of a list is known, such as a country behind a proxy that names it.
+priv fn any_known(rows: Vec<Row>) -> bool { rows.any({ r => r.key is .Is(_) }) }

@@ -1,0 +1,125 @@
+/// Addresses, wording and escaping of the pages.
+namespace ui
+
+priv const EVIL: str = "\"><script>alert(1)</script>"
+
+priv fn form(q: str) -> web.Form { web.Form.from_urlencoded(q) }
+
+priv fn text_of(b: Vec<u8>) -> str { std.text.from_utf8_lossy(b) }
+
+priv fn frame() -> Frame { Frame { assets: "/assets/x", who: "ann@example.com", here: "sites" } }
+
+test "an address holds everything the page shows and is read back as it was" {
+    let l = Look { from: "2026-12-01", to: "2026-12-05", compare: false, where: ["page=/a&b=c", "country=DE|AT", "props.plan~é \"x\""], metric: "views", goal: "signup", env: .Dev }
+    let url = l.href("/sites/a")
+    for c in [" ", "\"", "|", "é", "<"] { assert !url.contains(c) }
+    assert Look.read(form(url.split("?")[1])) == l
+    assert Look {}.href("/sites/a") == "/sites/a"
+    assert Look.read(form("")) == Look {}
+}
+
+test "after signing in nobody is sent to another site" {
+    for bad in ["https://evil.example", "//evil.example", "/\\evil.example", "/a\nb", "", "javascript:alert(1)", " /a", "/%0a é"] { assert safe_next(bad) == "/" }
+    assert safe_next("/sites/a?from=7d&where=page%3D%2F") == "/sites/a?from=7d&where=page%3D%2F"
+}
+
+test "an id is made from a name, or not at all" {
+    assert slug_of("My App 2") == "my-app-2"
+    assert slug_of("  Harbor & Co. ") == "harbor-co"
+    assert slug_of("東京") == ""
+    assert slug_of("a".repeat(200)).len() <= 60
+}
+
+test "a range without a time of day is told in days" {
+    assert read_days("2026-12-03 to 2026-12-30 06:28") == "Dec 3 to Dec 30"
+    assert read_days("2026-12-29 06:28 to 2026-12-30 06:28") == "Dec 29 06:28 to Dec 30 06:28"
+    assert read_dates("2025-12-03 to 2026-01-02") == "Dec 3, 2025 to Jan 2, 2026"
+    assert read_dates("nonsense") == "nonsense"
+}
+
+test "how long ago the last event came" {
+    let day: i64 = 86_400_000
+    assert [ago(day * 100 - x, day * 100) for x in [0i64, 59_000, 60_000, 7_200_000, day, day * 3, day * 70]] == ["just now", "just now", "1 min ago", "2 h ago", "yesterday", "3 days ago", "2 months ago"]
+}
+
+test "money keeps its places and its sign" {
+    assert money(core.Money { minor: 1_178_600, currency: "EUR" }) == "11,786.00 EUR"
+    assert money(core.Money { minor: -123_456, currency: "USD" }) == "-1,234.56 USD"
+    assert money(core.Money { minor: 5_000, currency: "JPY" }) == "5,000 JPY"
+}
+
+test "a site that counts views is asked only what it can answer" {
+    let w = Wish { kind: .Retention, site: "kiosk", events: ["play"] }
+    let fit = w.fits(.Some(.Views))
+    assert fit.kind is .Trend && fit.measure == "events"
+    assert w.fits(.Some(.Persistent)) == w && w.fits(.None) == w
+}
+
+test "the question for an agent says the same as the page" {
+    let w = Wish { kind: .Funnel, site: "shop", events: ["@visit", "a \"b\""], window: "3d", look: Look { where: ["country=DE"] } }
+    assert w.ready() && !Wish { kind: .Funnel, events: ["a"] }.ready()
+    let q = w.query(1_791_201_600_000)?
+    let back = std.json.decode<core.Query>(query_json(q))?
+    assert back.kind is .Funnel && back.events == ["@visit", "a \"b\""] && back.window == "3d" && back.where == ["country=DE"] && back.sites == ["shop"]
+    assert (try { Wish { look: Look { from: "nonsense" } }.query(1_791_201_600_000)? }) is .Err(_)
+}
+
+test "what somebody typed comes back as text and never the password" {
+    let html = text_of(login_page(frame(), Gate { email: EVIL.clone(), next: EVIL.clone(), note: .Some(Note { text: EVIL.clone(), fix: EVIL.clone() }) }))
+    assert !html.contains("<script>alert") && html.contains("&lt;script&gt;alert(1)")
+    let new = text_of(new_site_page(frame(), NewSite { name: EVIL.clone(), slug: EVIL.clone(), domain: EVIL.clone(), presets: ["saas"], note: .Some(Note { text: EVIL.clone() }) }))
+    assert !new.contains("<script>alert")
+    let lost = text_of(trouble_page(frame(), core.Error.new(.NotFound, EVIL, "sites lists the ones this token can see")))
+    assert !lost.contains("<script>alert") && !lost.contains("token")
+}
+
+test "no page has a style or a script of its own" {
+    let html = text_of(new_site_page(frame(), NewSite { presets: ["saas"] }))
+    assert !html.contains("style=") && !html.contains("<style") && !html.contains(" onclick")
+    assert html.count("<script") == html.count("<script type=\"module\" src=\"/assets/x/")
+}
+
+test "the first event ends the wait, and a refusal is told" {
+    let a = Arrival { slug: "a", refused: [("dropped:views_only", 3)], now: 10_000 }
+    assert !arrival_html(a).starts_with(DONE)
+    assert arrival_html(a).contains("3 × views only")
+    a.seen = [(core.Env.Dev, 9_000, 1)]
+    assert arrival_html(a).starts_with(DONE) && arrival_html(a).contains("localhost")
+}
+
+test "the command for Claude Code has the token, and the other one only its name" {
+    assert mcp_command("https://stats.example", "bh_x") == "claude mcp add --transport http bloodhog https://stats.example/mcp --header \"Authorization: Bearer bh_x\""
+    assert mcp_command_env("https://stats.example").contains("'Authorization: Bearer $${BLOODHOG_TOKEN}'")
+}
+
+test "a poll that ends stops asking, and a lost answer keeps the last numbers" {
+    let s = live_init(LiveProps { url: "/x", html: "old" })
+    let c: web.Cmds<LiveMsg> = web.Cmds.new()
+    live_on(mut s, .Gone, mut c)
+    assert s.failed && !s.over && s.p.html == "old" && s.turn == 1
+    live_on(mut s, .Got("new"), mut c)
+    assert !s.failed && s.p.html == "new"
+    live_on(mut s, .Got("${DONE}end"), mut c)
+    assert s.over
+    let t = live_init(LiveProps { url: "/x", html: "old" })
+    live_on(mut t, .Out, mut c)
+    assert t.over && t.failed
+}
+
+test "the keys of a chart stay within its points" {
+    let s = plot_init(PlotProps { labels: ["a", "b", "c"], ticks: [], lines: [] })
+    let c: web.Cmds<PlotMsg> = web.Cmds.new()
+    plot_on(mut s, .Step(-1), mut c)
+    assert s.at == .Some(2)
+    plot_on(mut s, .Step(7), mut c)
+    assert s.at == .Some(2)
+    plot_on(mut s, .Step(-7), mut c)
+    assert s.at == .Some(0)
+    plot_on(mut s, .Pick(99), mut c)
+    assert s.at == .Some(2)
+    plot_on(mut s, .Drop, mut c)
+    assert s.at is .None
+    let none = plot_init(PlotProps {})
+    plot_on(mut none, .Step(1), mut c)
+    assert none.at is .None
+}

@@ -163,7 +163,7 @@ priv fn check_actors(top: u64) fails { core.Error } {
 /// The parts that can answer a question about actors, and a note about those that cannot.
 priv fn with_actors(ask: Ask, what: str, mut notes: Vec<str>) -> Vec<bool> fails { core.Error } {
     let blind = [p.site.slug.clone() for p in ask.parts if p.dataset.id_mode is .Views]
-    let text = "${std.text.join(blind, " ")} ${if blind.len() == 1 { "counts" } else { "count" }} views only and cannot tell visitors apart"
+    let text = "${std.text.join(blind, ", ")} ${if blind.len() == 1 { "counts" } else { "count" }} views only and cannot tell visitors apart"
     if blind.len() == ask.parts.len() { fail core.Error.bad("$text, so there is no answer about $what", "use kind web, or kind trend with measure events. Another id_mode in sites_write counts visitors from then on") }
     if !blind.is_empty() { notes.push("$text. Left out here") }
     [!(p.dataset.id_mode is .Views) for p in ask.parts]

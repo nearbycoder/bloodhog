@@ -10,6 +10,9 @@ if [ -n "$long" ]; then
     exit 1
 fi
 
+# Needs node. Without it the pages may be older than their sources, which nobody would notice.
+node scripts/build-ui.mjs --check
+
 blood check --frozen
 blood lint
 blood test --frozen "$@"

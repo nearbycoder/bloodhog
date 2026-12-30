@@ -1,0 +1,124 @@
+/// Charts that are part of a table or a list: sparkline, bar, funnel, retention.
+namespace charts
+
+/// A line without axes. The last piece is broken when its period is not over.
+pub fn spark(values: Vec<f64>, open: bool) -> str {
+    let n = values.len()
+    let out = "<svg class=\"sp\" viewBox=\"0 0 100 24\" preserveAspectRatio=\"none\" aria-hidden=\"true\">"
+    let max: f64 = 0.0
+    for v in values { if v.is_finite() && v > max { max = v } }
+    if n < 2 || max <= 0.0 {
+        out.push("<path class=\"g0\" d=\"M0 22H100\"/></svg>")
+        return out
+    }
+    let end = if open && n > 2 { n - 1 } else { n }
+    push_spark(mut out, "l", values, 0, end, max)
+    if end < n { push_spark(mut out, "l open", values, end - 1, n, max) }
+    out.push("</svg>")
+    out
+}
+
+priv fn push_spark(mut out: str, class: str, values: Vec<f64>, from: u64, to: u64, max: f64) {
+    out.push("<path class=\"$class\" d=\"")
+    for i in from..to {
+        out.push(if i == from { "M" } else { "L" })
+        put_num(mut out, i.to_f64() * 100.0 / (values.len() - 1).to_f64())
+        out.push(" ")
+        put_num(mut out, 22.0 - (if values[i].is_finite() { values[i] } else { 0.0 }) / max * 20.0)
+    }
+    out.push("\"/>")
+}
+
+/// A bar of `share` of the width it is given.
+pub fn bar(share: f64) -> str {
+    let w = if !(share > 0.0) { 0.0 } else if share > 1.0 { 100.0 } else { share * 100.0 }
+    let out = "<svg class=\"br\" aria-hidden=\"true\"><rect height=\"100%\" width=\""
+    put_num(mut out, w, 2)
+    out.push("%\"/></svg>")
+    out
+}
+
+@derive(Eq, Show)
+pub struct Stage {
+    pub name: str
+    pub count: u64
+    /// How long it took from the stage before, such as `3m 05s`.
+    pub time: str = ""
+}
+
+/// Stages from top to bottom, each with a bar that is a share of the first, and what was lost between.
+pub fn funnel(stages: Vec<Stage>, who: str) -> str {
+    let out = "<ol class=\"fn\">"
+    let first: u64 = if stages.is_empty() { 0 } else { stages[0].count }
+    for i in 0..stages.len() {
+        let s = stages[i]
+        out.push("<li><span class=\"fn-n\">${i + 1}</span><span class=\"fn-t\">")
+        esc(mut out, s.name)
+        out.push("</span>")
+        out.push(bar(part(s.count, first)))
+        out.push("<b>${grouped(s.count)}</b><span class=\"fn-p\">${Unit.Share.full(part(s.count, first))}</span>")
+        if i > 0 {
+            let before = stages[i - 1].count
+            out.push("<small>${Unit.Share.full(part(s.count, before))} of step $i")
+            if before > s.count {
+                out.push(", ${grouped(before - s.count)} ")
+                esc(mut out, who)
+                out.push(" stopped")
+            }
+            if !s.time.is_empty() {
+                out.push(", half within ")
+                esc(mut out, s.time)
+            }
+            out.push("</small>")
+        }
+        out.push("</li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+priv fn part(n: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { n.to_f64() / whole.to_f64() } }
+
+@derive(Eq, Show)
+pub struct Cohort {
+    pub label: str
+    pub size: u64
+    /// `.None` while the period is not over.
+    pub kept: Vec<Option<f64>>
+}
+
+/// A table whose cells are darker the more came back. Every cell has its number.
+pub fn heat(first: str, periods: Vec<str>, rows: Vec<Cohort>) -> str {
+    let out = std.text.with_capacity(4_096)
+    out.push("<table class=\"heat\"><thead><tr><th scope=\"col\">")
+    esc(mut out, first)
+    out.push("</th><th scope=\"col\">Size</th>")
+    for p in periods {
+        out.push("<th scope=\"col\">")
+        esc(mut out, p)
+        out.push("</th>")
+    }
+    out.push("</tr></thead><tbody>")
+    for r in rows {
+        out.push("<tr><th scope=\"row\">")
+        esc(mut out, r.label)
+        out.push("</th><td>${grouped(r.size)}</td>")
+        for i in 0..periods.len() {
+            if i < r.kept.len() && r.kept[i] is .Some(x) {
+                out.push("<td class=\"h${shade(x)}\">${Unit.Share.full(x)}</td>")
+            } else {
+                out.push("<td class=\"no\"><span class=\"sr\">not over yet</span></td>")
+            }
+        }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table>")
+    out
+}
+
+/// 0 to 6. Low shares get finer steps, because most retention is low.
+priv fn shade(x: f64) -> u64 {
+    let n: u64 = 0
+    for edge in [0.0f64, 0.05, 0.1, 0.2, 0.35, 0.55] { if x > edge { n += 1 } }
+    n
+}

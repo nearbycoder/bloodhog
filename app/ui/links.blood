@@ -1,0 +1,189 @@
+/// Addresses of pages with what they show in the query string, so every view can be kept and shared.
+namespace ui
+
+/// `s` as a value in a query string.
+pub fn url_part(s: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain {
+            out.push(s[i..i + 1])
+            continue
+        }
+        let high = (b >> 4).to_u64()
+        let low = (b & 15).to_u64()
+        out.push("%")
+        out.push(hex[high..high + 1])
+        out.push(hex[low..low + 1])
+    }
+    out
+}
+
+/// `path?a=1&b=2` without the pairs whose value is empty.
+pub fn address(path: str, pairs: [(str, str)]) -> str {
+    let out = path.clone()
+    let first = !path.contains("?")
+    for i in 0..pairs.len() {
+        if pairs[i].1.is_empty() { continue }
+        out.push(if first { "?" } else { "&" })
+        first = false
+        out.push(pairs[i].0)
+        out.push("=")
+        out.push(url_part(pairs[i].1))
+    }
+    out
+}
+
+pub const USUAL_RANGE: str = "28d"
+
+/// Lengths a click away: what a query calls them, and what a reader does.
+priv const RANGES: [(str, str); 6] = [
+    ("today", "Today"),
+    ("24h", "24 h"),
+    ("7d", "7 days"),
+    ("28d", "28 days"),
+    ("90d", "90 days"),
+    ("365d", "12 months"),
+]
+
+/// What a page of numbers is limited to.
+@derive(Eq, Show)
+pub struct Look {
+    pub from: str = USUAL_RANGE
+    pub to: str = "now"
+    pub compare: bool = true
+    /// Conditions as `core.Filter` reads them.
+    pub where: Vec<str> = []
+    /// The number the main chart shows.
+    pub metric: str = ""
+    pub goal: str = ""
+    pub env: core.Env = .Prod
+}
+
+/// Reads what `Look.pairs` wrote. A part that makes no sense is left for the query to refuse, so that
+/// the reader learns what was wrong with it.
+pub fn Look.read(f: web.Form) -> Look {
+    Look {
+        from: given(f, "from", USUAL_RANGE),
+        to: given(f, "to", "now"),
+        compare: f.get("compare") != .Some("no"),
+        where: [x.trim() for x in f.all("where") if !x.trim().is_empty()],
+        metric: given(f, "metric", ""),
+        goal: given(f, "goal", ""),
+        env: env_of(f.get("env") ?? ""),
+    }
+}
+
+priv fn given(f: web.Form, name: str, usual: str) -> str {
+    let text = (f.get(name) ?? "").trim()
+    if text.is_empty() { usual.clone() } else { text }
+}
+
+pub fn env_of(name: str) -> core.Env {
+    match name { "dev" => .Dev, "staging" => .Staging, _ => .Prod }
+}
+
+/// Only what differs from the usual.
+pub fn Look.pairs(l: Look) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if l.from != USUAL_RANGE { out.push(("from", l.from.clone())) }
+    if l.to != "now" { out.push(("to", l.to.clone())) }
+    if !l.compare { out.push(("compare", "no")) }
+    for w in l.where { out.push(("where", w.clone())) }
+    if !l.metric.is_empty() { out.push(("metric", l.metric.clone())) }
+    if !l.goal.is_empty() { out.push(("goal", l.goal.clone())) }
+    if l.env != core.Env.Prod { out.push(("env", core.wire_name(l.env))) }
+    out
+}
+
+pub fn Look.href(l: Look, path: str) -> str { address(path, l.pairs()) }
+
+/// `l` over another range.
+pub fn Look.over(l: Look, from: str, to: str = "now") -> Look { Look { from: from.clone(), to: to.clone(), ..l.clone() } }
+
+/// The buttons for ranges of a page at `path`.
+priv fn range_choices(l: Look, path: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for i in 0..RANGES.len() {
+        out.push(Choice { text: RANGES[i].1.clone(), href: l.over(RANGES[i].0).href(path), on: l.from == RANGES[i].0 && l.to == "now" })
+    }
+    out
+}
+
+priv fn is_usual_range(l: Look) -> bool { l.to == "now" && [RANGES[i].0.clone() for i in 0..RANGES.len()].contains(l.from) }
+
+// ── Dates as they are read ───────────────────────────────────────────────────────────────────────────
+
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+priv fn day_name(d: std.time.Date) -> str {
+    let i: u64 = match std.time.weekday(d) { .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6 }
+    DAYS[i].clone()
+}
+
+/// `2026-12-29` as `Dec 29`, and `2026-12` as `Dec`. Anything else stays.
+priv fn short_date(label: str) -> str {
+    if label.len() < 7 { return label.clone() }
+    let month: Option<u64> = try std.num.parse_u64(label[5..7])
+    let .Some(m) = month else { return label.clone() }
+    if m == 0 || m > 12 { return label.clone() }
+    if label.len() < 10 { return MONTHS[m - 1].clone() }
+    let day: Option<u64> = try std.num.parse_u64(label[8..10])
+    match day { .Some(d) => "${MONTHS[m - 1]} $d", .None => label.clone() }
+}
+
+/// The label of a bucket on an axis.
+priv fn tick_of(b: core.Bucket) -> str { if b.label.len() >= 16 { b.label[11..16].clone() } else { short_date(b.label) } }
+
+/// The label of a bucket in full: `Tue, Dec 29`, `Dec 29, 14:00`, `Week of Dec 28` or `Dec 2026`.
+priv fn name_of(b: core.Bucket, weeks: bool) -> str {
+    let day = short_date(b.label)
+    if b.label.len() >= 16 { return "$day, ${b.label[11..16]}" }
+    if b.label.len() < 10 { return "$day ${b.label[0..std.num.min(4, b.label.len())]}" }
+    if weeks { return "Week of $day" }
+    let date: Option<std.time.Date> = try std.time.parse_date(b.label)
+    match date { .Some(d) => "${day_name(d)}, $day", .None => day }
+}
+
+/// Whether the periods of a report are weeks. A cut one can be as short as a day.
+priv fn are_weeks(all: Vec<core.Bucket>) -> bool {
+    // 25 hours are a day too, when the clocks go back.
+    all.any({ b => b.label.len() == 10 && b.to - b.from > 90_000_000 })
+}
+
+/// `2026-12-23 to 2026-12-29` as `Dec 23 to Dec 29`, with years when they differ or are not this one.
+pub fn read_dates(dates: str) -> str {
+    let ends = dates.split(" to ")
+    if ends.is_empty() || ends[0].len() < 10 { return dates.clone() }
+    let years = ends.len() == 2 && ends[1].len() >= 10 && ends[0][0..4] != ends[1][0..4]
+    std.text.join([read_end(x, years) for x in ends], " to ")
+}
+
+/// The same without times, for reports in days or longer: today is read as a day that is not over.
+pub fn read_days(dates: str) -> str {
+    let ends = dates.split(" to ")
+    // A range that starts within a day, such as the last 24 hours, needs its times.
+    if ends.is_empty() || ends[0].len() > 10 { return read_dates(dates) }
+    read_dates(std.text.join([if x.len() > 10 { x[0..10].clone() } else { x.clone() } for x in ends], " to "))
+}
+
+priv fn read_end(x: str, year: bool) -> str {
+    if x.len() < 10 { return x.clone() }
+    let out = short_date(x[0..10].clone())
+    if year { out.push(", ${x[0..4]}") }
+    out.push(x[10..])
+    out
+}
+
+/// How long ago `ms` was, for a reader who wants to know whether data still comes in.
+pub fn ago(ms: i64, now: i64) -> str {
+    let s = (now - ms) / 1_000
+    if s < 60 { return "just now" }
+    if s < 3_600 { return "${s / 60} min ago" }
+    if s < 86_400 { return "${s / 3_600} h ago" }
+    let d = s / 86_400
+    if d == 1 { "yesterday" } else if d < 60 { "$d days ago" } else { "${d / 30} months ago" }
+}
