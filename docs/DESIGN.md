@@ -29,7 +29,7 @@ This document is binding. If code needs to differ, change this file in the same 
 | `app/cli` | `cli_app` | host | the `bloodhog` binary: `serve`, all operations, `mcp` stdio bridge, `capture`, `backup`, `healthcheck` |
 | `js/` | | | the browser tracker, the only hand-written JavaScript |
 | `deploy/` | | | Dockerfile, compose files, smoke test |
-| `bench/` | | host | speed measurements on made-up events, not part of the product |
+| `bench/` | | host | speed measurements on made-up events and the crash test's feeder, not part of the product |
 
 Time zones: `pkg/core` embeds the IANA database (`scripts/gen-tz.mjs` writes `tzdata.blood`, 1970 to 2100) and does not use Blood's `pkg/time`. That package needs the Fs capability, which would pass to every package that knows a day boundary, and it reads files a browser island does not have. The price: new zone rules need a new release.
 
@@ -43,28 +43,34 @@ Files stay under 800 lines. Packages without caps stay pure so they test fast an
 - **dataset** = site + environment (`prod`, `staging`, `dev`), a dense u32. Everything is keyed by dataset. `localhost` and `*.local` traffic goes to `dev` even with the prod key. `dev` never appears in cross-site answers.
 - **key**: public (write only, in clients) or secret (trusted ingest), bound to a dataset. States: active, retired (accepted with a warning), blocked.
 - **event**: `ts` (corrected), `client_ts`, `received_at`, `uuid`, `name`, `aid`, `id_kind` (none, device, user, cookieless), `device`, `session`, `window`, `view`, `g0..g4`, `source`, `trusted`, `traffic` (normal, internal, bot, ci), `privacy` bits, host, path, screen, country, region, browser, os, device type, release, `amount` (i64 minor units, may be negative), `currency`, `txn`, and the cleaned remaining properties.
+- A person is the ids known to belong together. An anonymous id joins a known user; two known users are joined only when a secret key insists, so a shared browser does not melt people together. A merge that somebody undid is never repeated by later events.
 - **aid** is the dense per-dataset id of the raw `distinct_id`. A person id is never written on an event; `aid -> person` is applied at query time, so a merge or its undo is one map change.
 - **session** rows hold entry facts (referrer domain, UTM, click id kind, landing path, channel), start, end, views, events, actions (events that are neither a view nor passive), engaged time. A session bounced when it has one view, no action and is shorter than 10 seconds. 30 minutes idle, 24 hours at most. Server, CLI and import events never open a session.
 - **money**: one count per `(dataset, event name, txn)`; a trusted event beats an untrusted one. Currencies are never added together.
 - **groups**: up to 5 types per site; a slot is never reused.
+- **link group**: sites whose people may be counted as one. They need one controller, and people are joined by the person property `link_id`, never by an address or a device.
 
 ## Storage
 
 One SQLite file at `/data/bloodhog.db`, WAL, `synchronous=FULL`, opened trusted, guarded by an exclusive lock on `/data/bloodhog.lock`. One writer task.
 
-- `hot` is the durable append-only log of events not yet in a segment.
+- Requests that wait for the disk share the next commit. One of them leads, and the lead goes to the oldest one waiting, so nobody starves.
+- `hot` is the durable append-only log of events not yet in a segment. One row holds the events of one dataset in one commit.
 - `segment` + `seg_col` hold columnar zstd blobs. A segment covers one dataset and one UTC month, sorted by `ts`, at most 65,536 rows and 32 MiB of raw input. Every blob starts with a format version byte. Integer columns support negatives and the full 64-bit range.
 - The header of a blob also holds its column, its number of rows and a checksum, so a damaged or misplaced blob is an error.
 - `engine` asks for blobs through its service `Shelf`, which `store` provides. The engine never touches SQLite or a file.
-- Dictionaries (event names, property keys, values where needed, distinct ids) are per dataset. Property keys are capped at 1,000 per dataset; the rest go to one overflow column and raise a warning.
+- Dictionaries (event names, property keys, values where needed, distinct ids) are per dataset. Property keys are capped at 1,000 per dataset; the rest go to one overflow column and raise a warning. Event names are capped at 5,000; the rest are stored as `(other)`.
 - `dedupe` is keyed by `(dataset, uuid)`, partitioned by receive day, kept 30 days. Check and insert happen in the event's own transaction.
 - An old segment is deleted only when no running query holds a directory version that lists it.
 - No read transaction spans a query. Checkpoint (`TRUNCATE`) at start and after each flush, and on `ResourceLimit` checkpoint and retry.
 - Limits are in bytes as well as rows for the queue, group commit, MemTable, flush and merge.
 - A batch that cannot be stored is split until the bad event is isolated, dropped and counted; it never blocks others.
-- Disk nearly full: refuse ingest with 503 while deletes and reads still work. A reserve file is released to make room.
-- Deleting a person rewrites the segments holding them, removes their id strings, and records a tombstone that is replayed after a restore.
-- Backups: `VACUUM INTO` by the bundled `sqlite3`, then `integrity_check` on the copy.
+- Disk nearly full: refuse ingest with 503 while deletes and reads still work. A reserve file is released to make room, and made again before ingest goes on.
+- Deleting a person rewrites the segments holding them, removes their id strings, and records a tombstone that is replayed after a restore. Tombstones are keyed hashes in `bloodhog.db.erased`, outside the database, because a restored database is older than the deletion. Keep that file when restoring. A database up to 512 MiB is rewritten afterwards so that no freed page holds old text.
+- Backups: a checkpoint, then a copy of the database file while further checkpoints are held back, so ingest goes on and the copy is one moment. The copy gets its name only after `integrity_check` and after every segment and hot row in it was decoded. This replaces `VACUUM INTO` by a bundled `sqlite3`: a second program is not needed, and `integrity_check` alone does not see a damaged blob.
+- The salts of cookieless ids live in `bloodhog.db.salts`, are deleted with their day, and are never part of a backup. A backup would otherwise make old days linkable for good.
+- `dev` keeps 30 days unless told otherwise. Retention removes whole months, with their visits and the people nobody saw since.
+- Deleting a site removes its events, people and settings. The id of a dataset is never given out again.
 - Schema migrations are numbered, run at start in a transaction, and refuse a database newer than the binary.
 
 ## Ingest
@@ -112,7 +118,7 @@ One `core.Query`: `sites` (slugs, `tag:x`, or `*`), `env`, `kind` (trend, funnel
 
 ## Access
 
-- First run prints a one-time setup token (or takes `BLOODHOG_SETUP_TOKEN`). No default password.
+- First run prints a one-time setup token (or takes `BLOODHOG_SETUP_TOKEN`). Without a user, each start prints a new one and the old one stops working. No default password.
 - Passwords use argon2id. Session and API tokens are random and stored only as BLAKE3 hashes. Cookies are `__Host-`, HttpOnly, SameSite=Lax. Cookie-carrying writes need a same-origin check.
 - Tokens carry scopes and a site list. Person data needs `persons:read`, separate from every role. The default agent token can read reports and add annotations only.
 - Destructive operations return a preview and a confirm token first. Every write lands in the audit log with the token's name.
@@ -153,5 +159,7 @@ For sites that want to know where visits come from and what gets used, without f
 ## Operating limits
 
 Exactly one replica. `blood run bench/engine --release -- 5000000` measures the engine alone: 5 million events take 105 MiB, and a report over all 60 sites takes 37 to 153 ms on one core of an Apple M5 Max. Comfortable to about 25 million events on a small VPS; that figure is an estimate until measured there.
+
+`blood build bench/store --release` gives a program that measures ingest through the whole store: dictionaries, dedupe, people, visits and `synchronous=FULL`. On an Apple M5 Max it stores 105,000 to 121,000 events a second in batches of 1,000, and 60,000 a second when 32 clients send one event each. macOS does not wait for the disk's own cache as Linux does, so a server will be slower for small batches. `scripts/crash-store.sh` kills it again and again and checks that every promised event is there once.
 
 bloodhog is an independent project. It is not affiliated with or endorsed by PostHog.

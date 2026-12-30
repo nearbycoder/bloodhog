@@ -126,7 +126,7 @@ test "a full disk refuses events, loses none, and takes them again after a delet
             assert (try s.ingest(Batch { dataset: 1, events: batch_of(stored) })) is .Err(e) && e.code == .DiskFull
             assert check_prefix(s, Told { sent: stored, stored })? == stored
             // Deleting still works with the room of the reserve.
-            assert s.erase_person(1, "u3")?.ids == 1
+            assert s.erase_person("ann", 1, "u3")?.ids == 1
             assert all_rows(s)?.len() == stored * 9
             std.sim.Disk.faults(faults(0, used + 9_000_000))
             assert s.maintain().errors.is_empty()

@@ -1,0 +1,131 @@
+/// `store_bench write FILE EVENTS [BATCH] [WORKERS]` measures ingest. `feed` and `verify` are for the crash test.
+namespace store_bench
+
+priv const USAGE: str = "usage: store_bench write FILE EVENTS [BATCH=1000] [WORKERS=1] | feed FILE ACKS WORKERS | verify FILE ACKS WORKERS"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    let n = [std.num.parse_u64(args[i]) ?? 0 for i in 2..args.len()]
+    let mode = if args.is_empty() { "" } else { args[0].clone() }
+    let good = match mode {
+        "write" => args.len() >= 3 && n[0] > 0,
+        "feed" | "verify" => args.len() == 4 && n[1] > 0,
+        _ => false,
+    }
+    if !good {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        try {
+            match mode {
+                "write" => write(args[1], n[0], if n.len() > 1 { n[1] } else { 1_000 }, if n.len() > 2 { n[2] } else { 1 })?,
+                "feed" => feed(args[1], args[2], n[1])?,
+                _ => verify(args[1], args[2], n[1])?,
+            }
+        } catch {
+            core.Error { message, .. } => {
+                std.sys.Stdio.eprintln(message)
+                return 1
+            }
+        }
+    }
+    0
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { core.Error } { std.sys.Stdio.write_out("$line\n") catch { _ => fail core.Error.new(.Internal, "cannot write to the terminal", "") } }
+
+fn dataset_of(s: view store.Store) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let have = s.catalog().datasets
+    if !have.is_empty() { return have[0].id }
+    let edit = core.SitesWriteArgs { action: .Create, site: "bench", id_mode: .Some(.Persistent) }.check()?
+    s.create_site("bench", "bench", edit)?[0].info.key.dataset
+}
+
+/// What one worker measured.
+@derive(Copy)
+priv struct Lap { events: u64, inside: u64, worst: u64, p50: u64, p99: u64 }
+
+priv fn write(path: str, count: u64, batch: u64, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { core.Error } {
+    let s = store.Store.open(store.Options { path: path.clone() })?
+    defer store.Store.close(move s)
+    let d = dataset_of(s)?
+    let step: i64 = 90 * core.DAY_MS / count.to_i64()
+    let begin = std.sys.Clock.wall().ns / 1_000_000 - 90 * core.DAY_MS
+    let stop = std.sync.Atomic.new(false)
+    let laps: Vec<Lap> = []
+    let begun = std.perf.now_ns()
+    let kept: u64 = 0
+    scope {
+        let keeper = fork { keep(s, stop) }
+        let tasks: Vec<std.tasks.Task<Lap, std.tasks.NoError>> = []
+        for w in 0..workers { tasks.push(fork { run_worker(s, d, w, workers, count, batch, begin, step) }) }
+        for t in move tasks { laps.push(std.tasks.Task.join_ok(move t)) }
+        stop.store(true, .Release)
+        kept = std.tasks.Task.join_ok(move keeper)
+    }
+    let took = std.perf.now_ns() - begun
+    let inside: u64 = 0
+    let worst: u64 = 0
+    let done: u64 = 0
+    for l in laps {
+        inside += l.inside
+        done += l.events
+        worst = std.num.max(worst, l.worst)
+    }
+    let flushed = std.perf.now_ns()
+    let _ = s.flush(true)?
+    while s.merge()? > 0 {}
+    let rest = std.perf.now_ns() - flushed
+    let st = s.status()?
+    say("$done events, batches of $batch, $workers workers: ${done * 1_000_000_000 / took} a second with making them, ${done * 1_000_000_000 * workers / std.num.max(inside, 1)} without")?
+    say("one batch: p50 ${ms(laps[0].p50)} ms, p99 ${ms(laps[0].p99)} ms, longest ${ms(worst)} ms. Upkeep ${ms(kept)} ms beside it and ${ms(rest)} ms at the end")?
+    say("${st.segments} segments, ${st.database_bytes / 1_048_576} MiB, ${st.database_bytes / done} bytes for each event, peak memory ${(std.perf.peak_rss_bytes() ?? 0) / 1_048_576} MiB")?
+}
+
+fn ms(ns: u64) -> str { "${(ns.to_f64() / 10_000.0).floor() / 100.0}" }
+
+/// The upkeep the server runs. Answers how long it worked.
+fn keep(s: view store.Store, stop: std.sync.Atomic<bool>) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let worked: u64 = 0
+    while !stop.load(.Acquire) {
+        let begin = std.perf.now_ns()
+        let r = s.maintain()
+        for e in r.errors { std.sys.Stdio.eprintln("upkeep: ${e.message}") }
+        if r.flushed || r.merged > 0 { worked += std.perf.now_ns() - begin } else { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    worked
+}
+
+priv fn run_worker(s: view store.Store, d: u32, w: u64, workers: u64, count: u64, batch: u64, begin: i64, step: i64) -> Lap needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let l = Lap { events: 0, inside: 0, worst: 0, p50: 0, p99: 0 }
+    let each: Vec<u64> = []
+    let b = w
+    while b * batch < count {
+        let events = [event_of(n, begin, step) for n in b * batch..std.num.min(count, (b + 1) * batch)]
+        let size = events.len()
+        let start = std.perf.now_ns()
+        loop {
+            match try s.ingest(store.Batch { dataset: d, events: events.clone() }) {
+                .Ok(r) => {
+                    if r.stored != size { std.sys.Stdio.eprintln("stored ${r.stored} of $size: $r") }
+                    break
+                },
+                // What a client does with a 503.
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+            }
+        }
+        let took = std.perf.now_ns() - start
+        each.push(took)
+        l.inside += took
+        l.worst = std.num.max(l.worst, took)
+        l.events += size
+        b += workers
+    }
+    each.sort()
+    if !each.is_empty() {
+        l.p50 = each[each.len() / 2]
+        l.p99 = each[each.len() * 99 / 100]
+    }
+    l
+}

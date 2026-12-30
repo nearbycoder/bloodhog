@@ -1,0 +1,79 @@
+/// Made-up browser traffic with everything that costs the store work: new and known people, logins that join
+/// two ids, person and group properties, visits, and about 14 properties for each event. The same number gives
+/// the same event.
+namespace store_bench
+
+/// Events of one visit.
+const VISIT: u64 = 14
+/// People come back: this many visits share one browser on average.
+priv const RETURNS: u64 = 4
+
+priv const NAMES: [str; 10] = ["$$pageview", "click", "step_done", "search", "item_added", "saved", "$$pageview", "banner_shown", "export_done", "$$pageleave"]
+priv const PAGES: [str; 8] = ["/", "/pricing", "/docs", "/docs/start", "/app", "/app/settings", "/blog", "/blog/news"]
+priv const COUNTRIES: [str; 8] = ["US", "DE", "BR", "IN", "GB", "FR", "PL", "JP"]
+priv const BROWSERS: [str; 4] = ["Chrome", "Safari", "Firefox", "Edge"]
+priv const SYSTEMS: [str; 4] = ["Windows", "Mac OS X", "iOS", "Android"]
+priv const REFERRERS: [str; 5] = ["", "google.com", "news.example", "forum.example", "bing.com"]
+
+priv fn mix(n: u64) -> u64 {
+    let x = n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    x = (x ^ x >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x ^ x >> 27
+}
+
+priv fn pick(xs: [str], n: u64) -> str { xs[n % xs.len].clone() }
+
+fn uuid_of(n: u64) -> std.Uuid {
+    std.Uuid { hi: mix(n), lo: mix(n ^ 0x5555_5555) }
+}
+
+priv fn text(key: str, value: str) -> core.Prop { core.Prop { key: key.clone(), value: .Str(value.clone()) } }
+priv fn number(key: str, value: u64) -> core.Prop { core.Prop { key: key.clone(), value: .Int(value.to_i64()) } }
+
+/// Event number `n`, one of a stream that ends about now.
+fn event_of(n: u64, begin: i64, step: i64) -> core.Event {
+    // Fifty visits go on at the same time.
+    let block = n / (VISIT * 50)
+    let visit = block * 50 + n % 50
+    let k = n % (VISIT * 50) / 50
+    let browser = mix(visit) % (visit / RETURNS + 50)
+    let r = mix(n)
+    let known = browser % 10 < 3
+    let ts = begin + n.to_i64() * step
+    let name = if known && k == 1 { "$$identify" } else if k == 0 { "$$pageview" } else { pick(NAMES, r) }
+    let anonymous = "${uuid_of(browser + 0xffff_0000_0000)}"
+    let e = core.Event {
+        ts,
+        received_at: ts,
+        uuid: uuid_of(n),
+        name: name.clone(),
+        distinct_id: if known && k > 0 { "user-$browser" } else { anonymous.clone() },
+        id_kind: if known && k > 0 { .User } else { .Device },
+        device: anonymous.clone(),
+        session: "s-$visit",
+        source: .Web,
+        host: "app.example.com",
+        path: pick(PAGES, r >> 8),
+        country: pick(COUNTRIES, browser),
+        browser: pick(BROWSERS, browser >> 3),
+        os: pick(SYSTEMS, browser >> 5),
+        device_type: if browser % 3 == 0 { "Mobile" } else { "Desktop" },
+        release: "2.4.${n / 200_000}",
+    }
+    e.props = [
+        text("lang", "en-US"), number("screen_w", 1_280 + browser % 5 * 160), number("screen_h", 900), number("viewport_w", 1_000 + r % 280), text("lib", "web"), text("lib_version", "1.4.2"),
+        number("level", r >> 12 & 63), number("score", r >> 20 & 65_535), text("item", "item-${r >> 9 & 255}"), text("mode", if r & 1 == 0 { "solo" } else { "team" }),
+        number("duration_ms", r >> 30 & 16_383), text("tab", "main"), text("ref_code", "r${r >> 40 & 4_095}"), text("theme", "dark"),
+    ]
+    if browser % 5 == 0 { e.groups = [core.GroupKey { kind: "company", key: "company-${browser % 2_000}" }] }
+    if k == 0 { e.entry = .Some(core.Entry { referrer: pick(REFERRERS, visit), landing: e.path.clone(), channel: if visit % 5 == 0 { "Direct" } else { "Referral" } }) }
+    // posthog-js sends the same `$set` with every page.
+    if name == "$$pageview" || name == "$$identify" {
+        e.change = .Some(core.Change {
+            link: if name == "$$identify" { anonymous.clone() } else { "" },
+            set: [text("plan", if browser % 7 == 0 { "pro" } else { "free" }), text("browser", e.browser)],
+            set_once: [text("first_page", e.path), text("first_country", e.country)],
+        })
+    }
+    e
+}

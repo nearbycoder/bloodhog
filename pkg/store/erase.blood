@@ -21,12 +21,12 @@ priv fn erased_path(path: str) -> str { "$path.erased" }
 
 /// Deletes the person who has the raw id `raw`, with all their ids, events and visits. Events of theirs
 /// that arrive later but happened before now are refused.
-pub fn Store.erase_person(s: view Store, dataset: u32, raw: str) -> Erased needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Store.erase_person(s: view Store, who: str, dataset: u32, raw: str) -> Erased needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let at = now_ms()
     let keys = with_writer<Vec<Vec<u8>>, core.Error>(s) { mut w => keys_of_person(mut w, dataset, raw)? }?
     if keys.is_empty() { fail core.Error.new(.NotFound, "no person has this id", "send the exact distinct id, as events shows it") }
     add_line(erased_path(s.options.path), dataset, at, keys)?
-    begin_erase(s, dataset, keys, at)?
+    begin_erase(s, who, dataset, keys, at)?
     let r = try resume_erasures(s)
     let left = with_writer<i64, core.Error>(s) { mut w => conn_int(mut w.conn, "SELECT count(*) FROM erased WHERE done=0", [])? }?
     Erased { ids: keys.len(), pending: r.is_err() || left > 0 }
@@ -70,7 +70,7 @@ priv fn replay_erasures(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sy
             if k.len() == 16 { keys.push(k) }
         }
         let known = with_writer<bool, core.Error>(s) { mut w => is_erased(mut w.conn, keys, at)? }?
-        if !known { begin_erase(s, dataset.to_u32(), keys, at)? }
+        if !known { begin_erase(s, "restore", dataset.to_u32(), keys, at)? }
     }
 }
 
@@ -80,9 +80,13 @@ priv fn is_erased(mut c: Conn, keys: Vec<Vec<u8>>, at: i64) -> bool needs { std.
 }
 
 /// Removes raw ids and properties, and notes which events have to go.
-priv fn begin_erase(s: view Store, dataset: u32, keys: Vec<Vec<u8>>, at: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn begin_erase(s: view Store, who: str, dataset: u32, keys: Vec<Vec<u8>>, at: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let ids = with_writer<Vec<u32>, core.Error>(s) { mut w =>
-        let ids = conn_tx<Vec<u32>, core.Error>(mut w.conn) { mut c => erase_rows(mut c, dataset, keys, at)? }?
+        let ids = conn_tx<Vec<u32>, core.Error>(mut w.conn) { mut c =>
+            let ids = erase_rows(mut c, dataset, keys, at)?
+            add_entry(mut c, log_of(who, "person.erase", "dataset $dataset", "${ids.len()} ids"))?
+            ids
+        }?
         forget_books(mut w)
         ids
     }?

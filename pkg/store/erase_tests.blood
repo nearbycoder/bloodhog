@@ -37,12 +37,12 @@ test "an erased person leaves no trace, and nobody else loses anything" {
                 crowd(s)?
                 if flushed { let _ = s.flush()? }
                 std.sys.Clock.Test.advance(std.time.seconds(1))
-                assert s.erase_person(1, "victim-device")? == Erased { ids: 2, pending: false }
+                assert s.erase_person("ann", 1, "victim-device")? == Erased { ids: 2, pending: false }
                 assert all_rows(s)?.len() == 200
                 assert ask(s, "SELECT count(*) FROM actor")? == 200
                 assert ask(s, "SELECT count(*) FROM session")? == 200
                 assert ask(s, "SELECT count(*) FROM person")? == 200
-                assert (try s.erase_person(1, "victim-device")) is .Err(e) && e.code == .NotFound
+                assert (try s.erase_person("ann", 1, "victim-device")) is .Err(e) && e.code == .NotFound
                 check_people(s)?
 
                 let old = event(500, "click", "victim@example.com", NOON)
@@ -52,7 +52,7 @@ test "an erased person leaves no trace, and nobody else loses anything" {
             let s = reopen_test(SMALL)?
             defer Store.close(move s)
             assert all_rows(s)?.len() == 201
-            assert s.erase_person(1, "victim@example.com")?.ids == 1
+            assert s.erase_person("ann", 1, "victim@example.com")?.ids == 1
             assert traces("victim")? == 0
             assert traces("user-1")? > 0
         }
@@ -70,7 +70,7 @@ test "a restored backup erases the person again" {
         {
             let s = reopen_test(SMALL)?
             defer Store.close(move s)
-            let _ = s.erase_person(1, "victim@example.com")?
+            let _ = s.erase_person("ann", 1, "victim@example.com")?
         }
         std.sys.Fs.write("/bloodhog.db", backup)?
         assert traces("victim")? > 0
@@ -80,6 +80,8 @@ test "a restored backup erases the person again" {
         assert s.maintain().errors.is_empty()
         assert all_rows(s)?.len() == 200
         assert traces("victim")? == 0
+        let log = s.audit(0, 1)?[0]
+        assert log.who == "restore" && log.action == "person.erase" && log.detail == "2 ids"
     }
 }
 

@@ -1,0 +1,36 @@
+/// Tests of `store` that need threads, which that package may not start.
+namespace store_bench
+
+priv const WORKERS: u64 = 16
+priv const EACH: u64 = 40
+
+test "requests that arrive together are all answered, and each event is stored once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let s = store.Store.open(store.Options { path: "/t.db", reserve: 65_536 })?
+        defer store.Store.close(move s)
+        let d = dataset_of(s)?
+        let right: u64 = 0
+        scope {
+            let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+            for w in 0..WORKERS { tasks.push(fork { send_twice(s, d, w) }) }
+            for t in move tasks { right += std.tasks.Task.join_ok(move t) }
+        }
+        assert right == WORKERS * EACH
+        assert s.status()?.waiting_bytes == 0
+        let named: u64 = 0
+        for n in s.names(d)? { named += n.events }
+        assert named == WORKERS * EACH
+    }
+}
+
+/// Sends events one at a time, each twice. Answers how many were stored once and then recognised.
+priv fn send_twice(s: view store.Store, d: u32, w: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let right: u64 = 0
+    for i in 0..EACH {
+        let e = event_of(w * EACH + i, std.sys.Clock.wall().ns / 1_000_000, 0)
+        let first = try s.ingest(store.Batch { dataset: d, events: [e.clone()] })
+        let again = try s.ingest(store.Batch { dataset: d, events: [e] })
+        if first is .Ok(a) && again is .Ok(b) && a.stored == 1 && b.duplicates == 1 { right += 1 }
+    }
+    right
+}

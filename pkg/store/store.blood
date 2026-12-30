@@ -27,9 +27,9 @@ pub struct Store {
     writer: std.sync.Channel<Writer>
     live: std.sync.Mutex<Live>
     waiting: std.sync.Channel<Waiting>
+    /// The batch of whoever leads next, ahead of `waiting`.
+    first: std.sync.Channel<Waiting>
     load: std.sync.Mutex<Load>
-    /// Answers nobody has picked up yet, by ticket.
-    done: std.sync.Mutex<Map<u64, Result<Receipt, core.Error>>>
     /// Idle connections for queries.
     readers: std.sync.Channel<Conn>
     counts: std.sync.Mutex<Map<(u32, str), u64>>
@@ -88,8 +88,8 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
         writer: hold_writer(Writer { conn: move conn, state: move state, full, stale: false, pinned: false }),
         live: std.sync.Mutex.new(move live),
         waiting: std.sync.Channel.unbounded<Waiting>(),
-        load: std.sync.Mutex.new(Load { bytes: 0, tickets: 0 }),
-        done: std.sync.Mutex.new(Map.new<u64, Result<Receipt, core.Error>>()),
+        first: std.sync.Channel.new<Waiting>(1),
+        load: std.sync.Mutex.new(Load { bytes: 0, led: false }),
         readers: std.sync.Channel.new<Conn>(IDLE_READERS),
         counts: std.sync.Mutex.new(Map.new<(u32, str), u64>()),
         held: std.sync.Mutex.new(shelves),
@@ -131,12 +131,12 @@ priv fn take_lock(path: str, wait_ms: i64) -> std.os.Fd needs { std.sys.Fs, std.
 
 /// Everything accepted is on disk already; this only leaves the file tidy.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { lock, jobs, writer, live, waiting, load, done, readers, counts, held, salts, .. } = move s
+    let Store { lock, jobs, writer, live, waiting, first, load, readers, counts, held, salts, .. } = move s
     std.sync.Channel.release(move jobs)
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move load)
-    let _ = std.sync.Mutex.into_inner(move done)
-    std.sync.Channel.release(move waiting)
+    std.sync.Channel.close_drain(move waiting) { move one => drop_waiting(move one) }
+    std.sync.Channel.close_drain(move first) { move one => drop_waiting(move one) }
     let _ = std.sync.Mutex.into_inner(move counts)
     let _ = std.sync.Mutex.into_inner(move held)
     let _ = std.sync.Mutex.into_inner(move salts)

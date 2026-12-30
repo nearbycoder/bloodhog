@@ -1,0 +1,7 @@
+/// Ingest speed of `store` on a real disk, and the program that `scripts/crash-store.sh` kills.
+Package {
+    name: "store_bench"
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
+    entry: "store_bench.main"
+    deps: [Dep { name: "core" }, Dep { name: "engine" }, Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }]
+}

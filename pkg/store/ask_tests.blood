@@ -56,7 +56,7 @@ test "the engine counts people, not ids, and knows their properties and groups" 
             assert totals(s, [d], trend("group.team.size"))? == "- 3, 9 1"
             // The person is gone from every answer as soon as the call returns.
             std.sys.Clock.Test.advance(std.time.seconds(1))
-            let _ = s.erase_person(d, "dev-1")?
+            let _ = s.erase_person("ann", d, "dev-1")?
             assert totals(s, [d], trend("site"))? == "shop 2"
         }
     }
@@ -71,7 +71,7 @@ test "a deleted person stays out of answers while their events wait to be remove
         let _ = s.flush(true)?
         std.sys.Clock.Test.advance(std.time.seconds(1))
         let keys = with_writer<Vec<Vec<u8>>, core.Error>(s) { mut w => keys_of_person(mut w, d, "ann")? }?
-        begin_erase(s, d, keys, now_ms())?
+        begin_erase(s, "ann", d, keys, now_ms())?
         assert totals(s, [d], trend("site"))? == "shop 1"
         // The same after a restart, when only the file tells which ids there were.
         with_writer<(), core.Error>(s) { mut w => reload(s, mut w)? }?

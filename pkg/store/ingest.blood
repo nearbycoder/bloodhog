@@ -1,8 +1,8 @@
 /// The way of events into the file.
 ///
-/// Requests that wait while another one is being written share the next commit: whoever gets the
-/// writer first stores the events of all of them. An answer without an error means the events are on
-/// disk.
+/// Requests that wait while another one is being written share the next commit. One of them at a time
+/// leads: it stores the events of all, answers them, and makes the oldest one still waiting the next
+/// leader. An answer without an error means the events are on disk.
 namespace store
 
 /// Accepted events of one request.
@@ -27,11 +27,18 @@ pub struct Receipt {
     pub dropped: Vec<Drop> = []
 }
 
-priv struct Waiting { ticket: u64, bytes: u64, batch: Batch }
+priv linear struct Waiting { bytes: u64, batch: Batch, to: std.sync.Sink<Reply> }
 
-/// Batches waiting for the writer, in bytes, and how many tickets there were.
+/// What a waiting request hears.
+priv enum Reply {
+    Answer(Result<Receipt, core.Error>)
+    /// Its turn to write what is waiting.
+    Lead
+}
+
+/// Batches waiting for the writer, in bytes, and whether somebody leads.
 @derive(Copy)
-priv struct Load { bytes: u64, tickets: u64 }
+priv struct Load { bytes: u64, led: bool }
 
 /// One commit takes at most about this much.
 priv const GROUP_EVENTS: u64 = 5_000
@@ -43,53 +50,110 @@ pub fn Store.ingest(s: view Store, move batch: Batch) -> Receipt needs { std.sys
     if batch.events.is_empty() { return Receipt {} }
     let size: u64 = 0
     for e in batch.events { size += e.size() }
-    let full = core.Error.new(.Busy, "too many events are waiting for the disk", "retry in a few seconds")
     let max = s.options.max_waiting
-    let ticket: u64 = s.load.with { mut q => enter(mut q, size, max) }
-    if ticket == 0 { fail full }
-    if s.waiting.try_send(Waiting { ticket, bytes: size, batch }) is .Err(_) { fail full }
-    let w = take_writer(s)?
-    // Every round takes the oldest tickets, so ours is done after a few of them.
-    while !is_done(s, ticket) { store_group(s, mut w) }
-    give_writer(s, move w)
-    match take_answer(s, ticket) {
-        .Some(.Ok(r)) => r,
-        .Some(.Err(e)) => fail e,
-        .None => fail full,
+    let room = s.load.with { mut q => enter(mut q, size, max) }
+    if !room { fail core.Error.new(.Busy, "too many events are waiting for the disk", "retry in a few seconds") }
+    let mine = std.sync.Channel.new<Reply>(2)
+    defer std.sync.Channel.release(move mine)
+    push_waiting(s.waiting, Waiting { bytes: size, batch, to: mine.sink() })
+    let first = s.load.with { mut q => take_lead(mut q) }
+    if first { lead(s, mine)? }
+    loop {
+        match try mine.recv() {
+            .Ok(.Answer(.Ok(r))) => break r,
+            .Ok(.Answer(.Err(e))) => fail e,
+            .Ok(.Lead) => lead(s, mine)?,
+            .Err(_) => fail core.Error.new(.Internal, "the store is closed", "restart bloodhog"),
+        }
     }
 }
 
-priv fn take_answer(s: view Store, ticket: u64) -> Option<Result<Receipt, core.Error>> { s.done.with { mut all => all.remove(ticket) } }
-
-/// The number of the next ticket, 0 when there is no room.
-priv fn enter(mut q: Load, bytes: u64, max: u64) -> u64 {
-    if q.bytes > 0 && q.bytes + bytes > max { return 0 }
+/// Whether there is room for `bytes` more.
+priv fn enter(mut q: Load, bytes: u64, max: u64) -> bool {
+    if q.bytes > 0 && q.bytes + bytes > max { return false }
     q.bytes += bytes
-    q.tickets += 1
-    q.tickets
+    true
 }
 
-priv fn is_done(s: view Store, ticket: u64) -> bool { s.done.with { mut all => all.contains(ticket) } }
+priv fn take_lead(mut q: Load) -> bool {
+    let free = !q.led
+    q.led = true
+    free
+}
+
+priv fn push_waiting(to: std.sync.Channel<Waiting>, move one: Waiting) {
+    match move to.try_send(move one) {
+        .Ok(_) => {},
+        .Err(.Full { item }) | .Err(.Closed { item }) => drop_waiting(move item),
+    }
+}
+
+/// Its request then hears that the store is closed.
+priv fn drop_waiting(move one: Waiting) {
+    let Waiting { to, .. } = move one
+    std.sync.Sink.close(to)
+    std.sync.Sink.release(move to)
+}
+
+/// Writes until the caller's own events are answered, then lets the next one lead.
+priv fn lead(s: view Store, mine: view std.sync.Channel<Reply>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let w = take_writer(s)?
+    while mine.len() == 0 { store_group(s, mut w) }
+    give_writer(s, move w)
+    loop {
+        match move s.waiting.try_recv() {
+            .Ok(next) => {
+                let to = next.to.share()
+                push_waiting(s.first, move next)
+                let _ = to.try_send(Reply.Lead)
+                std.sync.Sink.release(move to)
+                return
+            },
+            .Err(_) => {},
+        }
+        // A request is in the queue before it asks who leads, so none is overlooked.
+        let waiting: view std.sync.Channel<Waiting> = s.waiting
+        let ended = s.load.with { mut q => end_lead(mut q, waiting) }
+        if ended { return }
+    }
+}
+
+priv fn end_lead(mut q: Load, waiting: view std.sync.Channel<Waiting>) -> bool {
+    if waiting.len() > 0 { return false }
+    q.led = false
+    true
+}
 
 /// Counts something about a dataset that no stored event shows, such as events refused before they
 /// got here. Written with the next commit.
 pub fn Store.count(s: view Store, dataset: u32, what: str, n: u64) { s.counts.with { mut all => count_in(mut all, dataset, what, n) } }
 
+priv fn next_waiting(s: view Store) -> Option<Waiting> {
+    match move s.first.try_recv() {
+        .Ok(one) => .Some(move one),
+        .Err(_) => match move s.waiting.try_recv() { .Ok(one) => .Some(move one), .Err(_) => .None },
+    }
+}
+
 priv fn store_group(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let tickets: Vec<u64> = []
+    let to: Vec<std.sync.Sink<Reply>> = Vec.new_linear()
     let items: Vec<Item> = []
     let bytes: u64 = 0
     while items.len() < GROUP_EVENTS && bytes < GROUP_BYTES {
-        let .Ok(one) = s.waiting.try_recv() else { break }
-        let Waiting { ticket, bytes: size, batch } = one
-        bytes += size
-        let Batch { dataset, events } = batch
-        let at: u64 = 0
-        for e in move events {
-            items.push(Item { job: tickets.len(), at, row: core.Row { dataset, ids: core.Ids { name: 0 }, event: e } })
-            at += 1
+        match move next_waiting(s) {
+            .Some(one) => {
+                let Waiting { bytes: size, batch, to: sink } = move one
+                bytes += size
+                let Batch { dataset, events } = batch
+                let at: u64 = 0
+                for e in move events {
+                    items.push(Item { job: to.len(), at, row: core.Row { dataset, ids: core.Ids { name: 0 }, event: e } })
+                    at += 1
+                }
+                to.push_linear(move sink)
+            },
+            .None => break,
         }
-        tickets.push(ticket)
     }
     s.load.with { mut q => q.bytes -= bytes }
     let fates: Vec<Fate> = [Fate.Open for _ in items]
@@ -98,8 +162,8 @@ priv fn store_group(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Cl
         .Ok(_) => core.Error.new(.Internal, "the events were not stored", "retry"),
         .Err(e) => e,
     }
-    let receipts: Vec<Receipt> = [Receipt {} for _ in tickets]
-    let open: Vec<bool> = Vec.filled<bool>(tickets.len(), false)
+    let receipts: Vec<Receipt> = [Receipt {} for _ in 0..to.len()]
+    let open: Vec<bool> = Vec.filled<bool>(to.len(), false)
     for i in 0..items.len() {
         let job = items[i].job
         match fates[i] {
@@ -109,11 +173,12 @@ priv fn store_group(s: view Store, mut w: Writer) needs { std.sys.Fs, std.sys.Cl
             .Dropped(why) => receipts[job].dropped.push(Drop { at: items[i].at, why: why.clone() }),
         }
     }
-    s.done.with { mut all =>
-        for i in 0..tickets.len() {
-            let answer: Result<Receipt, core.Error> = if open[i] { .Err(why.clone()) } else { .Ok(receipts[i].clone()) }
-            all.insert(tickets[i], answer)
-        }
+    let i: u64 = 0
+    for sink in move to {
+        let answer: Result<Receipt, core.Error> = if open[i] { .Err(why.clone()) } else { .Ok(receipts[i].clone()) }
+        let _ = sink.try_send(Reply.Answer(answer))
+        std.sync.Sink.release(move sink)
+        i += 1
     }
 }
 

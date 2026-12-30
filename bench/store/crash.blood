@@ -1,0 +1,179 @@
+/// The two halves of the crash test. `feed` stores batches and writes down each one it was promised, until it is
+/// killed. `verify` opens what is left: every promised batch must be there, whole and once, and sending all
+/// doubtful ones again must store none twice.
+namespace store_bench
+
+priv const BATCH: u64 = 100
+/// Batches of one worker have numbers of their own.
+priv const LANE: u64 = 1_000_000
+
+/// Small limits, so that a few seconds see many flushes and merges.
+priv fn options(path: str) -> store.Options { store.Options { path: path.clone(), limits: engine.Limits { rows: 8_000 }, reserve: 1_048_576 } }
+
+/// The time says which event it is, because a verify reads it back.
+priv fn batch_of(b: u64, begin: i64) -> Vec<core.Event> {
+    let out: Vec<core.Event> = []
+    for i in 0..BATCH {
+        let e = event_of(b * BATCH + i, 0, 0)
+        e.ts = begin + (b % LANE).to_i64() * 10
+        e.received_at = e.ts
+        e.amount = .Some((b * BATCH + i).to_i64())
+        out.push(e)
+    }
+    out
+}
+
+priv fn begin_of(s: view store.Store) -> i64 { std.time.days_from_civil(std.time.Date { year: 2026, month: 9, day: 1 }) * core.DAY_MS }
+
+fn feed(path: str, acks: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { core.Error } {
+    let s = store.Store.open(options(path))?
+    defer store.Store.close(move s)
+    let d = dataset_of(s)?
+    let from = promised(acks, workers)?
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let keeper = fork { keep(s, stop) }
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for w in 0..workers {
+            let first = from[w]
+            tasks.push(fork { feed_one(s, d, acks, w, first) })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+        stop.store(true, .Release)
+        let _ = std.tasks.Task.join_ok(move keeper)
+    }
+}
+
+priv fn feed_one(s: view store.Store, d: u32, acks: str, w: u64, from: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let begin = begin_of(s)
+    for b in from..LANE {
+        let events = batch_of(w * LANE + b, begin)
+        loop {
+            match try s.ingest(store.Batch { dataset: d, events: events.clone() }) {
+                .Ok(r) => if r.stored + r.duplicates == BATCH { break } else { std.sys.Stdio.eprintln("batch $w $b: $r") },
+                .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+            }
+        }
+        if (try note(acks, "$w $b\n")).is_err() { return }
+    }
+}
+
+/// A finished write outlives the process, so there is no need to sync.
+priv fn note(acks: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(acks, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+}
+
+/// The number of batches each worker was promised.
+priv fn promised(acks: str, workers: u64) -> Vec<u64> needs { std.sys.Fs } fails { core.Error } {
+    let out: Vec<u64> = Vec.filled<u64>(workers, 0)
+    if !(std.sys.Fs.exists(acks) catch { _ => fail wrong("cannot look for $acks") }) { return out }
+    let raw = std.sys.Fs.read(acks) catch { _ => fail wrong("cannot read $acks") }
+    for line in std.text.from_utf8_lossy(raw).lines() {
+        let parts = line.split(" ")
+        if parts.len() != 2 { continue }
+        let w = std.num.parse_u64(parts[0]) ?? workers
+        if w < workers { out[w] = std.num.max(out[w], (std.num.parse_u64(parts[1]) ?? 0) + 1) }
+    }
+    out
+}
+
+priv fn wrong(what: str) -> core.Error { core.Error.new(.Corrupt, what, "this is a bug in store") }
+
+fn verify(path: str, acks: str, workers: u64) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let told = promised(acks, workers)?
+    let s = store.Store.open(options(path))?
+    let r = try check_all(s, told, acks)
+    let last: Result<store.Contents, core.Error> = if r is .Ok(_) { try s.backup("$path.copy") } else { .Err(wrong("not checked")) }
+    store.Store.close(move s)
+    let line = r?
+    let copy = last?
+    let whole = store.check_file(path)?
+    if whole.events != copy.events { fail wrong("the backup has ${copy.events} events and the database ${whole.events}") }
+    std.sys.Fs.remove("$path.copy") catch { _ => fail wrong("cannot remove the copy") }
+    say("$line, ${whole.segments} segments")?
+}
+
+priv fn check_all(s: view store.Store, told: Vec<u64>, acks: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let d = dataset_of(s)?
+    let found = whole_batches(s, d, told)?
+    let extra: u64 = 0
+    let begin = begin_of(s)
+    for w in 0..told.len() {
+        extra += found[w] - told[w]
+        // The last promised one, the doubtful one and the next.
+        for b in told[w].saturating_sub(1)..told[w] + 2 {
+            let r = s.ingest(store.Batch { dataset: d, events: batch_of(w * LANE + b, begin) })?
+            let want = if b < found[w] { store.Receipt { duplicates: BATCH } } else { store.Receipt { stored: BATCH } }
+            if r != want { fail wrong("a retry of batch $w $b answered $r") }
+            note(acks, "$w $b\n") catch { _ => fail wrong("cannot write $acks") }
+        }
+    }
+    let after = whole_batches(s, d, [n + 2 for n in told])?
+    let sum: u64 = 0
+    for w in 0..told.len() {
+        if after[w] != told[w] + 2 { fail wrong("worker $w has ${after[w]} batches after the retries, not ${told[w] + 2}") }
+        sum += after[w] * BATCH
+    }
+    let named: u64 = 0
+    for n in s.names(d)? { named += n.events }
+    if named != sum { fail wrong("the dictionary counts $named events of $sum") }
+    let visited: u64 = 0
+    for v in s.visits(d, 0, std.i64.MAX, .None, std.u64.MAX / 4)? { visited += v.events }
+    if visited != sum { fail wrong("the visits count $visited events of $sum") }
+    "${sum} events, every promised batch whole and once, $extra stored without a promise"
+}
+
+/// How many batches of each worker are stored. Fails unless they are the first ones without a gap, whole, once,
+/// and at least those promised.
+priv fn whole_batches(s: view store.Store, d: u32, told: Vec<u64>) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot([d], 600_000)?
+    let r = try numbers(snap)
+    s.release(move snap)
+    let all = r?
+    all.sort()
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    for w in 0..told.len() {
+        let first = at
+        while at < all.len() && all[at] < (w + 1) * LANE * BATCH {
+            if all[at] != w * LANE * BATCH + (at - first) { fail wrong("worker $w: event ${at - first} is missing or there twice") }
+            at += 1
+        }
+        let n = at - first
+        if n % BATCH != 0 { fail wrong("worker $w: a batch is stored in part") }
+        if n / BATCH < told[w] || n / BATCH > told[w] + 1 { fail wrong("worker $w: ${told[w]} batches were promised and ${n / BATCH} are stored") }
+        out.push(n / BATCH)
+    }
+    if at != all.len() { fail wrong("events of nobody") }
+    out
+}
+
+/// The number each stored event carries as its amount.
+priv fn numbers(snap: view store.Snapshot) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let out: Vec<u64> = []
+    let codec = engine.Codec.new()
+    let lane = engine.Lane.new()
+    let blob = std.bytes.Bytes.new()
+    provide { store.StoredShelf(snap) } {
+        for g in snap.segments {
+            blob.clear()
+            engine.Shelf.read(g.id, engine.C_AMOUNT, mut blob)?
+            codec.decode(blob.view_of(), engine.C_AMOUNT, g.rows, mut lane) catch { _ => fail wrong("segment ${g.id} is damaged") }
+            for i in 0..g.rows { out.push((lane.int(i) ?? 0).to_u64()) }
+        }
+    }
+    let w = engine.Writer.new(1)
+    for f in snap.fresh {
+        let id: u64 = 1
+        for x in f.encode(mut id, mut w) {
+            for b in x.blobs {
+                if b.column != engine.C_AMOUNT { continue }
+                codec.decode(b.data, b.column, x.segment.rows, mut lane) catch { _ => fail wrong("the hot log is damaged") }
+                for i in 0..x.segment.rows { out.push((lane.int(i) ?? 0).to_u64()) }
+            }
+        }
+    }
+    out
+}
