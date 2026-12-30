@@ -37,8 +37,39 @@ priv fn call(path: str, token: str, body: str) -> http.TestReq { post(path, body
 
 priv fn body_of(r: http.TestRes) -> str { text_of(r.body) }
 
+/// What a mail service in memory was given.
+@derive(Eq, Show)
+pub struct Given { mark: str, to: str, subject: str, text: str, stop: str }
+
+pub shareable service Tape {
+    fn given() -> Vec<Given>;
+    /// What to answer next, in this order. After that every mail is taken.
+    fn answer(list: Vec<Verdict>);
+}
+
+priv struct TapeState { given: Vec<Given>, next: Vec<Verdict> }
+
+pub layer Courier.Tape: Courier, Tape {
+    let state: std.sync.Mutex<TapeState> = std.sync.Mutex.new(TapeState { given: [], next: [] })
+
+    fn send(m: Outgoing) -> Verdict {
+        state.with { mut st =>
+            st.given.push(Given { mark: m.mark.clone(), to: m.to.clone(), subject: m.subject.clone(), text: m.text.clone(), stop: m.stop.clone() })
+            st.next.try_remove(0) ?? .Taken
+        }
+    }
+
+    fn given() -> Vec<Given> { state.with { mut st => st.given.clone() } }
+
+    fn answer(list: Vec<Verdict>) { state.with { mut st => st.next = list.clone() } }
+}
+
 /// Sends `reqs` in order to a fresh reactor, a few milliseconds apart: a report ends before now.
 priv fn play(app: view App, reqs: [http.TestReq]) -> Vec<http.TestRes> needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.Log } fails { std.os.Errno, ratelimit.Error, http.RouteConflict } {
+    provide { Courier.Tape } { play_with_mail(app, reqs)? }
+}
+
+priv fn play_with_mail(app: view App, reqs: [http.TestReq]) -> Vec<http.TestRes> needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.Log } fails { std.os.Errno, ratelimit.Error, http.RouteConflict } {
     provide { Limits.Memory(app.cfg) } {
         provide { Exchange.Main(app) } {
             let server = http.TestServer.new(.{ max_body: wire.MAX_WIRE_BYTES })?

@@ -132,7 +132,7 @@ priv fn asked_for(req: http.Request) -> str {
 }
 
 /// Answers a page, a part of one, a form or a file.
-priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn answer_page(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     if meta.route_id == R_ASSET { return asset(req) }
     let piece = meta.route_id >= R_PIECE
     route_page(app, meta.route_id, req) catch {
@@ -153,7 +153,7 @@ priv fn name_of(app: view App, req: http.Request) -> str needs { std.sys.Fs, std
     match user { .Some(u) => u.email.clone(), .None => "" }
 }
 
-priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
+priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error, Elsewhere } {
     // A form must come from one of our own pages, also before anybody is signed in.
     if req.method() is .Post && !same_origin(req) { fail cross_site() }
     match route {

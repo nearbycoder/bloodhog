@@ -118,7 +118,8 @@ priv fn cost_of(part: str, name: str) -> u64 fails { std.Malformed, std.Overflow
     std.num.parse_u64(part[name.len()..part.len()])?
 }
 
-priv fn clean_email(raw: str) -> str fails { core.Error } {
+/// The address as it is stored, in small letters.
+pub fn clean_email(raw: str) -> str fails { core.Error } {
     let email = std.text.ascii_lower_str(raw.trim())
     let at: Option<u64> = try email.find("@")
     let bad = email.len() > 254 || core.one_line(email) != email || email.contains(" ") || (at ?? 0) == 0 || (at ?? 0) + 1 >= email.len()

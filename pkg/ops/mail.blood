@@ -204,3 +204,11 @@ pub fn Desk.mail_status(d: view Desk, s: view store.Store, user: store.User, lim
     if !rows.is_empty() { notes.push("'handed over' means the mail service took it. Whether it arrived, only the service knows") }
     core.Answer { head: "mails of the last 30 days, newest first, times in UTC", notes, cols: ["created", "mail", "to", "state", "since_or_next", "tries", "error"], rows, whole: true }
 }
+
+/// The test mail an owner asks for, complete but not sent.
+pub fn Desk.test_mail(d: view Desk, user: store.User, to: str) -> store.DueMail needs { std.sys.Clock, std.sys.Random } fails { core.Error } {
+    user.access().need(.MembersWrite)?
+    need_mail(d)?
+    let l = letter.test_mail(d.mail.base)
+    store.DueMail { id: 0, mark: store.new_mail_mark()?, kind: .Alert, to: store.clean_email(to)?, subject: l.subject, html: l.html, text: l.text, stop: "", tries: 0, until: now_ms() }
+}

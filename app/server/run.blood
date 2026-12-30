@@ -11,10 +11,10 @@ pub struct Stop { pub message: str }
 
 /// Serves until SIGTERM or SIGINT.
 pub fn run(cfg: Config)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks, std.Log }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
     fails { Stop }
 {
-    cfg.check() catch { BadConfig { name, value } => fail Stop { message: "$name cannot be '$value'" } }
+    cfg.check() catch { e => fail Stop { message: e.text() } }
     // Watched before the store waits for its lock, so that a stop works then too.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "cannot watch signals: $e" } }
     defer { signals.close() ?? () }
@@ -30,11 +30,11 @@ pub fn run(cfg: Config)
 }
 
 priv fn served(app: view App, held: Held, signals: std.sys.SignalWatcher) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks, std.Log }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
 {
     try {
         greet(app)?
-        provide { Limits.Memory(app.cfg), http.SseHub.Memory(.{}) } { serve(app, held, signals)? }
+        provide { Limits.Memory(app.cfg), Courier.Nightmail(app.cfg.mail), http.SseHub.Memory(.{}) } { serve(app, held, signals)? }
         .None
     } catch {
         core.Error { message, fix, .. } => .Some("$message. $fix"),
@@ -52,7 +52,7 @@ priv fn greet(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, 
 }
 
 priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
-    needs { Limits, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks, std.Log }
+    needs { Limits, Courier, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks, std.Log }
     fails { Stop }
 {
     let cfg = app.cfg.clone()
@@ -78,6 +78,7 @@ priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
         scope {
             let upkeep = fork { run_upkeep(app) }
             let backups = fork { run_backups(app) }
+            let mails = fork { run_mailer(app) }
             let commits = fork { app.store.write_loop() }
             let writers = fork { ingest.run() }
             let readers = fork { query.run() }
@@ -91,6 +92,7 @@ priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
             app.pulse.end()
             upkeep.join_ok()
             backups.join_ok()
+            mails.join_ok()
             why
         }
     }

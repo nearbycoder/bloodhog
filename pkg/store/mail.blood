@@ -74,10 +74,13 @@ priv fn mail_from(code: i64) -> MailKind { if code >= 0 && code < 5 { KINDS[code
 
 pub fn MailKind.text(k: MailKind) -> str { match k { .Invitation => "invitation", .NewPassword => "new password", .Changed => "password changed", .Weekly => "weekly summary", .Alert => "alert" } }
 
+/// A name no other mail has. The service takes letters, digits and a few signs, without spaces.
+pub fn new_mail_mark() -> str needs { std.sys.Random } fails { core.Error } { new_token("bloodhog-")? }
+
 /// Puts a mail into the outbox, within the transaction of the caller.
 priv fn put_mail(mut c: Conn, user: u32, m: NewMail) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let now = now_ms()
-    let mark = new_token("bloodhog-")?
+    let mark = new_mail_mark()?
     let _ = conn_run(mut c, "INSERT INTO mail(mark,kind,user,address,subject,html,text,stop,state,tries,next,until,error,created,ended) VALUES(?,?,?,?,?,?,?,?,0,0,?,?,'',?,0)", [text(mark), int(mail_code(m.kind)), int(user.to_i64()), text(m.to), text(core.one_line(m.subject)), text(m.html), text(m.text), text(m.stop), int(now), int(m.until), int(now)])?
     if !m.secret.is_empty() { let _ = conn_run(mut c, "INSERT INTO mail_secret(mail,secret) VALUES(last_insert_rowid(),?)", [text(m.secret)])? }
 }

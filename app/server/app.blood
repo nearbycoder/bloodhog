@@ -23,7 +23,7 @@ pub fn App.open(cfg: Config) -> App needs { std.sys.Fs, std.sys.Clock, std.sys.R
     // Copies that an earlier version, or somebody by hand, left open to others.
     for name in backups_in(cfg.backup_dir())? { store.keep_private("${cfg.backup_dir()}/$name") }
     let mcp = Mcp.new()?
-    let desk = ops.Desk.new(cfg.queries, cfg.origin)?
+    let desk = ops.Desk.with_mail(ops.Desk.new(cfg.queries, cfg.origin)?, cfg.mail_setup())
     let s = store.Store.open(store.Options { path: cfg.db_path(), max_waiting: cfg.max_waiting }, cfg.lock_wait_ms)?
     App { cfg: cfg.clone(), store: move s, desk: move desk, mcp: move mcp, gate: Gate.new(cfg.parsers, cfg.ingest_workers), pulse: Pulse.new(), room: Room.new() }
 }

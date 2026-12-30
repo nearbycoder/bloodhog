@@ -35,14 +35,14 @@ priv fn read_body<T: std.Json>(req: http.Request, shape: str) -> T fails { core.
 }
 
 /// Answers a route of the API or `/mcp`.
-priv fn answer_api(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+priv fn answer_api(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     route_api(app, meta.route_id, req) catch { e => {
         if e.code is .Internal | .Corrupt | .DiskFull { std.Log.error("${text_of(req.path())}: ${e.message}. ${e.fix}") }
         refusal(req, e)
     } }
 }
 
-priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
+priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
     match route {
         R_SETUP => {
             let b = read_body<SetupBody>(req, "{\"setup_token\":\"..\",\"email\":\"..\",\"password\":\"..\"}")?
