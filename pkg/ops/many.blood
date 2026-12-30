@@ -60,6 +60,26 @@ priv struct Step { m: SiteMove, edit: core.SiteEdit }
 /// Update, archive or restore. Several sites, and one whose shorter keep time deletes events, are changed only with the
 /// token of a preview. Each site is checked for itself: one that may not be changed does not keep the others.
 pub fn Desk.change_sites(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs) -> SitesChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    settled<SitesChange>(s) { seen => try change_sites_at(d, s, who, a, seen) }?
+}
+
+priv const TRIES: u64 = 50
+
+/// Works a change out from the settings as they are, and once more when somebody else changed them before it was written:
+/// new tags and link groups are made from the old ones, and a confirm token holds for certain values. `body` gives the
+/// number it gets to whatever it writes with.
+priv fn settled<R>(s: view store.Store, body: (u64) -> Result<R, core.Error> from { body }) -> R fails { core.Error } {
+    for _ in 0..TRIES {
+        let seen = s.version()
+        match body(seen) {
+            .Ok(r) => return r,
+            .Err(e) => if !(e.code is .Conflict) || s.version() == seen { fail e },
+        }
+    }
+    fail core.Error.new(.Busy, "others are changing the settings all the time", "try again in a moment")
+}
+
+priv fn change_sites_at(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs, seen: u64) -> SitesChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     who.need(a.scope())?
     let edit = a.check()?
     if !(a.action is .Update | .Archive | .Restore) { fail core.Error.bad("${core.wire_name(a.action)} is no change of settings", "use sites_write") }
@@ -80,9 +100,9 @@ pub fn Desk.change_sites(d: view Desk, s: view store.Store, who: core.Access, a:
         steps.retain { x => x.m.moves() }
     }
     if a.action is .Update {
-        s.update_sites(who.who, a.env, [(x.m.site.slug.clone(), x.edit.clone()) for x in steps])?
+        s.update_sites(who.who, a.env, [(x.m.site.slug.clone(), x.edit.clone()) for x in steps], .Some(seen))?
     } else {
-        s.archive_sites(who.who, [x.m.site.slug.clone() for x in steps], a.action is .Archive)?
+        s.archive_sites(who.who, [x.m.site.slug.clone() for x in steps], a.action is .Archive, .Some(seen))?
     }
     out.done = true
     out

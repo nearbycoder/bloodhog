@@ -2,16 +2,20 @@
 namespace ops
 
 pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    settled<core.Answer>(s) { seen => try sites_write_at(d, s, who, a, seen) }?
+}
+
+priv fn sites_write_at(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs, seen: u64) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     who.need(a.scope())?
     let edit = a.check()?
     let all = s.catalog()
     if a.action is .Create { return create_site(d, s, who, a, edit)? }
-    if a.action is .Update | .Archive | .Restore { return change_answer(d, s, who, a)? }
+    if a.action is .Update | .Archive | .Restore { return change_answer(d, s, who, a, seen)? }
     let _ = who.one(a.site, all.sites)?
     match a.action {
         .Create | .Update | .Archive | .Restore => fail core.Error.new(.Internal, "this was answered before", "report this"),
         .TestGoals => test_answer(d, s, who, a, edit.goals)?,
-        .BlockKey => block_key(d, s, who, a)?,
+        .BlockKey => block_key(d, s, who, a, seen)?,
         .Delete => {
             let what = call_text(who, a, "${[x.id for x in all.datasets if x.site == a.site]}")
             let .Some(token) = a.confirm else { return delete_preview(d, s, all, a.site, what)? }
@@ -25,14 +29,14 @@ pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: 
             let name = match group_of(who, groups, all, a.site)? { .Some(i) => groups[i].0.clone(), .None => free_name(groups, a.site) }
             let members: Vec<str> = [a.site.clone()]
             for slug in a.link_with { if !members.contains(slug) { members.push(slug.clone()) } }
-            s.set_link_group(who.who, name, members)?
+            s.set_link_group(who.who, name, members, .Some(seen))?
             core.Answer { head: "linked ${std.text.join(members, " ")}", notes: ["people of these sites are one person where the person property link_id is the same. query overlap counts them"] }
         }
         .Unlink => {
             let groups = s.link_groups()
             let .Some(i) = group_of(who, groups, all, a.site)? else { fail core.Error.new(.NotFound, "${a.site} is in no link group", "sites ${a.site} shows its group") }
             let rest = [x.clone() for x in groups[i].1 if x != a.site]
-            s.set_link_group(who.who, groups[i].0, if rest.len() == 1 { [] } else { rest })?
+            s.set_link_group(who.who, groups[i].0, if rest.len() == 1 { [] } else { rest }, .Some(seen))?
             core.Answer { head: "${a.site} shares no people with other sites", notes: if rest.len() == 1 { ["${rest[0]} was alone in the group, so the group is gone"] } else { [] } }
         }
         .RotateKey => {
@@ -45,7 +49,7 @@ pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: 
                 return preview(d, "a new $env $kind key for ${a.site}", [note], what)
             }
             check_confirm(d, token, what)?
-            let fresh = s.rotate_key(who.who, a.site, a.env, a.key)?
+            let fresh = s.rotate_key(who.who, a.site, a.env, a.key, .Some(seen))?
             let notes: Vec<str> = if a.key is .Secret { ["copy it now: it is not stored and cannot be shown again. Keep it on servers"] } else { ["put it into your clients. The old one works until then"] }
             core.Answer { head: "new $env $kind key for ${a.site}", notes, cols: ["key"], rows: [[.Text(fresh.text)]] }
         }
@@ -53,8 +57,8 @@ pub fn Desk.sites_write(d: view Desk, s: view store.Store, who: core.Access, a: 
 }
 
 /// Settings of one site or several, archive and restore.
-priv fn change_answer(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let c = d.change_sites(s, who, a)?
+priv fn change_answer(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs, seen: u64) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let c = change_sites_at(d, s, who, a, seen)?
     if a.is_many() || !c.done { return many_answer(c) }
     match a.action {
         .Archive => core.Answer { head: "archived ${a.site}", notes: ["it takes no events and is left out of *. Its data stays. sites_write restore ${a.site} undoes this"] },
@@ -68,7 +72,7 @@ priv fn change_answer(d: view Desk, s: view store.Store, who: core.Access, a: co
 }
 
 /// Ends an old key. The one in use has to be replaced first, or every page with it falls silent at once.
-priv fn block_key(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn block_key(d: view Desk, s: view store.Store, who: core.Access, a: core.SitesWriteArgs, seen: u64) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let want = (a.old_key ?? "").trim()
     let .Some(k) = s.keys(a.site)?.find({ x => x.shown == want || "${x.key.id}" == want }) else { fail core.Error.new(.NotFound, "${a.site} has no key '${core.one_line(core.clip(want, 60))}'", "sites ${a.site} shows its keys") }
     let name = "${core.wire_name(k.env)} ${core.wire_name(k.key.kind)} key ${k.shown}"
@@ -83,7 +87,7 @@ priv fn block_key(d: view Desk, s: view store.Store, who: core.Access, a: core.S
         return preview(d, "block the $name", ["${core.plural(n, "event")} came with an old ${core.wire_name(k.env)} key in the last $HEALTH_DAYS days", "events with this key are refused from then on. It cannot be taken back"], what)
     }
     check_confirm(d, token, what)?
-    s.set_key_state(who.who, k.key.id, .Blocked, a.site)?
+    s.set_key_state(who.who, k.key.id, .Blocked, a.site, .Some(seen))?
     core.Answer { head: "blocked the $name", notes: ["events with it are refused"] }
 }
 

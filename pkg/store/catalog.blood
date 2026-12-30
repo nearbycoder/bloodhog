@@ -46,6 +46,8 @@ priv struct Shelves {
     flags: Map<u32, Vec<Flag>>
     /// Link group by site slug.
     links: Map<str, str>
+    /// Goes up with every change, see `Store.version`.
+    version: u64 = 0
 }
 
 priv const ENVS: [core.Env; 3] = [.Prod, .Staging, .Dev]
@@ -63,7 +65,16 @@ priv fn empty_held() -> Shelves { Shelves { catalog: Catalog { sites: [], datase
 
 priv fn load_held(s: view Store, mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
     let fresh = read_held(mut c)?
-    s.held.with { mut h => h = fresh }
+    s.held.with { mut h => h = Shelves { version: h.version + 1, ..fresh } }
+}
+
+/// Which state of the settings the requests see now. Whoever reads them, works out a change and writes it gives the number
+/// from before the reading along. When somebody else changed something in between, nothing is written.
+pub fn Store.version(s: view Store) -> u64 { s.held.with { mut h => h.version } }
+
+/// Only one change runs at a time, so what holds here holds until it is written.
+priv fn need_version(s: view Store, seen: Option<u64>) fails { core.Error } {
+    if seen is .Some(v) && s.version() != v { fail core.Error.new(.Conflict, "somebody else changed the settings at the same moment", "look at them and try again") }
 }
 
 priv fn read_held(mut c: Conn) -> Shelves needs { std.sys.Fs } fails { core.Error } {
@@ -173,10 +184,11 @@ pub fn Store.update_site(s: view Store, who: str, slug: str, env: core.Env, edit
 
 /// The same for several sites, each with its own change and its own row in the audit log. Either all of them are
 /// changed or none.
-pub fn Store.update_sites(s: view Store, who: str, env: core.Env, edits: Vec<(str, core.SiteEdit)>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Store.update_sites(s: view Store, who: str, env: core.Env, edits: Vec<(str, core.SiteEdit)>, seen: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if edits.is_empty() { return }
     let logs = [log_of(who, "site.update", e.0, edit_text(env, e.1)) for e in edits]
     change<()>(s, logs[0], true) { mut c, mut _ => try {
+        need_version(s, seen)?
         let sites: Vec<i64> = []
         for i in 0..edits.len() {
             if i > 0 { add_entry(mut c, logs[i], now_ms())? }
@@ -235,10 +247,11 @@ priv fn apply_edit(mut c: Conn, site: i64, e: core.SiteEdit) needs { std.sys.Fs 
 }
 
 /// Archived sites take no events and are left out of `*`. Their data stays. All of `slugs` or none.
-pub fn Store.archive_sites(s: view Store, who: str, slugs: Vec<str>, archived: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Store.archive_sites(s: view Store, who: str, slugs: Vec<str>, archived: bool, seen: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if slugs.is_empty() { return }
     let logs = [log_of(who, if archived { "site.archive" } else { "site.restore" }, x) for x in slugs]
     change<()>(s, logs[0], true) { mut c, mut _ => try {
+        need_version(s, seen)?
         for i in 0..slugs.len() {
             if i > 0 { add_entry(mut c, logs[i], now_ms())? }
             let site = site_row(mut c, slugs[i])?
@@ -255,18 +268,20 @@ priv fn add_key(mut c: Conn, dataset: i64, env: core.Env, kind: core.KeyKind, wh
 }
 
 /// Makes a new key. Older ones of the same kind stay accepted, with a warning.
-pub fn Store.rotate_key(s: view Store, who: str, slug: str, env: core.Env, kind: core.KeyKind) -> NewKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Store.rotate_key(s: view Store, who: str, slug: str, env: core.Env, kind: core.KeyKind, seen: Option<u64> = .None) -> NewKey needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let whole = new_token(if kind is .Public { "bhp_" } else { "bhs_" })?
     let now = now_ms()
     change<NewKey>(s, log_of(who, "key.rotate", slug, "${core.wire_name(env)} ${core.wire_name(kind)}"), true) { mut c, mut _ => try {
+        need_version(s, seen)?
         let dataset = dataset_row(mut c, slug, env)?
         let _ = conn_run(mut c, "UPDATE ingest_key SET state=1 WHERE dataset=? AND kind=? AND state=0", [int(dataset), int(kind_code(kind))])?
         add_key(mut c, dataset, env, kind, whole, now)?
     } }?
 }
 
-pub fn Store.set_key_state(s: view Store, who: str, key: u32, state: core.KeyState, slug: str = "") needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Store.set_key_state(s: view Store, who: str, key: u32, state: core.KeyState, slug: str = "", seen: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     change<()>(s, log_of(who, "key.${core.wire_name(state)}", if slug.is_empty() { "key $key" } else { slug }, "key $key"), true) { mut c, mut _ => try {
+        need_version(s, seen)?
         if conn_run(mut c, "UPDATE ingest_key SET state=? WHERE id=?", [int(state_code(state)), int(key.to_i64())])? == 0 { fail core.Error.new(.NotFound, "no key $key", "sites lists the keys of a site") }
     } }?
 }
@@ -280,10 +295,11 @@ pub fn Store.keys(s: view Store, slug: str) -> Vec<KeyInfo> needs { std.sys.Fs, 
 ///
 /// People of the group are the same person where the person property `link_id` is the same. Equal
 /// distinct ids are not enough: every product has a user 42.
-pub fn Store.set_link_group(s: view Store, who: str, name: str, slugs: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+pub fn Store.set_link_group(s: view Store, who: str, name: str, slugs: Vec<str>, seen: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if !core.is_slug(name) { fail core.Error.bad("'${core.one_line(core.clip(name, 64))}' cannot be a group name", "use lower-case letters, digits and -") }
     if slugs.len() == 1 { fail core.Error.bad("a link group needs two sites", "name at least two, or none to end the group") }
     change<()>(s, log_of(who, "link.set", name, std.text.join(slugs, " ")), true) { mut c, mut _ => try {
+        need_version(s, seen)?
         let _ = conn_run(mut c, "DELETE FROM link_group WHERE name=?", [text(name)])?
         for slug in slugs {
             let site = site_row(mut c, slug)?

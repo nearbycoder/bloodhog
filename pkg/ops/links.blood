@@ -42,8 +42,10 @@ pub fn Desk.link_facts(_d: view Desk, s: view store.Store, who: core.Access, slu
 /// Puts one more site into the group of `slug`. `sites_write` with `unlink` takes one out again.
 pub fn Desk.link_more(d: view Desk, s: view store.Store, who: core.Access, slug: str, with: str) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     who.need(.LinksWrite)?
-    let facts = d.link_facts(s, who, slug)?
-    let list = [x.slug.clone() for x in facts.linked]
-    if !list.contains(with) { list.push(with.clone()) }
-    d.sites_write(s, who, core.SitesWriteArgs { action: .Link, site: slug.clone(), link_with: list })?
+    settled<core.Answer>(s) { seen => try {
+        let facts = d.link_facts(s, who, slug)?
+        let list = [x.slug.clone() for x in facts.linked]
+        if !list.contains(with) { list.push(with.clone()) }
+        sites_write_at(d, s, who, core.SitesWriteArgs { action: .Link, site: slug.clone(), link_with: list }, seen)?
+    } }?
 }

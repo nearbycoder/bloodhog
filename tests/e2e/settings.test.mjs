@@ -74,6 +74,30 @@ describe('many sites in one step', () => {
     await write({ ...args, confirm: again })
   })
 
+  test('changes made at the same time all count', async () => {
+    for (const site of ['busy', 'busy-1', 'busy-2', 'busy-3']) await server.site(site)
+    const form = (row, fields) => fetch(`${server.url}/sites/busy/settings`, { method: 'POST', redirect: 'manual', headers: { cookie: here, origin: server.url }, body: new URLSearchParams({ row, ...fields }) })
+    for (let round = 0; round < 10; round++) {
+      const tags = [0, 1, 2, 3].map(n => `t${round}-${n}`)
+      await Promise.all(tags.map(t => write({ action: 'update', site: 'busy', add_tags: [t] })))
+      assert.deepEqual((await tagsOf('busy')).split(' ').sort(), tags)
+      const links = await Promise.all([1, 2, 3].map(n => form('linked', { do: 'link', with: `busy-${n}` })))
+      assert.deepEqual(links.map(r => r.status), [303, 303, 303])
+      const page = await (await fetch(`${server.url}/sites/busy/settings`, { headers: { cookie: here } })).text()
+      assert.deepEqual([...page.matchAll(/name="which" value="([^"]+)"/g)].map(m => m[1]), ['busy-1', 'busy-2', 'busy-3'])
+      for (const n of [1, 2, 3]) await write({ action: 'unlink', site: `busy-${n}` }).catch(e => assert.equal(e.status, 404))
+      await write({ action: 'update', site: 'busy', clear: ['tags'] })
+    }
+    // A tag that comes in while many sites are changed is either in the preview's way, or stays.
+    for (let round = 0; round < 10; round++) {
+      const args = { action: 'update', site: 'busy,busy-1', add_tags: ['many'] }
+      const confirm = confirmOf((await write(args)).notes.join(' '))
+      const [all] = await Promise.all([write({ ...args, confirm }).then(() => true, e => { assert.equal(e.status, 409); return false }), write({ action: 'update', site: 'busy', add_tags: ['one'] })])
+      assert.deepEqual((await tagsOf('busy')).split(' ').sort(), all ? ['many', 'one'] : ['one'])
+      for (const site of ['busy', 'busy-1']) await write({ action: 'update', site, clear: ['tags'] })
+    }
+  })
+
   test('a token for one site changes no other, and does not tell that there are others', async () => {
     const made = await mine('/api/v1/tokens', { name: 'shop only', scopes: ['config:read', 'sites:write'], sites: ['shop'] })
     const token = (await made.json()).rows[0][0]
@@ -185,7 +209,8 @@ describe('only for somebody who is signed in', () => {
 })
 
 test('the list of 130 sites is quick', async () => {
-  for (let i = 0; i < 127; i++) await server.site(`app-${i}`, { tags: ['many'] })
+  const before = parseText((await ask.text['rest text']('sites', { limit: 200 })).said).length
+  for (let i = before; i < 130; i++) await server.site(`app-${i}`, { tags: ['many'] })
   const times = []
   for (let i = 0; i < 5; i++) {
     const t = performance.now()
@@ -199,5 +224,5 @@ test('the list of 130 sites is quick', async () => {
   const t = performance.now()
   await write({ ...args, confirm: confirmOf((await write(args)).notes.join(' ')) })
   assert.ok(performance.now() - t < 2_000)
-  assert.equal(await tagsOf('app-126'), 'many new')
+  assert.equal(await tagsOf('app-129'), 'many new')
 })

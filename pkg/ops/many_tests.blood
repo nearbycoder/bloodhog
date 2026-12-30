@@ -45,6 +45,41 @@ test "many sites change with one token, which holds for these sites as they are"
     }
 }
 
+test "a change is worked out again when somebody else was faster, and nothing of theirs is lost" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        fill(d, s)?
+        // Between the reading and the writing of the first try, somebody else adds a tag of their own.
+        let tries: u64 = 0
+        let more = core.SitesWriteArgs { add_tags: ["mine"], ..update("shop") }
+        let _ = settled<SitesChange>(s) { seen => try {
+            tries += 1
+            if tries == 1 { let _ = d.sites_write(s, admin(), core.SitesWriteArgs { add_tags: ["theirs"], ..update("shop") })? }
+            change_sites_at(d, s, admin(), more, seen)?
+        } }?
+        assert tries == 2 && tags_of(s, "shop") == "apps theirs mine"
+        // The token of a preview is for the tags as they were. A site that is not among them may change.
+        let all = core.SitesWriteArgs { add_tags: ["spring"], ..update("shop,blog") }
+        let sure = core.SitesWriteArgs { confirm: .Some(d.change_sites(s, admin(), all)?.token), ..all.clone() }
+        let seen = s.version()
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { add_tags: ["late"], ..update("kiosk") })?
+        assert code_of(try change_sites_at(d, s, admin(), sure, seen)) == "conflict" && tags_of(s, "blog") == "docs"
+        assert d.change_sites(s, admin(), sure)?.done && tags_of(s, "blog") == "docs spring"
+        // Every other kind of change made from an old reading is refused as well.
+        let old = s.version()
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { add_tags: ["x"], ..update("kiosk") })?
+        for a in [act(.Archive, "shop"), core.SitesWriteArgs { link_with: ["blog"], ..act(.Link, "shop") }] { assert code_of(try sites_write_at(d, s, admin(), a, old)) == "conflict" }
+        assert !s.catalog().sites.any({ x => x.archived }) && s.link_groups().is_empty()
+        // A real conflict is said at once.
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { link_with: ["blog"], ..act(.Link, "shop") })?
+        tries = 0
+        let no = try settled<core.Answer>(s) { seen => try { tries += 1; sites_write_at(d, s, admin(), core.SitesWriteArgs { controller: .Some("Acme"), ..update("shop") }, seen)? } }
+        assert code_of(no) == "conflict" && tries == 1
+    }
+}
+
 test "the text answer about many sites is short and names who cannot be changed" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let d = Desk.new(Limits {}, "")?
