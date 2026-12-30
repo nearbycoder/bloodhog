@@ -118,6 +118,16 @@ export class Page {
     await this.until(`!document.getAnimations().some(a => a.effect.pseudoElement?.startsWith('::view-transition'))`)
   }
 
+  /** Letters as wide as the widest that readers have: the usual fonts of Linux are far wider than those of a Mac.
+      The policy of the pages forbids styles that are not theirs, but not to a sheet made by script. */
+  async wide(on = true) {
+    if (this.widened) await this.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: this.widened })
+    this.widened = undefined
+    if (!on) return
+    const source = `{ const s = new CSSStyleSheet(); s.replaceSync('html { font-family: Verdana, "DejaVu Sans", sans-serif !important }'); document.adoptedStyleSheets = [s] }`
+    this.widened = (await this.send('Page.addScriptToEvaluateOnNewDocument', { source })).identifier
+  }
+
   go(url) { return this.after(() => this.send('Page.navigate', { url })) }
 
   async run(expression) {

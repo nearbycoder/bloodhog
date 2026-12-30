@@ -133,19 +133,23 @@ test('retention of everybody is empty for periods that no group has finished', a
 })
 
 test('every range can be read and pressed on the narrowest phone', async () => {
-  for (const width of [390, 375, 360, 320]) {
-    await page.look({ width })
-    for (const where of ['/', '/sites/fieldnotes?from=365d', '/settings']) {
-      await page.go(s.url + where)
-      const cut = await page.run(`[...document.querySelectorAll('.seg a')].filter(e => e.getClientRects().length).filter(e => {
-        const r = document.createRange(), box = e.closest('.seg').getBoundingClientRect()
-        r.selectNodeContents(e)
-        const text = r.getBoundingClientRect()
-        return text.right > box.right - 2 || text.left < box.left + 2 || e.scrollWidth > e.clientWidth
-      }).map(e => e.innerText)`)
-      assert.deepEqual(cut, [], `${where} at ${width}`)
+  for (const wide of [false, true]) {
+    await page.wide(wide)
+    for (const width of [620, 430, 390, 375, 360, 320]) {
+      await page.look({ width })
+      for (const where of ['/', '/sites/fieldnotes?from=365d', '/settings']) {
+        await page.go(s.url + where)
+        const cut = await page.run(`[...document.querySelectorAll('.seg a')].filter(e => e.getClientRects().length).filter(e => {
+          const r = document.createRange(), box = e.closest('.seg').getBoundingClientRect()
+          r.selectNodeContents(e)
+          const text = r.getBoundingClientRect()
+          return text.right > box.right - 2 || text.left < box.left + 2 || e.scrollWidth > e.clientWidth
+        }).map(e => e.innerText)`)
+        assert.deepEqual(cut, [], `${where} at ${width}${wide ? ' in a wide font' : ''}`)
+      }
     }
   }
+  await page.wide(false)
   await page.look()
 })
 

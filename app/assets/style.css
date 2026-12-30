@@ -325,8 +325,10 @@ input[type=radio], input[type=checkbox] { accent-color: var(--thread); width: 15
   main { padding: 16px 12px 48px; }
   .top { flex-wrap: wrap; padding: 6px 12px 0; gap: 0 12px; } .menu { order: 3; width: 100%; margin: 0 -12px; } .menu a { padding: 9px 12px; } .who span { max-width: 38vw; }
   .controls > .seg, .controls > div:has(> .seg) { max-width: 100%; overflow-x: auto; }
-  .controls > [data-bw-island=busy] { width: 100%; } .controls .seg { width: 100%; } .seg a { flex: 1; text-align: center; padding: 6px 7px; font-size: 13px; }
-  @media (max-width: 385px) { .seg a { padding: 6px 2px; font-size: 12.5px; letter-spacing: -.01em; } }
+  .controls > [data-bw-island=busy] { width: 100%; } .controls .seg { width: 100%; } .seg a { text-align: center; padding: 6px 11px; font-size: 13px; } .controls .seg a { flex: 1 1 auto; padding-inline: 2px; }
+  /* Wide fonts need every pixel of a small phone. */
+  @media (max-width: 400px) { .seg a { font-size: 12.5px; letter-spacing: -.01em; } .list { font-size: 12.5px; } .list td { padding-left: 4px; } }
+  @media (max-width: 345px) { .controls .seg a { padding-inline: 0; font-size: 12px; letter-spacing: -.03em; } }
   .stat { flex-basis: 40%; padding: 10px 12px; } .stat strong { font-size: 21px; }
   .grid { grid-template-columns: minmax(0, 1fr); } .goals-panel, .live-panel { grid-column: auto !important; }
   .panel { padding: 12px; } .chart { --axis: 36px; } .ya { width: 31px; }
