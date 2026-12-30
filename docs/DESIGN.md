@@ -106,7 +106,23 @@ Eight MCP tools: `overview`, `query`, `events`, `schema`, `sites`, `sites_write`
 ## Client side
 
 - The tracker is hand-written JavaScript, because a WASM one measured 15 times larger. It handles SPA routes, bfcache, page leave, consent, GPC, sessions in `localStorage`, retries with stable event ids, errors, and `data-bh-event`. It uses `fetch` with `keepalive`, not `sendBeacon`. Storage names include the site key.
-- `id_mode` per dataset: `consent` (default: cookieless until the app reports consent), `persistent`, or `cookieless`.
+- `id_mode` per dataset:
+  - `views`: no visitor identity of any kind. See below.
+  - `cookieless`: a daily rotating id made on the server; nothing is stored in the browser.
+  - `consent` (default): cookieless until the app reports consent, then persistent.
+  - `persistent`: an id in `localStorage` from the first view.
+- The server enforces the mode. In `views` it drops any id, session, group, person property or `$identify` a client sends, so a misconfigured or third-party client cannot identify anyone.
+
+### Views mode
+
+For sites that want to know where visits come from and what gets used, without following anyone. It answers three questions: which sources send views, how many reach a page such as `/play`, and how long that page is used.
+
+- Events are stored with `id_kind = none` and no `aid`, `device` or `session`. No hash of the address or browser is made, not even a daily one. The tracker writes no cookie and no storage.
+- `view` is a random id held in memory for one page load. It joins a view to its own page-leave and time, and to nothing else.
+- **Source**: referrer domain and UTM fields of the view itself.
+- **Reaching a page**: a same-site click sends the target path with the source of the view it left, so `source -> /play` is counted from the click. A direct arrival on `/play` counts under its own source. A site can also name an event as its play action, for apps that start inside the landing page.
+- **Time**: engaged time only (page visible, and input or a running game loop reported in the last 60 seconds), sent on hide and every 60 seconds. Shown as median and distribution per view.
+- Answers say "views", never "visitors" or "users". Queries that need an actor (uniques, retention, multi-page funnels, overlap, lifecycle, link groups) are refused for these datasets with the reason, and cross-site answers leave them out of such measures with a note.
 - PostHog SDKs work by changing their host.
 
 ## Operating limits
