@@ -54,6 +54,8 @@ pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<
         web.Tag.script("${f.assets}/blood-boot.min.js"),
         web.Tag.script("${f.assets}/blood-tap.min.js"),
     ]
+    // Before the page is drawn, so that it never shows its top first.
+    if f.picks is .Some(_) { more.push(web.Tag.script("${f.assets}/stay.js").attr("blocking", "render")) }
     web.page_bytes(web.Head { title: full, styles, icon, noindex: true, more }) { v =>
         v.link("#main", class: "skip") { v => v.text("Skip to the content") }
         v.header(class: "top") { v =>

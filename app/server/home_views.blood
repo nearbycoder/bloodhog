@@ -1,0 +1,68 @@
+/// Loads the overview and its list of sites.
+namespace server
+
+/// Nothing when there is no site to show.
+priv fn home_of(app: view App, req: http.Request, user: store.User) -> Option<ui.HomePage> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    let all = app.desk.site_lines(app.store, who, false)?
+    if all.is_empty() { return .None }
+    let asked = ui.Lens.read(query_of(req))
+    let (some, cut) = if asked.tag.is_empty() { busiest(all) } else { busiest([]) }
+    let (b, l, note) = board_or_usual(app, who, asked, some)?
+    l.metric = ui.metric_for(b, l.metric)
+    let sites = [(x.site.clone(), x.last) for x in all]
+    let start = if b.buckets.is_empty() { 0 } else { b.buckets[0].from }
+    let out = ui.HomePage {
+        labels: ui.labels_of(sites, start, l.tag),
+        all: all.len(),
+        now: now_ms(),
+        may_add: who.scopes.has(.SitesWrite),
+        note: if note is .Some(_) { note.clone() } else if said(req) is .Some(x) { .Some(x) } else { cut.clone() },
+        scene: ui.Scene.new(b.clone(), l, "/", ui.usual_picks(b, ui.metric_named(l.metric))),
+    }
+    let here = [(x.site.clone(), x.last) for x in b.sites]
+    out.stopped = stopped_of(app, who, here, out.now)?
+    if out.is_table() { fill_table(app, who, mut out)? }
+    .Some(out)
+}
+
+/// With more sites than a page can hold, those with the newest events, and a word about it.
+priv fn busiest(all: Vec<ops.SiteLine>) -> (Vec<str>, Option<ui.Note>) {
+    if all.len() <= ops.MAX_BOARD_SITES { return ([], .None) }
+    let list = [(x.last ?? 0, x.site.slug.clone()) for x in all]
+    list.sort_by { a, b => b.0.cmp(a.0) }
+    let note = ui.Note { good: true, text: "This page shows ${ops.MAX_BOARD_SITES} of ${all.len()} sites, those with the newest events.", fix: "Choose a tag to see others." }
+    ([list[i].1.clone() for i in 0..ops.MAX_BOARD_SITES], .Some(note))
+}
+
+/// Only sites that were silent for a day are looked at. Mostly there are none, and then nothing is asked.
+priv fn stopped_of(app: view App, who: core.Access, all: Vec<(core.Site, Option<i64>)>, now: i64) -> Vec<ui.Stopped> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let old = [(x.clone(), last) for (x, last) in all if last is .Some(at) && now - at > core.DAY_MS && now - at < ui.HABIT_MS]
+    if old.is_empty() { return [] }
+    old.sort_by { a, b => (b.1 ?? 0).cmp(a.1 ?? 0) }
+    old.truncate(core.MAX_LIMIT)
+    let got = answers_to(app, who, [(.All, ui.habit_question([x.0.slug.clone() for x in old]))])?
+    ui.stopped_sites(old, got.get(.All), now)
+}
+
+priv fn fill_table(app: view App, who: core.Access, mut p: ui.HomePage) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let l = p.scene.lens.clone()
+    let slugs = [x.site.slug.clone() for x in p.scene.board.sites]
+    p.table = .Some(try { app.desk.overview(app.store, who, core.OverviewArgs { sites: slugs, from: l.from.clone(), to: l.to.clone(), sort: ui.table_sort(l.sort), limit: core.MAX_LIMIT })? })
+    let backends = [x.site.slug.clone() for x in p.scene.board.sites if x.last is .Some(_) && x.total.views == 0 && x.total.visitors == 0]
+    if !backends.is_empty() { p.events = answers_to(app, who, [(.All, ui.event_question(backends, l))])?.get(.All) }
+}
+
+priv fn home_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let f = frame(req, user.email, "sites")
+    match home_of(app, req, user)? {
+        .Some(p) => html(req, 200, ui.home_page(ui.Frame { picks: .Some(p.scene.picks.clone()), ..f }, p)),
+        .None => html(req, 200, ui.no_sites_page(f, user.access().scopes.has(.SitesWrite), said(req))),
+    }
+}
+
+/// The list alone, while somebody types what to find.
+priv fn rows_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let list = match home_of(app, req, user)? { .Some(p) => ui.home_rows(p), .None => "" }
+    html(req, 200, std.bytes.of_str(list))
+}

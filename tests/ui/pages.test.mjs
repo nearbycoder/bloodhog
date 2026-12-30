@@ -215,7 +215,7 @@ test('the chart tells its values to a pointer, to the keyboard and in a table', 
 })
 
 test('a site is found while typing, also by its domain, and nothing found says so', async () => {
-  await page.go(`${s.url}/`)
+  await page.go(`${s.url}/?view=table`)
   const names = `[...document.querySelectorAll('.site')].filter(e => e.offsetParent).map(e => e.innerText)`
   assert.equal((await page.run(names)).length, 8)
   await page.fill('main input[name=q]', 'ferrytimes.ex')
@@ -251,8 +251,10 @@ test('without the script the numbers, the filters and the forms still work', asy
   assert.match(site, /<table class="nums">/)
   assert.match(site, /<path class="l s1"/)
   assert.match(site, /href="\/sites\/fieldnotes\?from=7d"/)
-  assert.match(await get('/?q=kite'), />Kite</)
-  assert.doesNotMatch(await get('/?q=kite'), />Fieldnotes</)
+  // The rest of the page is about all sites, whatever the list is searched for.
+  const found = (await get('/?q=kite')).split('id="sites"')[1].split('class="dock')[0]
+  assert.match(found, />Kite</)
+  assert.doesNotMatch(found, />Fieldnotes</)
   assert.match(await get('/sites/new-idea/install'), /<noscript>.*Check again/)
   await signInWithoutScript(p)
   p.close()

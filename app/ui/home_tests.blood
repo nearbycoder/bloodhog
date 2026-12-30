@@ -1,0 +1,110 @@
+/// The overview: what it leaves out, what it calls things, and which sites it says stopped.
+namespace ui
+
+/// The row of a site in the table of every site.
+priv fn row_of(counts_views: bool, visitors: i64, views: i64, events: i64) -> str {
+    let x = shop("a", visitors.to_u64(), 0, 0)
+    x.counts_views = counts_views
+    let table = core.Answer { head: "", notes: [], cols: ["site", "visitors", "change", "views", "events"], rows: [[.Text("a"), .Int(visitors), .Empty, .Int(views), .Int(events)]] }
+    home_rows(HomePage { scene: scene("view=table", [x]), labels: [], all: 1, table: .Some(.Ok(table)) })
+}
+
+test "one of something is said in the singular on the pages" {
+    for (n, end) in [(1i64, ""), (2, "s"), (0, "s")] {
+        assert row_of(false, n, n, n).contains("<small> visitor$end</small>")
+        if n > 0 {
+            assert row_of(true, 0, n, n).contains("<small> view$end</small>")
+            assert row_of(false, 0, 0, n).contains("<small> event$end</small>")
+            assert hidden_note(Hidden { events: n.to_u64(), of: 3 }) is .Some(h) && h.text.contains(": $n event$end in the last")
+        }
+    }
+}
+
+/// The overview as text, for these sites.
+priv fn home_of(address: str, sites: Vec<core.BoardSite>) -> str {
+    // What has numbers has sent something.
+    let all = sites.clone()
+    for i in 0..all.len() { if all[i].total.views > 0 { all[i].last = .Some(1) } }
+    let s = scene(address, all)
+    text_of(home_page(frame(), HomePage { scene: Scene { path: "/", ..s }, labels: [], all: sites.len() }))
+}
+
+test "a list says how much of the whole each site is, and what the sites below it have together" {
+    let all: Vec<core.BoardSite> = [shop("s$i", 100 - i, 50, 10) for i in 0..14]
+    let html = home_of("", all)
+    // 100 + 99 + ... + 87 = 1,309, of which the last two have 175.
+    assert html.contains(">2 other sites</span><b>175</b><span class=\"part\">13.4%</span>")
+    assert html.contains(">Rising</h2>") && !html.contains(">Falling</h2>") && html.contains(">and 7 more</a>")
+    // A few visitors are no shares, and nothing rises when everything is new.
+    let few = home_of("", [shop("a", 4, 0, 1), shop("b", 3, 0, 0)])
+    assert !few.contains("other site") && !few.contains(">Rising</h2>") && !few.contains("Biggest changes") && !few.contains("class=\"part\"")
+    // One row more or less is one list.
+    let two = home_of("", [shop("a", 40, 20, 1), shop("b", 30, 60, 0)])
+    assert two.contains("Biggest changes") && two.find("−30")? < two.find("+20")? && !two.contains(">Rising</h2>")
+}
+
+test "sites are ranked by a rate only when enough people stand behind it" {
+    let all: Vec<core.BoardSite> = [shop("tiny", 2, 2, 2), shop("a", 400, 200, 40), shop("b", 300, 200, 60), shop("c", 200, 200, 30), shop("mid", 50, 50, 40)]
+    let s = scene("metric=rate", all)
+    assert leaders(s.board, .Rate) == [2, 3, 1]
+    // With fewer than three such sites the limit is lower.
+    assert leaders(scene("", [shop("tiny", 2, 2, 2), shop("a", 400, 200, 40), shop("mid", 50, 50, 40)]).board, .Rate) == [2, 1]
+    // In the list of every site the handful comes last.
+    assert ordered(s, [0, 1, 2, 3, 4]) == [4, 2, 3, 1, 0]
+}
+
+test "every site can be ordered by size, change and name" {
+    let all: Vec<core.BoardSite> = [shop("b", 100, 400, 0), shop("c", 300, 100, 0), shop("a", 200, 190, 0)]
+    let wanted: Vec<(str, Vec<u64>)> = [("", [1, 2, 0]), ("rising", [1, 2, 0]), ("falling", [0, 2, 1]), ("name", [2, 0, 1])]
+    for (sort, want) in wanted { assert ordered(scene("sort=$sort", all), [0, 1, 2]) == want }
+}
+
+test "a site that counts views is shown with them, and one without either by name only" {
+    let views = shop("views", 0, 0, 0)
+    views.counts_views = true
+    views.total = core.Tile { views: 70 }
+    let api = shop("api", 0, 0, 0)
+    api.last = .Some(2)
+    let html = home_of("", [shop("a", 40, 20, 1), views.clone(), api.clone(), shop("new", 0, 0, 0)])
+    assert html.contains("<b>70<small> views</small></b>")
+    assert html.contains("1 site with events but no page views") && html.contains("1 site that never sent anything") && html.contains("href=\"/sites/new/install\"")
+    // Where nobody counts visitors, the page is about views.
+    assert metric_for(scene("", [views.clone()]).board, "") == "views" && metric_for(scene("", [views.clone()]).board, "visitors") == "views" && metric_for(scene("", [views, api]).board, "rate") == "rate"
+}
+
+priv fn tagged(slug: str, tags: Vec<str>, last: Option<i64>) -> (core.Site, Option<i64>) { (core.Site { slug: slug.clone(), name: "A", tags: tags.clone() }, last) }
+
+test "a tag is worth a click when two of its sites sent something" {
+    let all: Vec<(core.Site, Option<i64>)> = [tagged("a", ["shop", "old"], .Some(50)), tagged("b", ["shop", "old"], .Some(60)), tagged("c", ["old", "one"], .None), tagged("d", ["gone"], .Some(3)), tagged("e", ["gone"], .Some(4))]
+    assert ["${l.name} ${l.sites}" for l in labels_of(all, 10, "")] == ["old 3", "shop 2"]
+    assert [l.name.clone() for l in labels_of(all, 10, "one")] == ["old", "one", "shop"]
+}
+
+/// A site with events on the days marked `x`, the last mark being today.
+priv fn silent(days: str, events: i64 = 9) -> Vec<Stopped> {
+    let now = days.len().to_i64() * core.DAY_MS
+    let last = days.rfind("x") ?? 0
+    let points: Vec<core.Cell> = [if days[i..i + 1] == "x" { .Int(events) } else { .Int(0) } for i in 0..days.len()]
+    let t = core.Trend { buckets: [], series: [core.Series { name: "all events", key: .Is("a"), points, total: .Int(9) }] }
+    stopped_sites([(core.Site { slug: "a", name: "A" }, .Some(last.to_i64() * core.DAY_MS + core.DAY_MS / 2))], .Some(report_of(.Trend(t))), now)
+}
+
+test "a silence counts by what a site used to do" {
+    // A few events every day, and then none for two days and more. With many events one day is enough.
+    assert silent("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx..").len() == 1 && silent("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.").is_empty()
+    assert silent("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.", 200).len() == 1 && silent("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 200).is_empty()
+    // Every third day: five days are nothing new, and three weeks are.
+    assert silent("x..x..x..x..x..x..x..x..x.....").is_empty() && silent("x..x..x..x..x..x..x..x..x.....................").len() == 1
+    // Three days with events are no habit.
+    assert silent("xxx....................").is_empty()
+    assert silent("....xxxxxxxxxxxx.....")[0].active == 12 && silent("....xxxxxxxxxxxx.....")[0].of == 12
+}
+
+test "of many sites that stopped three are named at once" {
+    let s = scene("", [shop("a", 40, 20, 1), shop("b", 30, 20, 1)])
+    s.board.sites[0].last = .Some(1)
+    let all: Vec<Stopped> = [Stopped { site: core.Site { slug: "s$i", name: "<Site $i>" }, last: 0, active: 28, of: 28 } for i in 0..5]
+    let html = text_of(home_page(frame(), HomePage { scene: s, labels: [], all: 2, stopped: all, now: 3 * core.DAY_MS }))
+    assert html.contains("5 sites stopped sending") && html.contains(">2 more</summary>") && html.contains("last event 3 days ago") && !html.contains("<Site")
+    assert html.find("href=\"/sites/s2\"")? < html.find(">2 more</summary>")? && html.find("href=\"/sites/s3\"")? > html.find(">2 more</summary>")?
+}

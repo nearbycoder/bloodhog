@@ -1,6 +1,8 @@
 // Every page worth looking at, and the checks that hold for all of them.
 export const PAGES = [
   ['sites', '/'],
+  ['sites-table', '/?view=table'],
+  ['sites-rate', '/?metric=rate&sort=rising&view=all'],
   ['compare', '/compare'],
   ['compare-none', '/compare?s=none'],
   ['find-a-site', '/go?q=o'],

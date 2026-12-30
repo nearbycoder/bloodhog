@@ -210,7 +210,7 @@ test "without a proxy that names visitors a site still shows its views, and says
         let site = body_of(res[1])
         for text in [">Views</span><strong>3</strong>", ">@signup</span><strong>3</strong>", "Where they come from", "news.example", "Direct, or from within the site", "What they look at", "X-Forwarded-For", "BLOODHOG_PROXY_HOPS"] { std.test.assert_eq_str("", if site.contains(text) { "" } else { "no $text" }, "") }
         assert !site.contains(">Visitors<") && !site.contains("Bounce rate")
-        assert body_of(res[2]).contains("3<small> views</small>")
+        assert body_of(res[2]).contains(">Views</span><strong>3</strong>") && !body_of(res[2]).contains("counted per site")
         assert body_of(res[3]).contains(" views<") && body_of(res[4]).contains("X-Forwarded-For")
         assert body_of(res[5]).contains(">Views</span><strong>2</strong>")
     }

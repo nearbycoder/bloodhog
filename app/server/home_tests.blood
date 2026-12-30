@@ -1,0 +1,28 @@
+/// What the overview loads.
+namespace server
+
+test "with more sites than a page can hold, those with the newest events are shown and the page says so" {
+    let all: Vec<ops.SiteLine> = [ops.SiteLine { site: core.Site { slug: "s$i", name: "S" }, mode: .Persistent, last: if i == 0 { .None } else { .Some(i.to_i64()) } } for i in 0..ops.MAX_BOARD_SITES + 1]
+    let (some, note) = busiest(all)
+    assert some.len() == ops.MAX_BOARD_SITES && some[0] == "s${ops.MAX_BOARD_SITES}" && !some.contains("s0")
+    assert note is .Some(n) && n.text.contains("500 of 501 sites")
+    let (rest, none) = busiest(all.slice(0, 3))
+    assert rest.is_empty() && none is .None
+}
+
+test "the overview keeps to what its reader may see, in the page and in the list for the search" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Create, site: "blog", id_mode: .Some(.Views) })?
+        let made = play(app, [page_post("/settings/people", "do=add&email=bob%40example.com&password=another+long+one&role=viewer&sites=blog", k.cookie), page_post("/login", "email=bob%40example.com&password=another+long+one")])?
+        let bob = (made[1].header("Set-Cookie") ?? "").to_owned().split(";")[0].clone()
+        let _ = play(app, [browsed(k.public)])?
+        let res = play(app, [page_get("/ui/sites?q=sh", k.cookie), page_get("/ui/sites?q=sh", bob), page_get("/ui/sites?view=table", bob), page_get("/?s=shop.1&view=table", bob), page_get("/ui/sites"), page_get("/?view=table&sort=nonsense&metric=nonsense", k.cookie)])?
+        assert statuses(res) == [200, 200, 200, 200, 401, 200]
+        assert body_of(res[0]).contains("/sites/shop") && body_of(res[1]).contains("No site matches")
+        for r in res.slice(1, 4) { assert !body_of(r).contains("/sites/shop") }
+        assert body_of(res[5]).contains("3<small> views</small>")
+    }
+}
