@@ -30,6 +30,8 @@ pub struct User {
     pub sites: Vec<core.SiteRef>
     pub disabled: bool
     pub created: i64
+    /// Has chosen no password yet, and so cannot sign in.
+    pub invited: bool = false
 }
 
 @derive(Eq, Show)
@@ -133,7 +135,7 @@ priv fn refs_from(joined: str) -> Vec<core.SiteRef> fails { core.Error } { [core
 priv const USER_COLUMNS: str = "SELECT id, email, name, role, scopes, sites, disabled, created, password FROM user"
 
 priv fn user_from(r: Vec<bsqlite.OwnedVal>) -> User fails { core.Error } {
-    User { id: as_u32(r[0]), email: as_text(r[1]), name: as_text(r[2]), role: role_from(as_int(r[3])), extra: core.Scopes { bits: as_u32(r[4]) }, sites: refs_from(as_text(r[5]))?, disabled: as_int(r[6]) != 0, created: as_int(r[7]) }
+    User { id: as_u32(r[0]), email: as_text(r[1]), name: as_text(r[2]), role: role_from(as_int(r[3])), extra: core.Scopes { bits: as_u32(r[4]) }, sites: refs_from(as_text(r[5]))?, disabled: as_int(r[6]) != 0, created: as_int(r[7]), invited: as_text(r[8]).is_empty() }
 }
 
 priv fn user_row(mut c: Conn, id: u32) -> User needs { std.sys.Fs } fails { core.Error } {
@@ -204,7 +206,11 @@ pub fn Store.update_user(s: view Store, who: str, id: u32, member: Member) needs
         let _ = user_row(mut c, id)?
         let _ = conn_run(mut c, "UPDATE user SET name=?, role=?, scopes=?, sites=?, disabled=? WHERE id=?", [text(core.clip(core.one_line(member.name), 100)), int(role_code(member.role)), int(member.extra.bits.to_i64()), text(refs_text(member.sites)), flag(member.disabled), int(id.to_i64())])?
         need_owner(mut c)?
-        if member.disabled { sign_out_all(s, mut c, id)? }
+        if member.disabled {
+            sign_out_all(s, mut c, id)?
+            drop_links(mut c, id)?
+            drop_mails(mut c, id)?
+        }
     } }?
 }
 
@@ -214,6 +220,9 @@ pub fn Store.delete_user(s: view Store, who: str, id: u32) needs { std.sys.Fs, s
         let _ = conn_run(mut c, "DELETE FROM user WHERE id=?", [int(id.to_i64())])?
         need_owner(mut c)?
         sign_out_all(s, mut c, id)?
+        drop_links(mut c, id)?
+        drop_mails(mut c, id)?
+        let _ = conn_run(mut c, "DELETE FROM mail_choice WHERE user=?", [int(id.to_i64())])?
         let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
     } }?
 }
@@ -223,9 +232,15 @@ pub fn Store.set_password(s: view Store, who: str, id: u32, password: str) needs
     let phc = hash_password(password)?
     change<()>(s, log_of(who, "user.password", "user $id"), false) { mut c, mut _ => try {
         let _ = user_row(mut c, id)?
-        let _ = conn_run(mut c, "UPDATE user SET password=? WHERE id=?", [text(phc), int(id.to_i64())])?
-        sign_out_all(s, mut c, id)?
+        put_password(s, mut c, id, phc)?
     } }?
+}
+
+/// Ends every sign-in and every link that was sent for the old password.
+priv fn put_password(s: view Store, mut c: Conn, id: u32, phc: str) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "UPDATE user SET password=? WHERE id=?", [text(phc), int(id.to_i64())])?
+    sign_out_all(s, mut c, id)?
+    drop_links(mut c, id)?
 }
 
 priv fn sign_out_all(s: view Store, mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } {
@@ -242,7 +257,8 @@ priv fn need_owner(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
 pub fn Store.login(s: view Store, email: str, password: str) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let address = std.text.ascii_lower_str(email.trim())
     let row = read<Option<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_first(mut c, "$USER_COLUMNS WHERE email=?", [text(address)])? }?
-    let phc = match row { .Some(r) => as_text(r[8]), .None => DECOY_HASH }
+    // Somebody who was invited has none yet, and that takes as long too.
+    let phc = match row { .Some(r) if !as_text(r[8]).is_empty() => as_text(r[8]), _ => DECOY_HASH }
     let good = is_password(password, phc)
     let wrong = core.Error.new(.Unauthorized, "the email address or the password is wrong", "try again, or ask an owner for a new password")
     let .Some(r) = row else { fail wrong.clone() }
