@@ -119,7 +119,7 @@ The container joins the network `coolify` under the name `bloodhog`. If your own
 
 Coolify pulls the new image first, then stops the old container and starts the new one. That is a gap of a few seconds, in which clients get an error and send their events again.
 
-These steps come from Coolify's documentation and source. They were not yet clicked through on a real server.
+If a deployment stops with `error from registry: denied`, the server has a saved login for ghcr.io that GitHub no longer accepts. It is sent for public images too. Renew it with `docker login ghcr.io`, or remove it with `docker logout ghcr.io` if nothing else on the server needs it.
 
 ## Backup
 
