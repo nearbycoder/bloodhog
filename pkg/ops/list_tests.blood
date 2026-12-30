@@ -16,7 +16,7 @@ test "the list says which sites send, stopped or never began, and narrows to the
         steadily(s, shop, 960, 8, 0, 24, NOON - 3 * HOUR)?
         steadily(s, blog, 960, 8, 0, 24, NOON)?
         put(s, quiet, [event(1, "$$pageview", "ann", NOON - 9 * DAY)])?
-        assert d.watch_sites(s, 0)? == 0
+        assert d.watch_sites(s, 0)? == Round {}
         let all = d.site_lines(s, admin(), true)?
         assert std.text.join(["${x.site.slug} ${std.text.show(x.state).replace("SiteState.", "")}" for x in all], ", ") == "blog Sending, new Waiting, old Archived, quiet Sending, shop Stopped"
         assert all[0].mode is .Views && all[1].keep_days == 400 && all[1].last is .None && all[4].last == .Some(NOON - 3 * HOUR - 90_000)

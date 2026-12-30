@@ -7,6 +7,7 @@ priv const FIRST_WAIT_MS: i64 = 30_000
 priv const LONGEST_WAIT_MS: i64 = core.HOUR_MS
 priv const WEEKS_EVERY_MS: i64 = 60_000
 priv const SITES_EVERY_MS: i64 = 600_000
+priv const FAILED_WEEK_MS: i64 = core.HOUR_MS
 
 /// How long to wait after `tries` failed tries, and at least what the service asked for.
 priv fn wait_after(tries: u64, asked: Option<i64>) -> i64 {
@@ -20,24 +21,25 @@ priv fn send_next(app: view App) -> Option<i64> needs { Courier, std.sys.Fs, std
     let .Some(m) = app.store.due_mail()? else { return .None }
     let name = "mail ${m.id} (${m.kind.text()})"
     if now_ms() >= m.until {
-        app.store.end_mail(m.id, "it could not be sent in time")?
+        // An earlier try may have arrived with its answer lost, so the link lives as long as it says.
+        app.store.end_mail(m.id, "it could not be sent in time", true)?
         std.Log.warn("$name was given up: it could not be sent in time")
         return .Some(0)
     }
-    match Courier.send(Outgoing { mark: m.mark, to: m.to, subject: m.subject, html: m.html, text: m.text, stop: m.stop }) {
+    match Courier.send(Outgoing { mark: m.mark, to: m.to, subject: m.subject, html: m.html, text: m.text, stop: m.stop, secret: m.secret }) {
         .Taken => {
             app.store.end_mail(m.id)?
             .Some(0)
         }
-        .Never { why } => {
-            app.store.end_mail(m.id, "${why.message}. ${why.fix}")?
+        .Never { why, may_have_gone } => {
+            app.store.end_mail(m.id, "${why.message}. ${why.fix}", may_have_gone)?
             std.Log.error("$name was given up: ${why.message}. ${why.fix}")
             .Some(0)
         }
         .Later { why, wait_ms } => {
             let next = now_ms() + wait_after(m.tries, wait_ms)
             if next >= m.until {
-                app.store.end_mail(m.id, "${why.message}, and later it is of no use. ${why.fix}")?
+                app.store.end_mail(m.id, "${why.message}, and later it is of no use. ${why.fix}", true)?
                 std.Log.error("$name was given up: ${why.message}, and later it is of no use. ${why.fix}")
             } else {
                 app.store.retry_mail(m.id, next, "${why.message}. ${why.fix}")?
@@ -50,15 +52,21 @@ priv fn send_next(app: view App) -> Option<i64> needs { Courier, std.sys.Fs, std
 }
 
 /// Work done so far, and when each part is due again.
-@derive(Copy)
-priv struct Mailer { up_since: i64, hold: i64 = 0, weeks_at: i64 = 0, sites_at: i64 = 0 }
+priv struct Mailer {
+    up_since: i64
+    hold: i64 = 0
+    weeks_at: i64 = 0
+    sites_at: i64 = 0
+    /// Users whose summary failed, and when it is tried again: a report that is too large most likely is so again.
+    later: Vec<(u32, i64)> = []
+}
 
 /// Looks which sites have stopped. The list of sites shows it, also where nobody gets mails.
 priv fn site_round(app: view App, mut t: Mailer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     if now_ms() < t.sites_at { return }
     t.sites_at = now_ms() + SITES_EVERY_MS
     // A server that takes no events must not blame the sites.
-    if app.pulse.now().ready { noted("alerts", try { let _ = app.desk.watch_sites(app.store, t.up_since)? }) } else { t.up_since = now_ms() }
+    if app.pulse.now().ready { noted("alerts", try { for f in app.desk.watch_sites(app.store, t.up_since)?.failed { noted("alerts, ${f.what}", .Err(f.why.clone())) } }) } else { t.up_since = now_ms() }
 }
 
 /// One look at everything. A failure of one part does not keep the others.
@@ -66,7 +74,7 @@ priv fn mail_round(app: view App, mut t: Mailer) needs { Courier, std.sys.Fs, st
     noted("new passwords", try app.desk.send_resets(app.store))
     if now_ms() >= t.weeks_at {
         t.weeks_at = now_ms() + WEEKS_EVERY_MS
-        noted("weekly summary", try { let _ = app.desk.send_weeks(app.store)? })
+        noted("weekly summary", try { send_weeks(app, mut t)? })
     }
     site_round(app, mut t)
     while now_ms() >= t.hold && !app.pulse.is_ending() {
@@ -79,6 +87,14 @@ priv fn mail_round(app: view App, mut t: Mailer) needs { Courier, std.sys.Fs, st
                 t.hold = now_ms() + FIRST_WAIT_MS
             }
         }
+    }
+}
+
+priv fn send_weeks(app: view App, mut t: Mailer) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } fails { core.Error } {
+    t.later.retain { x => x.1 > now_ms() }
+    for f in app.desk.send_weeks(app.store, [x.0 for x in t.later])?.failed {
+        noted("weekly summary, ${f.what}", .Err(f.why.clone()))
+        t.later.push((f.id, now_ms() + FAILED_WEEK_MS))
     }
 }
 
@@ -100,6 +116,6 @@ priv fn send_test(app: view App, user: store.User, to: str) -> core.Answer needs
     defer app.pulse.end_test()
     match Courier.send(Outgoing { mark: o.mark, to: o.to.clone(), subject: o.subject, html: o.html, text: o.text }) {
         .Taken => core.Answer { head: "the test mail to ${o.to} was handed over", notes: ["if it does not arrive in a few minutes, look into the spam folder, then at the list of emails in Nightmail"] },
-        .Later { why, .. } | .Never { why } => fail why,
+        .Later { why, .. } | .Never { why, .. } => fail why,
     }
 }

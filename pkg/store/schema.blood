@@ -7,7 +7,7 @@ namespace store
 ///
 /// An index with a `WHERE` is never used for reading by `bsqlite`, only kept up to date. `merge.hid` holds properties of
 /// the person who stayed that those of the other one replaced. `mail.mark` is the name of a mail for whoever sends it,
-/// `quiet` has the data sets whose silence was told. A secret has a small
+/// `quiet` has the data sets whose silence was told, `dataset.heard` is `Health.heard`. A secret has a small
 /// row of its own, because the end of a long row lies in pages that are given back with their bytes.
 priv const MIGRATIONS: [str; 3] = ["""
 CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
@@ -87,6 +87,7 @@ CREATE TABLE link(hash TEXT PRIMARY KEY, user INTEGER NOT NULL, kind INTEGER NOT
 CREATE TABLE reset_ask(id INTEGER PRIMARY KEY, address TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE mail_choice(user INTEGER PRIMARY KEY, weekly INTEGER NOT NULL, alerts INTEGER NOT NULL, zone TEXT NOT NULL, week TEXT NOT NULL);
 CREATE TABLE quiet(dataset INTEGER PRIMARY KEY, since INTEGER NOT NULL, told INTEGER NOT NULL);
+ALTER TABLE dataset ADD COLUMN heard INTEGER NOT NULL DEFAULT 0;
 """]
 
 /// "bhog". Tells our files from other SQLite files.

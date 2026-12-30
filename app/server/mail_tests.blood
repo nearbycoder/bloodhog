@@ -37,22 +37,38 @@ test "a request names the mail, says what kind it is, and carries the one-click 
     assert !send_body(Outgoing { mark: "x", to: "e@example.com", subject: "a", html: "a", text: "a", stop: "http://stats.example/x" }, "h@example.com").contains("unsubscribe")
 }
 
+/// Reads an answer to a mail without a link.
+priv fn read_plain(status: u16, retry_after: Option<str>, body: str) -> Verdict { read_answer(status, retry_after, body, hidden_in(plain_mail(), KEY)) }
+
+priv fn plain_mail() -> Outgoing { Outgoing { mark: "bloodhog-1", to: "eve@example.com", subject: "a", html: "a", text: "a" } }
+
 test "each answer of the mail service leads to a retry or to an end with advice" {
-    let never: [(u16, str, str); 8] = [
-        (401, "AUTH_INVALID", "BLOODHOG_NIGHTMAIL_KEY"), (401, "KEY_REVOKED", "make a new one"), (402, "BALANCE_EXHAUSTED", "balance"), (403, "SENDER_NOT_OWNED", "DNS records"),
-        (403, "PERMISSION_DENIED", "Send"), (409, "IDEMPOTENCY_CONFLICT", "most likely sent"), (409, "IDEMPOTENCY_OUTCOME_UNKNOWN", "may have been sent"), (422, "RECIPIENT_INELIGIBLE", "bounced"),
-    ]
+    let never: [(u16, str, str); 4] = [(403, "BUILTIN_DOMAIN_RECIPIENT", "a domain of your own"), (409, "IDEMPOTENCY_CONFLICT", "most likely sent"), (409, "IDEMPOTENCY_OUTCOME_UNKNOWN", "may have been sent"), (422, "RECIPIENT_INELIGIBLE", "bounced")]
     for (status, code, part) in never {
-        assert read_answer(status, .Some("5"), fault(code, "No.", false), KEY) is .Never { why } && why.fix.contains(part) && why.message.contains(code) && why.message.contains("No.")
+        assert read_plain(status, .Some("5"), fault(code, "No.", false)) is .Never { why, may_have_gone } && why.fix.contains(part) && why.message.contains(code) && why.message.contains("No.") && may_have_gone == (status == 409)
+    }
+    // The owner can mend these, and the mail is as good as before.
+    let mended: [(u16, str, str); 5] = [(401, "AUTH_INVALID", "BLOODHOG_NIGHTMAIL_KEY"), (401, "KEY_REVOKED", "make a new one"), (402, "BALANCE_EXHAUSTED", "balance"), (403, "SENDER_NOT_OWNED", "DNS records"), (403, "PERMISSION_DENIED", "Send")]
+    for (status, code, part) in mended {
+        assert read_plain(status, .None, fault(code, "No.", false)) is .Later { why, wait_ms } && why.fix.contains(part) && why.message.contains(code) && wait_ms == .None
     }
     for (status, code) in [(409u16, "IDEMPOTENCY_IN_PROGRESS"), (429, "RATE_LIMITED"), (503, "CONTENT_SCREEN_UNAVAILABLE"), (500, "INTERNAL"), (502, "")] {
-        assert read_answer(status, .Some("120"), fault(code, "Wait.", false), KEY) is .Later { wait_ms, .. } && wait_ms == .Some(120_000)
+        assert read_plain(status, .Some("120"), fault(code, "Wait.", false)) is .Later { wait_ms, .. } && wait_ms == .Some(120_000)
     }
-    assert read_answer(503, .None, "<html>bad gateway</html>", KEY) is .Later { why, wait_ms } && wait_ms == .None && why.message == "the mail service answered 503"
+    assert read_plain(503, .None, "<html>bad gateway</html>") is .Later { why, wait_ms } && wait_ms == .None && why.message == "the mail service answered 503"
     // A redirect would take the key along.
-    assert read_answer(302, .None, "", KEY) is .Never { .. }
-    // A service that repeats the key does not get it into a log.
-    assert read_answer(401, .None, fault("AUTH_INVALID", "The key $KEY is unknown.", false), KEY) is .Never { why } && !why.message.contains(KEY) && why.message.contains("The key (key) is unknown.")
+    assert read_plain(302, .None, "") is .Never { .. }
+}
+
+test "a service that repeats the key or a link gets no part of either into a log" {
+    assert read_plain(401, .None, fault("AUTH_INVALID", "The key $KEY is unknown.", false)) is .Later { why, .. } && why.message.contains("The key (key) is unknown.")
+    // The text is cut at 300 bytes, and there it could end inside the key.
+    for n in 280..301u64 { assert read_plain(401, .None, fault("X", "${"x".repeat(n)}$KEY", false)) is .Later { why, .. } && !why.message.contains("nm_") }
+    let m = plain_mail()
+    m.secret = "bh_link_made-up"
+    m.stop = "https://stats.example/unsubscribe?u=weekly-1-abc"
+    let said = fault("CONTENT_REJECTED_SPAM", "Bad links: https://stats.example/password?t=${m.secret} and ${m.stop}.", false)
+    assert read_answer(422, .None, said, hidden_in(m, KEY)) is .Never { why, .. } && why.message.contains("Bad links: https://stats.example/password?t=(secret) and (link).")
 }
 
 test "a certificate that does not fit sends nothing and says why, and is tried again" {
@@ -73,6 +89,8 @@ priv fn invite_eve(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     let ann = app.store.users()?[0].clone()
     let _ = app.desk.set_member(app.store, ann, ops.MemberArgs { email: "eve@example.com", invite: true })?
 }
+
+priv fn link_in(text: str) -> str { text.split("/password?t=")[1].split("\n")[0].trim() }
 
 priv fn later(ms: Option<i64>) -> Verdict { .Later { why: core.Error.new(.Conflict, "not now", "wait"), wait_ms: ms } }
 
@@ -111,9 +129,15 @@ test "a mail that can never be sent is given up at once, one that is no longer u
         let _ = furnish(app)?
         invite_eve(app)?
         let t = Mailer { up_since: now_ms() }
-        Tape.answer([.Never { why: core.Error.new(.Conflict, "refused", "fix it") }])
+        Tape.answer([.Never { why: core.Error.new(.Conflict, "refused", "fix it"), may_have_gone: false }])
         mail_round(app, mut t)
         assert app.store.mails(1)?[0].state is .GivenUp && app.store.mails(1)?[0].error == "refused. fix it"
+        // Nobody has its link who should, so it ends. When the mail may have arrived it stays good.
+        assert (try app.store.link_user(link_in(Tape.given()[0].text))) is .Err(e) && e.code is .NotFound
+        invite_eve(app)?
+        Tape.answer([.Never { why: core.Error.new(.Conflict, "seen before", "look"), may_have_gone: true }])
+        mail_round(app, mut t)
+        assert app.store.mails(1)?[0].state is .GivenUp && app.store.link_user(link_in(Tape.given()[1].text))?.email == "eve@example.com"
         // The link of a new password is good for an hour, so later tries are of no use.
         app.desk.forgot_password(app.store, "ann@example.com")?
         Tape.answer([later(.None) for _ in 0..50])
@@ -123,6 +147,54 @@ test "a mail that can never be sent is given up at once, one that is no longer u
         }
         let line = app.store.mails(1)?[0].clone()
         assert line.kind is .NewPassword && line.state is .GivenUp && line.error.contains("later it is of no use") && line.tries >= 5 && line.tries <= 8
+        // An early try may have arrived with its answer lost, so its link works until its own end and not longer.
+        app.desk.forgot_password(app.store, "ann@example.com")?
+        Tape.answer([later(.None), later(.Some(2 * core.HOUR_MS))])
+        for _ in 0..2 {
+            mail_round(app, mut t)
+            std.sys.Clock.Test.advance(std.time.millis(60_000))
+        }
+        let link = link_in(Tape.given()[Tape.given().len() - 1].text)
+        assert app.store.mails(1)?[0].state is .GivenUp && app.store.link_user(link)?.email == "ann@example.com"
+        std.sys.Clock.Test.advance(std.time.millis(core.HOUR_MS))
+        assert (try app.store.link_user(link)).is_err()
         assert app.store.due_mail()? is .None
+    }
+}
+
+test "a mail outlives a key that was wrong for a while" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        invite_eve(app)?
+        let t = Mailer { up_since: now_ms() }
+        Tape.answer([read_plain(401, .None, fault("KEY_REVOKED", "This key was revoked.", false)) for _ in 0..3])
+        for _ in 0..30 {
+            mail_round(app, mut t)
+            std.sys.Clock.Test.advance(std.time.millis(60_000))
+        }
+        assert Tape.given().len() == 4 && app.store.mails(1)?[0].state is .Sent
+    }
+}
+
+test "a summary that fails is tried again after an hour and not every minute" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        // Less memory than any report needs.
+        let app = open_app(Config { queries: ops.Limits { memory: 1 }, ..mail_config() })?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        let ann = app.store.users()?[0].clone()
+        let _ = app.desk.set_mail_choice(app.store, ann, ops.MailArgs { weekly: .Some(true) })?
+        std.sys.Clock.Test.advance(std.time.millis(7 * core.DAY_MS))
+        let t = Mailer { up_since: now_ms() }
+        send_weeks(app, mut t)?
+        assert t.later == [(ann.id, now_ms() + core.HOUR_MS)]
+        std.sys.Clock.Test.advance(std.time.millis(core.HOUR_MS - 1))
+        send_weeks(app, mut t)?
+        assert t.later == [(ann.id, now_ms() + 1)]
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        send_weeks(app, mut t)?
+        assert t.later == [(ann.id, now_ms() + core.HOUR_MS)]
     }
 }

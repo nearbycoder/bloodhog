@@ -25,9 +25,13 @@ priv const TOGETHER: u64 = 20
 priv struct Suspect { site: core.Site, dataset: u32, last: i64, from: i64, to: i64 }
 
 /// Looks at every site once, and puts one mail for each reader into the outbox when something changed. `up_since` is
-/// when this server started to take events: before that it cannot know. Says how many mails. Without email it only
-/// remembers who is silent, for the list of sites.
-pub fn Desk.watch_sites(d: view Desk, s: view store.Store, up_since: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+/// when this server started to take events: before that it cannot know. A site whose report fails is looked at again
+/// next time, and does not keep the others. Without email it only remembers who is silent, for the list of sites.
+///
+/// An event counts from when it happened, but at most from when it arrived (`store.Health.heard`): a clock that runs
+/// ahead neither hides a silence nor ends one early, and an old event that comes late does not end one either.
+pub fn Desk.watch_sites(d: view Desk, s: view store.Store, up_since: i64) -> Round needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let out = Round {}
     let now = now_ms()
     let all = s.catalog()
     let known = s.quiet()?
@@ -42,21 +46,21 @@ pub fn Desk.watch_sites(d: view Desk, s: view store.Store, up_since: i64) -> u64
             if was is .Some(_) { over.push(id) }
             continue
         }
-        let last = s.health(id, 1)?.last_event ?? continue
+        let h = s.health(id, 1)?
         if was is .Some(q) {
-            // An event from before the alert only arrived late.
-            if last > q.told {
+            if h.heard is .Some(at) && at > q.told {
                 over.push(id)
-                back.push((x.clone(), last))
+                back.push((x.clone(), at))
             }
             continue
         }
+        let last = last_sign(h, up_since) ?? continue
         let from = std.num.max(last, up_since)
         if now - from < QUIET_MS || now - last > OLD_MS { continue }
         suspects.push(Suspect { site: x.clone(), dataset: id, last, from: std.num.max(from, now - core.DAY_MS), to: now - SLACK_MS })
     }
-    let stopped = steady(d, s, suspects)?
-    if stopped.is_empty() && over.is_empty() { return 0 }
+    let stopped = steady(d, s, suspects, mut out.failed)?
+    if stopped.is_empty() && over.is_empty() { return out }
     let mails: Vec<(u32, store.NewMail)> = []
     let readers = if d.mail.is_on() { s.mail_readers()? } else { [] }
     for (user, c) in readers {
@@ -72,29 +76,43 @@ pub fn Desk.watch_sites(d: view Desk, s: view store.Store, up_since: i64) -> u64
         mails.push((user.id, m))
     }
     s.note_quiet([store.Quiet { dataset: x.dataset, since: x.last, told: now } for x in stopped], over, mails)?
-    mails.len()
+    out.mails = mails.len()
+    out
+}
+
+/// Signs of life are written down since the version that sends alerts. What a site had before the update to it came
+/// before this start.
+priv fn last_sign(h: store.Health, up_since: i64) -> Option<i64> {
+    match (h.heard, h.last_event) {
+        (.Some(at), _) => .Some(at),
+        (.None, .Some(at)) => .Some(std.num.min(at, up_since)),
+        _ => .None,
+    }
 }
 
 /// Those that are never this quiet at this time.
-priv fn steady(d: view Desk, s: view store.Store, all: Vec<Suspect>) -> Vec<Suspect> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+priv fn steady(d: view Desk, s: view store.Store, all: Vec<Suspect>, mut failed: Vec<Failed>) -> Vec<Suspect> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let out: Vec<Suspect> = []
     let server = core.Access { who: "alerts", scopes: core.Scopes.of([.QueryRead]), sites: [.All] }
     let at: u64 = 0
     while at < all.len() {
         let some = [all[i].clone() for i in at..std.num.min(all.len(), at + TOGETHER)]
         at += TOGETHER
-        // By the hour, so a part of an hour at either end is not counted. That can only delay an alert.
-        let asked = [core.Query { kind: .Trend, measure: "events", interval: .Hour, traffic: .All, sites: [x.site.slug.clone()], from: "9d", tz: .Some("UTC") } for x in some]
-        let got = d.query_reports(s, server, asked)?
+        let got = d.query_reports(s, server, [by_hour(x) for x in some])?
         for i in 0..some.len() {
-            match got[i] {
+            // They share one budget of time, and a large site may have used it up for those after it.
+            let one = if got[i] is .Err(_) && some.len() > 1 { d.query_reports(s, server, [by_hour(some[i])])?[0].clone() } else { got[i].clone() }
+            match one {
                 .Ok(r) => if is_steady(r, some[i]) { out.push(some[i].clone()) },
-                .Err(e) => fail e.clone(),
+                .Err(e) => failed.push(Failed { id: some[i].dataset, what: "site ${some[i].site.slug}", why: e.clone() }),
             }
         }
     }
     out
 }
+
+/// By the hour, so a part of an hour at either end is not counted. That can only delay an alert.
+priv fn by_hour(x: Suspect) -> core.Query { core.Query { kind: .Trend, measure: "events", interval: .Hour, traffic: .All, sites: [x.site.slug.clone()], from: "9d", tz: .Some("UTC") } }
 
 priv fn is_steady(r: core.Report, x: Suspect) -> bool {
     let .Trend(t) = r.data else { return false }

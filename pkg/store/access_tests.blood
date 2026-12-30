@@ -56,6 +56,34 @@ test "a sign-in needs the right password, ends, and dies with the user" {
     }
 }
 
+test "a sign-in fails when the password changed, or the user was shut out, while it was checked" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = s.add_user("cli", "ann@example.com", "correct horse", Member { name: "Ann", role: .Owner })?
+        let bob = s.add_user("cli", "bob@example.com", "battery staple", Member { name: "Bob", role: .Viewer })?
+        // What `login` holds after it checked the password, and what it does next.
+        let phc = ask_text(s, "SELECT password FROM user WHERE id=$bob")?
+        let one = HeldLogin { hash: token_hash("one"), user: bob, created: NOON, expires: NOON + 1_000 }
+        assert s.signed_in(open_login(s, bob, phc)?.token)?.is_some() && hold_checked(s, one.clone(), phc)?.id == bob
+        s.update_user("cli", bob, Member { name: "Bob", role: .Viewer, disabled: true })?
+        for r in [try { open_login(s, bob, phc)?.token }, try { hold_checked(s, one.clone(), phc)?.email }] { assert r is .Err(e) && e.code is .Unauthorized }
+        s.update_user("cli", bob, Member { name: "Bob", role: .Viewer })?
+        s.set_password("cli", bob, "another secret")?
+        for r in [try { open_login(s, bob, phc)?.token }, try { hold_checked(s, one.clone(), phc)?.email }] { assert r is .Err(e) && e.code is .Unauthorized }
+        assert ask(s, "SELECT count(*) FROM login")? == 0 && s.signed_in("one")? is .None
+        // A failed one leaves no trace in the audit log either.
+        assert ask(s, "SELECT count(*) FROM audit WHERE action='user.login'")? == 1
+    }
+}
+
+test "an address is one address" {
+    assert clean_email(" Ann.O'Neil+x@Mail.Example.com ")? == "ann.o'neil+x@mail.example.com"
+    for bad in ["", "ann", "@example.com", "ann@", "a@b@example.com", "a@example.com,b@example.com", "a@example.com;b@example.com", "Ann <ann@example.com>", "a b@example.com", "a@example.com\nBcc: b@example.com", "\"a\"@example.com", "a:b@example.com"] {
+        assert (try clean_email(bad)) is .Err(e) && e.code is .BadArgument
+    }
+}
+
 test "no password and no token is in the files" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
         let s = open_test()?

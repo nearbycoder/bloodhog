@@ -208,5 +208,6 @@ priv fn place_one(mut c: Conn, mut b: Book, mut f: Folk, d: Dedupe, mut row: cor
         ids.props.push(id)
     }
     row.ids = ids
+    note_heard(mut b, e)
     .Stored
 }

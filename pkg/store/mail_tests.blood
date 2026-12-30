@@ -102,6 +102,29 @@ test "a password is changed with the current one, which ends the other sessions 
         let new = s.change_password(here.user.id, "a long password", "another password", .Some(mail_of(.Changed)))?
         assert s.signed_in(here.token)? is .None && s.signed_in(new.token)? is .Some(_)
         assert ask(s, "SELECT count(*) FROM link WHERE kind=1")? == 0
+        // The mail with that link had not left yet, and does not any more.
+        assert s.mails(9)?.find({ m => m.kind is .NewPassword }) is .Some(m) && m.state is .GivenUp && m.error.contains("link ended")
+        assert ask(s, "SELECT count(*) FROM mail_secret JOIN mail ON mail.id=mail WHERE kind=1")? == 0 && ask(s, "SELECT length(text) FROM mail WHERE kind=1")? == 0
+        // Both are in the audit log, as before.
+        assert ask(s, "SELECT count(*) FROM audit WHERE action='user.password'")? == 1 && ask(s, "SELECT count(*) FROM audit WHERE action='user.login'")? == 3
+    }
+}
+
+test "a new password and the session that comes with it are one step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = with_eve(s)?
+        let here = s.login("ann@example.com", "a long password")?
+        // From now on no session can be written. In two steps the password would be changed all the same, and whoever
+        // changes it in between would not find the session.
+        let w = take_writer(s)?
+        let r = try { for sql in ["DROP TABLE login", "CREATE TABLE login(hash TEXT PRIMARY KEY, user INTEGER NOT NULL, created INTEGER NOT NULL CHECK(created<0), expires INTEGER NOT NULL)"] { let _ = conn_run(mut w.conn, sql, [])? } }
+        give_writer(s, move w)
+        r?
+        let before = ask_text(s, "SELECT password FROM user WHERE id=${here.user.id}")?
+        assert (try s.change_password(here.user.id, "a long password", "another password", .None)).is_err()
+        assert ask_text(s, "SELECT password FROM user WHERE id=${here.user.id}")? == before
     }
 }
 

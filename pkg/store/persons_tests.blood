@@ -109,7 +109,7 @@ test "the dictionaries tell names, kinds of values and what was refused" {
         let props = s.props(1)?
         assert props.len() == 2 && props[0].name == "n" && props[0].kinds == [ValueKind.Int, .Number] && props[1].kinds == [ValueKind.Text]
         let h = s.health(1, 7)?
-        assert h.last_event == .Some(NOON)
+        assert h.last_event == .Some(NOON) && h.heard == .Some(NOON)
         assert line(["${t.what} ${t.n}" for t in h.tallies]) == "dropped: no event name 1, duplicate 1, stored 5, wrong key 7"
         assert s.health(2, 7)? == Health { last_event: .None, tallies: [] }
     }

@@ -16,7 +16,7 @@ export class Nightmail {
   asked = []
   /** What was taken, once per Idempotency-Key. */
   taken = new Map()
-  /** The next answers, in order: `{ status, body, headers, after }`, `'cut'` ends the connection, `'half'` in the middle of an answer. */
+  /** The next answers, in order: `{ status, body, headers, after }`, or what makes it of the mail, `'cut'` ends the connection, `'half'` in the middle of an answer. */
   next = []
 
   static async start(options = {}) {
@@ -39,7 +39,8 @@ export class Nightmail {
     const raw = Buffer.concat(chunks).toString()
     const ask = { key: req.headers['idempotency-key'], auth: req.headers.authorization, body: JSON.parse(raw), at: Date.now() }
     this.asked.push(ask)
-    const plan = this.next.shift()
+    let plan = this.next.shift()
+    if (typeof plan === 'function') plan = plan(ask.body)
     if (plan === 'cut') return res.destroy()
     if (plan === 'half') {
       res.writeHead(202, { 'content-type': 'application/json', 'content-length': '500' })
