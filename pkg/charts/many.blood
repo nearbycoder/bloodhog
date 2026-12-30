@@ -1,0 +1,588 @@
+/// One plot with many sites on it: the picked ones in their own colours with their names beside them, all others in
+/// grey behind. Also the rows of days below it.
+///
+/// Colours come from a slot, not from the order of the lines, so a site keeps its colour when another one goes.
+namespace charts
+
+/// All sites together. No single site ever has this colour.
+pub const ALL: u64 = 0
+/// Slots of picked sites are 1 to `PICKED`.
+pub const PICKED: u64 = 8
+/// The same time before.
+pub const BEFORE: u64 = 9
+
+/// A line with a colour and a name.
+@derive(Eq, Show)
+pub struct Track {
+    pub name: str
+    /// `ALL`, 1 to `PICKED`, or `BEFORE`.
+    pub slot: u64
+    /// One for each label. `.None` where there is no number, such as before a site existed.
+    pub values: Vec<Option<f64>>
+    /// Where its name leads, or empty.
+    pub href: str = ""
+    /// The address of the page without it, or empty when it cannot be taken away.
+    pub off: str = ""
+    /// See `mark_class`.
+    pub mark: Option<u64> = .None
+}
+
+/// A site that is not picked.
+@derive(Eq, Show)
+pub struct Ghost {
+    pub name: str
+    pub values: Vec<Option<f64>>
+    /// The address of the page with it on the chart.
+    pub on: str = ""
+    pub mark: Option<u64> = .None
+}
+
+/// How high the plot is. The names beside it are placed for the height on a wide screen.
+@derive(Copy, Eq, Show)
+pub enum Size { Low, Mid, Tall }
+
+pub fn Size.px(s: Size) -> f64 { match s { .Low => 178.0, .Mid => 316.0, .Tall => 430.0 } }
+
+@derive(Eq, Show)
+pub struct Many {
+    /// As in `Plot`.
+    pub labels: Vec<str>
+    pub ticks: Vec<str>
+    pub tracks: Vec<Track>
+    pub crowd: Vec<Ghost> = []
+    pub unit: Unit = .Count
+    /// The last point is a period that is not over.
+    pub open: bool = false
+    pub title: str = ""
+    pub size: Size = .Mid
+    /// The first point with data ever received, when the range began before it.
+    pub since: Option<u64> = .None
+    /// Values are changes since the start: 0.5 is half as many again, and they can be below 0.
+    pub growth: bool = false
+}
+
+/// Counts below this do not fill a plot: one visitor must not look like six hundred.
+pub const FLOOR: f64 = 10.0
+
+/// The class of everything that stands for site `mark` of a page. Pointing at one of them brings out its line on every
+/// `Many` of the page. The style sheet knows the marks below `MARKS`.
+pub fn mark_class(mark: Option<u64>) -> str { match mark { .Some(n) if n < MARKS => "qq q$n", _ => "" } }
+
+pub const MARKS: u64 = 200
+
+// ── The axis ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Round steps from the lowest to the highest line of an axis.
+@derive(Copy, Eq, Show)
+priv struct Axis { low: f64, top: f64, step: f64, count: u64 }
+
+priv fn new_axis(low: f64, step: f64, count: u64) -> Axis { Axis { low, top: low + step * count.to_f64(), step, count } }
+
+/// Where `x` is, from 0 at the top to 1 at the bottom.
+priv fn Axis.y(a: Axis, x: f64) -> f64 { std.num.clamp((a.top - x) / (a.top - a.low), 0.0, 1.0) }
+
+priv fn Many.each_value(p: Many, f: (f64) -> ()) {
+    for t in p.tracks { for v in t.values { if v is .Some(x) && x.is_finite() { f(x) } } }
+    for g in p.crowd { for v in g.values { if v is .Some(x) && x.is_finite() { f(x) } } }
+}
+
+priv fn axis_of(p: Many) -> Axis {
+    let high: f64 = 0.0
+    let low: f64 = 0.0
+    p.each_value { x =>
+        high = std.num.max(high, x)
+        low = std.num.min(low, x)
+    }
+    if !p.growth {
+        if p.unit is .Count { high = std.num.max(high, FLOOR) }
+        return new_axis(0.0, nice_top(high, p.unit) / 4.0, 4)
+    }
+    // A plot of small changes would make noise look like news.
+    high = std.num.max(high, 0.2)
+    low = std.num.min(low, -0.2)
+    let step = nice_top(high - low, .Share) / 4.0
+    let below = ((0.0 - low) / step).ceil()
+    new_axis(0.0 - below * step, step, (below + (high / step).ceil()).to_u64())
+}
+
+/// Nothing to draw: no line, or none with a number.
+pub fn Many.is_empty(p: Many) -> bool {
+    let some = false
+    p.each_value { x => if x != 0.0 { some = true } }
+    !some
+}
+
+/// The last point whose period is over. The names beside the plot say its value.
+pub fn Many.last_full(p: Many) -> u64 {
+    let n = p.labels.len()
+    if n == 0 { 0 } else if p.open && n > 1 { n - 2 } else { n - 1 }
+}
+
+priv fn value_at(values: Vec<Option<f64>>, i: u64) -> Option<f64> { if i < values.len() { values[i] } else { .None } }
+
+/// A value as tooltips and names show it.
+pub fn Many.text(p: Many, x: f64) -> str {
+    if !p.growth { return if p.unit is .Count && x < 100.0 && x != x.floor() { trimmed(x, 1) } else { p.unit.full(x) } }
+    let n = (x * 100.0).round()
+    if n > 0.0 { "+${trimmed(n, 0)}%" } else { "${trimmed(n, 0)}%" }
+}
+
+// ── The plot ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// A class for a place from the top, in half percents. The style sheet has one for each.
+priv fn put_y(mut out: str, y: f64) { out.push("y${(y * 200.0 + 0.5).floor().to_u64()}") }
+
+/// The same for a place from the left, in steps of 2 percent.
+priv fn put_x(mut out: str, percent: f64) { out.push("x${(percent / 2.0 + 0.5).floor().to_u64()}") }
+
+priv fn push_line(mut out: str, a: Axis, values: Vec<Option<f64>>, n: u64, from: u64, to: u64) {
+    let pen = false
+    for i in from..to {
+        let .Some(x) = value_at(values, i) else { pen = false; continue }
+        if !x.is_finite() { pen = false; continue }
+        // One point between two gaps is a dot, which a line of no length with round ends is.
+        let alone = !pen && (i + 1 >= to || value_at(values, i + 1) is .None)
+        out.push(if pen { "L" } else { "M" })
+        put_num(mut out, x_of(i, n) * 10.0)
+        out.push(" ")
+        put_num(mut out, a.y(x) * 240.0)
+        if alone { out.push("h.1") }
+        pen = true
+    }
+}
+
+priv fn open_svg(mut out: str, class: str) { out.push("<svg class=\"$class\" viewBox=\"0 0 1000 240\" preserveAspectRatio=\"none\" aria-hidden=\"true\">") }
+
+/// The plot, its axes and the names beside it. Every line of a picked site is a picture of its own, so that a browser
+/// can move it when the next page has it too.
+pub fn Many.draw(p: Many) -> str {
+    let n = p.labels.len()
+    let a = axis_of(p)
+    let out = std.text.with_capacity(16_384)
+    out.push("<div class=\"mg\" role=\"img\" aria-label=\"")
+    esc(mut out, p.title)
+    out.push("\"><div class=\"my\" aria-hidden=\"true\">")
+    for i in 0..a.count + 1 {
+        out.push("<span class=\"")
+        put_y(mut out, i.to_f64() / a.count.to_f64())
+        out.push("\">")
+        let x = a.top - a.step * i.to_f64()
+        esc(mut out, if p.growth { p.text(x) } else { p.unit.short(x) })
+        out.push("</span>")
+    }
+    out.push("</div>")
+    open_svg(mut out, "pl")
+    for i in 0..a.count + 1 {
+        let zero = (a.top - a.step * i.to_f64()).abs() < a.step / 1_000.0
+        out.push(if zero { "<path class=\"g0\" d=\"M0 " } else { "<path class=\"g\" d=\"M0 " })
+        put_num(mut out, 240.0 * i.to_f64() / a.count.to_f64())
+        out.push("H1000\"/>")
+    }
+    for g in p.crowd {
+        out.push("<path class=\"mist")
+        if g.mark is .Some(m) && m < MARKS { out.push(" g$m") }
+        out.push("\" d=\"")
+        push_line(mut out, a, g.values, n, 0, n)
+        out.push("\"/>")
+    }
+    out.push("</svg>")
+    // The time before lies behind, and the largest line of one colour in front of nothing else than it.
+    for behind in [true, false] { for t in p.tracks { if (t.slot == BEFORE) == behind { push_track(mut out, p, a, t) } } }
+    if p.since is .Some(i) && i < n && i > 0 { push_since(mut out, p, i) }
+    for g in p.crowd { push_peak(mut out, a, g, n) }
+    push_names(mut out, p, a)
+    out.push("</div>")
+    push_ticks(mut out, p.ticks)
+    out
+}
+
+priv fn push_track(mut out: str, p: Many, a: Axis, t: Track) {
+    let n = p.labels.len()
+    open_svg(mut out, "pl tr c${t.slot} v${t.slot}")
+    let end = if p.open && n > 1 { n - 1 } else { n }
+    let mark = match t.mark { .Some(m) if m < MARKS => " g$m", _ => "" }
+    if t.slot == ALL && end > 1 && !p.growth { push_area(mut out, a, t.values, n, end) }
+    out.push("<path class=\"l$mark\" d=\"")
+    push_line(mut out, a, t.values, n, 0, end)
+    out.push("\"/>")
+    if end < n && value_at(t.values, n - 2) is .Some(_) && value_at(t.values, n - 1) is .Some(_) {
+        out.push("<path class=\"l open$mark\" d=\"")
+        push_line(mut out, a, t.values, n, n - 2, n)
+        out.push("\"/>")
+    }
+    out.push("</svg>")
+}
+
+/// A light fill below the line, from its first number on.
+priv fn push_area(mut out: str, a: Axis, values: Vec<Option<f64>>, n: u64, end: u64) {
+    let first = values.find_index({ v => v is .Some(_) }) ?? return
+    if first + 1 >= end || [value_at(values, i) for i in first..end].any({ v => v is .None }) { return }
+    out.push("<path class=\"wash\" d=\"")
+    push_line(mut out, a, values, n, first, end)
+    out.push("L")
+    put_num(mut out, x_of(end - 1, n) * 10.0)
+    out.push(" 240L")
+    put_num(mut out, x_of(first, n) * 10.0)
+    out.push(" 240z\"/>")
+}
+
+/// Says why the lines begin where they do.
+priv fn push_since(mut out: str, p: Many, i: u64) {
+    let x = ""
+    put_num(mut x, i.to_f64() * 100.0 / p.labels.len().to_f64(), 2)
+    out.push("<svg class=\"since\" aria-hidden=\"true\"><line x1=\"$x%\" x2=\"$x%\" y1=\"0\" y2=\"100%\"/></svg><span class=\"since-t ")
+    let left = i * 2 > p.labels.len()
+    if left { out.push("left ") }
+    put_x(mut out, i.to_f64() * 100.0 / p.labels.len().to_f64())
+    out.push("\">First data ")
+    esc(mut out, if i < p.ticks.len() { p.ticks[i] } else { "" })
+    out.push("</span>")
+}
+
+/// The name of a grey line at its highest point. Hidden until somebody points at the site.
+priv fn push_peak(mut out: str, a: Axis, g: Ghost, n: u64) {
+    let .Some(m) = g.mark else { return }
+    if m >= MARKS { return }
+    let best: Option<(u64, f64)> = .None
+    for i in 0..g.values.len() { if g.values[i] is .Some(x) && (best is .None || (best is .Some(b) && x > b.1)) { best = .Some((i, x)) } }
+    let .Some((i, x)) = best else { return }
+    out.push("<span class=\"peak g$m ")
+    let at = std.num.clamp(x_of(i, n), 8.0, 92.0)
+    put_x(mut out, at)
+    out.push(" ")
+    put_y(mut out, a.y(x))
+    out.push("\">")
+    esc(mut out, g.name)
+    out.push("</span>")
+}
+
+/// Pixels from one name to the next.
+priv const NAME_GAP: f64 = 19.0
+
+/// The names of all lines at their last full value, with that value, moved apart where they would overlap. A thin line
+/// leads from each to the point it is about.
+priv fn push_names(mut out: str, p: Many, a: Axis) {
+    let n = p.labels.len()
+    let end = p.last_full()
+    if n == 0 { return }
+    let list: Vec<(u64, f64, f64)> = []
+    for i in 0..p.tracks.len() {
+        if value_at(p.tracks[i].values, end) is .Some(x) { list.push((i, a.y(x), x)) }
+    }
+    list.sort_by { x, y => if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater } else { x.0.cmp(y.0) } }
+    let places = apart([x.1 for x in list], NAME_GAP / p.size.px())
+    let x = ""
+    put_num(mut x, x_of(end, n), 2)
+    out.push("<svg class=\"lead\" aria-hidden=\"true\">")
+    for i in 0..list.len() {
+        let slot = p.tracks[list[i].0].slot
+        let (from, to) = ("", "")
+        put_num(mut from, list[i].1 * 100.0, 2)
+        put_num(mut to, places[i] * 100.0, 1)
+        out.push("<line x1=\"$x%\" y1=\"$from%\" x2=\"100%\" y2=\"$to%\"/><circle class=\"c$slot\" r=\"3.5\" cx=\"$x%\" cy=\"$from%\"/>")
+    }
+    out.push("</svg><ul class=\"names\">")
+    for i in 0..list.len() {
+        let t = p.tracks[list[i].0]
+        out.push("<li class=\"c${t.slot} ${mark_class(t.mark)} ")
+        put_y(mut out, places[i])
+        out.push("\">")
+        push_name(mut out, t, p.text(list[i].2))
+        out.push("</li>")
+    }
+    out.push("</ul>")
+}
+
+/// A name that leads to its site, a value, and a way to take the line away.
+priv fn push_name(mut out: str, t: Track, value: str) {
+    push_link(mut out, "n", t.href, t.name)
+    out.push("<b>")
+    esc(mut out, value)
+    out.push("</b>")
+    push_off(mut out, t)
+}
+
+priv fn push_link(mut out: str, class: str, href: str, text: str) {
+    out.push(if href.is_empty() { "<span class=\"$class\" title=\"" } else { "<a class=\"$class\" title=\"" })
+    esc(mut out, text)
+    if !href.is_empty() {
+        out.push("\" href=\"")
+        esc(mut out, href)
+    }
+    out.push("\">")
+    esc(mut out, text)
+    out.push(if href.is_empty() { "</span>" } else { "</a>" })
+}
+
+priv fn push_off(mut out: str, t: Track) {
+    if t.off.is_empty() { return }
+    out.push("<a class=\"off\" href=\"")
+    esc(mut out, t.off)
+    out.push("\" aria-label=\"Take ")
+    esc(mut out, t.name)
+    out.push(" off the chart\">$CROSS</a>")
+}
+
+/// Two strokes, in the colour of the text.
+pub const CROSS: str = "<svg class=\"cross\" viewBox=\"0 0 9 9\" aria-hidden=\"true\"><path d=\"M1 1L8 8M8 1L1 8\"/></svg>"
+
+/// Moves places apart until each has `gap` to the next, between 0 and 1. They come and go in order, and those that are
+/// too close stay around the middle of where they were.
+pub fn apart(at: Vec<f64>, gap: f64) -> Vec<f64> {
+    let n = at.len()
+    // Groups of names that touch: where the first is, and how many.
+    let groups: Vec<(f64, u64, f64)> = []
+    for i in 0..n {
+        let next: (f64, u64, f64) = (at[i], 1, at[i])
+        while groups.len() > 0 {
+            let last = groups[groups.len() - 1]
+            if last.0 + gap * last.1.to_f64() <= next.0 { break }
+            groups.truncate(groups.len() - 1)
+            // The middle of all of them is the mean of where they want to be.
+            let count = last.1 + next.1
+            let sum = last.2 + next.2
+            next = (sum / count.to_f64() - gap * (count - 1).to_f64() / 2.0, count, sum)
+            next.0 = std.num.max(0.0, std.num.min(next.0, 1.0 - gap * (count - 1).to_f64()))
+        }
+        groups.push(next)
+    }
+    let out: Vec<f64> = []
+    for (first, count, _) in groups { for k in 0..count { out.push(first + gap * k.to_f64()) } }
+    out
+}
+
+// ── What is picked with the pointer ──────────────────────────────────────────────────────────────────
+
+/// The line and the dots at point `at`, with one more dot for grey line `near`.
+pub fn Many.cursor(p: Many, at: u64, near: Option<u64> = .None) -> str {
+    let n = p.labels.len()
+    if at >= n { return "" }
+    let a = axis_of(p)
+    let x = ""
+    put_num(mut x, x_of(at, n), 2)
+    let out = "<svg class=\"cu\" aria-hidden=\"true\"><line x1=\"$x%\" x2=\"$x%\" y1=\"0\" y2=\"100%\"/>"
+    for t in p.tracks { push_dot(mut out, "c${t.slot}", x, a, value_at(t.values, at)) }
+    if near is .Some(g) && g < p.crowd.len() { push_dot(mut out, "c$INK", x, a, value_at(p.crowd[g].values, at)) }
+    out.push("</svg>")
+    out
+}
+
+priv fn push_dot(mut out: str, class: str, x: str, a: Axis, v: Option<f64>) {
+    let .Some(y) = v else { return }
+    out.push("<circle class=\"$class\" r=\"4\" cx=\"$x%\" cy=\"")
+    put_num(mut out, a.y(y) * 100.0, 2)
+    out.push("%\"/>")
+}
+
+/// Names and values at point `at`, the largest first.
+pub fn Many.tip(p: Many, at: u64, near: Option<u64> = .None) -> str {
+    if at >= p.labels.len() { return "" }
+    let out = "<b>"
+    esc(mut out, p.labels[at])
+    if p.open && at + 1 == p.labels.len() { out.push(" <i>so far</i>") }
+    out.push("</b>")
+    if near is .Some(g) && g < p.crowd.len() {
+        push_tip(mut out, "c$INK", p.crowd[g].name, p.said(value_at(p.crowd[g].values, at)))
+        if !p.crowd[g].on.is_empty() { out.push("<i>Click to put it on the chart</i>") }
+    }
+    for i in p.order_at(at) { push_tip(mut out, "c${p.tracks[i].slot}", p.tracks[i].name, p.said(value_at(p.tracks[i].values, at))) }
+    out
+}
+
+priv fn push_tip(mut out: str, class: str, name: str, value: str) {
+    out.push("<span class=\"key $class\"><strong>")
+    esc(mut out, value)
+    out.push("</strong> ")
+    esc(mut out, name)
+    out.push("</span>")
+}
+
+priv fn Many.said(p: Many, v: Option<f64>) -> str { match v { .Some(x) => p.text(x), .None => "no data" } }
+
+priv fn Many.order_at(p: Many, at: u64) -> Vec<u64> {
+    let size = [value_at(t.values, at) ?? -1.0e300 for t in p.tracks]
+    let out = [i for i in 0..p.tracks.len()]
+    out.sort_by { i, k => if size[i] > size[k] { .Less } else if size[i] < size[k] { .Greater } else { i.cmp(k) } }
+    out
+}
+
+/// `tip` as one sentence, for a screen reader.
+pub fn Many.spoken(p: Many, at: u64) -> str {
+    if at >= p.labels.len() { return "" }
+    let out = p.labels[at].clone()
+    for i in p.order_at(at) { out.push(": ${p.said(value_at(p.tracks[i].values, at))} ${p.tracks[i].name}") }
+    out
+}
+
+/// The line that is nearest to `y` at point `at`, when one is within `reach`: a track, or a grey one. Both go from 0 at
+/// the top of the plot to 1 at its bottom.
+pub fn Many.nearest(p: Many, at: u64, y: f64, reach: f64) -> Option<Nearest> {
+    let a = axis_of(p)
+    let best = reach
+    let out: Option<Nearest> = .None
+    for i in 0..p.crowd.len() {
+        if value_at(p.crowd[i].values, at) is .Some(x) && (a.y(x) - y).abs() < best {
+            best = (a.y(x) - y).abs()
+            out = .Some(.Ghost(i))
+        }
+    }
+    for i in 0..p.tracks.len() {
+        // A coloured line wins over a grey one at the same place.
+        if value_at(p.tracks[i].values, at) is .Some(x) && (a.y(x) - y).abs() <= best {
+            best = (a.y(x) - y).abs()
+            out = .Some(.Track(i))
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub enum Nearest { Track(u64), Ghost(u64) }
+
+// ── The same numbers in other forms ──────────────────────────────────────────────────────────────────
+
+/// Names, values and ways to take a line away, for screens without room beside the plot.
+pub fn Many.legend(p: Many) -> str {
+    let out = "<ul class=\"names-below\">"
+    let end = p.last_full()
+    for t in p.tracks {
+        out.push("<li class=\"key c${t.slot}\">")
+        push_name(mut out, t, p.said(value_at(t.values, end)))
+        out.push("</li>")
+    }
+    out.push("</ul>")
+    out
+}
+
+/// The numbers of the coloured lines, one row for each point.
+pub fn Many.table(p: Many, first: str) -> str {
+    let out = std.text.with_capacity(4_096)
+    out.push("<table class=\"nums\"><thead><tr><th scope=\"col\">")
+    esc(mut out, first)
+    out.push("</th>")
+    for t in p.tracks {
+        out.push("<th scope=\"col\">")
+        esc(mut out, t.name)
+        out.push("</th>")
+    }
+    out.push("</tr></thead><tbody>")
+    for i in 0..p.labels.len() {
+        out.push("<tr><th scope=\"row\">")
+        esc(mut out, p.labels[i])
+        if p.open && i + 1 == p.labels.len() { out.push(" so far") }
+        out.push("</th>")
+        for t in p.tracks {
+            out.push("<td>")
+            if value_at(t.values, i) is .Some(x) { esc(mut out, p.text(x)) }
+            out.push("</td>")
+        }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table>")
+    out
+}
+
+/// A row of days for each line, as dark as the day was good, below the plot and in line with it. The best day of a row
+/// counts as at least `FLOOR`. A period that is not over is half as high.
+pub fn Many.strips(p: Many) -> str {
+    let n = p.labels.len()
+    let out = std.text.with_capacity(8_192)
+    out.push("<ul class=\"strips\">")
+    for t in p.tracks {
+        let best: f64 = 0.0
+        let at: u64 = 0
+        for i in 0..std.num.min(n, t.values.len()) { if t.values[i] is .Some(x) && x > best { best = x; at = i } }
+        let full = if p.unit is .Count { std.num.max(best, FLOOR) } else { best }
+        out.push("<li class=\"c${t.slot} ${mark_class(t.mark)}\"><span class=\"strip-n\">")
+        push_link(mut out, "n key c${t.slot}", t.href, t.name)
+        out.push("<small>best ")
+        esc(mut out, p.text(best))
+        out.push("</small></span><svg class=\"strip\" viewBox=\"0 0 ${n * 20} 12\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"")
+        esc(mut out, t.name)
+        if best > 0.0 { esc(mut out, ": best ${p.text(best)}, ${p.labels[at]}") }
+        out.push("\">")
+        for i in 0..n {
+            let .Some(x) = value_at(t.values, i) else { continue }
+            let half = p.open && i + 1 == n
+            out.push("<rect class=\"d${depth(x, full)}\" x=\"${i * 20}\" width=\"19\" ${if half { "y=\"6\" height=\"6\"" } else { "height=\"12\"" }}/>")
+        }
+        out.push("</svg></li>")
+    }
+    out.push("</ul>")
+    out
+}
+
+/// 0 to 6: how dark a day is.
+priv fn depth(x: f64, best: f64) -> u64 { if !(x > 0.0) || !(best > 0.0) { 0 } else { std.num.min((x / best * 6.0).ceil().to_u64(), 6) } }
+
+// ── Small charts without an axis ─────────────────────────────────────────────────────────────────────
+
+/// One line of a small chart.
+@derive(Eq, Show)
+pub struct Mini {
+    /// As in `Track`. `INK` is the colour of text, for a site that is not picked.
+    pub slot: u64
+    pub values: Vec<Option<f64>>
+}
+
+pub const INK: u64 = 10
+
+/// Small lines on one scale, such as a site before and now, or a set of sites. `floor` is the least the top stands for;
+/// give `FLOOR` for counts and 0 for shares. An empty list is an empty chart.
+pub fn mini(lines: Vec<Mini>, open: bool, floor: f64 = FLOOR, wash: bool = false) -> str {
+    let out = "<svg class=\"mini\" viewBox=\"0 0 100 30\" preserveAspectRatio=\"none\" aria-hidden=\"true\">"
+    let max = std.num.max(floor, 0.0)
+    let any = false
+    for l in lines { for v in l.values { if v is .Some(x) && x.is_finite() { any = true; max = std.num.max(max, x) } } }
+    if !any || max <= 0.0 {
+        out.push("<path class=\"g0\" d=\"M0 28H100\"/></svg>")
+        return out
+    }
+    for behind in [true, false] {
+        for l in lines {
+            let n = l.values.len()
+            if (l.slot == BEFORE) != behind || n < 2 { continue }
+            let end = if open && n > 2 { n - 1 } else { n }
+            if wash && !behind && l.values.all({ v => v is .Some(_) }) {
+                out.push("<path class=\"a c${l.slot}\" d=\"")
+                push_mini(mut out, l.values, 0, end, max)
+                out.push("L")
+                put_num(mut out, (end - 1).to_f64() * 100.0 / (n - 1).to_f64())
+                out.push(" 30L0 30z\"/>")
+            }
+            out.push("<path class=\"l c${l.slot}\" d=\"")
+            push_mini(mut out, l.values, 0, end, max)
+            out.push("\"/>")
+            if end < n {
+                out.push("<path class=\"l open c${l.slot}\" d=\"")
+                push_mini(mut out, l.values, end - 1, n, max)
+                out.push("\"/>")
+            }
+        }
+    }
+    out.push("</svg>")
+    out
+}
+
+priv fn push_mini(mut out: str, values: Vec<Option<f64>>, from: u64, to: u64, max: f64) {
+    let pen = false
+    for i in from..to {
+        let .Some(x) = values[i] else { pen = false; continue }
+        if !x.is_finite() { pen = false; continue }
+        out.push(if pen { "L" } else { "M" })
+        put_num(mut out, i.to_f64() * 100.0 / (values.len() - 1).to_f64())
+        out.push(" ")
+        put_num(mut out, 28.0 - x / max * 26.0)
+        if !pen && (i + 1 == to || values[i + 1] is .None) { out.push("h.1") }
+        pen = true
+    }
+}
+
+/// A thin bar of `share` of its width in the colour of `slot`, for rows that are compared.
+pub fn rule(share: f64, slot: u64) -> str {
+    let w = if !(share > 0.0) { 0.0 } else { std.num.min(share, 1.0) * 100.0 }
+    let out = "<svg class=\"rule c$slot\" aria-hidden=\"true\"><rect height=\"100%\" width=\""
+    put_num(mut out, w, 2)
+    out.push("%\"/></svg>")
+    out
+}
