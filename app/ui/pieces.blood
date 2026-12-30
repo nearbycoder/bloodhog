@@ -22,9 +22,14 @@ priv fn many_chart(mut v: web.View<web.Empty>, f: Frame, m: charts.Many, none: s
     markup(mut v, if o.strips is .Some(_) { "below striped" } else { "below" }, m.legend())
     v.el("details", class: "twin") { v =>
         v.el("summary") { v => v.text("Show as a table") }
-        let first = if m.labels[0].starts_with("Week of") { "Week" } else if m.labels[0].contains(":") { "Hour" } else { "Day" }
-        markup(mut v, "scroll", m.table(first))
+        markup(mut v, "scroll", m.table(first_column(m)))
     }
+}
+
+/// What the rows of `charts.Many.table` are.
+priv fn first_column(m: charts.Many) -> str {
+    if m.labels.is_empty() { return "" }
+    if m.labels[0].starts_with("Week of") { "Week" } else if m.labels[0].contains(":") { "Hour" } else { "Day" }
 }
 
 /// A box that puts site `i` on the chart or takes it off. In the site's colour when it is on.

@@ -1,41 +1,296 @@
-/// Some sites side by side. For now this is where the shared pieces can be seen at work.
+/// Up to eight sites against each other: over time, by number, by where their visitors come from, and among all sites.
 namespace ui
 
-pub fn compare_page(f: Frame, s: Scene, note: Option<Note> = .None) -> Vec<u8> {
+/// Forms of the plot, as `view` in an address.
+priv const GROWTH: str = "growth"
+priv const APART: str = "apart"
+
+/// `gone` are sites of the address that are not on the board.
+pub fn compare_page(f: Frame, s: Scene, gone: Vec<str>, note: Option<Note> = .None) -> Vec<u8> {
     page(f, "Compare") { v =>
-        heading(mut v, "Compare", read_days(s.board.dates)) { _ => }
+        v.div(class: "head compare-head") { v =>
+            v.div { v =>
+                v.h1 { v => v.text("Compare") }
+                v.p(class: "sub") { v => v.text(s.dates()) }
+            }
+            v.div(class: "controls") { v =>
+                segments(mut v, f, "Number", s.metric_choices())
+                segments(mut v, f, "Range", s.lens.ranges(s.path))
+                other_dates(mut v, s)
+            }
+        }
         notice(mut v, note)
-        v.div(class: "controls") { v =>
-            segments(mut v, f, "Range", s.lens.ranges(s.path))
-            let how = s.smoothing()
-            if !how.is_empty() { segments(mut v, f, "One point for", how) }
+        if !gone.is_empty() { notice(mut v, .Some(Note { text: "Left out: ${std.text.join(gone, ", ")}.", fix: "No such site can be compared. It is archived or deleted, or you may not see it." })) }
+        if s.board.sites.is_empty() {
+            nothing(mut v, "There is no site yet.", "")
+            go(mut v, "/", "All sites")
+            return
         }
-        v.div(class: "controls") { v =>
-            add_box(mut v, f)
-            pick_chips(mut v, s)
+        if s.picked().is_empty() { empty_page(mut v, f, s) } else { compared(mut v, f, s) }
+        footnotes(mut v, s.notes_shown())
+    }
+}
+
+/// `Dec 3 to Dec 30, against Nov 5 to Dec 2`
+pub fn Scene.dates(s: Scene) -> str {
+    // Four dates with their years are more than fits beside the buttons.
+    let before = if s.lens.from == "365d" && !s.board.before_dates.is_empty() { "the year before" } else { one_day(read_days(s.board.before_dates)) }
+    "${one_day(read_days(s.board.dates))}${if before.is_empty() { "" } else { ", against $before" }}"
+}
+
+/// `Dec 30 to Dec 30` is a single day.
+priv fn one_day(dates: str) -> str {
+    let ends = dates.split(" to ")
+    if ends.len() == 2 && ends[0] == ends[1] { ends[0].clone() } else { dates.clone() }
+}
+
+/// The numbers a page can show.
+pub fn Scene.metric_choices(s: Scene) -> Vec<Choice> {
+    [Choice { text: s.label(m), href: s.show(m), on: m == s.metric } for m in [core.Metric.Visitors, core.Metric.Views, core.Metric.Conversions, core.Metric.Rate] if s.board.of_range(m) is .Some(_) || m == s.metric]
+}
+
+/// Which sites count views only is said at their names.
+pub fn Scene.notes_shown(s: Scene) -> Vec<str> {
+    let out = [n.replace("@convert", "the goal @convert") for n in s.board.notes if !n.contains("sites_write") && !n.contains("count views only") && !n.contains("counts views only")]
+    out.push("somebody who used two sites counts on both, also in the number for all sites")
+    out
+}
+
+priv fn other_dates(mut v: web.View<web.Empty>, s: Scene) {
+    let l = s.lens
+    let own = !is_usual_range(l.look())
+    v.el("details", class: "pop") { v =>
+        v.el("summary", class: if own { "on" } else { "" }) { v => v.text(if own { "${l.from} to ${l.to}" } else { "Other dates" }) }
+        ask(mut v, s.path, "pop-in dates") { v =>
+            keep_lens(mut v, l, "from to")
+            input(mut v, "from", "From", if own { l.from } else { "" }, kind: "date", needed: true)
+            input(mut v, "to", "To, included", if own && l.to != "now" { l.to } else { "" }, kind: "date")
+            v.submit("Show")
         }
-        v.section(class: "panel wide", label: s.about()) { v =>
-            metric_tabs(mut v, s)
-            v.h2 { v => v.text(s.about()) }
-            many_chart(mut v, f, s.site_lines(.Tall), "None of these sites had any in this time.", ManyOptions { main: true, strips: .Some(s.day_strips()) })
+    }
+}
+
+priv fn compared(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+    v.div(class: "pick-bar") { v =>
+        add_box(mut v, f, "Type a site to compare")
+        bunch_row(mut v, s)
+        v.div(class: "count") { v =>
+            v.link(s.with(Picks {}), class: "plain") { v => v.text("Clear") }
+            say(mut v, "span", "soft", "${s.picks.len()} of $MAX_PICKS sites")
         }
-        v.section(class: "panel wide rest", label: "Every site") { v =>
-            v.h2 { v => v.text("All sites together") }
-            many_chart(mut v, f, s.all_lines(.Low), "No visitors in this time.")
-            v.h2 { v => v.text("Every site") }
-            many_chart(mut v, f, s.site_lines(.Mid, true), "No visitors in this time.")
-            v.ul(class: "rows") { v =>
-                for i in s.board.ranked(s.metric) {
-                    if (s.board.sites[i].of_range(s.metric) ?? 0.0) == 0.0 { continue }
-                    v.li(class: s.mark(i)) { v =>
-                        pick_box(mut v, s, i)
-                        v.link(s.lens.site_href(s.board.sites[i].site.slug), class: "n") { v => v.text(s.board.sites[i].site.name) }
-                        markup(mut v, "spark", s.mini(i, true))
-                        say(mut v, "b", "", s.value(i, s.metric))
-                        delta(mut v, s.delta(i, s.metric))
+    }
+    company(mut v, s)
+    v.section(class: "panel wide board", label: "The sites over time") { v =>
+        cards(mut v, s)
+        plot_head(mut v, f, s)
+        if s.with_number().is_empty() {
+            nobody_has_it(mut v, s)
+            return
+        }
+        match s.lens.view { "growth" => growth(mut v, f, s), "apart" => side_by_side(mut v, f, s), _ => same_scale(mut v, f, s) }
+    }
+    totals(mut v, s)
+    among_all(mut v, s)
+    v.div(class: if s.picks.len() > 4 { "mixes many-columns" } else { "mixes" }) { v =>
+        sources_by_site(mut v, s)
+        countries_by_site(mut v, s)
+    }
+}
+
+/// What stands where a number would, for a site that has none.
+pub fn Scene.absent(s: Scene, i: u64, m: core.Metric) -> str {
+    let x = s.board.sites[i]
+    match m {
+        .Conversions | .Rate if !x.has_goal => "no goal",
+        .Rate => "no visitors",
+        _ => "counts views only",
+    }
+}
+
+/// A picked site: its colour, its name, the number of the page, and a way to take it off.
+priv fn cards(mut v: web.View<web.Empty>, s: Scene) {
+    v.ul(class: "picks cards") { v =>
+        for i in s.picked() {
+            let x = s.board.sites[i]
+            let slot = s.slot(i) ?? 1
+            let class = "pick c$slot ${s.mark(i)}"
+            v.li(class: class) { v =>
+                v.link(s.lens.site_href(x.site.slug), class: "n", title: x.site.name) { v => v.text(x.site.name) }
+                off_link(mut v, s, i)
+                v.p { v =>
+                    if x.of_range(s.metric) is .None {
+                        say(mut v, "span", "soft", s.absent(i, s.metric))
+                        return
                     }
+                    say(mut v, "strong", "", s.value(i, s.metric))
+                    delta(mut v, s.delta(i, s.metric))
                 }
             }
         }
     }
+}
+
+priv fn off_link(mut v: web.View<web.Empty>, s: Scene, i: u64) {
+    let x = s.board.sites[i].site
+    let label = "Take ${x.name} off the chart"
+    v.link(s.with(s.picks.drop(x.slug)), class: "off", label: label) { v => markup(mut v, "cross-in", charts.CROSS) }
+}
+
+// ── The plot ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// Growth is about where a site is going, so it is drawn as averages unless the address says otherwise. The button shows it.
+pub fn Scene.for_compare(move s: Scene) -> Scene {
+    if s.lens.view == GROWTH && s.lens.smooth is .None && s.board.has_weeks() { s.weeks = true }
+    // Every link of the page holds the sites it shows.
+    s.lens.picks = .Some(s.picks.clone())
+    s
+}
+
+priv fn plot_head(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+    let growing = s.lens.view == GROWTH
+    v.div(class: "chart-head") { v =>
+        v.div { v =>
+            v.h2 { v => v.text(if growing { "Growth of ${small_start(s.label(s.metric))}${if s.weeks { ", average of 7 days" } else { "" }}" } else { s.about() }) }
+            if growing && s.can_grow() { say(mut v, "p", "soft", "0% is each site's own first week") }
+            if s.lens.view == APART {
+                v.p(class: "soft") { v =>
+                    v.text("Each site on its own scale")
+                    if s.picked().any({ i => (s.board.sites[i].of_range(s.metric, true) ?? 0.0) > 0.0 }) { say(mut v, "span", "key c9", read_days(s.board.before_dates)) }
+                }
+            }
+        }
+        v.div(class: "controls") { v =>
+            let forms = [("", "Same scale"), (GROWTH, "Growth"), (APART, "Side by side")]
+            let now = if growing || s.lens.view == APART { s.lens.view.clone() } else { "" }
+            segments(mut v, f, "Form of the chart", [Choice { text: text.clone(), href: s.seen_as(view), on: view == now } for (view, text) in forms])
+            let how = s.smoothing()
+            if !how.is_empty() { segments(mut v, f, "One point for", how) }
+        }
+    }
+}
+
+pub fn Scene.seen_as(s: Scene, view: str) -> str { Lens { view: view.clone(), ..s.lens.clone() }.href(s.path) }
+
+/// Names of the picked sites that have no such number, with the reason.
+priv fn without_number(mut v: web.View<web.Empty>, s: Scene) {
+    let none = [i for i in s.picked() if s.board.sites[i].of_range(s.metric) is .None]
+    let blind = [i for i in none if s.absent(i, s.metric) == "counts views only"]
+    let aimless = [i for i in none if s.absent(i, s.metric) == "no goal"]
+    if !blind.is_empty() {
+        v.p(class: "hint") { v =>
+            v.text("${s.names_of(blind)} ${if blind.len() == 1 { "counts" } else { "count" }} views only, so there are no visitors to draw. ")
+            v.link(s.show(.Views)) { v => v.text("Show views") }
+        }
+    }
+    if !aimless.is_empty() { say(mut v, "p", "hint", "${s.names_of(aimless)} ${if aimless.len() == 1 { "has" } else { "have" }} no goal called convert. It can be added in the settings of a site.") }
+}
+
+pub fn Scene.names_of(s: Scene, sites: Vec<u64>) -> str {
+    let names = [s.board.sites[i].site.name.clone() for i in sites]
+    if names.len() < 2 { return std.text.join(names, "") }
+    "${std.text.join(names.slice(0, names.len() - 1), ", ")} and ${names[names.len() - 1]}"
+}
+
+/// The picked sites that have the number of the page.
+pub fn Scene.with_number(s: Scene) -> Vec<u64> { [i for i in s.picked() if s.board.sites[i].of_range(s.metric) is .Some(_)] }
+
+/// The lines without those of sites that have no such number: an empty one says that nobody came.
+pub fn Scene.only_known(s: Scene, m: charts.Many) -> charts.Many {
+    let known = s.with_number()
+    let kept = [t.clone() for t in m.tracks if known.any({ i => s.slot(i) == .Some(t.slot) })]
+    charts.Many { tracks: kept, ..m.clone() }
+}
+
+/// The same without those that had nobody at all, for the rows of days.
+pub fn Scene.only_busy(s: Scene, m: charts.Many) -> charts.Many {
+    let kept = [t.clone() for t in m.tracks if s.with_number().any({ i => s.slot(i) == .Some(t.slot) && (s.board.sites[i].of_range(s.metric) ?? 0.0) > 0.0 })]
+    charts.Many { tracks: kept, ..m.clone() }
+}
+
+/// Where the plot would be when no picked site has the number: why, and what there is instead.
+priv fn nobody_has_it(mut v: web.View<web.Empty>, s: Scene) {
+    let picked = s.picked()
+    let blind = picked.all({ i => s.board.sites[i].counts_views })
+    let who = if picked.len() == 1 { "This site" } else { "These sites" }
+    let has = if picked.len() == 1 { "has" } else { "have" }
+    if s.metric is .Visitors { nothing(mut v, "$who ${if picked.len() == 1 { "counts" } else { "count" }} views only, so there are no visitors to draw.") } else { nothing(mut v, "$who $has no goal called convert.", "It can be added in the settings of a site.") }
+    v.div(class: "controls") { v => if blind { go(mut v, s.show(.Views), "Show views", "small") } else { go(mut v, s.show(.Visitors), "Show visitors", "small") } }
+}
+
+priv fn same_scale(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+    many_chart(mut v, f, s.only_known(s.site_lines(.Tall)), "Nothing in this time. Choose a longer one above.", ManyOptions { main: true, strips: .Some(s.only_busy(s.day_strips())) })
+    without_number(mut v, s)
+}
+
+/// Whether the range is longer than the week that growth starts from.
+pub fn Scene.can_grow(s: Scene) -> bool {
+    let n = s.board.buckets.len()
+    (s.board.interval is .Day && n > 8) || (s.board.interval is .Week && n > 2)
+}
+
+priv fn growth(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+    if !s.can_grow() {
+        nothing(mut v, "This time is too short to show growth.", "It takes more than a week.")
+        ways_out(mut v, s, true)
+        return
+    }
+    let (m, left) = s.growth_lines(.Tall)
+    if s.weeks { from_first_week(mut m, s) }
+    let few = [x.clone() for x in left if !s.picked().any({ i => s.board.sites[i].site.name == x && s.board.sites[i].of_range(s.metric) is .None })]
+    if m.is_empty() {
+        nothing(mut v, "None of these sites had enough visitors at the start to show growth.", "It takes ${core.GROWTH_FLOOR} in the first week.")
+        ways_out(mut v, s, false)
+    } else {
+        many_chart(mut v, f, m, "", ManyOptions { main: true })
+        if !few.is_empty() { say(mut v, "p", "hint", "Too new, or too few visitors in the first week: ${std.text.join(few, ", ")}.") }
+    }
+    without_number(mut v, s)
+}
+
+/// An average that reaches back before the first week of the range is no growth. Without those all lines begin at 0%.
+priv fn from_first_week(mut m: charts.Many, s: Scene) {
+    for t in mut m.tracks {
+        let since = match s.picked().find({ i => s.slot(i) == .Some(t.slot) }) { .Some(i) => s.board.sites[i].since, .None => Option<u64>.None }
+        // The day of the first event is no full day.
+        let first = match since { .Some(i) => i + 1, .None => 0 }
+        for i in 0..std.num.min(first + 6, t.values.len()) { t.values[i] = .None }
+    }
+}
+
+priv fn ways_out(mut v: web.View<web.Empty>, s: Scene, longer: bool) {
+    v.div(class: "controls") { v =>
+        if longer { go(mut v, Lens { from: USUAL_RANGE, to: "now", ..s.lens.clone() }.href(s.path), "Show 28 days", "small") }
+        go(mut v, s.seen_as(""), "Same scale", "small")
+    }
+}
+
+/// A plot for each site, so that a small one can be seen beside a large one.
+priv fn side_by_side(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+    let all = s.only_known(s.site_lines(.Low))
+    let shown = s.with_number()
+    let class = "plots n${shown.len()}"
+    v.ul(class: class) { v =>
+        for i in shown {
+            let x = s.board.sites[i]
+            let slot = s.slot(i) ?? 1
+            let m = charts.Many { tracks: [], since: x.since, title: "${x.site.name}: ${s.about()}", ..all.clone() }
+            m.tracks.push(charts.Track { name: x.site.name.clone(), slot, values: s.points(i), mark: .Some(s.ranks[i]) })
+            if (x.of_range(s.metric, true) ?? 0.0) > 0.0 { m.tracks.push(charts.Track { name: "Before", slot: charts.BEFORE, values: s.points(i, true) }) }
+            v.li { v =>
+                let key = "key c$slot ${s.mark(i)}"
+                v.h3(class: key) { v => v.text(x.site.name) }
+                if m.is_empty() { nothing(mut v, "Nothing in this time.") } else {
+                    let src = f.module()
+                    v.island(many_part().with(ManyProps.of(m)), src: src)
+                }
+            }
+        }
+    }
+    if !all.is_empty() {
+        v.el("details", class: "twin") { v =>
+            v.el("summary") { v => v.text("Show as a table") }
+            markup(mut v, "scroll", all.table(first_column(all)))
+        }
+    }
+    without_number(mut v, s)
 }

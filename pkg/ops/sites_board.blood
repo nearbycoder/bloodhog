@@ -73,6 +73,7 @@ priv fn join_halves(at: Picked, interval: core.Interval, now: Half, before: Half
             since: since_of(now.all.buckets, now.first[i]),
             since_before: since_of(before.all.buckets, now.first[i]),
             origins: origins_of(x.splits[0]),
+            countries: origins_of(x.splits[1]),
         })
     }
     let countries: Vec<(core.Slice, core.Visit)> = []

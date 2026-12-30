@@ -91,7 +91,9 @@ test('a site is put on the chart from the list, and the others keep their colour
   // The same colours are on the plot, in its names and in the boxes of the list.
   assert.equal(await page.run(`document.querySelectorAll('.main .tr').length`), 3)
   assert.deepEqual(await page.run(`[...document.querySelectorAll('.main .names li')].map(e => e.querySelector('.n').innerText + [...e.classList].find(c => /^c\\d$/.test(c))).sort()`), ['Fjord Notesc2', 'Hazel Chessc1', 'Kelp Docsc3'])
-  assert.equal(await page.run(`document.querySelectorAll('.rows .box.on').length`), 3)
+  await page.key('/')
+  await ready(page)
+  assert.equal(await page.run(`document.querySelectorAll('.jump-in .box.on').length`), 3)
   clean(page)
 })
 
@@ -113,8 +115,8 @@ test('without a script the field is a form, and every box and cross a link', asy
     assert.ok(await p.run(`document.querySelectorAll('.choices li').length`) > 3)
     await p.after(() => p.click('.choices a[href*="kelp-docs"]'))
     assert.equal(await where(p), '/compare?from=7d&s=amber-shop.4~kelp-docs.1')
-    await p.after(() => p.click('.rows .box:not(.on)'))
-    assert.equal(await p.run(`document.querySelectorAll('.picks li').length`), 3)
+    await p.after(() => p.click('.sets li a'))
+    assert.equal(await p.run(`document.querySelectorAll('.picks li').length`), 5)
     assert.match(await p.run(`document.querySelector('.main .names').textContent`), /Kelp Docs/)
     clean(p)
   } finally {
@@ -123,17 +125,15 @@ test('without a script the field is a form, and every box and cross a link', asy
 })
 
 test('pointing at a site brings out its line everywhere, and a click on a grey line puts it on the chart', async () => {
-  await page.go(`${crowd.url}/compare?s=amber-shop.1`)
-  const mark = await page.run(`/q(\\d+)/.exec(document.querySelector('.rows li:nth-child(2)').className)[1]`)
+  await page.go(`${crowd.url}/compare?s=none`)
+  const mark = await page.run(`/q(\\d+)/.exec(document.querySelector('.offers li:nth-child(2)').className)[1]`)
   const line = `document.querySelector('.mist.g${mark}')`
   const width = `parseFloat(getComputedStyle(${line}).strokeWidth)`
   assert.equal(await page.run(width), 1)
-  const row = await page.box('.rows li:nth-child(2)')
-  await page.move(row.x + 200, row.y + 10)
+  const row = await page.box('.offers li:nth-child(2)')
+  await page.move(row.x + 30, row.y + 10)
   await page.until(`${width} > 2`)
   assert.equal(await page.run(`[...document.querySelectorAll('.mist')].filter(e => parseFloat(getComputedStyle(e).strokeWidth) > 1).length`), 1)
-  // The others step back.
-  await page.until(`getComputedStyle(document.querySelector('.main .l[class*=" g"]')).opacity < .5`)
 
   // That line is where the pointer finds it.
   const plot = `[...document.querySelectorAll('.many')].find(e => e.querySelector('.mist'))`
@@ -158,7 +158,7 @@ test('pointing at a site brings out its line everywhere, and a click on a grey l
     await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...at })
     await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...at })
   })
-  assert.deepEqual(await on(page), { 'Amber Shop': 'c1', [name]: 'c2' })
+  assert.deepEqual(await on(page), { [name]: 'c1' })
   clean(page)
 })
 
@@ -168,12 +168,15 @@ test('names never cover each other, with eight sites on the chart too', async ()
   assert.equal(await page.run(`document.querySelectorAll('.main .names li').length`), 8)
   const over = await page.run(`(() => { const r = [...document.querySelectorAll('.main .names li')].map(e => e.getBoundingClientRect()).sort((a, b) => a.y - b.y); return r.filter((x, i) => i && x.y < r[i - 1].y + 17).length })()`)
   assert.equal(over, 0)
-  assert.equal(await page.run(`document.querySelectorAll('.rows a.box:not(.on)').length`), 0, 'a full chart takes no more')
   assert.equal(await page.run(`getComputedStyle(document.querySelector('.main .v3')).viewTransitionName`), 'line-3')
   // Eight lines of single days are a tangle, so the page says that it averages them, and the button turns it off.
   assert.match(await page.text('h2'), /average of 7 days/)
   await page.after(() => page.click('.controls a[href*="avg=day"]'))
   assert.doesNotMatch(await page.text('h2'), /average/)
+  await page.key('/')
+  await ready(page)
+  assert.equal(await page.run(`document.querySelectorAll('.jump-in a.box:not(.on)').length`), 0, 'a full chart takes no more')
+  assert.ok(await page.run(`document.querySelectorAll('.jump-in .box.on').length`) > 0)
   clean(page)
 })
 

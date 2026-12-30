@@ -72,6 +72,7 @@ test "sources are shares of each site's own visitors, and countries add up over 
         assert app.share_from(.Is("search.example")) == .Some(0.5) && app.share_from(.Is("other.example")) == .Some(0.0)
         assert by_slug(b, "empty")?.share_from(.Missing) is .None && by_slug(b, "empty")?.first is .None
         assert b.countries == [core.Origin { name: .Is("DE"), visitors: 4 }, core.Origin { name: .Is("US"), visitors: 1 }]
+        assert app.countries == [core.Origin { name: .Is("DE"), visitors: 3 }, core.Origin { name: .Is("US"), visitors: 1 }] && by_slug(b, "docs")?.countries.len() == 1
     }
 }
 
