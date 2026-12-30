@@ -28,10 +28,12 @@ pub fn Store.end_writing(s: view Store) {
     s.wake.close()
 }
 
+/// Whether `write_loop` has started and not been ended.
+pub fn Store.is_served(s: view Store) -> bool { s.load.with { mut q => q.served } }
+
 /// Whether the task that commits has been told. If not, the caller has to do it.
 priv fn wake_writer(s: view Store) -> bool {
-    let served = s.load.with { mut q => q.served }
-    if !served { return false }
+    if !s.is_served() { return false }
     match s.wake.try_send(()) { .Ok(_) | .Err(.Full { .. }) => true, .Err(.Closed { .. }) => false }
 }
 

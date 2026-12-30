@@ -313,6 +313,8 @@ input[type=radio], input[type=checkbox] { accent-color: var(--thread); width: 15
 @media (max-width: 1279px) { .sites .c-events, .sites .c-errors, .sites .c-sessions { display: none; } }
 @media (max-width: 1060px) { .sites .c-views, .sites .c-rate, .sites .c-last { display: none; } }
 @media (max-width: 760px) { .sites .c-conversions { display: none; } }
+/* Room for fonts wider than those of a Mac. */
+@media (max-width: 720px) { .sites th, .sites td { padding-inline: 5px; } .sites th:first-child { padding-left: 12px; } }
 @media (max-width: 620px) {
   main { padding: 16px 12px 48px; }
   .top { flex-wrap: wrap; padding: 6px 12px 0; gap: 0 12px; } .menu { order: 3; width: 100%; margin: 0 -12px; } .menu a { padding: 9px 12px; } .who span { max-width: 38vw; }

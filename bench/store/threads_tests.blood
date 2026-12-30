@@ -32,6 +32,8 @@ test "with a writer task only that one touches the disk for events, everybody el
         let turns: u64 = 0
         scope {
             let commits = fork { s.write_loop() }
+            // Until it runs, those who bring events commit them, and here they have no disk for that.
+            while !s.is_served() { std.sys.Clock.sleep(std.time.millis(1)) }
             let tasks: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
             // An empty disk of their own: a commit made by one of these would fail. Memory grew for hours
             // when they all took turns to commit.

@@ -27,7 +27,7 @@ export class Browser {
       '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-extensions', '--hide-scrollbars', '--mute-audio',
       ...(hosts.length ? [`--host-resolver-rules=${hosts.map(h => `MAP ${h} 127.0.0.1`).join(',')}`] : []),
       ...(process.env.CI ? ['--no-sandbox'] : []), 'about:blank',
-    ], { stdio: 'ignore' })
+    ], { stdio: 'ignore', detached: true })
     const file = path.join(b.dir, 'DevToolsActivePort')
     for (let i = 0; i < 200 && !fs.existsSync(file); i++) await wait(50)
     await wait(50)
@@ -50,6 +50,8 @@ export class Browser {
     const ended = new Promise(r => this.process.once('exit', r))
     this.process.kill()
     await Promise.race([ended, wait(3000)])
+    // Its helpers can outlive it, and go on writing to the folder that is removed next.
+    try { process.kill(-this.process.pid, 'SIGKILL') } catch (e) { if (e.code !== 'ESRCH' && e.code !== 'EPERM') throw e }
     fs.rmSync(this.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 }
