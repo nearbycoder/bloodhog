@@ -1,0 +1,28 @@
+# The website of the project on Coolify: a Docker Compose application that watches the branch
+# `production-site`, where this file names a tested image by digest. docs/DESIGN.md says how it gets there.
+#
+# It keeps nothing, so there is no volume and nothing to back up. There is nothing to set either.
+services:
+  site:
+    image: ghcr.io/nearbycoder/bloodhog@sha256:e5b42ee71d6e8169264cf89ce0ef9915be4e46a5b469934e335e2843c15d81e6
+    restart: unless-stopped
+    # Longer than the 5 seconds the server gives open requests.
+    stop_grace_period: 15s
+    networks:
+      edge:
+        aliases:
+          - bloodhog-site
+    read_only: true
+    # It needs 5 MB. The 500 clients it lets in took about 500 MB on macOS when they asked for everything, read
+    # nothing and came back again and again. tests/site does the same for a few seconds.
+    mem_limit: 768m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  # Coolify's proxy is in this network and finds the website at http://bloodhog-site:8080.
+  edge:
+    name: coolify
+    external: true
