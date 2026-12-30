@@ -106,9 +106,9 @@ priv fn erase_rows(mut c: Conn, dataset: u32, keys: Vec<Vec<u8>>, at: i64) -> Ve
         delete_lonely(mut c, dataset, low_id(row))?
         ids.push(low_id(row))
     }
-    for r in conn_rows(mut c, "SELECT id, ids FROM merge WHERE dataset=?", [int(dataset.to_i64())])? {
-        if !read_ids(as_bytes(r[1])).any({ x => ids.contains(x) }) { continue }
-        let _ = conn_run(mut c, "UPDATE merge SET props=zeroblob(length(props)) WHERE id=?", [int(as_int(r[0]))])?
+    for r in conn_rows(mut c, "SELECT id, ids, gone, kept FROM merge WHERE dataset=?", [int(dataset.to_i64())])? {
+        if !read_ids(as_bytes(r[1])).any({ x => ids.contains(x) }) && !ids.contains(as_u32(r[2])) && !ids.contains(as_u32(r[3])) { continue }
+        let _ = conn_run(mut c, "UPDATE merge SET props=zeroblob(length(props)), hid=zeroblob(length(hid)) WHERE id=?", [int(as_int(r[0]))])?
         let _ = conn_run(mut c, "DELETE FROM merge WHERE id=?", [int(as_int(r[0]))])?
     }
     let _ = conn_run(mut c, "INSERT INTO erased(dataset,at,ids,done) VALUES(?,?,?,0)", [int(dataset.to_i64()), int(at), blob(id_bytes(ids))])?

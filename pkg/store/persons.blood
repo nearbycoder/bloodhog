@@ -118,31 +118,6 @@ priv fn newest(mut all: Vec<core.Session>, limit: u64) {
     all.truncate(limit)
 }
 
-/// Takes a merge back: the raw ids that came over are a person of their own again, with the properties
-/// they had. The same two people are never joined again by an event.
-pub fn Store.unmerge(s: view Store, who: str, dataset: u32, merge: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let now = now_ms()
-    change<(), core.Error>(s, log_of(who, "person.unmerge", "dataset $dataset", "merge $merge"), false) { mut c, mut state =>
-        let found = conn_first(mut c, "SELECT gone, kept, ids, props FROM merge WHERE id=? AND dataset=? AND undone=0", [int(merge), int(dataset.to_i64())])?
-        let .Some(r) = found else { fail core.Error.new(.NotFound, "no merge $merge that could be undone", "look the person up to see its merges") }
-        let at = book_of(mut c, mut state, dataset)?
-        let ids: Vec<u32> = []
-        for id in read_ids(as_bytes(r[2])) { if conn_int(mut c, "SELECT count(*) FROM actor WHERE id=?", [int(first_row(dataset, id))])? > 0 { ids.push(id) } }
-        if ids.is_empty() { fail core.Error.new(.NotFound, "all ids of this merge are deleted", "there is nothing to take apart") }
-        let (gone, kept) = (as_u32(r[0]), as_u32(r[1]))
-        move_ids(mut c, mut state.books[at], mut state.folk, ids, gone)?
-        let old = read_traits(as_bytes(r[3]))?
-        if !old.is_empty() {
-            // What came over goes back. A value set since the merge stays.
-            let left = [t.clone() for t in person_traits(mut c, mut state.books[at], kept)? if !old.contains(t)]
-            save_person(mut c, mut state.books[at], kept, left, now)?
-            save_person(mut c, mut state.books[at], gone, old, now)?
-        }
-        let _ = conn_run(mut c, "UPDATE merge SET undone=1 WHERE id=?", [int(merge)])?
-        forget_users(mut state, at, [gone, kept])
-    }?
-}
-
 /// Makes the raw id `raw` a person of its own, without properties. The others keep theirs.
 pub fn Store.split_id(s: view Store, who: str, dataset: u32, raw: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let now = now_ms()
@@ -158,10 +133,12 @@ pub fn Store.split_id(s: view Store, who: str, dataset: u32, raw: str) needs { s
             move_ids(mut c, mut state.books[at], mut state.folk, others, stay)?
             drop_person(mut c, mut state.books[at], person)?
             if !traits.is_empty() { save_person(mut c, mut state.books[at], stay, traits, now)? }
+            for x in apart_from(mut c, dataset, person)? { keep_apart(mut c, dataset, stay, x)? }
             let _ = conn_run(mut c, "UPDATE prop_change SET owner=? WHERE dataset=? AND kind=? AND owner=?", [int(stay.to_i64()), int(dataset.to_i64()), int(OWNER_PERSON), int(person.to_i64())])?
             let _ = conn_run(mut c, "UPDATE merge SET kept=? WHERE dataset=? AND kept=?", [int(stay.to_i64()), int(dataset.to_i64()), int(person.to_i64())])?
         }
         let _ = conn_run(mut c, "INSERT INTO merge(dataset,gone,kept,ids,props,at,undone) VALUES(?,?,?,?,?,?,1)", [int(dataset.to_i64()), int(id.to_i64()), int(stay.to_i64()), blob(id_bytes([id])), blob(trait_bytes([])), int(now)])?
+        keep_apart(mut c, dataset, id, stay)?
         forget_users(mut state, at, [id, person, stay])
     }?
 }

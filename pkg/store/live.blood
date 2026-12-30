@@ -47,7 +47,7 @@ priv fn load_live(mut c: Conn, limits: engine.Limits) -> Live needs { std.sys.Fs
         segments: load_segments(mut c)?,
         version: 1,
         held: Map.new(),
-        dead: [],
+        dead: [Dead { id: as_uint(r[0]), version: 0 } for r in conn_rows(mut c, "SELECT id FROM segment WHERE state=?", [int(SEG_DEAD)])?],
     }
     load_crowds(mut c, mut l)?
     catch_up(mut c, mut l)?

@@ -83,7 +83,9 @@ priv fn delete_actor(mut c: Conn, row: i64, key: Vec<u8>) needs { std.sys.Fs } f
 
 /// Removes the properties of a person who has no raw id left.
 priv fn delete_lonely(mut c: Conn, dataset: u32, person: u32) needs { std.sys.Fs } fails { core.Error } {
-    if ids_of(mut c, dataset, person)?.is_empty() { delete_person_rows(mut c, dataset, person)? }
+    if !some_ids(mut c, dataset, person, 1)?.is_empty() { return }
+    delete_person_rows(mut c, dataset, person)?
+    end_apart(mut c, dataset, person)?
 }
 
 priv fn delete_person_rows(mut c: Conn, dataset: u32, person: u32) needs { std.sys.Fs } fails { core.Error } {

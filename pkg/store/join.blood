@@ -1,0 +1,134 @@
+/// Making one person of two, and what is kept to take that back.
+///
+/// One public request can join a thousand people while every other client waits for the same commit. So nothing
+/// here may read all ids or all merges of a site, and a person with many ids is never the one that moves.
+///
+/// For every merge that was not undone, the ids it moved belong to the person `kept`.
+namespace store
+
+/// Up to this many ids go to whoever signed in, which keeps that person's number. Of two larger people
+/// the smaller one moves.
+priv const EASY_MOVE: i64 = 64
+
+/// Two people an operator took apart. Kept in both directions, and for good.
+priv fn is_apart(mut c: Conn, dataset: u32, x: u32, y: u32) -> bool needs { std.sys.Fs } fails { core.Error } {
+    conn_int(mut c, "SELECT count(*) FROM apart WHERE a=? AND b=?", [int(first_row(dataset, x)), int(first_row(dataset, y))])? > 0
+}
+
+priv fn keep_apart(mut c: Conn, dataset: u32, x: u32, y: u32) needs { std.sys.Fs } fails { core.Error } {
+    for (a, b) in [(x, y), (y, x)] { let _ = conn_run(mut c, "INSERT OR IGNORE INTO apart(a,b) VALUES(?,?)", [int(first_row(dataset, a)), int(first_row(dataset, b))])? }
+}
+
+priv fn apart_from(mut c: Conn, dataset: u32, person: u32) -> Vec<u32> needs { std.sys.Fs } fails { core.Error } {
+    [low_id(as_int(r[0])) for r in conn_rows(mut c, "SELECT b FROM apart WHERE a=?", [int(first_row(dataset, person))])?]
+}
+
+/// Forgets it for a person that is no more.
+priv fn end_apart(mut c: Conn, dataset: u32, person: u32) needs { std.sys.Fs } fails { core.Error } {
+    let me = first_row(dataset, person)
+    for other in apart_from(mut c, dataset, person)? {
+        for (a, b) in [(me, first_row(dataset, other)), (first_row(dataset, other), me)] { let _ = conn_run(mut c, "DELETE FROM apart WHERE a=? AND b=?", [int(a), int(b)])? }
+    }
+}
+
+/// Gives these ids to `person`. The file must be up to date, see `save_actors`.
+priv fn move_ids(mut c: Conn, mut b: Book, mut f: Folk, ids: Vec<u32>, person: u32) needs { std.sys.Fs } fails { core.Error } {
+    for id in ids {
+        let row = first_row(b.dataset, id)
+        let k = read_actor(mut c, row)?
+        let _ = conn_run(mut c, "UPDATE actor SET person=? WHERE id=?", [int(first_row(b.dataset, person)), int(row)])?
+        if b.actor_at.lookup(id) is .Some(at) { b.actors.with_value_mut(at) { mut x => x.person = person } }
+        f.moved.push(Moved { dataset: b.dataset, aid: id, person, first: k.first })
+    }
+}
+
+/// Whether `x` has more than `EASY_MOVE` ids and more than `y`. Reads about as many as the smaller one has.
+priv fn is_larger(mut c: Conn, dataset: u32, x: u32, y: u32) -> bool needs { std.sys.Fs } fails { core.Error } {
+    loop (most: i64 = EASY_MOVE + 1) {
+        let of_x = some_ids(mut c, dataset, x, most)?.len()
+        if of_x.to_i64() < most && most == EASY_MOVE + 1 { return false }
+        let of_y = some_ids(mut c, dataset, y, most)?.len()
+        if of_x.to_i64() < most || of_y.to_i64() < most { return of_x > of_y }
+        continue(most * 4)
+    }
+}
+
+/// Makes one person of `other` and `me`, and stores what is needed to undo it. Where both have a property, that
+/// of `me` wins.
+priv fn join_people(mut c: Conn, mut b: Book, mut f: Folk, other: u32, me: u32, ts: i64) needs { std.sys.Fs } fails { core.Error } {
+    save_actors(mut c, mut b, mut f)?
+    let known = is_user(mut c, mut b, mut f, other)? || is_user(mut c, mut b, mut f, me)?
+    let (gone, kept) = if is_larger(mut c, b.dataset, other, me)? { (me, other) } else { (other, me) }
+    let ids = ids_of(mut c, b.dataset, gone)?
+    move_ids(mut c, mut b, mut f, ids, kept)?
+    let old = person_traits(mut c, mut b, gone)?
+    let had = person_traits(mut c, mut b, kept)?
+    let mine = if kept == me { had.clone() } else { old.clone() }
+    let traits = mine.clone()
+    let hid: Vec<Trait> = []
+    for t in if kept == me { old.clone() } else { had.clone() } { if mine.any({ x => x.key == t.key }) { hid.push(t.clone()) } else { traits.push(t.clone()) } }
+    // What goes with `gone` is stored whole, so only what `kept` loses has to be written down.
+    if kept == me { hid.clear() }
+    // Earlier merges into `gone` can still be undone: what they moved is with `kept` now.
+    for m in open_merges(mut c, b.dataset, gone)? { let _ = conn_run(mut c, "UPDATE merge SET kept=? WHERE id=?", [int(kept.to_i64()), int(m)])? }
+    let _ = conn_run(mut c, "INSERT INTO merge(dataset,gone,kept,ids,props,hid,at) VALUES(?,?,?,?,?,?,?)", [int(b.dataset.to_i64()), int(gone.to_i64()), int(kept.to_i64()), blob(id_bytes(ids)), blob(trait_bytes(old)), blob(trait_bytes(hid)), int(ts)])?
+    for x in apart_from(mut c, b.dataset, gone)? { keep_apart(mut c, b.dataset, kept, x)? }
+    if traits != had { save_person(mut c, mut b, kept, traits, ts)? }
+    drop_person(mut c, mut b, gone)?
+    b.users.insert(kept, known)
+    let _ = b.users.remove(gone)
+}
+
+/// The merges into this person that can be undone.
+priv fn open_merges(mut c: Conn, dataset: u32, kept: u32) -> Vec<i64> needs { std.sys.Fs } fails { core.Error } {
+    [as_int(r[0]) for r in conn_rows(mut c, "SELECT id FROM merge WHERE dataset=? AND kept=? AND undone=0", [int(dataset.to_i64()), int(kept.to_i64())])?]
+}
+
+/// Takes a merge back: the raw ids that came over are a person of their own again, with the properties
+/// they had. The same two people are never joined again by an event.
+pub fn Store.unmerge(s: view Store, who: str, dataset: u32, merge: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    change<(), core.Error>(s, log_of(who, "person.unmerge", "dataset $dataset", "merge $merge"), false) { mut c, mut state =>
+        let found = conn_first(mut c, "SELECT gone, kept, ids, props, hid FROM merge WHERE id=? AND dataset=? AND undone=0", [int(merge), int(dataset.to_i64())])?
+        let .Some(r) = found else { fail core.Error.new(.NotFound, "no merge $merge that could be undone", "look the person up to see its merges") }
+        let at = book_of(mut c, mut state, dataset)?
+        let (gone, kept) = (as_u32(r[0]), as_u32(r[1]))
+        // Some may be deleted, or have left already on their own.
+        let ids: Vec<u32> = []
+        for id in read_ids(as_bytes(r[2])) { if conn_int(mut c, "SELECT person FROM actor WHERE id=?", [int(first_row(dataset, id))])? == first_row(dataset, kept) { ids.push(id) } }
+        if ids.is_empty() { fail core.Error.new(.NotFound, "no id of this merge is with that person any more", "there is nothing to take apart") }
+        // A person has the number of one of its ids. Another one is needed when that left before.
+        if !ids.contains(gone) { gone = ids.fold(ids[0]) { a, b => std.num.min(a, b) } }
+        move_ids(mut c, mut state.books[at], mut state.folk, ids, gone)?
+        let old = read_traits(as_bytes(r[3]))?
+        let hid = if as_bytes(r[4]).is_empty() { [] } else { read_traits(as_bytes(r[4]))? }
+        if !old.is_empty() {
+            // What came over goes back, and what it had replaced returns. A value set since the merge stays.
+            let left = [t.clone() for t in person_traits(mut c, mut state.books[at], kept)? if !old.contains(t)]
+            for t in hid { if !left.any({ x => x.key == t.key }) { left.push(t.clone()) } }
+            save_person(mut c, mut state.books[at], kept, left, now)?
+            save_person(mut c, mut state.books[at], gone, old, now)?
+        }
+        let _ = conn_run(mut c, "UPDATE merge SET undone=1, hid=zeroblob(length(hid)) WHERE id=?", [int(merge)])?
+        // Merges of before go with the ids they moved.
+        let back = Set.new<u32>()
+        for id in ids { let _ = back.insert(id) }
+        for m in open_merges(mut c, dataset, kept)? {
+            if m > merge { continue }
+            let row = conn_first(mut c, "SELECT ids FROM merge WHERE id=?", [int(m)])?
+            if row is .Some(x) && read_ids(as_bytes(x[0])).any({ id => back.contains(id) }) { let _ = conn_run(mut c, "UPDATE merge SET kept=? WHERE id=?", [int(gone.to_i64()), int(m)])? }
+        }
+        // Whoever was taken apart from the two while they were one stays apart from both.
+        for x in apart_from(mut c, dataset, kept)? { if x != gone { keep_apart(mut c, dataset, gone, x)? } }
+        keep_apart(mut c, dataset, gone, kept)?
+        forget_users(mut state, at, [gone, kept])
+    }?
+}
+
+priv fn id_bytes(ids: Vec<u32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for id in ids { b.push_u32_le(id) }
+    b.into_vec()
+}
+
+priv fn read_ids(data: Vec<u8>) -> Vec<u32> { [std.bytes.load_u32_le(data, i * 4) for i in 0..data.len() / 4] }

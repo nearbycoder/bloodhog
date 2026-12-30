@@ -78,7 +78,7 @@ priv fn route_api(app: view App, route: u32, req: http.Request) -> http.Response
         R_MEMBER_SET => answered(req, ops.set_member(app.store, need_user(c)?, core.decode_args<ops.MemberArgs>(text_of(req.body_bytes()))?)?),
         R_BACKUP => {
             c.access.need(.Export)?
-            let answer = make_backup(app.store, app.cfg)?
+            let answer = make_backup(app.store, app.cfg, app.room.last())?
             app.store.log(c.access.who, "backup", "database", answer.head)?
             answered(req, answer)
         }

@@ -2,6 +2,8 @@
 /// waiting for the store.
 namespace server
 
+priv const DISK_FULL: str = "the disk is full"
+
 @derive(Eq, Show, std.Json)
 pub struct Health {
     pub ready: bool = false

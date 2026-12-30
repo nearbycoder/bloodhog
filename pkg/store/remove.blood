@@ -44,5 +44,6 @@ priv fn finish_deletions(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.s
 priv fn drop_rest(mut c: Conn, d: u32) needs { std.sys.Fs } fails { core.Error } {
     let range = [int(first_row(d, 0)), int(first_row(d + 1, 0))]
     for table in ["name", "prop", "grp", "grp_key", "person", "actor_key"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE id>=? AND id<?", range)? }
+    let _ = conn_run(mut c, "DELETE FROM apart WHERE a>=? AND a<?", range)?
     for table in ["merge", "prop_change", "erased", "health"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE dataset=?", [int(d.to_i64())])? }
 }

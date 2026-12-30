@@ -105,12 +105,17 @@ priv fn save_actors(mut c: Conn, mut b: Book, mut f: Folk) needs { std.sys.Fs } 
     b.dirty_actors.clear()
 }
 
-/// All raw ids of a person. The file must be up to date, see `save_actors`.
+/// All raw ids of a person, its own number first. The file must be up to date, see `save_actors`.
 priv fn ids_of(mut c: Conn, dataset: u32, person: u32) -> Vec<u32> needs { std.sys.Fs } fails { core.Error } {
-    let row = first_row(dataset, person)
+    let out = some_ids(mut c, dataset, person, std.i64.MAX)?
+    out.sort_by { a, b => if a == person { .Less } else if b == person { .Greater } else { a.cmp(b) } }
+    out
+}
+
+/// At most `most` of them, in no order.
+priv fn some_ids(mut c: Conn, dataset: u32, person: u32, most: i64) -> Vec<u32> needs { std.sys.Fs } fails { core.Error } {
     let out: Vec<u32> = []
-    if conn_int(mut c, "SELECT person FROM actor WHERE id=?", [int(row)])? == row { out.push(person) }
-    conn_each<core.Error>(mut c, "SELECT id FROM actor WHERE person=? AND person<>id", [int(row)]) { st =>
+    conn_each<core.Error>(mut c, "SELECT id FROM actor WHERE person=? LIMIT ?", [int(first_row(dataset, person)), int(most)]) { st =>
         out.push(low_id(as_int(cell(st, 0)?)))
         true
     }?
@@ -121,9 +126,7 @@ priv fn ids_of(mut c: Conn, dataset: u32, person: u32) -> Vec<u32> needs { std.s
 priv fn is_user(mut c: Conn, mut b: Book, mut f: Folk, person: u32) -> bool needs { std.sys.Fs } fails { core.Error } {
     if b.users.lookup(person) is .Some(known) { return known }
     save_actors(mut c, mut b, mut f)?
-    let found = for id in ids_of(mut c, b.dataset, person)? {
-        if conn_int(mut c, "SELECT kind FROM actor WHERE id=?", [int(first_row(b.dataset, id))])? == core.IdKind.code(.User).to_i64() { break true }
-    } else { false }
+    let found = conn_int(mut c, "SELECT id FROM actor WHERE person=? AND kind=? LIMIT 1", [int(first_row(b.dataset, person)), int(core.IdKind.code(.User).to_i64())])? != 0
     b.users.insert(person, found)
     found
 }
@@ -139,8 +142,8 @@ priv fn can_link(raw: str) -> bool {
     !NEVER_LINK.to_vec().contains(low)
 }
 
-/// `link` is another id of the person behind `at`. The person of `link` goes into that of `at`, or the
-/// other way round when `at` is `fresh`, an id seen for the first time.
+/// `link` is another id of the person behind `at`, so the two become one, see `join_people`. An id seen for the
+/// first time is just added to the other person.
 ///
 /// Two people who are both known users stay apart unless `force`: they are two accounts on one device.
 priv fn link_ids(mut c: Conn, mut b: Book, mut f: Folk, at: u64, fresh: bool, link: str, force: bool, ts: i64) needs { std.sys.Fs } fails { core.Error } {
@@ -172,15 +175,11 @@ priv fn link_ids(mut c: Conn, mut b: Book, mut f: Folk, at: u64, fresh: bool, li
         set_person(mut b, at, other.person)
         return
     }
-    if was_undone(mut c, b.dataset, other.person, me.person)? {
+    if is_apart(mut c, b.dataset, other.person, me.person)? {
         count_one(mut f, b.dataset, "link refused: an operator took it back")
         return
     }
-    merge_people(mut c, mut b, mut f, other.person, me.person, ts)?
-}
-
-priv fn was_undone(mut c: Conn, dataset: u32, x: u32, y: u32) -> bool needs { std.sys.Fs } fails { core.Error } {
-    conn_int(mut c, "SELECT count(*) FROM merge WHERE dataset=?1 AND undone=1 AND (kept=?2 AND gone=?3 OR kept=?3 AND gone=?2)", [int(dataset.to_i64()), int(x.to_i64()), int(y.to_i64())])? > 0
+    join_people(mut c, mut b, mut f, other.person, me.person, ts)?
 }
 
 priv fn set_person(mut b: Book, at: u64, person: u32) {
@@ -189,41 +188,3 @@ priv fn set_person(mut b: Book, at: u64, person: u32) {
     b.actors.with_value_mut(at) { mut x => x.dirty = true }
     if !was { b.dirty_actors.push(at) }
 }
-
-/// Gives these ids to `person`. The file must be up to date, see `save_actors`.
-priv fn move_ids(mut c: Conn, mut b: Book, mut f: Folk, ids: Vec<u32>, person: u32) needs { std.sys.Fs } fails { core.Error } {
-    for id in ids {
-        let row = first_row(b.dataset, id)
-        let k = read_actor(mut c, row)?
-        let _ = conn_run(mut c, "UPDATE actor SET person=? WHERE id=?", [int(first_row(b.dataset, person)), int(row)])?
-        if b.actor_at.lookup(id) is .Some(at) { b.actors.with_value_mut(at) { mut x => x.person = person } }
-        f.moved.push(Moved { dataset: b.dataset, aid: id, person, first: k.first })
-    }
-}
-
-/// Moves every id of `gone` to `kept` and stores what is needed to undo it.
-priv fn merge_people(mut c: Conn, mut b: Book, mut f: Folk, gone: u32, kept: u32, ts: i64) needs { std.sys.Fs } fails { core.Error } {
-    save_actors(mut c, mut b, mut f)?
-    let known = is_user(mut c, mut b, mut f, gone)? || is_user(mut c, mut b, mut f, kept)?
-    let ids = ids_of(mut c, b.dataset, gone)?
-    move_ids(mut c, mut b, mut f, ids, kept)?
-    let old = person_traits(mut c, mut b, gone)?
-    let traits = person_traits(mut c, mut b, kept)?
-    let _ = conn_run(mut c, "INSERT INTO merge(dataset,gone,kept,ids,props,at) VALUES(?,?,?,?,?,?)", [int(b.dataset.to_i64()), int(gone.to_i64()), int(kept.to_i64()), blob(id_bytes(ids)), blob(trait_bytes(old)), int(ts)])?
-    let had = traits.len()
-    for t in old {
-        if !traits.any({ x => x.key == t.key }) { traits.push(t.clone()) }
-    }
-    if traits.len() != had { save_person(mut c, mut b, kept, traits, ts)? }
-    drop_person(mut c, mut b, gone)?
-    b.users.insert(kept, known)
-    let _ = b.users.remove(gone)
-}
-
-priv fn id_bytes(ids: Vec<u32>) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    for id in ids { b.push_u32_le(id) }
-    b.into_vec()
-}
-
-priv fn read_ids(data: Vec<u8>) -> Vec<u32> { [std.bytes.load_u32_le(data, i * 4) for i in 0..data.len() / 4] }

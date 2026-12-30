@@ -130,22 +130,6 @@ test "health is told without a token, readiness only after a round of upkeep" {
     }
 }
 
-test "copies are named by time and the oldest go" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
-        let app = open_app(test_config())?
-        defer App.close(move app)
-        let _ = furnish(app)?
-        assert backup_name(NOON) == "bloodhog-20261005-120000.db"
-        for _ in 0..3 {
-            let _ = make_backup(app.store, app.cfg)?
-            std.sys.Clock.Test.advance(std.time.millis(1_000))
-        }
-        let have = backups_in(app.cfg.backup_dir())?
-        assert have.len() == 2 && have[0] < have[1] && !have.contains("bloodhog-20261005-120000.db")
-        assert store.check_file("${app.cfg.backup_dir()}/${have[1]}")?.bytes > 0
-    }
-}
-
 test "an answer is packed only for who takes it" {
     assert accepts_gzip("gzip, br") && accepts_gzip("br;q=1.0, GZIP;q=0.5")
     assert !accepts_gzip("gzip;q=0") && !accepts_gzip("gzip;q=0.000, br") && !accepts_gzip("")

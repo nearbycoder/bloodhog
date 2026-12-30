@@ -6,6 +6,16 @@ namespace store
 
 priv fn reserve_path(path: str) -> str { "$path.reserve" }
 
+/// A much smaller file of the same kind. Only a start on a full disk may use it, so it is still there when the
+/// reserve went before.
+priv fn spare_path(path: str) -> str { "$path.spare" }
+
+/// Enough for an empty log with its index, and a few small writes.
+priv const SPARE: u64 = 262_144
+
+/// Not there is no reason to stop: it matters only if the disk is full again at the next start.
+priv fn keep_spare(path: str) needs { std.sys.Fs } { let _ = try keep_file(spare_path(path), SPARE) }
+
 /// Refuses ingest from now on and frees the reserve.
 priv fn set_full(s: view Store, mut w: Writer) needs { std.sys.Fs } {
     w.full = true
@@ -18,8 +28,9 @@ priv fn drop_file(path: str) needs { std.sys.Fs } {
 }
 
 /// Makes sure the reserve is there with `size` bytes.
-priv fn keep_reserve(path: str, size: u64) needs { std.sys.Fs } fails { core.Error } {
-    let file = reserve_path(path)
+priv fn keep_reserve(path: str, size: u64) needs { std.sys.Fs } fails { core.Error } { keep_file(reserve_path(path), size)? }
+
+priv fn keep_file(file: str, size: u64) needs { std.sys.Fs } fails { core.Error } {
     if (try std.sys.Fs.stat(file)) is .Ok(st) && st.len == size { return }
     errdefer drop_file(file)
     let fd = open_private(file, .Truncate)?
@@ -43,6 +54,7 @@ priv fn leave_full(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     if w.stale { revive(s, mut w)? }
     tidy_log(mut w)?
     let free = conn_int(mut w.conn, "PRAGMA freelist_count", [])?.to_u64() * conn_int(mut w.conn, "PRAGMA page_size", [])?.to_u64()
+    keep_spare(s.options.path)
     let size = s.options.reserve
     for part in [1u64, 4, 16] {
         if part > 1 && free < size { break }

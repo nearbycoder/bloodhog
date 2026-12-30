@@ -26,5 +26,5 @@ priv fn narrow(fd: std.os.Fd) needs { std.sys.Fs } { std.sys.set_file_mode(fd, P
 priv fn make_private(path: str) needs { std.sys.Fs } fails { core.Error } {
     let fd = open_private(path, .ReadWriteCreate)?
     std.sys.Fs.close_quiet(move fd)
-    for end in ["-wal", "-shm", ".reserve", ".erased", ".salts"] { keep_private("$path$end") }
+    for end in ["-wal", "-shm", ".reserve", ".spare", ".erased", ".salts"] { keep_private("$path$end") }
 }

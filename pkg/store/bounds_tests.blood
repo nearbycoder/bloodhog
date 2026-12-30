@@ -268,12 +268,12 @@ test "what was counted is written though nothing is stored" {
 priv fn use_up(s: view Store) needs { std.sys.Fs, std.sim.Disk, std.sys.Clock, std.sys.Random } fails { core.Error } {
     for b in 0u64..2_000 {
         let used: u64 = 0
-        for end in ["", "-wal", ".reserve"] { used += file_size("/bloodhog.db$end") }
+        for end in ["", "-wal", ".reserve", ".spare"] { used += file_size("/bloodhog.db$end") }
         std.sim.Disk.faults(faults(0, used))
         if (try s.ingest(Batch { dataset: 1, events: batch_of(b) })) is .Err(e) && e.code is .DiskFull { break }
     }
     let left: u64 = 0
-    for end in ["", "-wal", ".reserve"] { left += file_size("/bloodhog.db$end") }
+    for end in ["", "-wal", ".reserve", ".spare"] { left += file_size("/bloodhog.db$end") }
     std.sim.Disk.faults(faults(0, left))
     assert s.status()?.full
 }

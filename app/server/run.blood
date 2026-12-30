@@ -11,7 +11,7 @@ pub struct Stop { pub message: str }
 
 /// Serves until SIGTERM or SIGINT.
 pub fn run(cfg: Config)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.Log }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks, std.Log }
     fails { Stop }
 {
     cfg.check() catch { BadConfig { name, value } => fail Stop { message: "$name cannot be '$value'" } }
@@ -30,7 +30,7 @@ pub fn run(cfg: Config)
 }
 
 priv fn served(app: view App, held: Held, signals: std.sys.SignalWatcher) -> Option<str>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.Log }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks, std.Log }
 {
     try {
         greet(app)?
@@ -52,7 +52,7 @@ priv fn greet(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, 
 }
 
 priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
-    needs { Limits, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, std.Log }
+    needs { Limits, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks, std.Log }
     fails { Stop }
 {
     let cfg = app.cfg.clone()

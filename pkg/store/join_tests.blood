@@ -1,0 +1,105 @@
+namespace store
+
+/// A person without a known user who has 81 ids and two properties.
+priv fn hub(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let events: Vec<core.Event> = [says(1_000, "hub", "plan", "free", NOON - 900), says(1_001, "hub", "city", "Rome", NOON - 900)]
+    for i in 0u64..80 { events.push(identify(1_002 + i, "hub", "tab-$i", NOON - 800)) }
+    for e in mut events { e.id_kind = .Device }
+    send(s, events)?
+}
+
+/// Ann has three ids, one of them from a merge.
+priv fn ann_and_hub(s: view Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    hub(s)?
+    joined(s)?
+}
+
+priv fn login(s: view Store, n: u64, who: str, link: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } { send(s, [identify(n, who, link, NOON)])? }
+
+test "somebody with many ids stays where they are, and the one who signs in still wins" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        ann_and_hub(s)?
+        let many = s.person(1, "tab-7")?
+        assert many.ids.len() == 81 && many.joined.is_empty()
+        login(s, 50, "ann", "tab-7")?
+        let one = s.person(1, "ann")?
+        assert one.number == many.number && one.ids.len() == 84
+        // `plan` is Ann's, and `city` too: both had one.
+        assert props_of(one) == "plan=\"pro\", city=\"Rome\""
+        assert one.joined.len() == 2 && one.joined[0].ids.len() == 3 && line(one.joined[1].ids) == "dev-2"
+        assert ask(s, "SELECT length(ids) FROM merge ORDER BY id DESC LIMIT 1")? == 12
+        check_people(s)?
+        // The person is a known user now, so another one does not take it over.
+        login(s, 51, "bob", "x")?
+        login(s, 52, "bob", "tab-9")?
+        assert s.person(1, "bob")?.ids.len() == 2
+        assert ask(s, "SELECT n FROM health WHERE what='link refused: both are known users'")? == 1
+    }
+}
+
+test "merges can be undone in any order, also when the smaller person moved" {
+    for newest_first in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+            let s = open_test()?
+            defer Store.close(move s)
+            ann_and_hub(s)?
+            login(s, 50, "ann", "tab-7")?
+            for _ in 0..2 {
+                let open = [j.id for j in s.person(1, "ann")?.joined]
+                s.unmerge("eve", 1, if newest_first { open[0] } else { open[open.len() - 1] })?
+                check_people(s)?
+            }
+            let (ann, dev, many) = (s.person(1, "ann")?, s.person(1, "dev-2")?, s.person(1, "tab-7")?)
+            assert ids_text(ann) == "ann, dev-1" && ids_text(dev) == "dev-2" && many.ids.len() == 81
+            assert props_of(ann).contains("plan=\"pro\"") && !props_of(ann).contains("Oslo")
+            assert props_of(dev) == "city=\"Rome\""
+            // What Ann's values had replaced is back.
+            assert props_of(many).contains("plan=\"free\"") && props_of(many).contains("city=\"Rome\"")
+            assert ann.joined.is_empty() && many.joined.is_empty()
+            for (n, link) in [(60u64, "tab-7"), (61, "dev-2")] { login(s, n, "ann", link)? }
+            assert ids_text(s.person(1, "ann")?) == "ann, dev-1"
+            assert ask(s, "SELECT n FROM health WHERE what='link refused: an operator took it back'")? == 2
+        }
+    }
+}
+
+test "two people taken apart stay apart when one of them gets another number" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        ann_and_hub(s)?
+        s.unmerge("eve", 1, s.person(1, "ann")?.joined[0].id)?
+        let was = s.person(1, "ann")?.number
+        login(s, 50, "ann", "tab-7")?
+        assert s.person(1, "ann")?.number != was
+        login(s, 51, "ann", "dev-2")?
+        assert s.person(1, "dev-2")?.ids.len() == 1
+        // The same after the id with the person's number has left.
+        s.split_id("eve", 1, "hub")?
+        login(s, 52, "ann", "dev-2")?
+        login(s, 53, "ann", "hub")?
+        assert s.person(1, "dev-2")?.ids.len() == 1 && s.person(1, "hub")?.ids.len() == 1 && s.person(1, "ann")?.ids.len() == 82
+        check_people(s)?
+        // Of whoever is deleted nothing is left. `hub` and `dev-2` are still here.
+        assert s.erase_person("eve", 1, "ann")?.ids == 82
+        assert ask(s, "SELECT count(*) FROM merge")? == 0 && ask(s, "SELECT count(*) FROM apart")? == 2
+    }
+}
+
+test "undoing a merge leaves an id alone that was taken out before" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let phone = anon(1, "view", "phone", NOON - 90)
+        let tablet = identify(2, "phone", "tablet", NOON - 80)
+        tablet.id_kind = .Device
+        send(s, [phone, tablet, event(3, "view", "ann", NOON - 70)])?
+        login(s, 4, "ann", "phone")?
+        s.split_id("eve", 1, "phone")?
+        s.unmerge("eve", 1, s.person(1, "ann")?.joined[0].id)?
+        for who in ["phone", "tablet", "ann"] { assert ids_text(s.person(1, who)?) == who }
+        check_people(s)?
+    }
+}

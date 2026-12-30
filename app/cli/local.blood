@@ -92,7 +92,8 @@ priv fn copy_offline(cfg: server.Config) -> core.Answer needs { std.sys.Fs, std.
     if here != .Some(true) { fail core.Error.new(.NotFound, "there is no ${cfg.db_path()}", "name the folder the server uses as BLOODHOG_DATA") }
     let s = store.Store.open(store.Options { path: cfg.db_path() })?
     defer store.Store.close(move s)
-    server.make_backup(s, cfg)?
+    // Nobody sends events meanwhile, so the copy may take the last room.
+    server.make_backup(s, cfg, .None)?
 }
 
 priv fn show_answer(common: Common, a: core.Answer) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {

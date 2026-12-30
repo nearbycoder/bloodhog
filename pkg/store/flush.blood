@@ -9,7 +9,7 @@ namespace store
 priv struct Jobs {
     engine: engine.Writer
     next_segment: u64
-    /// Something failed half way, so there may be pending segments to throw away.
+    /// Something failed half way, maybe before this start, so there may be pending segments to throw away.
     litter: bool
     /// The day retention last ran.
     trimmed: i64
@@ -113,17 +113,16 @@ priv fn delete_segment(mut c: Conn, id: u64) needs { std.sys.Fs } fails { core.E
     let _ = conn_run(mut c, "DELETE FROM segment WHERE id=?", [uint(id)])?
 }
 
-/// Deletes segments that do not count: those a crash or a failure left half written, and at the start
-/// also those that were replaced.
-priv fn delete_state(mut c: Conn, state: i64) needs { std.sys.Fs } fails { core.Error } {
-    for r in conn_rows(mut c, "SELECT id FROM segment WHERE state=?", [int(state)])? {
+/// Deletes segments that a crash or a failure left half written.
+priv fn delete_pending(mut c: Conn) needs { std.sys.Fs } fails { core.Error } {
+    for r in conn_rows(mut c, "SELECT id FROM segment WHERE state=?", [int(SEG_PENDING)])? {
         conn_tx<(), core.Error>(mut c) { mut c => delete_segment(mut c, as_uint(r[0]))? }?
     }
 }
 
 priv fn clear_litter(s: view Store, mut j: Jobs) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     if !j.litter { return }
-    with_writer<(), core.Error>(s) { mut w => delete_state(mut w.conn, SEG_PENDING)? }?
+    with_writer<(), core.Error>(s) { mut w => delete_pending(mut w.conn)? }?
     j.litter = false
 }
 

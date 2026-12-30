@@ -1,0 +1,53 @@
+namespace server
+
+test "copies are named by time and the oldest go" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        assert backup_name(NOON) == "bloodhog-20261005-120000.db"
+        for _ in 0..3 {
+            let _ = make_backup(app.store, app.cfg, .None)?
+            std.sys.Clock.Test.advance(std.time.millis(1_000))
+        }
+        let have = backups_in(app.cfg.backup_dir())?
+        assert have.len() == 2 && have[0] < have[1] && !have.contains("bloodhog-20261005-120000.db")
+        assert store.check_file("${app.cfg.backup_dir()}/${have[1]}")?.bytes > 0
+    }
+}
+
+test "no copy is made that leaves new events little room, and older ones go before that" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        let dir = app.cfg.backup_dir()
+        for _ in 0..2 {
+            let _ = make_backup(app.store, app.cfg, .Some(LEFT_AFTER * 2))?
+            std.sys.Clock.Test.advance(std.time.millis(1_000))
+        }
+        let two = backups_in(dir)?
+        assert two.len() == 2
+        let size = std.sys.Fs.stat("$dir/${two[0]}")?.len
+        let now = app.store.status()?
+        let need = now.database_bytes + now.log_bytes + LEFT_AFTER
+        // Not even without the older one, so that stays.
+        assert (try make_backup(app.store, app.cfg, .Some(need - size - 1))) is .Err(e) && e.code == .DiskFull && e.message.contains("256 MiB")
+        assert backups_in(dir)? == two
+        // With what the older one takes it is just enough.
+        let _ = make_backup(app.store, app.cfg, .Some(need - size))?
+        let after = backups_in(dir)?
+        assert after.len() == 2 && after[0] == two[1]
+        drop_old_copies(app.cfg)
+        assert backups_in(dir)? == [after[1].clone()]
+        drop_old_copies(app.cfg)
+        assert backups_in(dir)? == [after[1].clone()]
+    }
+}
+
+test "the free room is read from df, whatever the disk is called" {
+    let head = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+    assert read_df("$head/dev/sda1 1000 400 600 40% /data\n") == .Some(614_400)
+    assert read_df("${head}map auto home  1000   400  0  100% /my data 5%") == .Some(0)
+    for bad in ["", head, "${head}df: error", "${head}/dev/x 1 2 - 5% /"] { assert read_df(bad) is .None }
+}

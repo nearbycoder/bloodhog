@@ -108,7 +108,7 @@ test "a log that fills the disk is emptied, and nobody is refused" {
         provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
             let s = open_test(engine.Limits {}, 1_048_576)?
             defer Store.close(move s)
-            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db.reserve")
+            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db.reserve") + file_size("/bloodhog.db.spare")
             std.sim.Disk.faults(faults(0, used + 1_500_000))
             let longest: u64 = 0
             for b in 0u64..150 {
@@ -129,7 +129,7 @@ test "a full disk refuses events, loses none, and takes them again after a delet
             let s = open_test(TINY, 1_048_576)?
             defer Store.close(move s)
             let stored: u64 = 0
-            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db-wal") + file_size("/bloodhog.db.reserve")
+            let used = file_size("/bloodhog.db") + file_size("/bloodhog.db-wal") + file_size("/bloodhog.db.reserve") + file_size("/bloodhog.db.spare")
             std.sim.Disk.faults(faults(0, used + 900_000))
             let why = core.Error.new(.Internal, "", "")
             for b in 0u64..2_000 {
@@ -153,6 +153,49 @@ test "a full disk refuses events, loses none, and takes them again after a delet
             assert !s.status()?.full
             // Nine, because one of the ten was erased a moment after this happened.
             assert s.ingest(Batch { dataset: 1, events: batch_of(stored) })?.stored == 9
+        }
+    }
+}
+
+/// Bytes of all files of the store.
+priv fn taken() -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for end in ["", "-wal", "-shm", ".reserve", ".spare"] { n += file_size("/bloodhog.db$end") }
+    n
+}
+
+test "a start on a full disk works, with the reserve and without it, and events come back with the room" {
+    for (clean, reserved) in [(true, true), (true, false), (false, true), (false, false)] {
+        provide { std.sim.SimDisk } {
+            provide { std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live } {
+                {
+                    let s = open_test(TINY, 1_048_576)?
+                    defer Store.close(move s)
+                    for b in 0u64..6 { assert s.ingest(Batch { dataset: 1, events: batch_of(b) })?.stored == 10 }
+                    // A process that is killed leaves the log behind.
+                    if !clean { let _ = std.sim.Disk.run(.Cut { at: 1, before: true })? }
+                }
+                if !clean { let _ = std.sim.Disk.run(.CutCrash { seed: 5 })? }
+                if !reserved { std.sys.Fs.remove("/bloodhog.db.reserve")? }
+                std.sim.Disk.faults(faults(0, taken()))
+                for _ in 0..3 {
+                    let s = reopen_test(TINY, 1_048_576)?
+                    defer Store.close(move s)
+                    assert all_rows(s)?.len() == 60 && file_size("/bloodhog.db") > 0
+                    let _ = s.maintain()
+                    let r = try s.ingest(Batch { dataset: 1, events: batch_of(0) })
+                    if r is .Err(e) { assert e.code == .DiskFull } else { assert r is .Ok(x) && x.duplicates == 10 }
+                    // Somebody else takes every byte that is given up.
+                    std.sim.Disk.faults(faults(0, taken()))
+                }
+                std.sim.Disk.faults(faults(0, 0))
+                let s = reopen_test(TINY, 1_048_576)?
+                defer Store.close(move s)
+                assert s.maintain().errors.is_empty() && !s.status()?.full
+                assert s.ingest(Batch { dataset: 1, events: batch_of(6) })?.stored == 10
+                assert check_prefix(s, Told { sent: 7, stored: 7 })? == 7
+                assert file_size("/bloodhog.db.reserve") == 1_048_576 && file_size("/bloodhog.db.spare") == SPARE
+            }
         }
     }
 }

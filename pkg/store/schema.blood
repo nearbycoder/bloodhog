@@ -2,8 +2,12 @@
 namespace store
 
 /// Ids that belong to a dataset are `dataset << 32 | n`, those of sessions `dataset << 40 | n`, so
-/// the rows of one dataset lie together and are found by a range. `actor.person` has the same form.
-priv const MIGRATIONS: [str; 1] = ["""
+/// the rows of one dataset lie together and are found by a range. `actor.person` and both columns of `apart` have the
+/// same form.
+///
+/// An index with a `WHERE` is never used for reading by `bsqlite`, only kept up to date. `merge.hid` holds properties of
+/// the person who stayed that those of the other one replaced.
+priv const MIGRATIONS: [str; 2] = ["""
 CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
 
 CREATE TABLE site(id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, tags TEXT NOT NULL, domains TEXT NOT NULL,
@@ -64,6 +68,13 @@ CREATE TABLE doc(id INTEGER PRIMARY KEY, kind INTEGER NOT NULL, site INTEGER, na
     author TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
 CREATE TABLE feature(id INTEGER PRIMARY KEY, dataset INTEGER NOT NULL, name TEXT NOT NULL, enabled INTEGER NOT NULL, rollout INTEGER NOT NULL,
     variants TEXT NOT NULL, rules TEXT NOT NULL, actor TEXT NOT NULL, version INTEGER NOT NULL, updated INTEGER NOT NULL, UNIQUE(dataset, name));
+""", """
+DROP INDEX actor_person;
+CREATE INDEX actor_person ON actor(person, kind);
+ALTER TABLE merge ADD COLUMN hid BLOB NOT NULL DEFAULT x'';
+CREATE TABLE apart(a INTEGER NOT NULL, b INTEGER NOT NULL, PRIMARY KEY(a, b)) WITHOUT ROWID;
+INSERT OR IGNORE INTO apart(a, b) SELECT dataset * 4294967296 + gone, dataset * 4294967296 + kept FROM merge WHERE undone=1;
+INSERT OR IGNORE INTO apart(a, b) SELECT dataset * 4294967296 + kept, dataset * 4294967296 + gone FROM merge WHERE undone=1;
 """]
 
 /// "bhog". Tells our files from other SQLite files.

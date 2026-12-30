@@ -84,17 +84,17 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
     for i in 0..16 { seed[i] = raw[i] }
     let sip = std.crypto.SipKey.from_bytes(seed)
     make_private(options.path)?
-    let conn = conn_open(options.path, true, sip)?
+    let Opened { conn, state, live, gave } = open_file(options, sip)?
     errdefer conn_close(move conn)
-    let (state, live) = prepare(mut conn, options, sip)?
     let secret = state.folk.secret
     let shelves = read_held(mut conn)?
     let salts = read_salts(options.path)?
     let next_segment = conn_int(mut conn, "SELECT max(id) FROM segment", [])?.to_u64() + 1
     let jobs = std.sync.Channel.new<Jobs>(1)
-    let _ = jobs.try_send(Jobs { engine: engine.Writer.new(std.bytes.load_u64_le(raw, 16)), next_segment, litter: false, trimmed: 0 })
-    // On a full disk the store still opens, so that something can be deleted.
-    let full = (try keep_reserve(options.path, options.reserve)).is_err()
+    let _ = jobs.try_send(Jobs { engine: engine.Writer.new(std.bytes.load_u64_le(raw, 16)), next_segment, litter: true, trimmed: 0 })
+    keep_spare(options.path)
+    // What was given up stays free for deletions. Upkeep makes it again when there is room.
+    let full = gave || (try keep_reserve(options.path, options.reserve)).is_err()
     Store {
         options: options.clone(),
         lock: move lock,
@@ -116,11 +116,37 @@ priv fn build(options: Options, wait_ms: i64) -> Store needs { std.sys.Fs, std.s
     }
 }
 
-priv fn prepare(mut c: Conn, options: Options, sip: std.crypto.SipKey) -> (State, Live) needs { std.sys.Fs, std.sys.Random } fails { core.Error } {
+/// `gave` says that the reserve is gone because opening needed the room.
+priv linear struct Opened { conn: Conn, state: State, live: Live, gave: bool }
+
+/// Opens the file also when the disk is full, because reading and deleting must go on then. The log and its index
+/// need a little room even for that. First the reserve makes it, then the spare file, which nothing else may use.
+priv fn open_file(options: Options, sip: std.crypto.SipKey) -> Opened needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let why = core.Error.new(.Internal, "", "")
+    for (gives, tidy) in [("", true), (reserve_path(options.path), true), (spare_path(options.path), false)] {
+        if !gives.is_empty() { drop_file(gives) }
+        match move try open_once(options, sip, tidy, !gives.is_empty()) {
+            .Ok(o) => return move o,
+            .Err(e) => {
+                if e.code != .DiskFull { fail e }
+                why = e
+            },
+        }
+    }
+    fail why
+}
+
+priv fn open_once(options: Options, sip: std.crypto.SipKey, tidy: bool, gave: bool) -> Opened needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let conn = conn_open(options.path, true, sip)?
+    errdefer conn_close(move conn)
+    let (state, live) = prepare(mut conn, options, sip, tidy)?
+    Opened { conn: move conn, state, live, gave }
+}
+
+/// Segments that do not count any more are deleted by upkeep and by the first flush, so that a start needs no room.
+priv fn prepare(mut c: Conn, options: Options, sip: std.crypto.SipKey, tidy: bool) -> (State, Live) needs { std.sys.Fs, std.sys.Random } fails { core.Error } {
     migrate(mut c)?
-    let _ = conn_checkpoint(mut c)?
-    delete_state(mut c, SEG_PENDING)?
-    delete_state(mut c, SEG_DEAD)?
+    if tidy { let _ = conn_checkpoint(mut c)? }
     let state = load_state(mut c, sip, options.max_cached)?
     let live = load_live(mut c, options.limits)?
     (state, live)
@@ -150,7 +176,7 @@ priv fn take_lock(path: str, wait_ms: i64) -> std.os.Fd needs { std.sys.Fs, std.
 
 /// Everything accepted is on disk already; this only leaves the file tidy.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { lock, jobs, writer, live, waiting, first, load, wake, readers, counts, owed, held, salts, .. } = move s
+    let Store { options, lock, jobs, writer, live, waiting, first, load, wake, readers, counts, owed, held, salts, .. } = move s
     std.sync.Channel.release(move jobs)
     let _ = std.sync.Mutex.into_inner(move live)
     let _ = std.sync.Mutex.into_inner(move load)
@@ -167,6 +193,8 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
         let _ = try conn_checkpoint(mut conn)
         conn_close(move conn)
     }
+    // Closing removed the log, which on a full disk is all the room there is.
+    keep_spare(options.path)
     std.sys.Fs.close_quiet(move lock)
 }
 
