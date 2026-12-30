@@ -44,9 +44,11 @@ priv fn site_view(app: view App, req: http.Request, user: store.User) -> http.Re
         }
         .Err(e) => {
             // Something in the address cannot be read. Say so, and show the page without it.
-            if e.code != core.Code.BadArgument { fail e }
-            let p = site_answers(app, who, facts, ui.Look { env: look.env })?
-            p.note = .Some(ui.Note.of(e))
+            let plain = ui.Look { env: look.env }
+            if plain == look { fail e }
+            let wrong = wrong_address(e)?
+            let p = site_answers(app, who, facts, plain)?
+            p.note = .Some(wrong)
             html(req, 400, ui.site_page(site_frame(req, user, p.site.slug), p))
         }
     }

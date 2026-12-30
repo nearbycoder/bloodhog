@@ -32,10 +32,13 @@ priv fn countries(mut v: web.View<web.Empty>, p: SitePage) {
         }
         v.div(class: "where") { v =>
             v.div { v =>
+                // Each country on the map is a link, and there can be 200 of them before the list.
+                v.link("#countries", class: "skip-map") { v => v.text("Skip the map") }
                 markup(mut v, "map", charts.world(charts.World { title: "${p.crowd()} by country", places: [place_of(p, r) for r in known], total, one: p.noun(1), many: p.noun(2) }))
                 if rows.find({ r => r.key is .Missing }) is .Some(r) { unknown(mut v, p, r.count, total) }
             }
-            v.div { v =>
+            v.div(id: "countries") { v =>
+                v.attr("tabindex", "-1")
                 let top = known.clone()
                 top.truncate(LIST_ROWS)
                 list_table(mut v, p, s, top)

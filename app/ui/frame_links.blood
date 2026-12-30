@@ -71,8 +71,25 @@ pub struct Choose {
     pub put: bool
 }
 
-/// More than one site fits, or none.
+/// The sites on the chart that another one is put on.
+priv fn Choose.picks(c: Choose) -> Picks { Picks.read(c.s) ?? (Frame { assets: "", at: safe_next(c.at) }.lens().picks ?? Picks {}) }
+
+/// Whether site `slug` can go where it was asked for.
+pub fn Choose.has_room(c: Choose, slug: str) -> bool { !c.put || !c.picks().is_full() || c.picks().has(slug) }
+
+/// Why a site cannot be put on a full chart.
+priv fn full_text() -> str { "$MAX_PICKS sites are on the chart. Take one off first." }
+
+/// More than one site fits, or none, or there is no room for one.
 pub fn choose_page(f: Frame, c: Choose) -> Vec<u8> {
+    if c.put && c.picks().is_full() {
+        let back = go_to(c.at, c.s, "", true)
+        return page(f, "The chart is full") { v =>
+            heading(mut v, "The chart is full", "") { _ => }
+            notice(mut v, .Some(Note { text: full_text() }))
+            go(mut v, back, "Back to the chart")
+        }
+    }
     page(f, "Find a site") { v =>
         heading(mut v, "Find a site", if c.sites.is_empty() { "" } else { "${core.plural(c.sites.len(), "site")} with ${c.q}" }) { _ => }
         ask(mut v, "/go", "ask row") { v =>

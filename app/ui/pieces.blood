@@ -37,8 +37,7 @@ priv fn pick_box(mut v: web.View<web.Empty>, s: Scene, i: u64) {
     let name = s.board.sites[i].site.name
     let to = s.toggle(i)
     if to.is_empty() {
-        let why = "$MAX_PICKS sites are on the chart. Take one off first."
-        v.span(class: "box full", title: why) { _ => }
+        v.span(class: "box full", title: full_text()) { _ => }
         return
     }
     let (class, label) = match s.slot(i) { .Some(n) => ("box on c$n", "Take $name off the chart"), .None => ("box", "Put $name on the chart") }
