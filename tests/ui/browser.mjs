@@ -76,12 +76,16 @@ export class Page {
     p.socket = new WebSocket(url)
     await new Promise((done, failed) => { p.socket.onopen = done; p.socket.onerror = failed })
     p.socket.onmessage = m => p.hear(JSON.parse(m.data))
+    // Without this a test would wait for ever for a page that crashed.
+    p.socket.onclose = () => { for (const { failed } of p.waiting.values()) failed(new Error('Chrome closed the page')); p.waiting.clear() }
     return p
   }
 
   hear(m) {
     if (m.id) {
-      const { done, failed } = this.waiting.get(m.id)
+      const asked = this.waiting.get(m.id)
+      if (!asked) return
+      const { done, failed } = asked
       this.waiting.delete(m.id)
       if (m.error) failed(new Error(m.error.message)); else done(m.result)
       return
@@ -92,12 +96,16 @@ export class Page {
     if (m.method === 'Log.entryAdded' && m.params.entry.level === 'error') this.problems.push(`${m.params.entry.text} ${m.params.entry.url ?? ''}`)
   }
 
+  /** Chrome answers `Page.navigate` only when the server did, so a server that says nothing ends here too. */
   send(method, params = {}) {
     const id = this.next++
+    let late
     return new Promise((done, failed) => {
+      if (this.socket.readyState !== WebSocket.OPEN) return failed(new Error(`${method}: the page is closed`))
       this.waiting.set(id, { done, failed })
+      late = setTimeout(() => { this.waiting.delete(id); failed(new Error(`Chrome gave no answer to ${method} ${params.url ?? ''} in 30 s`)) }, 30_000)
       this.socket.send(JSON.stringify({ id, method, params }))
-    })
+    }).finally(() => clearTimeout(late))
   }
 
   /** A headless Chrome says so in its name and counts as a bot. `person` leaves that out. `scale` is dots for each pixel. */

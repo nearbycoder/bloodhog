@@ -170,7 +170,8 @@ test('a mail that could not go out waits, survives a restart and is sent once, w
     service.next = [{ status: 503, body: fault('CONTENT_SCREEN_UNAVAILABLE', 'Later.', true), headers: { 'retry-after': '1' } }]
     assert.equal((await invite(server, 'eve@example.com')).code, 0)
     await service.came(1)
-    await wait(300)
+    // Killed before the wait is written down it would try again at once, which is right too, but not what this is about.
+    for (let i = 0; !/is tried again/.test(server.log); i++) { assert.ok(i < 400, server.log); await wait(25) }
     await server.stop('SIGKILL')
     await server.boot()
     await service.mail(m => m.to === 'eve@example.com', 60_000)
