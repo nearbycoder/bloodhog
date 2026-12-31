@@ -5,13 +5,14 @@
 # Every variable set in Coolify reaches the server, so the settings of .env.example work there too.
 services:
   bloodhog:
-    image: ghcr.io/nearbycoder/bloodhog@sha256:931f149258eb32a5d0f7982d26a6bf35fb348a4583ea64872c7346cb8b4de68b
+    image: ghcr.io/nearbycoder/bloodhog@sha256:52bf58a6a4f1709c2dc78c2e5ecfa8d1b283777a8e59524c9a2d3aadd4d4fc93
     restart: unless-stopped
     # Longer than the 5 seconds the server gives open requests.
     stop_grace_period: 30s
     environment:
       BLOODHOG_PORT: "8080"
       BLOODHOG_DATA: /data
+      BLOODHOG_BYTES_IN_FLIGHT: "${BLOODHOG_BYTES_IN_FLIGHT:-134217728}"
       # The address people and apps use, such as https://stats.example.com
       BLOODHOG_URL: ${BLOODHOG_URL:?}
       # For email, both or none: a key of https://nightmail.dev, and a sender such as bloodhog <hello@example.com>
