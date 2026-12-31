@@ -47,7 +47,7 @@ html:has(.set) { scroll-padding-top: 16px; }
 /* the server in five words */
 .set .glance { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin-bottom: 18px; overflow: clip; }
 .set .glance a { padding: 12px 16px 13px; border-left: 1px solid var(--line); min-width: 0; text-decoration: none; } .set .glance a:first-child { border-left: 0; } .set .glance a:hover { background: color-mix(in srgb, var(--sunk) 45%, transparent); } .set .glance a:focus-visible { outline-offset: -3px; }
-.set .gl, .set .gs { display: block; font-size: 13px; color: var(--soft); } .set .gs { font-size: 12.5px; }
+.set .gl, .set .gs { display: block; font-size: 13px; color: var(--soft); } .set .gs { font-size: 12.5px; overflow-wrap: anywhere; }
 .set .glance strong { display: flex; align-items: center; gap: 7px; font-size: 16px; font-weight: 620; letter-spacing: -.01em; line-height: 1.5; }
 
 /* a setting: what it is, what it is now, and a form in the same place once it is opened */
@@ -137,6 +137,11 @@ html:has(.set) { scroll-padding-top: 16px; }
 /* every site */
 .set .sift { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; } .set .sift > * { flex: none; } .set .counted { display: flex; align-items: baseline; gap: 12px; margin-right: auto; } .set .sift input[type=search] { width: 230px; } .set .sift select { width: auto; max-width: 200px; white-space: nowrap; overflow: hidden; } .set .sift.live .go { display: none; }
 .set .listed { width: 100%; border-collapse: collapse; } .set .listed th { font-weight: 400; text-align: left; } .set .listed thead th { font-size: 12.5px; font-weight: 500; color: var(--soft); padding: 8px 10px; white-space: nowrap; } .set .listed tbody :is(th, td) { padding: 0 10px; height: 38px; font-size: 13.5px; white-space: nowrap; } .set .listed tr > * { border-top: 1px solid var(--grid); }
+/* The names of the sites get what the other columns leave, so that the list is never wider than its box. */
+@media (min-width: 761px) {
+  .set .listed:not(.both) { table-layout: fixed; } .set .listed:not(.both) thead :nth-last-child(4) { width: 16%; } .set .listed:not(.both) thead :nth-last-child(3) { width: calc(11em + 20px); } .set .listed:not(.both) thead .old { width: calc(10em + 20px); } .set .listed:not(.both) thead .end { width: calc(9.5em + 28px); }
+  .set .listed:not(.both) tbody > tr > :not(.nm) { white-space: normal; overflow-wrap: anywhere; } .set .listed:not(.both) .nm { overflow: hidden; text-overflow: ellipsis; }
+}
 .set .listed tr > :first-child { padding-left: 18px; } .set .listed tr > :last-child { padding-right: 18px; text-align: right; } .set .listed tbody tr { position: relative; } .set .listed tbody tr:hover { background: color-mix(in srgb, var(--sunk) 55%, transparent); }
 .set .listed .n { font-weight: 560; font-size: 14px; text-decoration: none; } .set .listed .n::after { content: ""; position: absolute; inset: 0; } .set .listed .n:hover { text-decoration: underline; } .set .listed .d { color: var(--soft); font-size: 13px; margin-left: 8px; } .set .listed tbody tr:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: -2px; } .set .listed .n:focus-visible { outline: 0; }
 .set .listed .bx { width: 46px; padding: 0 !important; position: relative; z-index: 1; } .set .listed .bx label { display: flex; align-items: center; justify-content: flex-end; height: 100%; min-height: 37px; padding-right: 8px; cursor: pointer; user-select: none; } .set .listed .bx input, .set .many .tick input { width: 16px; height: 16px; margin: 0; } .set .ticked th:nth-child(2) { padding-left: 4px; } .set .listed tbody tr:has(.bx :checked) { background: var(--sunk); } .set .listed tbody tr:has(.bx :checked) .tg { background: var(--panel); } .set .listed tbody tr:has(.bx :focus-visible) { outline: 0; }
@@ -151,12 +156,13 @@ html:has(.set) { scroll-padding-top: 16px; }
 .set .disk { display: grid; gap: 5px; max-width: 460px; } .set .disk-bar, .set .disk-bar svg { display: block; width: 100%; height: 8px; } .set .disk-bar svg { border-radius: 4px; } .set .room-left { fill: var(--sunk); } .set .taken { fill: var(--thread); background: var(--thread); } .set .copied { fill: var(--past); background: var(--past); } .set .disk-key { display: flex; flex-wrap: wrap; gap: 2px 18px; font-size: 13px; color: var(--soft); } .set .key { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; } .set .key.room-left { background: var(--sunk); box-shadow: inset 0 0 0 1px var(--edge); } .set .copies .size { min-width: 60px; font-variant-numeric: tabular-nums; }
 .set .scroll { background: none; margin: 0; }
 
+@media (max-width: 1320px) { .set .listed .old { display: none; } }
 @media (max-width: 1100px) {
   .set #keys .act .too { margin-left: 0; } .set #keys .v > .saved { display: flex; }
   .set { grid-template-columns: 176px minmax(0, 1fr); gap: 0 22px; } .set .opt > summary, .set .opt.fix { grid-template-columns: 160px minmax(0, 1fr) auto; } .set .cols > summary, .set .colh { grid-template-columns: minmax(0, 1.3fr) minmax(0, 3.35fr) auto; } .set .body { padding-left: 198px; } .set .cols .v, .set .colh > :nth-child(2) { gap: 0 14px; }
   .set .wide { display: none; } .set .sift input[type=search] { width: 180px; } .set .sift:has(.counted a) input[type=search] { width: 130px; } .set .sift select { max-width: 190px; padding-inline: 9px 24px; } .set .glance a { padding: 11px 12px; } .set .glance strong { font-size: 15px; } .set .beside { grid-template-columns: minmax(0, 1fr); }
 }
-@media (max-width: 960px) { .set .listed .old { display: none; } .set .listed tbody :is(.nm, .xx) { white-space: normal; padding-block: 4px; } }
+@media (max-width: 960px) { .set .listed tbody :is(.nm, .xx) { white-space: normal; padding-block: 4px; overflow-wrap: anywhere; } }
 @media (max-width: 760px) {
   .set { display: block; } .set > .rail { display: none; }
   .set > .whereto { display: block; z-index: 4; position: relative; margin: -22px -20px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }

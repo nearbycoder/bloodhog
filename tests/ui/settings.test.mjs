@@ -159,6 +159,37 @@ test('the filters of the list work while typing and can be kept as an address', 
   clean(page)
 })
 
+test('the list stays in its box at every width, also with long names, many tags and a wide font', async () => {
+  const long = { tz: 'America/Argentina/ComodRivadavia', keep_days: 3650 }
+  await s.site('long-one', { name: 'What Did I Come In Here For?', domains: ['somebody.example.io/what-did-i-come-in-here-for'], tags: ['first-tag', 'second-tag', 'third-tag', 'fourth-tag'], ...long })
+  await s.site('long-two', { name: 'Donaudampfschifffahrtsgesellschaftskapitaen', domains: ['donaudampfschifffahrtsgesellschaftskapitaen.example'], tags: ['a-single-tag-that-is-rather-long'], ...long })
+  try {
+    for (const at of ['/settings', '/settings?to=delete']) {
+      await page.go(s.url + at)
+      for (const font of ['', 'Verdana, "DejaVu Sans", sans-serif']) {
+        for (const width of [1920, 1440, 1321, 1320, 1280, 1200, 1138, 1101, 1100, 1024, 961, 960, 861, 761, 760, 620, 390, 320]) {
+          await page.look({ width })
+          const out = await page.run(`(() => {
+            document.documentElement.style.fontFamily = document.body.style.fontFamily = ${JSON.stringify(font)}
+            return [...document.querySelectorAll('.glance a, #list')].flatMap(box => {
+              const edge = box.getBoundingClientRect().right + 1
+              return [...box.querySelectorAll('*')].filter(e => !e.closest('.sr') && e.getClientRects().length && e.getBoundingClientRect().right > edge && !e.closest('.nm .d')).map(e => e.tagName + '.' + e.className)
+            })
+          })()`)
+          assert.deepEqual(out, [], `${at} at ${width} in ${font || 'the font of the system'}`)
+          assert.deepEqual(await page.run(STICKS_OUT), [], `${at} at ${width}`)
+          // The last column is what the list is looked at for.
+          assert.ok(await page.run(`[...document.querySelectorAll('.listed tbody .end')].every(e => e.getBoundingClientRect().width > 40)`))
+        }
+      }
+    }
+  } finally {
+    await page.look()
+    for (const site of ['long-one', 'long-two']) await s.op('sites_write', { action: 'archive', site })
+  }
+  clean(page)
+})
+
 test('from any page the search leads into the field of a setting', async () => {
   await page.go(`${s.url}/sites/kite`)
   await page.key('/', { text: '/' })

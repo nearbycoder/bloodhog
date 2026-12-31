@@ -20,6 +20,8 @@ test "the server has a colour only when somebody should look" {
     let full = ServerState { ready: false, why: "the disk is full", ..server_in(.None, 1, 0, 2) }
     assert full.events() == Fact { dot: "bad", text: "Not stored", more: "The disk is full." } && full.needs_look()
     assert ServerState { copying: true, ..server_in(.None, 1, 0, 2) }.backups().text == "Being made now"
+    // The box is narrow, so of the sender only the address is there.
+    for from in ["Stats <stats@example.com>", "stats@example.com"] { assert ServerState { mail_on: true, mail_from: from.clone(), ..server_in(.None, 1, 0, 2) }.email().more == "stats@example.com" }
 }
 
 priv fn state_of(until: Option<i64>, mail: str) -> str { person_state(PersonLine { email: "eve@example.com", role: "viewer", sites: "*", invited: .Some(Invited { until, mail: mail.clone() }) }, "UTC").1 }
