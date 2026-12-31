@@ -6,7 +6,7 @@ namespace server
 /// Each proxy appends the address it saw, so with one proxy the last entry is the only one a
 /// client cannot forge; with `n` proxies it is the `n`-th from the right. A header shorter than
 /// that did not come through the proxies, and an entry that is not an IP is refused, never guessed.
-/// `pkg/http` 0.0.26 does not expose the socket's peer address, so there is no other source.
+/// `pkg/http` does not expose the socket's peer address, so there is no other source.
 pub fn client_ip(forwarded_for: str, hops: u64) -> Option<std.sys.IpAddr> {
     if hops == 0 { return .None }
     let end = forwarded_for.len()

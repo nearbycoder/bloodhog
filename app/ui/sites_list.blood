@@ -78,7 +78,7 @@ pub fn sites_page(f: Frame, r: Rail, p: SitesPage) -> Vec<u8> {
 }
 
 /// A choice of the filters, with what is chosen now.
-priv fn filter_by(mut v: web.View<web.Empty>, name: str, label: str, value: str, options: Vec<(str, str)>) {
+priv fn filter_by(mut v: web.View<()>, name: str, label: str, value: str, options: Vec<(str, str)>) {
     v.el("select", label: label) { v =>
         v.attr("name", name)
         for (key, text) in options {
@@ -91,7 +91,7 @@ priv fn filter_by(mut v: web.View<web.Empty>, name: str, label: str, value: str,
     }
 }
 
-priv fn sites_table(mut v: web.View<web.Empty>, p: SitesPage) {
+priv fn sites_table(mut v: web.View<()>, p: SitesPage) {
     let s = p.sift
     let fits: Set<str> = Set.new()
     for slug in p.fits { let _ = fits.insert(slug.clone()) }
@@ -133,7 +133,7 @@ priv fn sites_table(mut v: web.View<web.Empty>, p: SitesPage) {
     v.div(class: "found") { v => found_sites(mut v, p, found, gone) }
 }
 
-priv fn found_sites(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem>, gone: u64) {
+priv fn found_sites(mut v: web.View<()>, p: SitesPage, found: Vec<SiteItem>, gone: u64) {
     let s = p.sift
     if found.is_empty() {
         v.div(class: "vacant") { v =>
@@ -161,7 +161,7 @@ priv fn found_sites(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteIte
     }
 }
 
-priv fn rest_of(mut v: web.View<web.Empty>, s: Sift, found: u64, shown: u64, gone: u64) {
+priv fn rest_of(mut v: web.View<()>, s: Sift, found: u64, shown: u64, gone: u64) {
     if shown < found {
         v.p(class: "rest-of") { v => v.link(address("/settings", [("q", s.q.clone()), ("tag", s.tag.clone()), ("mode", s.mode.clone()), ("state", s.state.clone()), ("to", s.to.clone()), ("all", "1")]), class: "all-of") { v => v.text("Show all $found sites") } }
     } else if gone > 0 && !s.is_on() {
@@ -169,7 +169,7 @@ priv fn rest_of(mut v: web.View<web.Empty>, s: Sift, found: u64, shown: u64, gon
     }
 }
 
-priv fn sites_rows(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem>, shown: u64) {
+priv fn sites_rows(mut v: web.View<()>, p: SitesPage, found: Vec<SiteItem>, shown: u64) {
     let picked: Set<str> = Set.new()
     for slug in p.picked { let _ = picked.insert(slug.clone()) }
     v.el("table", class: if p.picks() { "listed ticked" } else { "listed" }) { v =>
@@ -182,7 +182,7 @@ priv fn sites_rows(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem
 }
 
 /// What to do with the ticked sites. It stays at the edge of the window while the list goes on below it.
-priv fn many_bar(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem>, far: u64) {
+priv fn many_bar(mut v: web.View<()>, p: SitesPage, found: Vec<SiteItem>, far: u64) {
     let ticked = [x.site.slug.clone() for x in found if p.picked.contains(x.site.slug)].len()
     v.div(class: "many") { v =>
         v.div(class: "tick") { v =>
@@ -212,7 +212,7 @@ priv fn many_bar(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem>,
     }
 }
 
-priv fn site_item(mut v: web.View<web.Empty>, x: SiteItem, p: SitesPage, picked: bool) {
+priv fn site_item(mut v: web.View<()>, x: SiteItem, p: SitesPage, picked: bool) {
     let now = p.now
     v.el("tr") { v =>
         if p.picks() {
@@ -257,7 +257,7 @@ priv fn tag_counts(items: Vec<SiteItem>) -> Vec<(str, u64)> {
 }
 
 /// The server in five words. Each one leads to more about it.
-priv fn glance(mut v: web.View<web.Empty>, g: ServerState, p: SitesPage) {
+priv fn glance(mut v: web.View<()>, g: ServerState, p: SitesPage) {
     let live = [x.clone() for x in p.items if !x.site.archived]
     let stopped = [x.site.slug.clone() for x in live if x.stopped].len()
     let waiting = [x.site.slug.clone() for x in live if x.last is .None].len()

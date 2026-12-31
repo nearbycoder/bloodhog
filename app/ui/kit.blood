@@ -50,7 +50,7 @@ pub fn sentence(s: str) -> str {
 }
 
 /// A whole page.
-pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+pub fn page(f: Frame, title: str, body: (mut web.View<()>) -> ()) -> Vec<u8> {
     document(f, title) { v =>
         v.link("#main", class: "skip") { v => v.text("Skip to the content") }
         v.header(class: "top") { v =>
@@ -66,7 +66,7 @@ pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<
                     menu(mut v, "/settings", "Settings", f.here == "settings")
                 }
                 let src = f.module()
-                v.island(find_part().with(f.find()), src: src, class: "jump-box")
+                v.mount(find_part().with(f.find()), src: src, class: "jump-box")
                 v.el("form", class: "who") { v =>
                     v.attr("method", "post")
                     v.attr("action", "/logout")
@@ -75,30 +75,30 @@ pub fn page(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<
                 }
             }
         }
-        v.main_el(id: "main") { v => body(mut v) }
+        v.main(id: "main") { v => body(mut v) }
     }
 }
 
 /// The head that every page has, and any body.
-priv fn document(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+priv fn document(f: Frame, title: str, body: (mut web.View<()>) -> ()) -> Vec<u8> {
     let full = "$title · bloodhog"
-    let styles = "${f.assets}/style.css"
+    let styles: Vec<str> = ["${f.assets}/style.css"]
     let icon = "${f.assets}/icon.svg"
-    let more: Vec<web.Tag> = [
-        web.Tag.meta("color-scheme", "light dark"),
-        web.Tag.meta("referrer", "same-origin"),
-        web.Tag.script("${f.assets}/blood-boot.min.js"),
-        web.Tag.script("${f.assets}/blood-tap.min.js"),
+    let more: Vec<web.Head.Tag> = [
+        web.Head.Tag.meta("color-scheme", "light dark"),
+        web.Head.Tag.meta("referrer", "same-origin"),
+        web.Head.Tag.script("${f.assets}/blood-boot.min.js"),
+        web.Head.Tag.script("${f.assets}/blood-tap.min.js"),
     ]
     // Before the page is drawn, so that it never shows its top first.
-    if f.picks is .Some(_) { more.push(web.Tag.script("${f.assets}/stay.js").attr("blocking", "render")) }
+    if f.picks is .Some(_) { more.push(web.Head.Tag.script("${f.assets}/stay.js").attr("blocking", "render")) }
     web.page_bytes(web.Head { title: full, styles, icon, noindex: true, more }) { v => body(mut v) }
 }
 
 /// The logo: a hog whose head is a drop of blood.
 priv const MARK: str = "<svg viewBox=\"0 0 64 64\" aria-hidden=\"true\"><path fill=\"#d8263f\" d=\"M32 2.5C34.5 10 40.5 14.8 46 19.8C49.3 16.6 54 14.6 59.2 14.6C60.3 14.6 61 15.6 60.7 16.7C59.3 23.3 57 28.3 53.3 31.8C54.7 35 55.4 38.4 55.4 41.8C55.4 53.3 45.2 61.5 32 61.5S8.6 53.3 8.6 41.8C8.6 38.4 9.3 35 10.7 31.8C7 28.3 4.7 23.3 3.3 16.7C3 15.6 3.7 14.6 4.8 14.6C10 14.6 14.7 16.6 18 19.8C23.5 14.8 29.5 10 32 2.5Z\"/><path fill=\"#fcfdfc\" d=\"M17.3 25.6L26.3 29.8A4.7 4.7 0 0 1 17.3 25.6ZM46.7 25.6L37.7 29.8A4.7 4.7 0 0 0 46.7 25.6ZM25.5 35H38.5A10 10 0 0 1 38.5 55H25.5A10 10 0 0 1 25.5 35Z\"/><path fill=\"#17201e\" d=\"M23 42.6a2.6 2.6 0 0 1 5.2 0v4.8a2.6 2.6 0 0 1-5.2 0ZM35.8 42.6a2.6 2.6 0 0 1 5.2 0v4.8a2.6 2.6 0 0 1-5.2 0Z\"/></svg>"
 
-priv fn menu(mut v: web.View<web.Empty>, href: str, text: str, on: bool) {
+priv fn menu(mut v: web.View<()>, href: str, text: str, on: bool) {
     v.link(href, class: if on { "on" } else { "" }) { v =>
         if on { v.attr("aria-current", "page") }
         v.text(text)
@@ -106,7 +106,7 @@ priv fn menu(mut v: web.View<web.Empty>, href: str, text: str, on: bool) {
 }
 
 /// Title, what it is about, and what can be done, in one row.
-priv fn heading(mut v: web.View<web.Empty>, title: str, sub: str, side: (mut web.View<web.Empty>) -> ()) {
+priv fn heading(mut v: web.View<()>, title: str, sub: str, side: (mut web.View<()>) -> ()) {
     v.div(class: "head") { v =>
         v.div { v =>
             v.h1 { v => v.text(title) }
@@ -116,7 +116,7 @@ priv fn heading(mut v: web.View<web.Empty>, title: str, sub: str, side: (mut web
     }
 }
 
-priv fn notice(mut v: web.View<web.Empty>, n: Option<Note>) {
+priv fn notice(mut v: web.View<()>, n: Option<Note>) {
     let .Some(x) = n else { return }
     v.div(class: if x.good { "note good" } else { "note bad" }, role: if x.good { "status" } else { "alert" }) { v =>
         v.p { v =>
@@ -127,12 +127,12 @@ priv fn notice(mut v: web.View<web.Empty>, n: Option<Note>) {
 }
 
 /// Text of a kind, such as `say(mut v, "small", "", "12 sites")`.
-priv fn say(mut v: web.View<web.Empty>, tag: str, class: str, text: str) { v.el(tag, class: class) { v => v.text(text) } }
+priv fn say(mut v: web.View<()>, tag: str, class: str, text: str) { v.el(tag, class: class) { v => v.text(text) } }
 
 /// A way to somewhere else that looks like a button.
-priv fn go(mut v: web.View<web.Empty>, href: str, text: str, class: str = "button") { v.link(href, class: class) { v => v.text(text) } }
+priv fn go(mut v: web.View<()>, href: str, text: str, class: str = "button") { v.link(href, class: class) { v => v.text(text) } }
 
-priv fn panel(mut v: web.View<web.Empty>, title: str, class: str, body: (mut web.View<web.Empty>) -> ()) {
+priv fn panel(mut v: web.View<()>, title: str, class: str, body: (mut web.View<()>) -> ()) {
     let all = "panel $class"
     v.section(class: all, label: title) { v =>
         v.h2 { v => v.text(title) }
@@ -141,7 +141,7 @@ priv fn panel(mut v: web.View<web.Empty>, title: str, class: str, body: (mut web
 }
 
 /// Nothing to show, and why.
-priv fn nothing(mut v: web.View<web.Empty>, text: str, more: str = "") {
+priv fn nothing(mut v: web.View<()>, text: str, more: str = "") {
     v.div(class: "none") { v =>
         v.p { v => v.text(text) }
         if !more.is_empty() { v.p(class: "sub") { v => v.text(more) } }
@@ -149,7 +149,7 @@ priv fn nothing(mut v: web.View<web.Empty>, text: str, more: str = "") {
 }
 
 /// A report that failed keeps its place, so the others stay where they are.
-priv fn failed(mut v: web.View<web.Empty>, e: core.Error) {
+priv fn failed(mut v: web.View<()>, e: core.Error) {
     v.div(class: "none bad", role: "alert") { v =>
         v.p { v => v.text(sentence(e.message)) }
         v.p(class: "sub") { v => v.text(sentence(e.fix)) }
@@ -157,7 +157,7 @@ priv fn failed(mut v: web.View<web.Empty>, e: core.Error) {
 }
 
 /// Text that is meant to be copied, with a button that does it.
-priv fn copyable(mut v: web.View<web.Empty>, text: str, name: str) {
+priv fn copyable(mut v: web.View<()>, text: str, name: str) {
     v.div(class: "copy") { v =>
         v.pre(tab: .Yes, label: name, role: "region") { v => v.code { v => v.text(text) } }
         v.el("button", class: "small") { v =>
@@ -194,7 +194,7 @@ priv struct Input {
 }
 
 /// The label holds its field, so a form can be on a page several times.
-priv fn input(mut v: web.View<web.Empty>, name: str, label: str, value: str, o: Input = Input {}) {
+priv fn input(mut v: web.View<()>, name: str, label: str, value: str, o: Input = Input {}) {
     let hint = "h-$name"
     v.div(class: "field") { v =>
         v.label { v =>
@@ -216,7 +216,7 @@ priv fn input(mut v: web.View<web.Empty>, name: str, label: str, value: str, o: 
 }
 
 /// The domains of a site. Each opens the site in a new tab, so that the numbers stay.
-priv fn domains(mut v: web.View<web.Empty>, all: Vec<core.Domain>) {
+priv fn domains(mut v: web.View<()>, all: Vec<core.Domain>) {
     for i in 0..all.len() {
         if i > 0 { v.text(", ") }
         match all[i].address() {
@@ -232,7 +232,7 @@ priv fn domains(mut v: web.View<web.Empty>, all: Vec<core.Domain>) {
 }
 
 /// `options` are value and text.
-priv fn select(mut v: web.View<web.Empty>, name: str, label: str, value: str, options: [(str, str)], help: str = "") {
+priv fn select(mut v: web.View<()>, name: str, label: str, value: str, options: [(str, str)], help: str = "") {
     v.div(class: "field") { v =>
         v.label { v =>
             v.span { v => v.text(label) }
@@ -251,7 +251,7 @@ priv fn select(mut v: web.View<web.Empty>, name: str, label: str, value: str, op
     }
 }
 
-priv fn hidden(mut v: web.View<web.Empty>, name: str, value: str) {
+priv fn hidden(mut v: web.View<()>, name: str, value: str) {
     v.el("input") { v =>
         v.attr("type", "hidden")
         v.attr("name", name)
@@ -260,7 +260,7 @@ priv fn hidden(mut v: web.View<web.Empty>, name: str, value: str) {
 }
 
 /// A form that changes something.
-priv fn act(mut v: web.View<web.Empty>, to: str, what: str, class: str, body: (mut web.View<web.Empty>) -> ()) {
+priv fn act(mut v: web.View<()>, to: str, what: str, class: str, body: (mut web.View<()>) -> ()) {
     v.el("form", class: class) { v =>
         v.attr("method", "post")
         v.attr("action", to)
@@ -270,7 +270,7 @@ priv fn act(mut v: web.View<web.Empty>, to: str, what: str, class: str, body: (m
 }
 
 /// A form whose answers become part of the address.
-priv fn ask(mut v: web.View<web.Empty>, to: str, class: str, body: (mut web.View<web.Empty>) -> ()) {
+priv fn ask(mut v: web.View<()>, to: str, class: str, body: (mut web.View<()>) -> ()) {
     v.el("form", class: class) { v =>
         v.attr("method", "get")
         v.attr("action", to)

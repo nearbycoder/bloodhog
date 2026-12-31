@@ -9,8 +9,9 @@ Package {
         Dep { name: "ops", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "ui" }
         Dep { name: "assets" }
-        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "84b98590412bd3a321cf437b4eb7f6838eec04ff", path: "pkg/web" } }
+        Dep { name: "web", source: .Git { url: "https://github.com/anomalyco/blood-web.git", rev: "e93683628cf707a47264ca13e3ffe94f2727557e", path: "pkg/web" } }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "ratelimit", source: .Blood }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }

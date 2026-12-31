@@ -91,7 +91,7 @@ pub fn Bunch.title(b: Bunch) -> str { if b.is_tag { "Tag: ${b.name}" } else { b.
 priv const TAGS_SHOWN: u64 = 3
 
 /// The sets as buttons that put their sites on the chart in place of those that are there.
-priv fn bunch_row(mut v: web.View<web.Empty>, s: Scene) {
+priv fn bunch_row(mut v: web.View<()>, s: Scene) {
     let all = s.bunches()
     if all.is_empty() { return }
     let tags = [b.clone() for b in all if b.is_tag]
@@ -110,7 +110,7 @@ priv fn bunch_row(mut v: web.View<web.Empty>, s: Scene) {
     }
 }
 
-priv fn bunch_link(mut v: web.View<web.Empty>, s: Scene, b: Bunch, class: str) {
+priv fn bunch_link(mut v: web.View<()>, s: Scene, b: Bunch, class: str) {
     let slugs = s.slugs_of(b.sites)
     let on = s.picks.is_same(slugs)
     let all = if on { "$class on" } else { class.clone() }
@@ -131,7 +131,7 @@ priv const TO_TICK: u64 = 12
 priv const CARDS: u64 = 8
 priv const COMPANY: u64 = 6
 
-priv fn empty_page(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+priv fn empty_page(mut v: web.View<()>, f: Frame, s: Scene) {
     let busy = busy_sites(s.board)
     let few = if busy.len() > 1 { busy } else { s.board.ranked(crowd_metric(s.board)) }
     v.section(class: "panel wide start", label: "Pick the sites") { v =>
@@ -170,12 +170,12 @@ priv fn empty_page(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
         }
         // Without a table: it would have a column for every site. The numbers are a click away.
         let src = f.module()
-        v.island(many_part().with(ManyProps.of(lines)), src: src)
+        v.mount(many_part().with(ManyProps.of(lines)), src: src)
     }
 }
 
 /// Sites with a box each. Pointing at one brings out its line on the page.
-priv fn offers(mut v: web.View<web.Empty>, s: Scene, sites: Vec<u64>) {
+priv fn offers(mut v: web.View<()>, s: Scene, sites: Vec<u64>) {
     v.ul(class: "offers") { v =>
         for i in sites {
             if s.toggle(i).is_empty() { continue }
@@ -192,7 +192,7 @@ priv fn offers(mut v: web.View<web.Empty>, s: Scene, sites: Vec<u64>) {
 }
 
 /// A set with its lines, and every name in the colour of its line.
-priv fn bunch_card(mut v: web.View<web.Empty>, s: Scene, b: Bunch) {
+priv fn bunch_card(mut v: web.View<()>, s: Scene, b: Bunch) {
     let picks = s.picks.use(s.slugs_of(b.sites))
     let weeks = s.board.has_weeks()
     let lines: Vec<charts.Mini> = []
@@ -218,7 +218,7 @@ priv fn bunch_card(mut v: web.View<web.Empty>, s: Scene, b: Bunch) {
 }
 
 /// One site alone has nothing to stand against: others with a tag of its own first, then the largest.
-priv fn company(mut v: web.View<web.Empty>, s: Scene) {
+priv fn company(mut v: web.View<()>, s: Scene) {
     let picked = s.picked()
     if picked.len() != 1 { return }
     let tags = s.board.sites[picked[0]].site.tags

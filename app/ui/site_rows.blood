@@ -115,7 +115,7 @@ pub fn site_rows_page(f: Frame, r: Rail, s: SiteRows) -> Vec<u8> {
 }
 
 /// Its address, and the newest event or what is wrong with it.
-priv fn site_facts_line(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn site_facts_line(mut v: web.View<()>, s: SiteRows) {
     if !s.site.domains.is_empty() { v.span { v => domains(mut v, [s.site.domains[0].clone()]) } }
     v.span(class: "state") { v =>
         if s.site.archived {
@@ -138,20 +138,20 @@ priv fn site_facts_line(mut v: web.View<web.Empty>, s: SiteRows) {
 }
 
 /// One row, one field, one button.
-priv fn one(mut v: web.View<web.Empty>, s: SiteRows, r: Opt, label: str, set: str, o: Entry, value: (mut web.View<web.Empty>) -> ()) {
+priv fn one(mut v: web.View<()>, s: SiteRows, r: Opt, label: str, set: str, o: Entry, value: (mut web.View<()>) -> ()) {
     row_if(mut v, s.may_edit, s.at, r, value) { v =>
         row_form(mut v, s.at, r.id, s.to(), r.id) { v => line(mut v, "Save") { v => entry(mut v, s.at, r.id, r.id, label, set, o) } }
     }
 }
 
-priv fn or_none(mut v: web.View<web.Empty>, text: str, none: str = "None") { if text.is_empty() { say(mut v, "span", "soft", none) } else { v.text(text) } }
+priv fn or_none(mut v: web.View<()>, text: str, none: str = "None") { if text.is_empty() { say(mut v, "span", "soft", none) } else { v.text(text) } }
 
-priv fn tag_list(mut v: web.View<web.Empty>, tags: Vec<str>) {
+priv fn tag_list(mut v: web.View<()>, tags: Vec<str>) {
     if tags.is_empty() { say(mut v, "span", "soft", "None") }
     for t in tags { say(mut v, "span", "tg", t) }
 }
 
-priv fn general(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn general(mut v: web.View<()>, s: SiteRows) {
     let domains = std.text.join([d.text() for d in s.site.domains], ", ")
     sec(mut v, "general", "General", "") { v =>
         one(mut v, s, Opt { id: "name", name: "Name", help: "Shown in lists and charts." }, "Name", s.site.name, Entry { quiet: true, needed: true }) { v => v.text(s.site.name) }
@@ -175,7 +175,7 @@ priv fn general(mut v: web.View<web.Empty>, s: SiteRows) {
     }
 }
 
-priv fn visitors(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn visitors(mut v: web.View<()>, s: SiteRows) {
     let mode = s.mode(.Prod)
     sec(mut v, "visitors", "Visitors and privacy", "") { v =>
         row_if(mut v, s.may_edit, s.at, Opt { id: "mode", name: "Telling visitors apart", help: "What each way means for your numbers, for the browser and for a consent banner.", full: true }, { v =>
@@ -204,7 +204,7 @@ priv fn visitors(mut v: web.View<web.Empty>, s: SiteRows) {
 priv fn kept_text(days: u32) -> str { if days == 0 { "Never" } else { "After ${core.plural(days.to_u64(), "day")}" } }
 
 /// A shorter time that takes events away asks first, with their number.
-priv fn keep_row(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn keep_row(mut v: web.View<()>, s: SiteRows) {
     let keep = s.keep()
     row_if(mut v, s.may_edit, s.at, Opt { id: "keep", name: "Delete old events", help: "Whole months are deleted for good, once their last day is this old." }, { v => v.text(kept_text(keep)) }) { v =>
         row_form(mut v, s.at, "keep", s.to(), "keep") { v =>
@@ -214,9 +214,9 @@ priv fn keep_row(mut v: web.View<web.Empty>, s: SiteRows) {
     }
 }
 
-priv fn keep_entry(mut v: web.View<web.Empty>, s: SiteRows, row: str, keep: u32) { entry(mut v, s.at, row, "keep", if row == "keep" { "After this many days" } else { "Delete events after this many days" }, if keep == 0 { "" } else { "$keep" }, Entry { kind: "number", more: "empty is never", place: "never", size: if row == "keep" { "m" } else { "" } }) }
+priv fn keep_entry(mut v: web.View<()>, s: SiteRows, row: str, keep: u32) { entry(mut v, s.at, row, "keep", if row == "keep" { "After this many days" } else { "Delete events after this many days" }, if keep == 0 { "" } else { "$keep" }, Entry { kind: "number", more: "empty is never", place: "never", size: if row == "keep" { "m" } else { "" } }) }
 
-priv fn keep_question(mut v: web.View<web.Empty>, s: SiteRows, row: str, c: Confirm) {
+priv fn keep_question(mut v: web.View<()>, s: SiteRows, row: str, c: Confirm) {
     let days = s.at.typed.get("keep") ?? ""
     quest(mut v, true, "Delete events older than $days days?", c.points, true) { v =>
         for name in ["keep", "id_mode"] { if s.at.typed.get(name) is .Some(x) { hidden(mut v, name, x) } }
@@ -229,7 +229,7 @@ priv fn keep_question(mut v: web.View<web.Empty>, s: SiteRows, row: str, c: Conf
 }
 
 /// Test events of one environment: both of its settings in one form.
-priv fn env_row(mut v: web.View<web.Empty>, s: SiteRows, env: core.Env) {
+priv fn env_row(mut v: web.View<()>, s: SiteRows, env: core.Env) {
     let id = "env-${core.wire_name(env)}"
     let (mode, keep) = (s.mode(env), s.keep(env))
     let kept = if keep == 0 { "Events are kept" } else { "Events are deleted after ${core.plural(keep.to_u64(), "day")}" }
@@ -250,7 +250,7 @@ priv fn env_row(mut v: web.View<web.Empty>, s: SiteRows, env: core.Env) {
 
 priv const LINKED_HELP: str = "Somebody who uses two of your sites counts twice. Linked, they are one person in reports about both."
 
-priv fn link_row(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn link_row(mut v: web.View<()>, s: SiteRows) {
     let k = s.links
     row_if(mut v, k.may, s.at, Opt { id: "linked", name: "Linked sites", help: LINKED_HELP }, { v =>
         if k.linked.is_empty() && k.hidden == 0 { or_none(mut v, "", "None") }
@@ -281,7 +281,7 @@ priv fn link_row(mut v: web.View<web.Empty>, s: SiteRows) {
     }
 }
 
-priv fn linked_list(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn linked_list(mut v: web.View<()>, s: SiteRows) {
     v.ul(class: "linked") { v =>
         for (slug, name) in s.links.linked {
             v.li { v =>
@@ -306,7 +306,7 @@ priv fn lower_first(s: str) -> str {
     "${std.text.ascii_lower_str(first)}$rest"
 }
 
-priv fn goal_rows(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn goal_rows(mut v: web.View<()>, s: SiteRows) {
     let to = s.to()
     sec(mut v, "goals", "Goals", "Events and links with a name that every report knows.") { v =>
         if (try core.Goal.parse(s.removed)) is .Ok(g) && !s.site.goals.any({ x => x.name == g.name }) && s.may_edit { put_back(mut v, to, g) }
@@ -327,7 +327,7 @@ priv fn goal_rows(mut v: web.View<web.Empty>, s: SiteRows) {
     }
 }
 
-priv fn put_back(mut v: web.View<web.Empty>, to: str, g: core.Goal) {
+priv fn put_back(mut v: web.View<()>, to: str, g: core.Goal) {
     act(mut v, "$to#add-goal", "goal", "pad back") { v =>
         hidden(mut v, "row", "add-goal")
         hidden(mut v, "goal", g.name)
@@ -340,7 +340,7 @@ priv fn put_back(mut v: web.View<web.Empty>, to: str, g: core.Goal) {
     }
 }
 
-priv fn goal_row(mut v: web.View<web.Empty>, s: SiteRows, g: core.Goal) {
+priv fn goal_row(mut v: web.View<()>, s: SiteRows, g: core.Goal) {
     let main = g.name == core.MAIN_GOAL
     let id = "goal-${g.name}"
     let name = "@${g.name}"
@@ -363,7 +363,7 @@ priv fn goal_row(mut v: web.View<web.Empty>, s: SiteRows, g: core.Goal) {
 }
 
 /// Save keeps the goal, Test only says what it would count.
-priv fn goal_form(mut v: web.View<web.Empty>, s: SiteRows, id: str, g: Option<core.Goal>) {
+priv fn goal_form(mut v: web.View<()>, s: SiteRows, id: str, g: Option<core.Goal>) {
     let (name, rule) = match g { .Some(x) => (x.name.clone(), goal_rule(x)), .None => ("", "") }
     row_form(mut v, s.at, id, s.to(), "goal") { v =>
         if !name.is_empty() { hidden(mut v, "old", name) }
@@ -388,7 +388,7 @@ priv fn goal_form(mut v: web.View<web.Empty>, s: SiteRows, id: str, g: Option<co
     }
 }
 
-priv fn end_rows(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn end_rows(mut v: web.View<()>, s: SiteRows) {
     if !s.may_delete { return }
     let to = s.to()
     sec(mut v, "end", "Archive or delete", "") { v =>
@@ -413,7 +413,7 @@ priv fn end_rows(mut v: web.View<web.Empty>, s: SiteRows) {
     }
 }
 
-priv fn delete_form(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn delete_form(mut v: web.View<()>, s: SiteRows) {
     row_form(mut v, s.at, "delete", s.to(), "delete") { v =>
         let .Some(c) = s.asks("delete") else {
             aside(mut v, "The next step says how many events go. To hide the site and keep its data, archive it.")

@@ -11,13 +11,13 @@ priv struct ManyOptions {
 
 /// A plot of many sites with everything that belongs to it: the names below it on a phone, and its numbers as a table.
 /// `none` is said when there is nothing to draw.
-priv fn many_chart(mut v: web.View<web.Empty>, f: Frame, m: charts.Many, none: str, o: ManyOptions = ManyOptions {}) {
+priv fn many_chart(mut v: web.View<()>, f: Frame, m: charts.Many, none: str, o: ManyOptions = ManyOptions {}) {
     if m.is_empty() {
         nothing(mut v, none)
         return
     }
     let src = f.module()
-    v.island(many_part().with(ManyProps.of(m, o.main)), src: src)
+    v.mount(many_part().with(ManyProps.of(m, o.main)), src: src)
     if o.strips is .Some(days) { markup(mut v, "rows-of-days", days.strips()) }
     markup(mut v, if o.strips is .Some(_) { "below striped" } else { "below" }, m.legend())
     v.el("details", class: "twin") { v =>
@@ -33,7 +33,7 @@ priv fn first_column(m: charts.Many) -> str {
 }
 
 /// A box that puts site `i` on the chart or takes it off. In the site's colour when it is on.
-priv fn pick_box(mut v: web.View<web.Empty>, s: Scene, i: u64) {
+priv fn pick_box(mut v: web.View<()>, s: Scene, i: u64) {
     let name = s.board.sites[i].site.name
     let to = s.toggle(i)
     if to.is_empty() {
@@ -45,7 +45,7 @@ priv fn pick_box(mut v: web.View<web.Empty>, s: Scene, i: u64) {
 }
 
 /// How a number moved, with a colour and an arrow, and in words for who sees neither.
-priv fn delta(mut v: web.View<web.Empty>, d: Delta) {
+priv fn delta(mut v: web.View<()>, d: Delta) {
     if d.text.is_empty() { return }
     v.span(class: if d.way > 0 { "chg up" } else if d.way < 0 { "chg down" } else { "chg" }) { v =>
         if d.way != 0 && d.text != "new" { say(mut v, "span", "sr", if d.way > 0 { "up " } else { "down " }) }
@@ -54,7 +54,7 @@ priv fn delta(mut v: web.View<web.Empty>, d: Delta) {
 }
 
 /// The numbers over all sites. Each is a link that makes the page show it.
-priv fn metric_tabs(mut v: web.View<web.Empty>, s: Scene) {
+priv fn metric_tabs(mut v: web.View<()>, s: Scene) {
     v.nav(class: "metrics", label: "What the page shows") { v =>
         for m in [core.Metric.Visitors, core.Metric.Views, core.Metric.Conversions, core.Metric.Rate] {
             if s.board.of_range(m) is .None { continue }
@@ -69,9 +69,9 @@ priv fn metric_tabs(mut v: web.View<web.Empty>, s: Scene) {
 }
 
 /// Answers to one question side by side. A line runs below them until the next page is there.
-priv fn segments(mut v: web.View<web.Empty>, f: Frame, label: str, choices: Vec<Choice>) {
+priv fn segments(mut v: web.View<()>, f: Frame, label: str, choices: Vec<Choice>) {
     let src = f.module()
-    v.island(busy_part().with(BusyProps { label: label.clone(), choices: choices.clone() }), src: src)
+    v.mount(busy_part().with(BusyProps { label: label.clone(), choices: choices.clone() }), src: src)
 }
 
 /// Whether lines are days or averages. Empty where there are too few days for an average.
@@ -84,7 +84,7 @@ pub fn Scene.smoothing(s: Scene) -> Vec<Choice> {
 }
 
 /// The picked sites with their colours. The name leads to the site and the cross takes it off the chart.
-priv fn pick_chips(mut v: web.View<web.Empty>, s: Scene) {
+priv fn pick_chips(mut v: web.View<()>, s: Scene) {
     v.ul(class: "picks") { v =>
         for i in s.picked() {
             let x = s.board.sites[i].site

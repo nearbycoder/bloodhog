@@ -5,7 +5,7 @@
 # to another Blood, change `toolchain` in workspace.blood and this hash in the same commit:
 #   curl -fsSL https://github.com/anomalyco/blood/releases/download/vX.Y.Z/SHA256SUMS.txt | sha256sum
 set -eu
-LIST_SHA256=52d9e93dadad7a858957e3ec37fc831cbd6251f8b777c04eb5026dcd41285f61
+LIST_SHA256=4aeba791cf32f29ca111e3b9774d04d0cbb91a7f79244fd4e271384c8a890150
 
 to=${1:?name the folder to install into}
 version=$(sed -n 's/.*toolchain: *"\([0-9.]*\)".*/\1/p' "$(dirname "$0")/../workspace.blood")

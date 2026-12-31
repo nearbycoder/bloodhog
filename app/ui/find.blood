@@ -71,6 +71,8 @@ priv struct FindState {
     got: u8 = 0
     /// The row that Enter takes.
     at: u64 = 0
+    names: Option<web.RequestId> = .None
+    numbers: Option<web.RequestId> = .None
 }
 
 @derive(Eq, Show)
@@ -91,7 +93,7 @@ priv fn FindProps.is_full(p: FindProps) -> bool { !p.picks.is_empty() && p.put.i
 /// Whether the box of site `slug` does something: it takes the site off the chart, or puts it on.
 priv fn FindProps.may_pick(p: FindProps, slug: str) -> bool { !p.picks.is_empty() && (!p.put.is_empty() || p.picked.any({ k => k.slug == slug })) }
 
-pub fn find_part() -> web.Part<FindState, FindMsg, FindProps> { web.Part.from("find", find_init, find_draw, find_on) }
+pub fn find_part() -> web.App<FindState, FindMsg, FindProps> { web.App.from("find", find_init, find_draw, find_on).listen(find_listen) }
 
 priv fn find_init(move p: FindProps) -> FindState { FindState { p: move p } }
 
@@ -115,14 +117,14 @@ priv fn find_on(mut s: FindState, move m: FindMsg, mut c: web.Cmds<FindMsg>) {
             let n = std.num.min(find_all(s).len(), FOUND_ROWS)
             if n > 0 { s.at = ((s.at + n).to_i64() + by).to_u64() % n }
             // Tab can have left the field for the box of the row that was chosen.
-            c.focus(c.child_id("q"))
+            c.focus(web.Id.root().child("q"))
         }
         .Over(i) => { if s.at == i { c.skip_draw() } else { s.at = i } }
         .Names(text) => {
             s.sites = read_names(text)
             s.settings = read_settings(text)
             s.got = 2
-            c.fetch("numbers", "/ui/find?numbers=1")
+            s.numbers = .Some(c.fetch(web.Request.get("/ui/find?numbers=1")))
         }
         .Numbers(text) => {
             let chosen = find_all(s)
@@ -136,11 +138,11 @@ priv fn find_on(mut s: FindState, move m: FindMsg, mut c: web.Cmds<FindMsg>) {
 }
 
 priv fn find_open(mut s: FindState, mut c: web.Cmds<FindMsg>) {
-    if !s.open { c.focus(c.child_id("q")) }
+    if !s.open { c.focus(web.Id.root().child("q")) }
     s.open = true
     if s.got == 0 || s.got == 3 {
         s.got = 1
-        c.fetch("names", "/ui/find")
+        s.names = .Some(c.fetch(web.Request.get("/ui/find")))
     }
 }
 
@@ -375,15 +377,13 @@ priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
     let p = s.p
     let found = if s.open { find_all(s) } else { [] }
     let rows = std.num.min(found.len(), FOUND_ROWS)
-    if !p.adds { page_keys(mut v) }
-    if s.open { list_keys(mut v) }
     if s.open { v.div(class: "jump-back") { v => v.on_click(.Close) } }
     let kind = if p.adds { "adds" } else { "goes" }
     let class = if s.open { "jump shown $kind" } else { "jump $kind" }
     v.el("form", class: class, role: "search") { v =>
         v.attr("method", "get")
         v.attr("action", "/go")
-        markup(mut v, "lens", LENS)
+        v.div(class: "lens") { v => v.html(web.Html.trusted(LENS)) }
         let list = "${p.name}-list"
         let boxed = s.at < rows && p.may_pick(found[s.at].site.slug)
         v.el("input", key: "q", label: p.label) { v =>
@@ -415,22 +415,27 @@ priv fn find_draw(s: FindState, mut v: web.View<FindMsg>) {
         }
         if s.open { find_list(mut v, s, found, rows) }
     }
-    v.on_fetch("names") { move r => match move r { .Ok(reply) => .Names(reply.text()), .Err(_) => .Lost } }
-    v.on_fetch("numbers") { move r => match move r { .Ok(reply) => .Numbers(reply.text()), .Err(_) => .Lost } }
+}
+
+priv fn find_listen(s: FindState, mut on: web.Subs<FindMsg>) {
+    if !s.p.adds { page_keys(mut on) }
+    if s.open { list_keys(mut on) }
+    if s.names is .Some(id) { on.response(id) { move r => match move r { .Ok(reply) => .Names(reply.text()), .Err(_) => .Lost } } }
+    if s.numbers is .Some(id) { on.response(id) { move r => match move r { .Ok(reply) => .Numbers(reply.text()), .Err(_) => .Lost } } }
 }
 
 /// The keys that work on the whole page. Some keyboards need Shift for a `/`.
-priv fn page_keys(mut v: web.View<FindMsg>) {
-    v.on_shortcut("slash", "/") { move _ => .Open }
-    v.on_shortcut("slash2", "/", web.ShortcutOptions { shift: true }) { move _ => .Open }
-    v.on_shortcut("cmd", "k", web.ShortcutOptions { meta: true, ignore_inputs: false }) { move _ => .Open }
-    v.on_shortcut("ctrl", "k", web.ShortcutOptions { ctrl: true, ignore_inputs: false }) { move _ => .Open }
+priv fn page_keys(mut on: web.Subs<FindMsg>) {
+    on.shortcut("/", .Open)
+    on.shortcut("/", .Open, web.ShortcutOptions { shift: true })
+    on.shortcut("k", .Open, web.ShortcutOptions { meta: true, ignore_inputs: false })
+    on.shortcut("k", .Open, web.ShortcutOptions { ctrl: true, ignore_inputs: false })
 }
 
-priv fn list_keys(mut v: web.View<FindMsg>) {
-    v.on_shortcut("down", "ArrowDown", web.ShortcutOptions { ignore_inputs: false, repeat: true }) { move _ => .Move(1) }
-    v.on_shortcut("up", "ArrowUp", web.ShortcutOptions { ignore_inputs: false, repeat: true }) { move _ => .Move(-1) }
-    v.on_shortcut("esc", "Escape", web.ShortcutOptions { ignore_inputs: false }) { move _ => .Close }
+priv fn list_keys(mut on: web.Subs<FindMsg>) {
+    on.shortcut("ArrowDown", .Move(1), web.ShortcutOptions { ignore_inputs: false, repeat: true })
+    on.shortcut("ArrowUp", .Move(-1), web.ShortcutOptions { ignore_inputs: false, repeat: true })
+    on.shortcut("Escape", .Close, web.ShortcutOptions { ignore_inputs: false })
 }
 
 priv fn find_list(mut v: web.View<FindMsg>, s: FindState, found: Vec<Found>, rows: u64) {
@@ -503,7 +508,7 @@ priv fn find_row(mut v: web.View<FindMsg>, s: FindState, f: Found, i: u64) {
                 say_in(mut v, "v", "Settings")
                 return
             }
-            markup(mut v, "spark", if x.line.is_empty() { "" } else { charts.mini([charts.Mini { slot: match on { .Some(k) => k.slot.to_u64(), .None => charts.INK }, values: read_values(x.line) }], false) })
+            v.div(class: "spark") { v => v.html(web.Html.trusted(if x.line.is_empty() { "" } else { charts.mini([charts.Mini { slot: match on { .Some(k) => k.slot.to_u64(), .None => charts.INK }, values: read_values(x.line) }], false) })) }
             say_in(mut v, "v", x.value)
             say_in(mut v, if x.way > 0 { "chg up" } else if x.way < 0 { "chg down" } else { "chg" }, x.delta)
         }

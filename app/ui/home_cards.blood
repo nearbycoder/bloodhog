@@ -30,7 +30,7 @@ priv fn slugs_of(s: Scene, list: Vec<Mover>) -> Vec<str> { first_slugs(s.board, 
 // ── The two plots ────────────────────────────────────────────────────────────────────────────────────
 
 /// All sites together against the time before.
-priv fn together(mut v: web.View<web.Empty>, f: Frame, s: Scene, low: bool) {
+priv fn together(mut v: web.View<()>, f: Frame, s: Scene, low: bool) {
     v.div(class: "row-head") { v =>
         v.h2 { v => v.text("${s.about()}${if s.board.sites.len() < 2 { "" } else if s.lens.tag.is_empty() { ", all sites" } else { ", all with ${s.lens.tag}" }}") }
         let how = s.smoothing()
@@ -44,7 +44,7 @@ priv fn together(mut v: web.View<web.Empty>, f: Frame, s: Scene, low: bool) {
 priv fn none_of(s: Scene) -> str { "No ${std.text.ascii_lower_str(s.label(if s.metric is .Rate { .Conversions } else { s.metric }))}" }
 
 /// A line for each site: the picked ones in colour, all others in grey. Whole sets are a click away.
-priv fn one_by_one(mut v: web.View<web.Empty>, f: Frame, s: Scene, some: Vec<u64>, moved: Moved) {
+priv fn one_by_one(mut v: web.View<()>, f: Frame, s: Scene, some: Vec<u64>, moved: Moved) {
     let n = s.picks.len()
     v.div(class: "row-head picked-head") { v =>
         v.h2 { v => v.text("One line for each site") }
@@ -65,7 +65,7 @@ priv fn one_by_one(mut v: web.View<web.Empty>, f: Frame, s: Scene, some: Vec<u64
     }
 }
 
-priv fn set_link(mut v: web.View<web.Empty>, s: Scene, text: str, slugs: Vec<str>) {
+priv fn set_link(mut v: web.View<()>, s: Scene, text: str, slugs: Vec<str>) {
     let on = s.picks.is_same(slugs)
     v.link(s.with(s.picks.use(slugs)), class: if on { "chip on" } else { "chip" }) { v =>
         if on { v.attr("aria-current", "true") }
@@ -81,7 +81,7 @@ priv const CARD_ROWS: u64 = 7
 priv const FEW_ROWS: u64 = 6
 
 /// Which sites carry the number, with their share of it.
-priv fn largest(mut v: web.View<web.Empty>, s: Scene, some: Vec<u64>) {
+priv fn largest(mut v: web.View<()>, s: Scene, some: Vec<u64>) {
     let title = if s.metric is .Rate { "Highest ${std.text.ascii_lower_str(s.label(.Rate))}" } else { "Largest sites" }
     let whole = if s.metric is .Rate { 0.0 } else { s.board.of_range(s.metric) ?? 0.0 }
     // Shares of a handful are no shares.
@@ -122,13 +122,13 @@ priv fn part_text(n: f64, of: f64) -> str {
     if x > 0.0 && x < 0.001 { "<0.1%" } else { charts.Unit.Share.full(x) }
 }
 
-priv fn site_name(mut v: web.View<web.Empty>, s: Scene, i: u64) {
+priv fn site_name(mut v: web.View<()>, s: Scene, i: u64) {
     let x = s.board.sites[i].site
     v.link(s.lens.site_href(x.slug), class: "n") { v => v.text(x.name) }
 }
 
 /// One click from a list to its comparison.
-priv fn these_link(mut v: web.View<web.Empty>, s: Scene, slugs: Vec<str>, of: u64) {
+priv fn these_link(mut v: web.View<()>, s: Scene, slugs: Vec<str>, of: u64) {
     if slugs.len() < 2 { return }
     v.link(s.with(s.picks.use(slugs), "/compare"), class: "more these") { v => v.text(if slugs.len() == of { "Compare these ${slugs.len()}" } else { "Compare the first ${slugs.len()}" }) }
 }
@@ -137,7 +137,7 @@ priv fn these_link(mut v: web.View<web.Empty>, s: Scene, slugs: Vec<str>, of: u6
 priv fn is_few(m: Moved) -> bool { m.up.len() + m.down.len() < FEW_ROWS }
 
 /// Who moved, where people come from and where they are.
-priv fn home_cards(mut v: web.View<web.Empty>, s: Scene, moved: Moved) {
+priv fn home_cards(mut v: web.View<()>, s: Scene, moved: Moved) {
     let from = s.board.sources()
     let lists = [x for x in [moved.up.len(), moved.down.len()] if x > 0].len()
     // Without the lists of sites the sources stand beside the map.
@@ -158,7 +158,7 @@ priv fn home_cards(mut v: web.View<web.Empty>, s: Scene, moved: Moved) {
 }
 
 /// Under the largest sites, where a small world leaves room.
-priv fn biggest_changes(mut v: web.View<web.Empty>, s: Scene, moved: Moved) {
+priv fn biggest_changes(mut v: web.View<()>, s: Scene, moved: Moved) {
     let all = moved.up.clone()
     for m in moved.down { all.push(m) }
     if all.is_empty() { return }
@@ -169,7 +169,7 @@ priv fn biggest_changes(mut v: web.View<web.Empty>, s: Scene, moved: Moved) {
     }
 }
 
-priv fn mover_card(mut v: web.View<web.Empty>, s: Scene, title: str, list: Vec<Mover>) {
+priv fn mover_card(mut v: web.View<()>, s: Scene, title: str, list: Vec<Mover>) {
     if list.is_empty() { return }
     let sort = std.text.ascii_lower_str(title)
     v.section(class: "panel", id: sort, label: title) { v =>
@@ -185,7 +185,7 @@ priv fn mover_card(mut v: web.View<web.Empty>, s: Scene, title: str, list: Vec<M
     }
 }
 
-priv fn mover_row(mut v: web.View<web.Empty>, s: Scene, m: Mover, line: bool) {
+priv fn mover_row(mut v: web.View<()>, s: Scene, m: Mover, line: bool) {
     v.li(class: s.mark(m.i)) { v =>
         pick_box(mut v, s, m.i)
         site_name(mut v, s, m.i)
@@ -207,7 +207,7 @@ priv fn gain_text(m: core.Metric, by: f64) -> str {
 // ── Sources and countries ────────────────────────────────────────────────────────────────────────────
 
 /// Rows of names with their number, and their share where that means something.
-priv fn origin_rows(mut v: web.View<web.Empty>, list: Vec<(str, u64)>, whole: u64, rows: u64) {
+priv fn origin_rows(mut v: web.View<()>, list: Vec<(str, u64)>, whole: u64, rows: u64) {
     v.ul(class: if whole >= FEW { "tally plain-rows" } else { "tally plain-rows bare" }) { v =>
         for k in 0..std.num.min(rows, list.len()) {
             v.li { v =>
@@ -224,7 +224,7 @@ priv fn origin_rows(mut v: web.View<web.Empty>, list: Vec<(str, u64)>, whole: u6
 priv fn counted(b: core.Board) -> str { if b.counts_people() { "Visitors" } else { "Views" } }
 
 /// `from` are the sources, and everybody they are shares of.
-priv fn source_card(mut v: web.View<web.Empty>, b: core.Board, from: (Vec<core.Origin>, u64)) {
+priv fn source_card(mut v: web.View<()>, b: core.Board, from: (Vec<core.Origin>, u64)) {
     let (list, whole) = from
     if list.is_empty() { return }
     v.section(class: "panel", id: "sources", label: "Where people come from") { v =>
@@ -240,7 +240,7 @@ priv fn source_card(mut v: web.View<web.Empty>, b: core.Board, from: (Vec<core.O
 priv const COUNTRY_ROWS: u64 = 10
 
 /// The world over all sites. Countries lead nowhere: no page shows one country of all sites.
-priv fn where_card(mut v: web.View<web.Empty>, b: core.Board) {
+priv fn where_card(mut v: web.View<()>, b: core.Board) {
     let (all, whole) = b.countries()
     if all.is_empty() { return }
     let known = [(slice_text(o.name, ""), o.visitors) for o in all if o.name is .Is(_)]

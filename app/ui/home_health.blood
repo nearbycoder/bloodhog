@@ -62,7 +62,7 @@ priv fn habit_of(days: Vec<f64>) -> (u64, u64, f64) {
 /// Sites that are named at once. The others are behind a click.
 priv const STOPPED_ROWS: u64 = 3
 
-priv fn stopped_list(mut v: web.View<web.Empty>, s: Scene, all: Vec<Stopped>, now: i64) {
+priv fn stopped_list(mut v: web.View<()>, s: Scene, all: Vec<Stopped>, now: i64) {
     if all.is_empty() { return }
     v.section(class: "stopped", label: "Sites that stopped sending") { v =>
         say(mut v, "strong", "", "${core.plural(all.len(), "site")} stopped sending")
@@ -76,7 +76,7 @@ priv fn stopped_list(mut v: web.View<web.Empty>, s: Scene, all: Vec<Stopped>, no
     }
 }
 
-priv fn stopped_row(mut v: web.View<web.Empty>, s: Scene, x: Stopped, now: i64) {
+priv fn stopped_row(mut v: web.View<()>, s: Scene, x: Stopped, now: i64) {
     let why = "It had events on ${x.active} of the ${x.of} days before."
     v.li(title: why) { v =>
         v.link(s.lens.site_href(x.site.slug)) { v => v.text(x.site.name) }

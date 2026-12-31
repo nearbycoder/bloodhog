@@ -28,7 +28,7 @@ pub struct RailSite {
 
 priv const SECTIONS: [(str, str); 6] = [("general", "General"), ("visitors", "Visitors and privacy"), ("goals", "Goals"), ("keys", "Keys"), ("install", "Install"), ("end", "Archive or delete")]
 
-pub fn settings_page(f: Frame, r: Rail, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+pub fn settings_page(f: Frame, r: Rail, title: str, body: (mut web.View<()>) -> ()) -> Vec<u8> {
     page(f, title) { v =>
         let rows = "${f.assets}/rows.js"
         v.el("script") { v =>
@@ -62,7 +62,7 @@ pub fn settings_page(f: Frame, r: Rail, title: str, body: (mut web.View<web.Empt
 priv fn here_name(here: str) -> str { match here { "account" => "Your account", "people" => "People", "server" => "Server", "find" => "Find", "trouble" => "", _ => "Sites" } }
 
 /// Looks like a field and leads to the one search there is. The script opens it in place.
-priv fn find_link(mut v: web.View<web.Empty>) {
+priv fn find_link(mut v: web.View<()>) {
     v.link("/settings/find", class: "seek") { v =>
         icon(mut v, GLASS)
         v.text("Find a setting")
@@ -73,7 +73,7 @@ priv fn find_link(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn rail_list(mut v: web.View<web.Empty>, r: Rail) {
+priv fn rail_list(mut v: web.View<()>, r: Rail) {
     v.nav(class: "steps-to", label: "Settings") { v =>
         v.ul { v =>
             v.li { v =>
@@ -100,7 +100,7 @@ priv fn rail_list(mut v: web.View<web.Empty>, r: Rail) {
     }
 }
 
-priv fn rail_link(mut v: web.View<web.Empty>, href: str, text: str, more: str, on: bool, holds: bool = false) {
+priv fn rail_link(mut v: web.View<()>, href: str, text: str, more: str, on: bool, holds: bool = false) {
     v.link(href, class: if on { "on" } else if holds { "in" } else { "" }) { v =>
         if on { v.attr("aria-current", "page") }
         v.text(text)
@@ -108,7 +108,7 @@ priv fn rail_link(mut v: web.View<web.Empty>, href: str, text: str, more: str, o
     }
 }
 
-priv fn site_links(mut v: web.View<web.Empty>, s: RailSite) {
+priv fn site_links(mut v: web.View<()>, s: RailSite) {
     let to = "/sites/${s.slug}/settings"
     v.ul { v =>
         v.li { v =>
@@ -133,7 +133,7 @@ priv fn site_links(mut v: web.View<web.Empty>, s: RailSite) {
 }
 
 /// Where the page is, its name, what is true of it now, and what can be done.
-priv fn top(mut v: web.View<web.Empty>, title: str, crumb: bool, about: (mut web.View<web.Empty>) -> (), side: (mut web.View<web.Empty>) -> ()) {
+priv fn top(mut v: web.View<()>, title: str, crumb: bool, about: (mut web.View<()>) -> (), side: (mut web.View<()>) -> ()) {
     v.div(class: "title-row") { v =>
         v.div(class: "t") { v =>
             if crumb {
@@ -151,7 +151,7 @@ priv fn top(mut v: web.View<web.Empty>, title: str, crumb: bool, about: (mut web
 }
 
 /// A message that belongs to no row.
-priv fn told(mut v: web.View<web.Empty>, n: Option<Note>) {
+priv fn told(mut v: web.View<()>, n: Option<Note>) {
     let .Some(x) = n else { return }
     v.div(class: if x.good { "tell ok" } else { "tell bad" }, role: if x.good { "status" } else { "alert" }) { v =>
         icon(mut v, if x.good { TICK } else { ALERT })

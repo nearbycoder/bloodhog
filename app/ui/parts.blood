@@ -3,24 +3,17 @@
 namespace ui
 
 /// All parts by name, for the one module that holds them.
-pub fn parts(mut b: web.Bundle) {
-    b.add(chart_part())
-    b.add(many_part())
-    b.add(find_part())
-    b.add(live_part())
-    b.add(finder_part())
-    b.add(busy_part())
+pub fn parts(mut m: web.Mounts) {
+    m.mount(chart_part())
+    m.mount(many_part())
+    m.mount(find_part())
+    m.mount(live_part())
+    m.mount(finder_part())
+    m.mount(busy_part())
 }
 
 /// Markup made on the server or by `charts`, where every text from outside was escaped.
-///
-/// Not `View.html`: inside a part its elements would not be found again when the browser takes over.
-priv fn markup<M>(mut v: web.View<M>, class: str, html: str) {
-    if v.core.is_route() { return }
-    let had = v.core.open_el("div", web.Attrs { class })
-    if v.core.is_ssr() { v.core.push_raw_html(html) } else { v.core.set_str_prop("innerHTML", html) }
-    v.core.close_el(had)
-}
+priv fn markup(mut v: web.View<()>, class: str, html: str) { v.div(class: class) { v => v.html(web.Html.trusted(html)) } }
 
 // ── A plot whose points can be picked with the pointer or the arrow keys ─────────────────────────────
 
@@ -74,7 +67,7 @@ priv fn PlotProps.plot(p: PlotProps) -> charts.Plot {
     }
 }
 
-pub fn chart_part() -> web.Part<PlotState, PlotMsg, PlotProps> { web.Part.from("chart", plot_init, plot_draw, plot_on) }
+pub fn chart_part() -> web.App<PlotState, PlotMsg, PlotProps> { web.App.from("chart", plot_init, plot_draw, plot_on) }
 
 priv fn plot_init(move p: PlotProps) -> PlotState { PlotState { plot: move p } }
 
@@ -94,7 +87,7 @@ priv fn plot_on(mut s: PlotState, move m: PlotMsg, mut c: web.Cmds<PlotMsg>) {
     if s.at == old { c.skip_draw() }
 }
 
-priv fn plot_key(k: web.KeyEv) -> Option<PlotMsg> {
+priv fn plot_key(k: web.KeyEvent) -> Option<PlotMsg> {
     if k.ctrl || k.meta || k.alt { return .None }
     // Keys that also scroll the page keep doing that.
     let far: i64 = if k.shift { 7 } else { 1 }
@@ -110,7 +103,7 @@ priv fn plot_draw(s: PlotState, mut v: web.View<PlotMsg>) {
     let p = s.plot.plot()
     let n = p.labels.len()
     v.div(class: "chart") { v =>
-        if !v.core.is_route() { v.memo(1, 1) { v => markup(mut v, "plot", p.draw()) } }
+        v.memo(1, 1) { v => v.div(class: "plot") { v => v.html(web.Html.trusted(p.draw())) } }
         let label = "Values of ${p.title}"
         v.div(class: "over", role: "slider", tab: .Yes, label: label) { v =>
             let at = s.at ?? n.saturating_sub(1)
@@ -127,10 +120,11 @@ priv fn plot_draw(s: PlotState, mut v: web.View<PlotMsg>) {
                 }
             }
         }
-        if s.at is .Some(at) && !v.core.is_route() {
+        if s.at is .Some(at) {
             let x = (charts.x_of(at, n) / 2.0 + 0.5).to_u64()
-            markup(mut v, "cursor", p.cursor(at))
-            markup(mut v, if x > 25 { "tip left x$x" } else { "tip x$x" }, p.tip(at))
+            v.div(class: "cursor") { v => v.html(web.Html.trusted(p.cursor(at))) }
+            let class = if x > 25 { "tip left x$x" } else { "tip x$x" }
+            v.div(class: class) { v => v.html(web.Html.trusted(p.tip(at))) }
         }
     }
 }
@@ -146,7 +140,7 @@ pub struct LiveProps {
 }
 
 @derive(Eq, Show, Default, web.Wire)
-priv struct LiveState { p: LiveProps, turn: u32 = 0, failed: bool = false, over: bool = false }
+priv struct LiveState { p: LiveProps, turn: u32 = 0, failed: bool = false, over: bool = false, asked: Option<web.RequestId> = .None }
 
 @derive(Eq, Show)
 priv enum LiveMsg {
@@ -160,7 +154,7 @@ priv enum LiveMsg {
 /// A panel that begins with this is final and is not asked for again.
 pub const DONE: str = "<!--done-->"
 
-pub fn live_part() -> web.Part<LiveState, LiveMsg, LiveProps> { web.Part.from("live", live_init, live_draw, live_on) }
+pub fn live_part() -> web.App<LiveState, LiveMsg, LiveProps> { web.App.from("live", live_init, live_draw, live_on).listen(live_listen) }
 
 priv fn live_init(move p: LiveProps) -> LiveState {
     let over = p.html.starts_with(DONE)
@@ -169,7 +163,7 @@ priv fn live_init(move p: LiveProps) -> LiveState {
 
 priv fn live_on(mut s: LiveState, move m: LiveMsg, mut c: web.Cmds<LiveMsg>) {
     match move m {
-        .Tick => c.fetch("live", s.p.url),
+        .Tick => s.asked = .Some(c.fetch(web.Request.get(s.p.url))),
         .Got(html) => {
             s.over = html.starts_with(DONE)
             s.p.html = html
@@ -189,12 +183,17 @@ priv fn live_on(mut s: LiveState, move m: LiveMsg, mut c: web.Cmds<LiveMsg>) {
 
 priv fn live_draw(s: LiveState, mut v: web.View<LiveMsg>) {
     v.div(class: if s.failed { "live late" } else { "live" }) { v =>
-        markup(mut v, "live-in", s.p.html)
+        v.div(class: "live-in") { v => v.html(web.Html.trusted(s.p.html)) }
         v.p(class: "live-no", role: "status") { v =>
             if s.failed { v.text(if s.over { "You are signed out. Reload the page to sign in again." } else { "No answer from the server. Trying again." }) }
         }
-        if !s.over { v.after("tick${s.turn}", std.time.seconds(s.p.every_s.to_i64()), .Tick) }
-        v.on_fetch("live") { move r => match move r {
+    }
+}
+
+priv fn live_listen(s: LiveState, mut on: web.Subs<LiveMsg>) {
+    if !s.over { on.after("tick${s.turn}", std.time.seconds(s.p.every_s.to_i64()), .Tick) }
+    if s.asked is .Some(id) {
+        on.response(id) { move r => match move r {
             .Ok(reply) => .Got(reply.text()),
             .Err(.Status(401, _)) => .Out,
             .Err(_) => .Gone,
@@ -212,7 +211,13 @@ pub struct FinderProps {
 }
 
 @derive(Eq, Show, Default, web.Wire)
-priv struct FinderState { p: FinderProps, html: str = "", asked: bool = false, failed: bool = false }
+priv struct FinderState {
+    p: FinderProps
+    html: str = ""
+    /// The newest question. An answer to an older one is for letters that are gone.
+    asked: Option<web.RequestId> = .None
+    failed: bool = false
+}
 
 @derive(Eq, Show)
 priv enum FinderMsg {
@@ -221,7 +226,7 @@ priv enum FinderMsg {
     Lost
 }
 
-pub fn finder_part() -> web.Part<FinderState, FinderMsg, FinderProps> { web.Part.from("finder", finder_init, finder_draw, finder_on) }
+pub fn finder_part() -> web.App<FinderState, FinderMsg, FinderProps> { web.App.from("finder", finder_init, finder_draw, finder_on).listen(finder_listen) }
 
 priv fn finder_init(move p: FinderProps) -> FinderState { FinderState { p: move p } }
 
@@ -229,28 +234,31 @@ priv fn finder_on(mut s: FinderState, move m: FinderMsg, mut c: web.Cmds<FinderM
     match move m {
         .Typed(text) => {
             s.p.text = text
-            s.asked = true
-            c.fetch("find", "${s.p.url}q=${url_part(s.p.text)}")
+            if s.asked is .Some(old) { c.abort(old) }
+            s.asked = .Some(c.fetch(web.Request.get("${s.p.url}q=${url_part(s.p.text)}")))
         }
         .Found(html) => {
             s.html = html
-            s.asked = false
+            s.asked = .None
             s.failed = false
         }
         .Lost => {
-            s.asked = false
+            s.asked = .None
             s.failed = true
         }
     }
 }
 
 priv fn finder_draw(s: FinderState, mut v: web.View<FinderMsg>) {
-    v.div(class: if s.asked { "finder busy" } else { "finder" }) { v =>
+    v.div(class: if s.asked is .Some(_) { "finder busy" } else { "finder" }) { v =>
         v.field("q", "Find a site", s.p.text, kind: .Search, name: "q", placeholder: "Find a site, domain or tag", autocomplete: "off") { move t => .Typed(t) }
-        v.on_fetch("find") { move r => match move r { .Ok(reply) => .Found(reply.text()), .Err(_) => .Lost } }
         if s.failed { v.p(class: "live-no", role: "status") { v => v.text("No answer from the server. Press Enter to search again.") } }
-        if !s.html.is_empty() && !v.core.is_route() { markup(mut v, "found", s.html) }
+        if !s.html.is_empty() { v.div(class: "found") { v => v.html(web.Html.trusted(s.html)) } }
     }
+}
+
+priv fn finder_listen(s: FinderState, mut on: web.Subs<FinderMsg>) {
+    if s.asked is .Some(id) { on.response(id) { move r => match move r { .Ok(reply) => .Found(reply.text()), .Err(_) => .Lost } } }
 }
 
 // ── A line that moves while the next page is on its way ──────────────────────────────────────────────
@@ -278,7 +286,7 @@ priv enum BusyMsg {
     Still
 }
 
-pub fn busy_part() -> web.Part<BusyState, BusyMsg, BusyProps> { web.Part.from("busy", busy_init, busy_draw, busy_on) }
+pub fn busy_part() -> web.App<BusyState, BusyMsg, BusyProps> { web.App.from("busy", busy_init, busy_draw, busy_on).listen(busy_listen) }
 
 priv fn busy_init(move p: BusyProps) -> BusyState { BusyState { p: move p } }
 
@@ -297,7 +305,10 @@ priv fn busy_draw(s: BusyState, mut v: web.View<BusyMsg>) {
                 v.text(c.text)
             }
         }
-        // Opened in another tab, or stopped: this page is still here.
-        if s.busy { v.after("back${s.turn}", std.time.seconds(8), .Still) }
     }
+}
+
+priv fn busy_listen(s: BusyState, mut on: web.Subs<BusyMsg>) {
+    // Opened in another tab, or stopped: this page is still here.
+    if s.busy { on.after("back${s.turn}", std.time.seconds(8), .Still) }
 }
