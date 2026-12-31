@@ -174,7 +174,7 @@ describe('only for somebody who is signed in', () => {
       assert.equal((await server.post(where, body, auth)).status, 403, where)
     }
     const tools = (await ask.clients['mcp http v1'].listTools()).tools.map(t => t.name)
-    assert.deepEqual(tools.sort(), ['events', 'overview', 'query', 'schema', 'sites', 'sites_write'])
+    assert.deepEqual(tools.sort(), ['events', 'flags', 'flags_write', 'issues', 'issues_write', 'overview', 'query', 'schema', 'sites', 'sites_write', 'sourcemaps', 'sourcemaps_write', 'trace'])
   })
 
   test('ending the other sign-ins keeps this one', async () => {

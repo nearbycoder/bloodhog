@@ -1,0 +1,172 @@
+/// A page of stack traces. Select on names, times and filters first. Only the pieces on this page
+/// then need their stack and client columns decoded. Do not load arbitrary properties or resolve ids.
+namespace engine
+
+@derive(Copy)
+priv struct TraceRow {
+    piece: u64
+    row: u64
+    ts: i64
+}
+
+/// The page cursor counts how many matching exceptions of its last millisecond have been shown.
+/// Unlike a hash of the event text, this can tell identical reports in one batch apart.
+pub fn list_traces(ask: Ask, after: core.Cursor) -> core.Traces needs { Shelf } fails { core.Error } {
+    let p = ask.plan
+    if ask.parts.len() != 1 || p.limit == 0 || p.limit > 25 {
+        fail core.Error.new(.Internal, "trace requires one site and a page of 1 to 25 occurrences", "report this")
+    }
+    let part = ask.parts[0]
+    let range = p.frame(part.zone, part.site.week_start, ask.now)?.range
+    let (end, passed) = match after {
+        .Start => (range.to, 0u64),
+        .Event { ts, seq } => (std.num.min(range.to, ts.saturating_add(1)), seq),
+        .Row(_) => fail core.Error.new(.BadCursor, "this cursor is not for traces", "leave cursor out to start again"),
+    }
+    let out = core.Traces { zone: part.zone.name.clone() }
+    if end <= range.from || (!part.names.contains(ERROR_EVENT) && !part.names.contains(core.OTHER_NAME)) { return out }
+    let r = new_reader(ask)?
+    let facts = plan_facts(p, part)?
+    // A cursor only narrows the occurrences. A visit filter must see the same full visit on every page.
+    let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
+    let scan = only_errors(part, core.Range { from: range.from, to: end }, p, facts)?
+    let all = pieces(ask, part, range.from, end)
+    let held = visits.size() + all.cap() * std.mem.size_of<Piece>()
+    spend(r, held)?
+    // At the cursor time every possible piece ties on its upper bound. Visit the newest one first.
+    all.sort_by { a, b =>
+        let x = std.num.min(a.last, end - 1)
+        let y = std.num.min(b.last, end - 1)
+        if x != y { y.cmp(x) } else { newest_piece(part, a, b) }
+    }
+    let page: Vec<TraceRow> = []
+    let skip = passed
+    for i in 0..all.len() {
+        let piece = all[i]
+        if page.len() > p.limit && piece.last < page[p.limit].ts { break }
+        select(mut r, ask, part, visits, scan, piece)?
+        if r.pick.is_empty() { continue }
+        load(mut r, ask, part, [C_TS])?
+        let times = r.lanes[lane_of(r, C_TS)].wide.view_of()
+        let taken: u64 = 0
+        for k in 0..r.pick.len() {
+            let row = r.pick[r.pick.len() - 1 - k].to_u64()
+            let time = times[row]
+            if skip > 0 && after is .Event { ts, .. } && ts == time { skip -= 1; continue }
+            if taken > p.limit { break }
+            page.push(TraceRow { piece: i, row, ts: time })
+            taken += 1
+        }
+        page.sort_by { a, b =>
+            if a.ts != b.ts { return b.ts.cmp(a.ts) }
+            if a.piece == b.piece { b.row.cmp(a.row) } else { newest_piece(part, all[a.piece], all[b.piece]) }
+        }
+        page.truncate(p.limit + 1)
+    }
+    if page.len() > p.limit {
+        page.truncate(p.limit)
+        let last = page[p.limit - 1].ts
+        let n = if after is .Event { ts, .. } && ts == last { passed } else { 0u64 }
+        for x in page { if x.ts == last { n = n.saturating_add(1) } }
+        out.next = core.Cursor.Event { ts: last, seq: n }.encode(p.tag)
+    }
+    out.items = trace_page(mut r, ask, part, all, page, held)?
+    out
+}
+
+/// As in the writer and merge, rows at the same time are ordered by arrival. The unflushed tables
+/// are later than any stored segment. Within one table, later runs have higher offsets.
+priv fn newest_piece(part: Part, a: Piece, b: Piece) -> Ordering {
+    if a.stored != b.stored { return if a.stored { .Greater } else { .Less } }
+    if a.stored { return part.segments[b.at].id.cmp(part.segments[a.at].id) }
+    if a.at != b.at { b.at.cmp(a.at) } else { b.from.cmp(a.from) }
+}
+
+/// The ids of only those properties a trace reads. Zero means the key has no column, so look for it
+/// in the overflow object if this dataset has one.
+priv fn trace_page(mut r: Reader, ask: Ask, part: Part, all: Vec<Piece>, page: Vec<TraceRow>, held: u64) -> Vec<core.Occurrence> needs { Shelf } fails { core.Error } {
+    if page.is_empty() { return [] }
+    let columns: Vec<u32> = [C_HOST, C_PATH, C_SCREEN, C_SOURCE, C_BROWSER, C_OS, C_DEVICE_TYPE, C_COUNTRY, C_RELEASE, C_PRIVACY]
+    let props: Vec<(str, u32)> = []
+    for name in core.TRACE_PROPS {
+        if (name == core.P_ERROR_REPLAY || name == core.P_ERROR_FLAGS) && (part.dataset.id_mode is .Views | .Cookieless) { continue }
+        let id = part.keys.find_index({ k => k == name }) ?? 0
+        if id == 0 && (part.keys.len() <= core.MAX_PROP_KEYS || columns.contains(C_PROPS)) { continue }
+        let column = C_PROPS + id.to_u32()
+        props.push((name.clone(), column))
+        columns.push(column)
+    }
+    if columns.contains(C_PROPS) || props.any({ p => p.0 == core.P_ERROR_FLAGS }) { columns.push(C_TRUSTED) }
+    let rows = Vec.filled<core.Occurrence>(page.len(), core.Occurrence {})
+    let used = held
+    for i in 0..page.len() {
+        if !rows[i].errors.is_empty() { continue }
+        open_piece(mut r, all[page[i].piece])?
+        load(mut r, ask, part, columns)?
+        for j in i..page.len() {
+            if page[j].piece != page[i].piece { continue }
+            rows[j] = trace_row(r, part.dataset.id_mode, props, page[j])?
+            used += 2_048 + rows[j].replay.len() * 64 + rows[j].flags.len() * 256
+            for e in rows[j].errors { used += 1_400 + e.frames.len() * 724 }
+            spend(r, used)?
+        }
+    }
+    rows
+}
+
+priv fn trace_row(r: Reader, mode: core.IdMode, props: Vec<(str, u32)>, pick: TraceRow) -> core.Occurrence fails { core.Error } {
+    let row = pick.row
+    let host = core.trace_label(lane_text(r, C_HOST, row), 253)
+    let path = core.trace_path(lane_text(r, C_PATH, row))
+    let screen = core.trace_label(lane_text(r, C_SCREEN, row), 200)
+    let source = core.Source.from_code(lane_id(r, C_SOURCE, row).to_u8()) ?? .Other
+    let privacy = core.Privacy.from_bits(lane_id(r, C_PRIVACY, row).to_u8()) ?? core.Privacy { opt_out: true }
+    let out = core.Occurrence {
+        ts: pick.ts,
+        page: if screen.is_empty() { "$host$path" } else { screen },
+        release: core.trace_release(lane_text(r, C_RELEASE, row)),
+        source: core.wire_name(source),
+        browser: core.trace_label(lane_text(r, C_BROWSER, row), 80),
+        os: core.trace_label(lane_text(r, C_OS, row), 80),
+        device: core.trace_label(lane_text(r, C_DEVICE_TYPE, row), 40),
+        country: core.trace_label(lane_text(r, C_COUNTRY, row), 2),
+    }
+    let fields = core.TraceSource { stored: true }
+    let replay = core.may_replay(mode, source, privacy)
+    let flags = core.may_trace_flags(mode, source, privacy, lane_id(r, C_TRUSTED, row) == 1)
+    for (name, column) in props {
+        let lane = r.lanes[lane_of(r, column)]
+        if column == C_PROPS {
+            let code = lane.codes[row]
+            if code != 0 && (try trace_overflow(lane.text(code.to_u64()), replay, flags, mut fields, mut out)).is_err() {
+                fail core.Error.new(.Corrupt, "an exception's property column cannot be read", "restore the database from a backup")
+            }
+            continue
+        }
+        let value = lane.value(row, true)
+        if name == core.P_ERROR_REPLAY {
+            if replay { out.replay = core.replay_steps(value) }
+        } else if name == core.P_ERROR_FLAGS {
+            if flags { out.flags = core.trace_flags(value) }
+        } else if !(value is .Null) { fields.read(name, value) }
+    }
+    out.errors = fields.finish()
+    out
+}
+
+/// At the property dictionary limit there is only one overflow object. Walk it once per selected
+/// row and decode only known fields. Repeated scans would each need to read up to 1 MiB.
+priv fn trace_overflow(text: [u8], replay: bool, flags: bool, mut fields: core.TraceSource, mut out: core.Occurrence) fails { std.json.Bad } {
+    let at = std.json.Cursor.new(text)
+    while at.next_field()? is .Some(field) {
+        for name in core.TRACE_PROPS {
+            if !field.key_eq(name) { continue }
+            if name == core.P_ERROR_REPLAY {
+                if replay { out.replay = core.replay_steps(core.Value.from_cursor(field.value)?) }
+            } else if name == core.P_ERROR_FLAGS {
+                if flags { out.flags = core.trace_flags(core.Value.from_cursor(field.value)?) }
+            } else { fields.read(name, core.Value.from_cursor(field.value)?) }
+            break
+        }
+    }
+}

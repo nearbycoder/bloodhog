@@ -1,0 +1,103 @@
+/// ECMA-426 sections 6 and 9.2. Decode at most seven Base64 digits, without allocating per segment.
+namespace core
+
+priv const MAP_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+priv const MAP_MISSING: u32 = std.u32.MAX
+
+priv fn bad_mapping(at: u64, what: str) -> Error { map_bad("$what at mappings byte $at") }
+
+@inline
+priv fn map_digit(b: u8) -> u32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_u32() + 26 }
+    if b >= '0' && b <= '9' { return (b - '0').to_u32() + 52 }
+    if b == '+' { return 62 }
+    if b == '/' { return 63 }
+    64
+}
+
+/// The low bit gives the sign. A signed zero in this format stands for the smallest signed i32.
+priv fn map_vlq(text: str, mut at: u64) -> i64 fails { Error } {
+    let bits: u32 = 0
+    let shift: u32 = 0
+    while true {
+        if at >= text.len() { fail bad_mapping(at, "incomplete Base64 VLQ") }
+        let digit = map_digit(text.byte(at))
+        if digit >= 64 { fail bad_mapping(at, "invalid Base64 VLQ character") }
+        if shift == 30 && digit > 3 { fail bad_mapping(at, "Base64 VLQ exceeds 32 bits") }
+        at += 1
+        bits = bits | ((digit & 31) << shift)
+        if digit < 32 { break }
+        shift += 5
+    }
+    let n = (bits >> 1).to_i64()
+    if bits & 1 == 0 { n } else if n == 0 { -2_147_483_648 } else { -n }
+}
+
+/// Keep cumulative positions representable after adding one for the public line or column.
+@inline
+priv fn map_delta(text: str, mut at: u64, previous: u32) -> u32 fails { Error } {
+    let next = previous.to_i64() + map_vlq(text, mut at)?
+    if next < 0 || next > 2_147_483_647 { fail bad_mapping(at, "delta outside position range") }
+    next.to_u32()
+}
+
+/// No ordinary source position can be negative. A delta here is always within the signed range.
+priv fn encode_delta(mut out: std.bytes.Bytes, now: u32, previous: u32) {
+    let n = if now < previous { ((previous - now) << 1) | 1 } else { (now - previous) << 1 }
+    while n >= 32 {
+        out.push_byte(MAP_ALPHABET.byte(((n & 31) | 32).to_u64()))
+        n = n >> 5
+    }
+    out.push_byte(MAP_ALPHABET.byte(n.to_u64()))
+}
+
+/// Only the generated column resets on a line break. Missing sources and names leave all the
+/// corresponding deltas intact for the next segment, but never inherit the old mapping.
+@derive(Copy)
+priv struct MapDecoder {
+    at: u64 = 0
+    row: u32 = 1
+    col: u32 = 0
+    source: u32 = 0
+    line: u32 = 0
+    column: u32 = 0
+    name: u32 = 0
+    mapped: bool = false
+    named: bool = false
+}
+
+@inline
+priv fn map_delimiter(text: str, at: u64) -> bool {
+    at == text.len() || text.byte(at) == ',' || text.byte(at) == ';'
+}
+
+priv fn next_mapping(mut d: MapDecoder, data: MapData) -> bool fails { Error } {
+    let text = data.mappings
+    while d.at < text.len() && text.byte(d.at) == ';' {
+        d.row += 1
+        d.col = 0
+        d.at += 1
+    }
+    if d.at == text.len() { return false }
+    d.col = map_delta(text, mut d.at, d.col)?
+    d.mapped = !map_delimiter(text, d.at)
+    d.named = false
+    if d.mapped {
+        d.source = map_delta(text, mut d.at, d.source)?
+        if d.source.to_u64() >= data.sources.len() { fail bad_mapping(d.at, "unknown source index") }
+        d.line = map_delta(text, mut d.at, d.line)?
+        d.column = map_delta(text, mut d.at, d.column)?
+        d.named = !map_delimiter(text, d.at)
+        if d.named {
+            d.name = map_delta(text, mut d.at, d.name)?
+            if d.name.to_u64() >= data.names.len() { fail bad_mapping(d.at, "unknown name index") }
+            if !map_delimiter(text, d.at) { fail bad_mapping(d.at, "more than five fields") }
+        }
+    }
+    if d.at < text.len() && text.byte(d.at) == ',' {
+        d.at += 1
+        if map_delimiter(text, d.at) { fail bad_mapping(d.at, "missing segment after comma") }
+    }
+    true
+}

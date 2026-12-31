@@ -35,7 +35,7 @@ priv fn served(app: view App, held: Held, signals: std.sys.SignalWatcher) -> Opt
     try {
         greet(app)?
         app.atlas.greet(app.cfg)
-        provide { Limits.Memory(app.cfg), Courier.Nightmail(app.cfg.mail), http.SseHub.Memory(.{}) } { serve(app, held, signals)? }
+        provide { Limits.Memory(app.cfg), Courier.Nightmail(app.cfg.mail), http.SseHub.Memory(.{ max_pending_per_conn: 8, max_topics_per_conn: 2 }) } { serve(app, held, signals)? }
         .None
     } catch {
         core.Error { message, fix, .. } => .Some("$message. $fix"),
@@ -62,10 +62,10 @@ priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
         port: cfg.port,
         max_conns: cfg.max_conns,
         drain_ms: cfg.drain_ms,
-        tick_ms: .Some(1_000),
+        tick_ms: .Some(250),
         // The proxy must drop an idle connection before we do, or it sends a request into a closed one:
         // Traefik and Go keep them for 90 s. `read_progress_ms` is what ends slow uploads.
-        config: .{ max_body: wire.MAX_WIRE_BYTES, max_head: 65_536, read_progress_ms: 10_000, idle_ms: 120_000, write_ms: 30_000 },
+        config: .{ max_body: wire.MAX_WIRE_BYTES, max_head: 65_536, read_progress_ms: 10_000, idle_ms: REQUEST_DEADLINE_MS, write_ms: 30_000 },
     }) catch { std.sys.IoError { kind, .. } => fail Stop { message: "cannot listen on port ${cfg.port}: $kind" } }
     defer handle.release()
     let (ingest, query) = pools(cfg) catch { http.WorkerLimitExceeded { requested, limit } => {
@@ -83,7 +83,7 @@ priv fn serve(app: view App, held: Held, signals: std.sys.SignalWatcher)
             let commits = fork { app.store.write_loop() }
             let writers = fork { ingest.run() }
             let readers = fork { query.run() }
-            let why = provide { WorkerLane.Two(app, ingest, query, cfg.ingest_workers), Exchange.Main(app), Ticker.Main, http.PipeLane.None } { react(move server, signals) }
+            let why = provide { WorkerLane.Two(app, ingest, query, cfg.ingest_workers), Exchange.Main(app), Ticker.Main(app), http.PipeLane.None } { react(move server, signals) }
             ingest.close()
             query.close()
             writers.join_ok()

@@ -1,0 +1,94 @@
+/// A long-lived server, a CI check or a shell can use the same public evaluation as a game.
+/// The stream belongs to the flag client. This command does not need a management token.
+namespace cli_app
+
+@derive(cli.Command)
+pub struct FlagsWatchArgs {
+    @cli.Command(positional: true, help: "Flag name or comma-separated names")
+    flags: str
+    @cli.Command(help: "Public key for this environment [BLOODHOG_KEY]")
+    key: Option<str>
+    @cli.Command(help: "Server address [BLOODHOG_URL, or the one saved by login]")
+    url: Option<str>
+    @cli.Command(help: "JSON with distinct_id, device_id, person_properties, groups, group_properties or consent. Use - to read stdin")
+    context: Option<str>
+    @cli.Command(help: "Return the current values and exit")
+    once: bool = false
+}
+
+priv fn watch_context(raw: str) -> Option<flagclient.Context> fails { std.json.Bad } {
+    if raw.len() > core.MAX_FLAG_CONTEXT { return .None }
+    let c = std.json.Cursor.new(raw)
+    let out = flagclient.Context {}
+    let seen = Set.new<str>()
+    while c.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if !seen.insert(name.clone()) { return .None }
+        match name {
+            "distinct_id" => out.distinct_id = f.value.as_str()?,
+            "device_id" => out.device_id = f.value.as_str()?,
+            "groups" => out.groups = std.text.from_utf8_lossy(f.value.raw()?),
+            "person_properties" => out.person_properties = std.text.from_utf8_lossy(f.value.raw()?),
+            "group_properties" => out.group_properties = std.text.from_utf8_lossy(f.value.raw()?),
+            "consent" => out.consent = f.value.as_bool()?,
+            _ => return .None,
+        }
+    }
+    if c.at_end() { .Some(out) } else { .None }
+}
+
+priv fn watch_error(e: flagclient.Error) -> CliError {
+    match e {
+        .BadOrigin => failed(.BadArgument, "invalid flag server", "use an HTTPS origin or loopback HTTP"),
+        .BadKey | .Denied => failed(.Forbidden, "no active public key for this site", "set BLOODHOG_KEY to the public key of an active environment"),
+        .BadFlag => failed(.BadArgument, "invalid flag name", "use distinct flag keys separated by commas"),
+        .BadContext => failed(.BadArgument, "invalid flag context", "send JSON with --context or read it with --context -"),
+        .Unavailable => failed(.Busy, "the flag server is unavailable", "check the server address and retry"),
+        .RetryAfter(seconds) => failed(.Busy, "the flag server is busy", "retry after ${core.plural(seconds, "second")}"),
+        .InvalidResponse => failed(.Internal, "invalid flag response", "check the server version and reverse proxy"),
+        .Rejected(code) => failed(.BadArgument, "the flag server returned HTTP $code", "check the request and the environment key"),
+    }
+}
+
+/// Each line of JSON is a complete snapshot. Both a missing key and a server failure are
+/// false, with a distinct state so a process can apply its own fallback.
+priv fn watch_line(json: bool, items: Vec<flagclient.Decision>) -> str {
+    let parts: Vec<str> = []
+    for x in items {
+        let state = match x.value { .Missing => "missing", .Off => "off", .On => "on", .Variant(_) => "variant", .Unavailable => "unavailable" }
+        let value = if x.value is .Variant(name) { std.json.encode(name) } else { std.json.encode(x.enabled()) }
+        let payload = (x.payload.clone() ?? "null").replace("\r", " ").replace("\n", " ")
+        if json {
+            parts.push("${std.json.encode(x.key)}:{\"state\":\"$state\",\"value\":$value,\"payload\":$payload}")
+        } else {
+            let answer = if x.value is .Variant(name) { name.clone() } else { state.clone() }
+            let detail = if x.payload.is_some() { " ${core.clip(core.one_line(payload), 200)}" } else { "" }
+            parts.push("${x.key} $answer$detail")
+        }
+    }
+    if json { "{${std.text.join(parts, ",")}}\n" } else { "${std.text.join(parts, " · ")}\n" }
+}
+
+priv fn flags_watch(common: Common, a: FlagsWatchArgs) -> u8
+    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { CliError, std.sys.IoError }
+{
+    if common.transport is .Curl { fail failed(.BadArgument, "flags-watch uses the native streaming client", "omit --transport curl") }
+    let url = match a.url { .Some(u) => check_url(u)?, .None => saved_url()? }
+    let key = a.key ?? std.sys.Env.var("BLOODHOG_KEY") ?? ""
+    let c = flagclient.Client.new(url, key) catch { e => fail watch_error(e) }
+    let input = a.context ?? "{}"
+    let raw = if input == "-" { std.sys.Stdio.read_all_bytes(core.MAX_FLAG_CONTEXT)?.into_str_lossy() } else { input }
+    let ctx = watch_context(raw) catch { _ => fail watch_error(.BadContext) }
+    let .Some(context) = ctx else { fail watch_error(.BadContext) }
+    let names = [n.trim() for n in a.flags.split(",")]
+    if a.once {
+        let items = c.get_many(names, context) catch { e => fail watch_error(e) }
+        std.sys.Stdio.write_out(watch_line(common.json, items))?
+    } else {
+        c.watch_many(names, context, { items =>
+            (try std.sys.Stdio.write_out(watch_line(common.json, items))).is_ok()
+        }) catch { e => fail watch_error(e) }
+    }
+    0
+}

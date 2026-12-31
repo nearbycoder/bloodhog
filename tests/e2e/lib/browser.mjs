@@ -28,6 +28,7 @@ export class Web {
   mode = 'pass'
   /** The path `mode` is for. Empty for the script too. */
   only = ''
+  retryAfter = 0
   delay = 0
   /** What the proxy says about the visitor. Null when it says nothing, like one that is not set up. */
   address = '203.0.113.7'
@@ -70,13 +71,19 @@ export class Web {
       return res.end(page?.body ?? 'nothing here')
     }
     const call = { path: url.pathname, query: url.search, headers: req.headers, raw: body.toString(), events: [], at: Date.now(), status: 0 }
-    if (body.length) call.events = JSON.parse(call.raw).batch
+    // Only the counter sends plain JSON batches here. SDKs can compress their own requests,
+    // and dashboard forms send URL-encoded bodies. Forward all of those unchanged.
+    if (url.pathname === '/i' && body.length) call.events = JSON.parse(call.raw).batch
     this.calls.push(call)
     const mode = this.only && this.only !== url.pathname ? 'pass' : this.mode
     if (mode === 'down') return req.socket.destroy()
     if (mode === 'hang') return
     if (typeof mode === 'number') {
       call.status = mode
+      if (this.retryAfter) {
+        res.setHeader('Retry-After', String(this.retryAfter))
+        res.setHeader('Access-Control-Expose-Headers', 'Retry-After')
+      }
       return res.writeHead(mode, { 'access-control-allow-origin': '*' }).end()
     }
     const deaf = mode === 'deaf'
@@ -95,6 +102,8 @@ export class Web {
           return
         }
         res.writeHead(back.statusCode, back.headers)
+        // A browser closing a live subscription must close the proxy’s upstream stream too.
+        if (url.pathname === '/flags/live/') res.once('close', () => back.destroy())
         back.pipe(res).on('close', done)
       })
       up.on('error', failed)
@@ -131,6 +140,7 @@ export class Web {
   async fresh() {
     this.mode = 'pass'
     this.only = ''
+    this.retryAfter = 0
     this.delay = 0
     this.address = '203.0.113.7'
     const end = Date.now() + 10_000

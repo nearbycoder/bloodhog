@@ -1,0 +1,41 @@
+/// A shortened frame has no authority to claim a bare map. Its original directory never
+/// appears in the retained list or a displayed stack, and never affects issue grouping.
+namespace wire
+
+test "source-map identity is collector-owned and survives a compact frame round trip" {
+    let frame = "{\"filename\":\"FILE\",\"bh_asset\":\"name\",\"function\":\"play\",\"lineno\":12,\"in_app\":true}"
+    let raw = "{\"event\":\"$$exception\",\"properties\":{\"$$exception_list\":[{\"type\":\"TypeError\",\"stacktrace\":{\"frames\":[$frame]}}]}}"
+    let bare = only(raw.replace("FILE", "game.js"), .Persistent)?
+    let expected = bare.prop(core.P_ERROR_KEY)
+    assert bare.prop(core.P_ERROR_LIST).text().contains("\"bh_asset\":\"name\"")
+    for path in ["/games/puzzle/game.js", "/games/board/game.js", "/arcade/two/game.js"] {
+        let event = only(raw.replace("FILE", "$path?token=private"), .Persistent)?
+        assert event.prop(core.P_ERROR_KEY) == expected
+        let value = event.prop(core.P_ERROR_LIST)
+        let id = core.script_id(path)
+        assert value.text().contains(id) && !value.text().contains(path) && !value.text().contains("private")
+        let source = core.TraceSource { stored: true }
+        source.read(core.P_ERROR_LIST, value)
+        let list = source.finish()
+        assert list[0].frames[0].asset_id == id
+        assert core.stack_text(list) == "at play (game.js:12) [app]"
+    }
+    for file in [
+        "/home/person/game.js", "/Users/friend/game.js", "file:///games/puzzle/game.js", "/games/../player/game.js",
+        "/games/secret=abc/game.js", "/games/credentials/game.js", "/private/game.js", "/games/player%40example.com/game.js",
+        "/assets/token/private-name/game.js", "/local/player/game.js",
+    ] {
+        let e = only(raw.replace("FILE", file), .Persistent)?
+        assert e.prop(core.P_ERROR_KEY) == expected
+        assert !e.prop(core.P_ERROR_LIST).text().contains("bh_asset") && !e.prop(core.P_ERROR_LIST).text().contains(file)
+    }
+    for paths in [
+        "\"filename\":\"game.js\",\"abs_path\":\"/games/puzzle/game.js\"",
+        "\"filename\":\"game.js?url=/foo/bar\",\"abs_path\":\"/games/puzzle/game.js\"",
+        "\"abs_path\":\"/games/puzzle/game.js\",\"filename\":\"game.js\"",
+    ] {
+        let event = only(raw.replace("\"filename\":\"FILE\"", paths), .Persistent)?
+        assert event.prop(core.P_ERROR_KEY) == expected
+        assert event.prop(core.P_ERROR_LIST).text().contains(core.script_id("/games/puzzle/game.js"))
+    }
+}

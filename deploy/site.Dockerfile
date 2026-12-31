@@ -22,6 +22,7 @@ ARG BLOOD_JOBS=
 COPY package.lock ./
 COPY app app
 COPY bench bench
+COPY examples examples
 COPY pkg pkg
 RUN if [ -n "$BLOOD_JOBS" ]; then export BLOOD_JOBS; else unset BLOOD_JOBS; fi; \
     export BLOOD_CPU; mkdir /out && blood pkg fetch && blood build app/site --release --offline -o /out/bloodhog-site

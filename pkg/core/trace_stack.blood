@@ -1,0 +1,262 @@
+/// PostHog exception lists and JavaScript stacks share a compact projection. Servers must never
+/// render arbitrary nested data, such as a frame's source context, locals or request headers.
+namespace core
+
+/// Old SDKs sent one of these raw stack properties. New events keep the cleaned list only.
+pub const TRACE_PROPS: [str; 12] = [
+    P_ERROR_TYPE, P_ERROR_MESSAGE, P_ERROR_LIST, P_ERROR_REPLAY, P_ERROR_FLAGS, "$$exception_handled", "$$exception_stack_trace_raw",
+    "$$exception_stack_trace", "$$exception_stack", "stack", "stacktrace", "stack_trace",
+]
+
+/// The inputs can appear in either order, in a PostHog list or as plain fields.
+@derive(Eq, Show)
+pub struct TraceSource {
+    /// Only a previously normalized frame can supply its internal lookup id.
+    pub stored: bool = false
+    pub errors: Vec<TraceError> = []
+    pub kind: str = ""
+    pub message: str = ""
+    pub handled: Option<bool> = .None
+    pub stack: str = ""
+    pub truncated: bool = false
+}
+
+/// Called only for exception fields. A broken attachment should never cost the event.
+pub fn TraceSource.read(mut s: TraceSource, name: str, value: Value) {
+    match name {
+        "$$exception_list" => if s.errors.is_empty() && value is .Json(v) { s.errors = (try list_errors(v, s.stored)).ok() ?? [] },
+        "$$exception_type" | "type" => if s.kind.is_empty() && value is .Str(v) { s.kind = trace_label(v, MAX_NAME_BYTES) },
+        "$$exception_message" | "message" => if s.message.is_empty() && value is .Str(v) {
+            s.message = trace_label(v, 1_000)
+            s.truncated = v.len() > 1_000
+        },
+        "$$exception_handled" | "handled" => if s.handled.is_none() && value is .Bool(b) { s.handled = .Some(b) },
+        "$$exception_stack_trace_raw" | "$$exception_stack_trace" | "$$exception_stack" | "stack" | "stacktrace" | "stack_trace" => {
+            if s.stack.is_empty() && value is .Str(v) { s.stack = clip(v, MAX_STACK_BYTES) }
+            if s.errors.is_empty() && value is .Json(v) && v.starts_with("{") {
+                let root = TraceError {}
+                if (try object_stack(mut root, std.json.Cursor.new(v), s.stored)).is_ok() && !root.frames.is_empty() { s.errors.push(root) }
+            }
+        },
+        _ => {},
+    }
+}
+
+pub fn TraceSource.finish(move s: TraceSource) -> Vec<TraceError> {
+    if s.errors.is_empty() { s.errors.push(TraceError {}) }
+    if s.errors[0].kind.is_empty() { s.errors[0].kind = s.kind }
+    if s.errors[0].message.is_empty() {
+        s.errors[0].message = s.message
+        s.errors[0].truncated = s.errors[0].truncated || s.truncated
+    }
+    if s.errors[0].handled.is_none() { s.errors[0].handled = s.handled }
+    if s.errors[0].frames.is_empty() && !s.stack.is_empty() { add_stack(mut s.errors[0], s.stack, s.stored) }
+    s.errors
+}
+
+priv fn list_errors(json: str, stored: bool) -> Vec<TraceError> fails { std.json.Bad } {
+    let at = std.json.Cursor.new(json)
+    let out: Vec<TraceError> = []
+    if !(at.kind()? is .Array) { return out }
+    while at.next_elem()? is .Some(item) {
+        if !(item.kind()? is .Object) { continue }
+        if out.len() == TRACE_ERRORS {
+            out[TRACE_ERRORS - 1].truncated = true
+            break
+        }
+        let e = TraceError {}
+        let raw = ""
+        let fields = item
+        while fields.next_field()? is .Some(f) {
+            let v = f.value
+            match f.key_str()? {
+                "type" | "name" => if v.kind()? is .Str { e.kind = trace_label(v.as_str()?, MAX_NAME_BYTES) },
+                "value" | "message" => if v.kind()? is .Str {
+                    let text = v.as_str()?
+                    e.truncated = e.truncated || text.len() > 1_000
+                    e.message = trace_label(text, 1_000)
+                },
+                "handled" => if v.kind()? is .Bool { e.handled = .Some(v.as_bool()?) },
+                "truncated" => if v.kind()? is .Bool && v.as_bool()? { e.truncated = true },
+                "mechanism" => if v.kind()? is .Object && v.get_field("handled")? is .Some(h) && h.kind()? is .Bool {
+                    e.handled = .Some(h.as_bool()?)
+                },
+                "stacktrace" | "stack" => {
+                    if v.kind()? is .Str { raw = v.as_str()? }
+                    if v.kind()? is .Object { object_stack(mut e, v, stored)? }
+                },
+                _ => {},
+            }
+        }
+        if e.frames.is_empty() && !raw.is_empty() { add_stack(mut e, raw, stored) }
+        if !e.kind.is_empty() || !e.message.is_empty() || !e.frames.is_empty() || e.handled.is_some() { out.push(e) }
+    }
+    out
+}
+
+priv fn object_stack(mut e: TraceError, at: std.json.Cursor, stored: bool) fails { std.json.Bad } {
+    if at.get_field("frames")? is .Some(frames) { read_frames(mut e, frames, stored)? }
+}
+
+/// SDK lists put the newest frame last. A ring of cursors retains only those nearest the exception,
+/// without allocating or interpreting any other frame.
+priv fn read_frames(mut e: TraceError, list: std.json.Cursor, stored: bool) fails { std.json.Bad } {
+    if !(list.kind()? is .Array) { return }
+    let last: Vec<std.json.Cursor> = []
+    let at = list
+    let count: u64 = 0
+    while at.next_elem()? is .Some(frame) {
+        if !(frame.kind()? is .Object) { continue }
+        if count < TRACE_FRAMES { last.push(frame) } else { last[count % TRACE_FRAMES] = frame }
+        count += 1
+    }
+    if count > TRACE_FRAMES { e.truncated = true }
+    e.frames.clear()
+    for i in 0..last.len() {
+        let f = decode_frame(last[(count - 1 - i) % TRACE_FRAMES], stored)?
+        if !f.file.is_empty() || !f.function.is_empty() { e.frames.push(f) }
+    }
+}
+
+priv fn stored_asset(id: str) -> bool {
+    if id == "name" { return true }
+    if id.len() != 32 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_hexdigit(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn decode_frame(frame: std.json.Cursor, stored: bool) -> TraceFrame fails { std.json.Bad } {
+    let f = TraceFrame {}
+    let raw = ""
+    let qualified = false
+    let id = ""
+    let fields = frame
+    while fields.next_field()? is .Some(field) {
+        let v = field.value
+        match field.key_str()? {
+            "filename" | "abs_path" | "file" => if v.kind()? is .Str && !qualified {
+                // Some SDKs give both a basename and its absolute location. Prefer the path
+                // for the same script regardless of field order, without changing grouping.
+                let next = v.as_str()?
+                let path = before_query(trace_line(next, 1_024))
+                let has_path = path.contains("/") || path.contains("\\")
+                if f.file.is_empty() || has_path {
+                    let clean = trace_file(next)
+                    if f.file.is_empty() || clean == f.file || clean.ends_with("/${f.file}") {
+                        raw = next
+                        f.file = clean
+                        qualified = has_path && !f.file.is_empty()
+                    }
+                }
+            },
+            "bh_asset" => if stored && v.kind()? is .Str && v.raw()?.len() <= 34 { id = v.as_str()? },
+            "function" | "method" => if v.kind()? is .Str { f.function = trace_label(v.as_str()?, 160) },
+            "lineno" | "line" => { f.line = position(v)? },
+            "colno" | "column" => { f.column = position(v)? },
+            "in_app" => if v.kind()? is .Bool { f.in_app = v.as_bool()? },
+            _ => {},
+        }
+    }
+    if !stored || raw.starts_with("/") { f.asset_id = captured_asset(raw, f.file) }
+    else if raw == f.file && stored_asset(id) { f.asset_id = id }
+    f
+}
+
+priv fn position(at: std.json.Cursor) -> u32 fails { std.json.Bad } {
+    if !(at.kind()? is .Number | .Str) { return 0 }
+    let text = Value.from_cursor(at)?.text()
+    if text.len() > 10 { return 0 }
+    decimal_position(text) ?? 0
+}
+
+priv fn decimal_position(text: str) -> Option<u32> {
+    let out: Option<u32> = try std.num.parse_u32(text)
+    out
+}
+
+/// Raw stacks from browsers and Node have the opposite order to the SDK's frame arrays.
+priv const MAX_STACK_BYTES: u64 = 32_768
+
+priv fn add_stack(mut e: TraceError, text: str, stored: bool) {
+    if text.len() > MAX_STACK_BYTES { e.truncated = true }
+    let stack = text[..text.floor_char_boundary(std.num.min(text.len(), MAX_STACK_BYTES))].trim()
+    let start: u64 = 0
+    while start < stack.len() {
+        let end = (try stack.find_from("\n", start)).ok() ?? stack.len()
+        let line = stack[start..end].trim()
+        if parse_location(line, stored) is .Some(frame) {
+            if e.frames.len() == TRACE_FRAMES {
+                e.truncated = true
+                break
+            }
+            e.frames.push(frame)
+        } else if start == 0 { stack_header(mut e, line) }
+        start = end + 1
+    }
+}
+
+priv fn stack_header(mut e: TraceError, line: str) {
+    let .Ok(i) = try line.find(":") else { return }
+    let name = line[..i].trim()
+    if name.len() > MAX_NAME_BYTES || !(name.ends_with("Error") || name.ends_with("Exception")) { return }
+    if e.kind.is_empty() { e.kind = trace_label(name, MAX_NAME_BYTES) }
+    if e.message.is_empty() { e.message = trace_label(line[i + 1..], 1_000) }
+}
+
+/// Read from the right, preserving line and column even when the URL carries a port, hash or query.
+priv fn parse_location(line: str, stored: bool) -> Option<TraceFrame> {
+    let call = ""
+    let location = ""
+    if line.starts_with("at ") {
+        let after = if line.starts_with("at async ") { 9u64 } else { 3u64 }
+        let tail = line[after..].trim()
+        if tail.ends_with(")") && (try tail.rfind(" (")) is .Ok(i) {
+            call = tail[..i].trim()
+            location = tail[i + 2..tail.len() - 1].trim()
+        } else {
+            location = tail
+        }
+    } else if (try line.find("@")) is .Ok(i) && !line[..i].contains("://") {
+        call = line[..i].trim()
+        location = line[i + 1..].trim()
+    } else { return .None }
+    let .Ok(last) = try location.rfind(":") else { return .None }
+    let .Some(n) = decimal_position(location[last + 1..]) else { return .None }
+    let (end, row, col) = (last, n, 0u32)
+    if (try location[..last].rfind(":")) is .Ok(i) && decimal_position(location[i + 1..last]) is .Some(k) {
+        end = i
+        row = k
+        col = n
+    }
+    if row == 0 || end == 0 { return .None }
+    let raw = location[..end].clone()
+    let file = trace_file(raw)
+    if file.is_empty() { return .None }
+    let in_app = !raw.contains("node_modules/") && !raw.contains("-extension:") && !raw.starts_with("node:")
+    let asset_id = if stored && !raw.starts_with("/") { "" } else { captured_asset(raw, file) }
+    .Some(TraceFrame { file, asset_id, function: trace_label(call, 160), line: row, column: col, in_app })
+}
+
+/// Plain-text call sites, newest first, for answers and for the copy button on the issue page.
+pub fn stack_text(list: Vec<TraceError>) -> str {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let e = list[i]
+        if i > 0 { out.push("Caused by ${e.kind}: ${e.message}") }
+        for f in e.frames {
+            let place = f.file.clone()
+            if f.line > 0 { place.push(":${f.line}") }
+            if f.column > 0 { place.push(":${f.column}") }
+            let where = if f.function.is_empty() { place } else if place.is_empty() { f.function.clone() } else { "${f.function} ($place)" }
+            if f.original is .Some(o) {
+                let symbol = if o.name.is_empty() { "" } else { "${o.name} " }
+                out.push("at $symbol${o.file}:${o.line}:${o.column} [generated: $where]")
+                continue
+            }
+            out.push("at $where${if f.in_app { " [app]" } else { "" }}")
+        }
+    }
+    std.text.join(out, "\n")
+}

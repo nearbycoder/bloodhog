@@ -1,8 +1,8 @@
 /// Single events, newest first.
 namespace engine
 
-/// An event as it was stored. `event` has no `uuid`, `distinct_id` or `groups`, because only the store knows
-/// those: `ids` says which.
+/// An event with protected diagnostics removed. The store uses `ids` to look up its `distinct_id`
+/// and `groups`. The event has no `uuid`.
 @derive(Eq, Show)
 pub struct Shown {
     pub row: core.Row
@@ -41,6 +41,9 @@ pub fn list_events(ask: Ask, aids: Vec<u32>, after: core.Cursor, limit: u64) -> 
             let x = read_row(r, part, row)?
             let one = Shown { seq: seq_of(x), row: x }
             if after is .Event { ts, seq } && one.row.event.ts == ts && one.seq >= seq { continue }
+            // Use the original cursor order, even if consent settings change after a flush. Strip
+            // large private attachments before holding these rows for an event page or schema sample.
+            project_diagnostics(mut one.row, part.dataset.id_mode)
             out.push(one)
         }
         out.sort_by { a, b => if a.row.event.ts != b.row.event.ts { b.row.event.ts.cmp(a.row.event.ts) } else { b.seq.cmp(a.seq) } }
@@ -107,7 +110,7 @@ priv fn read_row(r: Reader, part: Part, row: u64) -> core.Row fails { core.Error
         source: core.Source.from_code(lane_id(r, C_SOURCE, row).to_u8()) ?? .Other,
         trusted: lane_id(r, C_TRUSTED, row) == 1,
         traffic: core.Traffic.from_code(lane_id(r, C_TRAFFIC, row).to_u8()) ?? .Normal,
-        privacy: core.Privacy.from_bits(lane_id(r, C_PRIVACY, row).to_u8()) ?? core.Privacy {},
+        privacy: core.Privacy.from_bits(lane_id(r, C_PRIVACY, row).to_u8()) ?? core.Privacy { opt_out: true },
         host: lane_text(r, C_HOST, row),
         path: lane_text(r, C_PATH, row),
         screen: lane_text(r, C_SCREEN, row),

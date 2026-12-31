@@ -1,0 +1,59 @@
+/// A dashboard example must be a valid input to the same parser the SDK uses.
+namespace ui
+
+priv fn layout_flag() -> core.FlagInfo {
+    core.FlagInfo { site: "arcade", name: "layout", enabled: false, rollout: 40, version: 3 }
+}
+
+test "example requests provide the fields needed for the configured actor and targeting rules" {
+    let x = layout_flag()
+    x.actor = .Group("company")
+    x.where = core.parse_filters(["person.plan=paid", "props.plan!=basic", "country=CA", "person.email!=*", "group.company.size>10", "group.company.size<=20", "group.team=private"])?
+    let body = flag_example(x)
+    let c = core.FlagContext.read(std.bytes.of_str(body))?
+    assert c.key.is_empty() && c.keys.is_none() && c.distinct_id == "demo-1"
+    assert c.person.len() == 2 && c.person[0].key == "plan" && c.person[1].key == "country"
+    assert c.groups.len() == 2 && c.group_properties.len() == 1 && c.group_properties[0].1.len() == 1
+    assert !body.contains("paid") && !body.contains("private") && !body.contains("email")
+    let sdk = core.FlagContext.read(std.bytes.of_str(flag_example(x, "public")))?
+    assert sdk.key == "public" && sdk.keys == .Some(["layout"]) && sdk.person == c.person && sdk.groups == c.groups
+    x.actor = .Device
+    let device = core.FlagContext.read(std.bytes.of_str(flag_example(x)))?
+    assert device.device == "device-1"
+    let views = core.FlagContext.read(std.bytes.of_str(flag_example(x, "public", true)))?
+    assert views.key == "public" && views.person.is_empty() && views.groups.is_empty() && views.device.is_empty() && views.distinct_id.is_empty()
+}
+
+test "code examples stay separate from preview data and respect the public key and privacy mode" {
+    let x = layout_flag()
+    x.where = core.parse_filters(["props.level>=5", "person.odd\"key=xyz"])?
+    let d = FlagDetail {
+        flag: x, site_name: "Arcade", env: .Staging, mode: .Cookieless, now: 0,
+        key: "staging-key", origin: "https://example.com", may_write: false, trial: .Some("{\"distinct_id\":\"typed-by-viewer\"}"),
+    }
+    let snippets = web.render_html { v => flag_install(mut v, d) }
+    assert snippets.contains("t.js?k=staging-key") && snippets.contains("Install the counter for Staging")
+    assert snippets.contains("flags-watch") && snippets.contains("BLOODHOG_KEY=") && snippets.contains("--context -")
+    assert snippets.contains("https://example.com/flags.js") && snippets.contains("posthog.reloadFeatureFlags()")
+    assert snippets.contains("level") && snippets.contains("persistence") && snippets.contains("memory")
+    assert !snippets.contains("typed-by-viewer") && !snippets.contains("xyz")
+    d.mode = .Views
+    let private = web.render_html { v => flag_install(mut v, d) }
+    assert !private.contains("window.bloodhog") && !private.contains("distinct_id")
+    d.key = ""
+    let missing = web.render_html { v => flag_install(mut v, d) }
+    assert missing.contains("Open keys") && !missing.contains("posthog.init") && !missing.contains("curl ") && !missing.contains("flags-watch")
+}
+
+test "the flag list and page links preserve the site, environment, search and cursor" {
+    let a = FlagBoard {
+        site: "arcade", env: .Dev, q: "A & B", cursor: "earlier", sites: [("arcade", "Arcade")],
+        flags: .Some(core.FlagList { items: [layout_flag(), layout_flag()], total: 99, skipped: 50, next: .Some("later/+?") }),
+        now: 0, may_write: false, may_add_site: false,
+    }
+    let body = text_of(flags_page(frame(), a))
+    assert body.contains("51–52 of 99") && body.contains("First page") && body.contains("Next page")
+    assert body.contains("site=arcade&amp;env=dev&amp;q=A%20%26%20B&amp;cursor=later%2F%2B%3F")
+    assert body.contains("env=dev&amp;flag=layout")
+    assert !body.contains("New flag") && body.contains("An editor can change the rollout.")
+}

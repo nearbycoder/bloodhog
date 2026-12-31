@@ -8,7 +8,7 @@ pub struct Frame {
     pub assets: str
     /// The address of who is signed in. Empty before that.
     pub who: str = ""
-    /// The part of the navigation this page belongs to: `sites`, `compare`, `reports` or `settings`.
+    /// The active section of the main navigation.
     pub here: str = ""
     /// Path and query of the page itself, so that the navigation keeps the range and a site can be put on its chart.
     pub at: str = ""
@@ -63,6 +63,8 @@ pub fn page(f: Frame, title: str, body: (mut web.View<()>) -> ()) -> Vec<u8> {
                     menu(mut v, f.link_to("/"), "Overview", f.here == "sites")
                     menu(mut v, f.link_to("/compare"), "Compare", f.here == "compare")
                     menu(mut v, "/reports", "Reports", f.here == "reports")
+                    menu(mut v, "/errors", "Errors", f.here == "errors")
+                    menu(mut v, "/features", "Flags", f.here == "features")
                     menu(mut v, "/settings", "Settings", f.here == "settings")
                 }
                 let src = f.module()

@@ -43,7 +43,7 @@ priv struct Shelves {
     zones: Vec<core.Zone>
     /// By the hash of the key.
     doors: Map<str, Door>
-    flags: Map<u32, Vec<Flag>>
+    flags: Map<u32, FlagShelf>
     /// Link group by site slug.
     links: Map<str, str>
     /// Goes up with every change, see `Store.version`.

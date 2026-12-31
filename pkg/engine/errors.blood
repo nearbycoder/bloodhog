@@ -123,7 +123,7 @@ priv fn read_faults(mut r: Reader, ask: Ask, part: Part, visits: Visits, site: u
     let kinds = r.codes.clone()
     split(mut r, ask, part, visits, looks[2], mut texts)?
     let messages = r.codes.clone()
-    split(mut r, ask, part, visits, .Stored(C_RELEASE), mut texts)?
+    split(mut r, ask, part, visits, .Diagnostic(Diagnostic { kind: .Release, column: C_RELEASE }), mut texts)?
     load(mut r, ask, part, [C_TS])?
     let ts = r.lanes[lane_of(r, C_TS)].wide.view_of()
     for k in 0..keys.len() {

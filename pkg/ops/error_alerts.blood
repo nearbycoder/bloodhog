@@ -1,0 +1,112 @@
+/// One shared scan for all subscribed readers. A persistent cooldown lets the next hour's
+/// alert report continuing activity, while retries of this one keep the same outbox mark.
+namespace ops
+
+priv const ERROR_WINDOW: i64 = 15 * core.MINUTE_MS
+priv const BURST_COUNT: u64 = 10
+priv const ALERT_SITES: u64 = 20
+
+@derive(Copy)
+priv struct SiteErrors {
+    dataset: u32
+    issues: u64 = 0
+    events: u64 = 0
+    regressed: u64 = 0
+    bursts: u64 = 0
+}
+
+priv fn error_time(ms: i64) -> str { "${second_text(core.Zone.utc(), ms).replace(" ", "T")}Z" }
+
+/// Never query the event store without a due, active reader. Limit a scan to the union of the
+/// readers' current production sites and check each reader's grants again when forming their mail.
+pub fn Desk.watch_errors(d: view Desk, s: view store.Store) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !d.mail.is_on() { return 0 }
+    let readers = s.error_readers()?
+    if readers.is_empty() { return 0 }
+    let seen = s.version()
+    let all = s.catalog()
+    let active = Map.new<str, u64>()
+    let who = [r.user.access() for r in readers]
+    for i in 0..all.sites.len() {
+        let site = all.sites[i]
+        if !site.archived && who.any({ u => u.sees(site) }) { active.insert(site.slug.clone(), i) }
+    }
+    let ids: Vec<u32> = []
+    let sites = Map.new<u32, u64>()
+    for x in all.datasets {
+        if !(x.env is .Prod) { continue }
+        let .Some(at) = active.lookup(x.site) else { continue }
+        ids.push(x.id)
+        sites.insert(x.id, at)
+    }
+    if ids.is_empty() { return 0 }
+    // Whole seconds keep the email link and the checked window identical.
+    let to = core.floor_div(now_ms(), 1_000) * 1_000
+    let from = to - ERROR_WINDOW
+    let a = core.IssuesArgs { from: error_time(from), to: error_time(to) }
+    let plan = a.plan(now_ms())?
+    let totals = admitted<Vec<SiteErrors>, core.Error>(d) { t =>
+        let turn = Turn { until: std.num.min(t.until, now_ms() + 10_000), memory: std.num.min(t.memory, 67_108_864) }
+        error_totals(s, ids, plan, turn)?
+    }?
+    if totals.is_empty() { return 0 }
+    let mailed: u64 = 0
+    for i in 0..readers.len() {
+        let reader = readers[i]
+        let zone = core.Zone.named(reader.zone) ?? core.Zone.utc()
+        let digest = letter.ErrorDigest {
+            from: a.from.clone(), to: a.to.clone(),
+            window: "${second_text(zone, from)} to ${second_text(zone, to)} ${zone.name}",
+        }
+        let included: Vec<u32> = []
+        for x in totals {
+            let .Some(at) = sites.lookup(x.dataset) else { continue }
+            if !who[i].sees(all.sites[at]) { continue }
+            digest.sites += 1
+            digest.issues += x.issues
+            digest.events += x.events
+            digest.regressed += x.regressed
+            digest.bursts += x.bursts
+            included.push(x.dataset)
+        }
+        if included.is_empty() { continue }
+        let stop = stop_url(d, s, reader.user.id, .Errors)
+        let letter = letter.error_alert(d.mail.base, digest, stop)
+        let m = mail_of(letter, .ErrorAlert, reader.user.email, to + 30 * core.MINUTE_MS)
+        m.stop = stop
+        if s.put_error_alert(reader, seen, included, m)? { mailed += 1 }
+    }
+    mailed
+}
+
+/// The engine keeps each dataset together. Fold its rows before taking the next snapshot.
+priv fn error_totals(s: view store.Store, ids: Vec<u32>, plan: core.Plan, t: Turn) -> Vec<SiteErrors> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let totals: Vec<SiteErrors> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        if now_ms() >= t.until { fail core.Error.new(.Timeout, "error alert scan timed out", "check the server load") }
+        let batch = [ids[i] for i in at..std.num.min(at + ALERT_SITES, ids.len())]
+        at += ALERT_SITES
+        let rows = error_batch(s, batch, plan, t)?
+        s.error_states(mut rows, t.until)?
+        for x in rows {
+            if x.status is .Ignored || (x.status is .Resolved && x.last <= x.resolved) { continue }
+            let back = x.status is .Resolved
+            if x.events < BURST_COUNT && !back { continue }
+            if totals.is_empty() || totals[totals.len() - 1].dataset != x.dataset { totals.push(SiteErrors { dataset: x.dataset }) }
+            let i = totals.len() - 1
+            totals[i].issues += 1
+            totals[i].events += x.events
+            if back { totals[i].regressed += 1 }
+            if x.events >= BURST_COUNT { totals[i].bursts += 1 }
+        }
+    }
+    totals
+}
+
+priv fn error_batch(s: view store.Store, ids: Vec<u32>, plan: core.Plan, t: Turn) -> Vec<engine.ErrorSignal> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot(ids, t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, ids, plan, t.memory)?
+    provide { store.StoredShelf(snap) } { engine.error_signals(ask)? }
+}

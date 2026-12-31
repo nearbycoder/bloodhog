@@ -1,0 +1,37 @@
+/// Script URLs keep enough information to choose a source map on both capture and read.
+namespace core
+
+test "plain script assets and hashed bundles keep their exact public roots after cleaning" {
+    for file in [
+        "/assets/save.js", "/static/save.js", "/static/js/game.min.js", "/js/utils.mjs",
+        "/dist/release/main.cjs", "/build/game.8f4052bb6d819ef267c60cd966f8073d.js", "/bundles/match.js", "/save.js",
+    ] {
+        let clean = trace_file("$file?signature=private#fragment")
+        assert clean == file && trace_file(clean) == file
+        assert trace_file("$file;sessionid=private") == file
+        let args = SourcemapsWriteArgs { site: "arcade", release: "1.4", file: clean, action: .Delete }
+        args.check()?
+    }
+    let raw = TraceSource { stack: "at play (/assets/save.js?token=private:42:11)\nboot@/static/save.js:1:5" }.finish()[0]
+    assert raw.frames.len() == 2 && raw.frames[0].file == "/assets/save.js" && raw.frames[1].file == "/static/save.js"
+}
+
+test "local directories, suspicious segments and legacy basenames stay private" {
+    for file in [
+        "save.js", "file:///assets/private/save.js", "file:///home/private/save.js", "/Users/private/game/assets/save.js",
+        "/home/private/static/save.js", "/tmp/private/save.js", "/opt/private/game/save.js", "~/private/save.js",
+        "C:\\Users\\private\\assets\\save.js", "\\assets\\private\\save.js", "\\\\share\\private\\save.js",
+        "/assets\\private\\save.js", "/static/home/private/save.js", "/dist/Users/private/game/save.js",
+        "/assets/../private/save.js", "/assets/%2e%2e/private/save.js", "/assets/.private/save.js",
+        "/assets//private/save.js", "/static/private@example.org/save.js", "/assets/private%40example.org/save.js",
+    ] {
+        let clean = trace_file(file)
+        assert clean == "save.js" && trace_file(clean) == clean
+    }
+    for file in ["/assets/private%2fsave.js", "/static/private%5Csave.js", "/assets/private%252Fsave.js"] {
+        assert trace_file(file) == ":redacted"
+    }
+    assert trace_file("/assets/private/settings.json") == "settings.json"
+    assert trace_file("/assets/sk_live_private.js") == ":redacted"
+    assert trace_file("/static/secret=private.js") == ":redacted"
+}

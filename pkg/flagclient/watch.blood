@@ -1,0 +1,118 @@
+/// A stream carries revisions only. Compare its first event against the previous POST so that
+/// a write between connecting and evaluating, or while reconnecting, is never missed.
+namespace flagclient
+
+@derive(std.Json)
+priv struct Stamp { revision: str }
+
+priv fn stamp(text: str) -> str fails { Error } {
+    if text.len() > 1_024 { fail Error.InvalidResponse }
+    let s = std.json.decode<Stamp>(text) catch { _ => fail Error.InvalidResponse }
+    if s.revision.is_empty() { fail Error.Denied }
+    if s.revision.len() > 256 { fail Error.InvalidResponse }
+    s.revision
+}
+
+priv fn revision(c: Client) -> str needs { http.Client } fails { Error } {
+    let r = http.ClientRequest.get("${c.origin}/flags/revision/?token=${c.token}")
+    let req = r.with_header("Cache-Control", "no-cache") catch { _ => fail Error.InvalidResponse }
+    let data = request(move req, 1_024)?
+    stamp(std.text.from_utf8_lossy(data))?
+}
+
+
+priv fn pause(ms: i64) -> bool needs { std.tasks.Tasks } {
+    if (try std.tasks.sleep(std.time.millis(ms))).is_err() { return false }
+    !std.tasks.scope_cancelled()
+}
+
+/// Notify once on connection, then only if a value or its payload changed.
+priv fn accept(mut state: Snapshot, move next: Snapshot, changed: (Vec<Decision>) -> bool) -> bool {
+    let notify = state.items != next.items
+    state = move next
+    !notify || changed(state.items)
+}
+
+priv fn refresh(q: Query, mut state: Snapshot, changed: (Vec<Decision>) -> bool) -> bool needs { http.Client } fails { Error } {
+    let result = fetch(q)?
+    !std.tasks.scope_cancelled() && accept(mut state, move result, changed)
+}
+
+/// Normal return means the caller stopped. EOF, a proxy timeout or a malformed stream instead
+/// initiates a bounded round of revision polling. Closing the linear handle also cancels its reader.
+priv fn listen(c: Client, q: Query, mut state: Snapshot, changed: (Vec<Decision>) -> bool) needs { http.Client } fails { Error } {
+    let url = "${c.origin}/flags/live/?token=${c.token}"
+    let timeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 6_000, idle_ms: 35_000, total_ms: 0 }
+    let base = http.ClientRequest.get(url).with_timeout(timeout).with_max_response_bytes(1_048_576)
+    let req = base.with_header("Accept", "text/event-stream") catch { _ => fail Error.InvalidResponse }
+    let response = http.Client.open(req) catch { _ => fail Error.Unavailable }
+    let (status, headers, body) = response.into_parts()
+    defer http.Client.close_body_quiet(move body)
+    // A full SSE pool (503) can still serve revision checks. A rate limit also
+    // applies to those checks, so wait before trying either endpoint.
+    check_status(status, if status == 429 { headers.get("Retry-After") } else { .None })?
+    let kind = std.text.ascii_lower_str(headers.get("Content-Type") ?? "")
+    if kind.split(";")[0].trim() != "text/event-stream" { fail Error.InvalidResponse }
+    let parser = http.SseParser.new()
+    while !std.tasks.scope_cancelled() {
+        let chunk = http.Client.read_body(mut body, 4_096) catch { _ => fail Error.Unavailable }
+        let at: u64 = 0
+        while at < chunk.data.len() {
+            let event = parser.step(chunk.data, mut at) catch { _ => fail Error.InvalidResponse }
+            let .Some(e) = event else { break }
+            if e.event != "message" { continue }
+            let seen = stamp(e.data)?
+            if seen != state.revision && !refresh(q, mut state, changed)? { return }
+        }
+        if chunk.done || chunk.data.is_empty() { fail Error.Unavailable }
+    }
+}
+
+priv fn watch_until_stopped(c: Client, q: Query, mut state: Snapshot, changed: (Vec<Decision>) -> bool) needs { http.Client, std.tasks.Tasks } fails { Error } {
+    if !refresh(q, mut state, changed)? { return }
+    while !std.tasks.scope_cancelled() {
+        match try { listen(c, q, mut state, changed)? } {
+            .Ok(_) => return,
+            .Err(.Denied) => fail Error.Denied,
+            .Err(.RetryAfter(seconds)) => fail Error.RetryAfter(seconds),
+            .Err(_) => if std.tasks.scope_cancelled() { return },
+        }
+        // Check immediately on disconnect, then every five seconds. Reconnect at most twice
+        // per minute if a proxy rejects or repeatedly drops event streams.
+        for _ in 0..6 {
+            let seen = revision(c)?
+            if seen != state.revision && !refresh(q, mut state, changed)? { return }
+            if !pause(5_000) { return }
+        }
+    }
+}
+
+/// Watch a stable set of flags for one context. One connection per batch. The callback receives
+/// the full set in request order, initially and on changes. Return false to stop, or cancel the
+/// enclosing Blood task. A failed check disables previous decisions before retrying transport
+/// errors. Invalid keys and permanent errors stop the watch and fail with a redacted Error.
+pub fn Client.watch_many(c: Client, names: [str], context: Context, changed: (Vec<Decision>) -> bool) needs { http.Client, std.tasks.Tasks } fails { Error } {
+    let q = query(c, names, context)?
+    let state = Snapshot { revision: "", items: [] }
+    let wait: i64 = 1_000
+    while !std.tasks.scope_cancelled() {
+        let result = try { watch_until_stopped(c, q, mut state, changed)? }
+        let .Err(e) = result else { return }
+        if std.tasks.scope_cancelled() { return }
+        if !state.revision.is_empty() { wait = 1_000 }
+        let offline = Snapshot { revision: "", items: [Decision { key: key.clone(), value: .Unavailable } for key in q.names] }
+        let again = accept(mut state, move offline, changed)
+        let delay = match e {
+            .RetryAfter(seconds) => std.num.max(wait, seconds.to_i64() * 1_000),
+            .Unavailable => wait,
+            _ => fail e,
+        }
+        if !again || !pause(delay) { return }
+        wait = std.num.min(wait * 2, 30_000)
+    }
+}
+
+/// One flag. Use watch_many for flags evaluated together.
+pub fn Client.watch(c: Client, key: str, context: Context, changed: (Decision) -> bool) needs { http.Client, std.tasks.Tasks } fails { Error } {
+    c.watch_many([key.clone()], context) { items => changed(items[0]) }?
+}

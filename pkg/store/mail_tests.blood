@@ -227,3 +227,33 @@ test "a week is dealt with once, and a choice never brings back an earlier one" 
         assert ask(s, "SELECT count(*) FROM mail")? == 0 && s.mail_choice(eve)? is .None
     }
 }
+
+test "error alerts preserve upgraded mail choices and cannot be revived by stale account saves" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let eve = with_eve(s)?
+        // The original five-column record. Neither existing opt-in implies an error subscription.
+        with_writer<(), core.Error>(s) { mut w =>
+            let _ = conn_run(mut w.conn, "INSERT INTO mail_choice VALUES(?,1,1,'Europe/London','2026-09-28')", [int(eve.to_i64())])?
+        }?
+        let old = MailChoice { weekly: true, alerts: true, zone: "Europe/London", week: "2026-09-28" }
+        assert s.mail_choice(eve)? == .Some(old.clone()) && s.error_readers()?.is_empty()
+        let on = MailChoice { errors: true, ..old.clone() }
+        s.set_mail_choice("eve", eve, on, MailFields { errors: true })?
+        assert s.mail_choice(eve)? == .Some(on.clone()) && s.error_readers()?.is_empty()
+        // An invited account has no sign-in yet. A sign-in and consent are both necessary.
+        let _ = s.use_link("bh_link_first", "a fresh password", .None)?
+        assert s.error_readers()?.len() == 1
+        s.set_mail_choice("eve", eve, MailChoice { weekly: false, ..old.clone() }, MailFields { weekly: true })?
+        s.set_mail_choice("eve", eve, old, MailFields { errors: true })?
+        s.set_mail_choice("eve", eve, MailChoice { zone: "UTC", ..on.clone() }, MailFields { zone: true })?
+        let .Some(now) = s.mail_choice(eve)? else { assert false; return }
+        assert !now.weekly && now.alerts && !now.errors && now.zone == "UTC" && now.week == "2026-09-28"
+        assert s.error_readers()?.is_empty()
+        s.set_mail_choice("eve", eve, on, MailFields { errors: true })?
+        assert ask(s, "SELECT count(*) FROM meta WHERE k>='err-watch:' AND k<'err-watch;'")? == 1
+        s.delete_user("ann@example.com", eve)?
+        assert ask(s, "SELECT count(*) FROM meta WHERE k>='err-watch:' AND k<'err-watch;'")? == 0
+    }
+}

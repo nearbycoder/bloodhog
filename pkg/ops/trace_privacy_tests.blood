@@ -1,0 +1,224 @@
+/// A report or schema query must not give a reader more diagnostic data than a typed trace.
+namespace ops
+
+priv fn diagnostic_trend(d: view Desk, s: view store.Store, where: Vec<str> = [], by: Option<str> = .None, measure: str = "events", event: str = "$$exception") -> Vec<core.Series> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let q = core.Query { kind: .Trend, sites: ["game"], events: [event.clone()], measure: measure.clone(), interval: .Total, where: where.clone(), by: by.clone() }
+    let .Trend(t) = d.query_report(s, agent([.Slug("game")]), q)?.data else { fail core.Error.new(.Internal, "expected a trend", "") }
+    t.series.clone()
+}
+
+priv fn no_raw_diagnostics(a: core.Answer) -> bool {
+    let text = a.to_json()
+    for secret in ["context_line", "private code", "private@example.com", "private-stack", "private-key@", "private-build@", "$$exception_list", "$$exception_replay", "$$exception_stack", "$$exception_flags", "scroll", "payload"] {
+        if text.contains(secret) { return false }
+    }
+    true
+}
+
+priv fn checked_samples(d: view Desk, s: view store.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = agent([.Slug("game")])
+    let schema = d.schema(s, who, core.SchemaArgs { sites: ["game"], event: .Some("$$exception") })?
+    assert no_raw_diagnostics(schema)
+    assert row(schema, "props.$$feature/skin") == "props.$$feature/skin|text|25%|blue (1)"
+    assert row(schema, "props.$$feature/roll") == "props.$$feature/roll|bool|25%|true (1)"
+    assert row(schema, "props.$$exception_message").contains("turn 1 :redacted")
+    let events = d.events(s, admin(), core.EventsArgs { site: "game", event: .Some("$$exception") })?
+    assert events.rows.len() == 4 && no_raw_diagnostics(events)
+    assert events.rows.filter({ r => r.any({ v => v.text().contains("$$feature/skin") }) }).len() == 1
+    let errors = d.query(s, who, core.Query { kind: .Errors, sites: ["game"] })?
+    assert no_raw_diagnostics(errors)
+    let issues = d.issues(s, who, core.IssuesArgs { sites: ["game"] })?
+    assert no_raw_diagnostics(issues)
+    // A stored attachment behaves like a missing value, including for probes against the old text.
+    for key in [core.P_ERROR_LIST, core.P_ERROR_REPLAY, core.P_ERROR_FLAGS, "$$exception_stack_trace_raw", "stack", "stacktrace", "stack_trace"] {
+        let by = diagnostic_trend(d, s, [], .Some("props.$key"))?
+        assert by.len() == 1 && by[0].key is .Missing && by[0].total.text() == "4"
+        assert diagnostic_trend(d, s, ["props.$key=*"])?[0].total.text() == "0"
+        assert diagnostic_trend(d, s, ["props.$key!=*"])?[0].total.text() == "4"
+    }
+    for probe in ["props.$$exception_message~private", "props.message~private", "props.$$exception_list~private", "props.$$exception_replay~click", "props.$$exception_flags~blue", "release~private"] {
+        assert diagnostic_trend(d, s, [probe.clone()])?[0].total.text() == "0"
+    }
+    assert diagnostic_trend(d, s, ["props.$$exception_type=GameError", "props.$$exception_message~turn"])?[0].total.text() == "4"
+    assert diagnostic_trend(d, s, ["props.message~alias", "props.handled=true"])?[0].total.text() == "4"
+    let messages = diagnostic_trend(d, s, [], .Some("props.$$exception_message"))?
+    assert messages.len() == 4 && messages.any({ x => x.key == .Is("turn 1 :redacted") })
+    let keys = diagnostic_trend(d, s, [], .Some("props.$$exception_fingerprint"))?
+    let safe = core.trace_fingerprint("private-key@example.com")
+    assert keys.len() == 1 && keys[0].key == .Is(safe.clone()) && safe.len() == 32
+    let variants = diagnostic_trend(d, s, [], .Some("props.$$feature/skin"))?
+    assert variants.len() == 2 && variants[0].key is .Missing && variants[0].total.text() == "3"
+    assert variants[1].key == .Is("blue") && variants[1].total.text() == "1"
+    let where: Vec<str> = ["props.$$feature/skin=blue", "props.$$feature/roll=true"]
+    assert diagnostic_trend(d, s, where)?[0].total.text() == "1"
+    assert d.events(s, admin(), core.EventsArgs { site: "game", where: where.clone(), event: .Some("$$exception") })?.rows.len() == 1
+    let filtered = d.traces(s, who, core.TraceArgs { site: "game", fingerprint: safe, where })?
+    assert filtered.items.len() == 1 && filtered.items[0].flags.len() == 2 && filtered.items[0].replay.len() == 2
+    assert d.issues(s, who, core.IssuesArgs { sites: ["game"], where: ["props.$$exception_replay=*"] })?.rows.is_empty()
+}
+
+test "trace privacy applies before analytics, schema and events, on disk and in memory" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let game = make(d, s, "game", "apps", [], .Consent)?
+        let batch: Vec<core.Event> = []
+        // Reuse the same values, including the same decision and projection codes. The first row
+        // grants consent. No cached comparison can admit another row on the strength of that.
+        for n in 1..5u64 {
+            let e = trace_event(n, NOON - 500 + n.to_i64(), "private-key@example.com")
+            e.privacy = match n {
+                1 => core.Privacy { consent: .Granted },
+                2 => core.Privacy { consent: .Granted, opt_out: true },
+                3 => core.Privacy { consent: .Denied },
+                _ => core.Privacy {},
+            }
+            e.release = "private-build@example.com"
+            for key in ["stack", "stacktrace", "stack_trace", "$$exception_stack_trace_raw"] {
+                e.props.push(core.Prop { key: key.clone(), value: .Str("private-stack") })
+            }
+            e.props.push(core.Prop { key: "message", value: .Str("alias private@example.com") })
+            e.props.push(core.Prop { key: "handled", value: .Bool(true) })
+            batch.push(e)
+        }
+        put(s, game, batch)?
+        checked_samples(d, s)?
+        assert s.flush(true)?
+        checked_samples(d, s)?
+    }
+}
+
+priv fn checked_mode(d: view Desk, s: view store.Store, allowed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = agent([.Slug("game")])
+    let where: Vec<str> = ["props.$$feature/roll=true", "props.$$feature/skin=blue"]
+    let trace = core.TraceArgs { site: "game", fingerprint: "a|b", where: where.clone() }
+    assert d.traces(s, who, trace)?.items.len() == allowed
+    assert d.events(s, admin(), core.EventsArgs { site: "game", event: .Some("$$exception"), where: where.clone() })?.rows.len() == allowed
+    assert diagnostic_trend(d, s, where)?[0].total.text() == "$allowed"
+    let schema = d.schema(s, who, core.SchemaArgs { sites: ["game"], event: .Some("$$exception") })?
+    let list = d.events(s, admin(), core.EventsArgs { site: "game", event: .Some("$$exception") })?
+    assert no_raw_diagnostics(schema) && no_raw_diagnostics(list)
+    assert !schema.to_json().contains("unverified") && !list.to_json().contains("unverified")
+    assert schema.to_json().contains("$$feature/skin") == (allowed != 0)
+    assert list.to_json().contains("$$feature/skin") == (allowed != 0)
+    assert diagnostic_trend(d, s, ["props.$$feature/skin=unverified"])?[0].total.text() == "0"
+    assert diagnostic_trend(d, s, ["props.$$exception_message~private"])?[0].total.text() == "0"
+    // Ordinary event properties with the same names and dictionary values are unaffected.
+    assert diagnostic_trend(d, s, ["props.$$feature/skin=blue", "props.stack=7"], .None, "events", "play")?[0].total.text() == "1"
+}
+
+test "trace privacy rechecks mode changes and trust past both dictionary limits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let game = make(d, s, "game", "apps", [])?
+        for i in 0..10u64 {
+            let fill = event(i, "many", "u", NOON - 1_000)
+            fill.props = [core.Prop { key: "p${i * 100 + k}", value: .Int(1) } for k in 0..100u64]
+            put(s, game, [fill])?
+        }
+        put(s, game, [event(100 + n, "junk $n", "u", NOON - 800) for n in 1..store.MAX_NAMES])?
+        assert s.flush(true)?
+        let ask = trace_event(10, NOON - 50)
+        let yes = trace_event(11, NOON - 40)
+        yes.privacy = core.Privacy { consent: .Granted }
+        yes.source = .Server
+        yes.trusted = true
+        let bad = trace_event(12, NOON - 30)
+        let untrusted = trace_event(13, NOON - 25)
+        untrusted.source = .Server
+        let extra = trace_event(14, NOON - 20)
+        for p in mut bad.props {
+            if p.key == core.P_ERROR_FLAGS { p.value = .Json("{\"skin\":\"blue\",\"roll\":{\"payload\":\"no\"}}") }
+        }
+        for p in mut extra.props {
+            if p.key == "$$feature/skin" { p.value = .Str("unverified") }
+        }
+        let play = event(15, "play", "u", NOON - 10)
+        play.props = [core.Prop { key: "$$feature/skin", value: .Str("blue") }, core.Prop { key: "stack", value: .Int(7) }]
+        put(s, game, [ask, yes, bad, untrusted, extra, play])?
+        checked_mode(d, s, 2)?
+        assert s.flush(true)?
+        checked_mode(d, s, 2)?
+        for (mode, allowed) in [(core.IdMode.Consent, 1u64), (.Cookieless, 0), (.Views, 0)] {
+            let _ = d.sites_write(s, admin(), core.SitesWriteArgs { action: .Update, site: "game", id_mode: .Some(mode) })?
+            checked_mode(d, s, allowed)?
+        }
+    }
+}
+
+test "trace privacy blocks numeric fallbacks and keeps aliases on regular events" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let game = make(d, s, "game", "apps", [])?
+        let error = event(1, "$$exception", "u", NOON - 30)
+        error.props = [
+            core.Prop { key: "stack", value: .Num(9876.5) },
+            core.Prop { key: "stacktrace", value: .Int(8_000_000_000) },
+            core.Prop { key: "$$feature/x", value: .Int(123) },
+            core.Prop { key: "message", value: .Str("shared private@example.com") },
+            core.Prop { key: core.P_ERROR_MESSAGE, value: .Num(1234.5) },
+            core.Prop { key: core.P_ERROR_LIST, value: .Int(42) },
+        ]
+        let play = event(2, "play", "u", NOON - 10)
+        play.props = [
+            core.Prop { key: "stack", value: .Num(5.5) },
+            core.Prop { key: "stacktrace", value: .Int(4) },
+            core.Prop { key: "$$feature/x", value: .Int(123) },
+            core.Prop { key: "message", value: .Str("shared private@example.com") },
+        ]
+        put(s, game, [error, play])?
+        for disk in [false, true] {
+            if disk { assert s.flush(true)? }
+            for key in ["stack", "stacktrace", "$$feature/x", core.P_ERROR_MESSAGE, core.P_ERROR_LIST] {
+                assert diagnostic_trend(d, s, ["props.$key>0"])?[0].total.text() == "0"
+                assert diagnostic_trend(d, s, [], .Some("props.$key"))?[0].key is .Missing
+                assert diagnostic_trend(d, s, [], .None, "sum:props.$key")?[0].total == .Int(0)
+                assert diagnostic_trend(d, s, [], .None, "avg:props.$key")?[0].total is .Empty
+            }
+            assert diagnostic_trend(d, s, [], .None, "sum:props.stack", "play")?[0].total.text() == "5.5"
+            assert diagnostic_trend(d, s, ["props.stacktrace=4", "props.$$feature/x=123"], .None, "events", "play")?[0].total.text() == "1"
+            let q = core.Query { kind: .Trend, sites: ["game"], measure: "events", interval: .Total, by: .Some("props.message") }
+            let all = d.query(s, agent([.All]), q)?
+            assert row(all, "shared :redacted") == "shared :redacted|1"
+            assert row(all, "shared private@example.com") == "shared private@example.com|1"
+        }
+    }
+}
+
+test "trace privacy validates each typed decision against its own projection" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let game = make(d, s, "game", "apps", [])?
+        let batch: Vec<core.Event> = []
+        for n in 1..5u64 {
+            let e = trace_event(n, NOON - 30 + n.to_i64())
+            for p in mut e.props {
+                if p.key == core.P_ERROR_FLAGS { p.value = .Json("{\"roll\":false,\"skin\":\"blue\"}") }
+                if p.key == "$$feature/roll" { p.value = if n == 2 { .Str("false") } else { .Bool(false) } }
+                if p.key == "$$feature/skin" && n == 3 { p.value = .Str("red") }
+            }
+            if n == 4 { e.props.retain { p => p.key != core.P_ERROR_FLAGS } }
+            batch.push(e)
+        }
+        put(s, game, batch)?
+        for disk in [false, true] {
+            if disk { assert s.flush(true)? }
+            assert diagnostic_trend(d, s, ["props.$$feature/roll=false"])?[0].total.text() == "2"
+            assert diagnostic_trend(d, s, ["props.$$feature/skin=blue"])?[0].total.text() == "2"
+            assert diagnostic_trend(d, s, ["props.$$feature/skin=red"])?[0].total.text() == "0"
+            let a = core.TraceArgs { site: "game", fingerprint: "a|b", where: ["props.$$feature/roll=false", "props.$$feature/skin=blue"] }
+            let filtered = d.traces(s, agent([.All]), a)?
+            assert filtered.items.len() == 1 && filtered.items[0].ts == NOON - 29
+            let one = d.schema(s, agent([.All]), core.SchemaArgs { sites: ["game"], event: .Some("$$exception") })?
+            assert row(one, "props.$$feature/roll") == "props.$$feature/roll|bool|50%|false (2)"
+            assert row(one, "props.$$feature/skin") == "props.$$feature/skin|text|50%|blue (2)"
+        }
+    }
+}

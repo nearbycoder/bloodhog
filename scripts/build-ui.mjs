@@ -34,7 +34,7 @@ const code = (dir) => readdirSync(join(root, dir)).filter((f) => f.endsWith('.bl
 const first = ['style.css', 'many.css']
 const styles = [...first, ...readdirSync(join(root, 'app/assets')).filter((f) => f.endsWith('.css') && !first.includes(f)).sort()].map((f) => `app/assets/${f}`)
 // The module holds the parts and what they call, not the pages.
-const sources = [...files.map((f) => f[2]), ...styles.slice(1), 'app/ui/parts.blood', 'app/ui/many.blood', 'app/ui/find.blood', 'app/ui/links.blood', 'app/ui/package.blood', ...code('app/wasm'), ...code('pkg/charts')]
+const sources = [...files.map((f) => f[2]), ...styles.slice(1), 'app/ui/parts.blood', 'app/ui/replay.blood', 'app/ui/many.blood', 'app/ui/find.blood', 'app/ui/links.blood', 'app/ui/package.blood', ...code('app/wasm'), ...code('pkg/charts')]
 const inputs = createHash('sha256')
 for (const path of sources) inputs.update(`${path}\0`).update(read(path)).update('\0')
 const mark = inputs.digest('hex').slice(0, 24)

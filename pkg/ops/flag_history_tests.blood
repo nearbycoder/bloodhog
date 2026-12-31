@@ -1,0 +1,83 @@
+namespace ops
+
+priv fn restore_music(from: u32) -> core.FlagsWriteArgs {
+    core.FlagsWriteArgs { action: .Restore, flag: "music", sites: ["shop"], from_version: .Some(from) }
+}
+
+test "flag history can be reviewed and tested with config read, with no attribution or query access" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits { memory: 1 }, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let _ = make(d, s, "shop", "apps", [])?
+        let _ = make(d, s, "blog", "docs", [])?
+        let author = core.Access { who: "private-editor@example.com", ..admin() }
+        let read = core.Access { who: "reviewer", scopes: core.Scopes.of([.ConfigRead]), sites: [.Slug("shop")] }
+        let write = core.Access { scopes: core.Scopes.of([.FlagsWrite]), ..read.clone() }
+        let editor = core.Access { scopes: read.scopes.union(write.scopes), ..read.clone() }
+        let history = core.FlagsArgs { history: true, sites: ["shop"], flag: .Some("music") }
+        assert d.flag_list(s, read, history)?.items.is_empty()
+        let v1 = core.FlagsWriteArgs { where: ["person.plan=pro"], variants: ["blue=100"], payload: .Some("{\"level\":7}"), ..switch_flag("shop", true) }
+        let _ = d.change_flags(s, author, v1)?
+        std.sys.Clock.Test.advance(std.time.millis(1_000))
+        let _ = d.change_flags(s, author, core.FlagsWriteArgs { clear: ["payload", "where", "variants"], ..switch_flag("shop", false) })?
+        let check = core.FlagsArgs { r#test: .Some("{\"distinct_id\":\"player-1\",\"person_properties\":{\"plan\":\"pro\"}}"), ..history.clone() }
+        let versions = d.flag_list(s, read, check)?
+        assert versions.total == 2 && versions.enabled == 1 && versions.next.is_none()
+        assert versions.items[0].decision is .Some(x) && x.value == "false"
+        assert versions.items[1].decision is .Some(x) && x.value == "blue"
+        assert versions.items.all({ x => x.exposures.is_none() && x.outcomes.is_empty() })
+        let table = d.flags(s, read, history)?
+        assert cell(table, "shop", "state") == "current" && cell(table, "shop", "version") == "2"
+        assert table.to_text().contains("saved") && table.to_text().contains("person.plan=pro")
+        assert table.cols.contains("updated_utc") && !table.cols.contains("exposures_7d")
+        assert !table.to_text().contains("private-editor") && !note(table, "query:read")
+        let first = d.flags(s, read, core.FlagsArgs { limit: 1, ..history.clone() })?
+        assert first.next.is_some()
+        let second = d.flags(s, read, core.FlagsArgs { cursor: first.next, ..history.clone() })?
+        assert cell(second, "shop", "state") == "saved" && cell(second, "shop", "version") == "1"
+        assert cell(second, "shop", "payload") == "{\"level\":7}"
+        assert code_of(try d.flag_list(s, write, history)) == "forbidden"
+        assert code_of(try d.flag_list(s, read, core.FlagsArgs { sites: ["blog"], ..history.clone() })) == "not_found"
+        assert code_of(try d.change_flags(s, read, restore_music(1))) == "forbidden"
+        assert code_of(try d.change_flags(s, write, restore_music(1))) == "forbidden"
+        assert code_of(try d.change_flags(s, editor, core.FlagsWriteArgs { sites: ["blog"], ..restore_music(1) })) == "not_found"
+        assert code_of(try d.change_flags(s, editor, restore_music(2))) == "bad_argument"
+        assert code_of(try d.change_flags(s, editor, restore_music(20))) == "not_found"
+        let preview = d.change_flags(s, editor, restore_music(1))?
+        assert !preview.done && !preview.token.is_empty() && preview.versions.len() == 2
+        assert [v.version for v in preview.versions] == [2, 1]
+        assert d.change_flags(s, editor, core.FlagsWriteArgs { confirm: .Some(preview.token), ..restore_music(1) })?.done
+        let now = d.flag_list(s, read, history)?
+        assert now.total == 3 && now.items[0].enabled && now.items[0].version == 3 && now.items[0].payload == "{\"level\":7}"
+    }
+}
+
+test "flag restore confirmation expires on intervening edits, deletion and recreation and binds the chosen version" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let id = make(d, s, "shop", "apps", [])?
+        for on in [true, false, false] { let _ = d.change_flags(s, admin(), switch_flag("shop", on))? }
+        let old = approve_flag(d, s, restore_music(1))?
+        let guarded = approve_flag(d, s, core.FlagsWriteArgs { version: .Some(3), ..restore_music(1) })?
+        assert !s.flags(id)[0].enabled && s.flags(id)[0].version == 3
+        assert code_of(try d.change_flags(s, admin(), core.FlagsWriteArgs { from_version: .Some(2), ..old.clone() })) == "needs_confirm"
+        assert code_of(try d.change_flags(s, core.Access { who: "bob", ..admin() }, old)) == "needs_confirm"
+        let _ = d.change_flags(s, admin(), switch_flag("shop", false))?
+        assert code_of(try d.change_flags(s, admin(), old)) == "needs_confirm"
+        assert code_of(try d.change_flags(s, admin(), guarded)) == "conflict"
+        let approved = approve_flag(d, s, restore_music(1))?
+        let result = d.flags_write(s, admin(), approved)?
+        assert cell(result, "shop", "version") == "5" && s.flags(id)[0].enabled
+        assert code_of(try d.change_flags(s, admin(), approved)) == "needs_confirm"
+        let before_delete = approve_flag(d, s, restore_music(2))?
+        let deleted = approve_flag(d, s, core.FlagsWriteArgs { action: .Delete, sites: ["shop"], flag: "music" })?
+        let _ = d.change_flags(s, admin(), deleted)?
+        assert code_of(try d.change_flags(s, admin(), before_delete)) == "not_found"
+        let _ = d.change_flags(s, admin(), switch_flag("shop", true))?
+        assert s.flags(id)[0].version == 6
+        assert code_of(try d.change_flags(s, admin(), before_delete)) == "not_found"
+    }
+}

@@ -1,0 +1,109 @@
+namespace ops
+
+priv fn fault_event(n: u64, key: str, who: str, ts: i64) -> core.Event {
+    let e = event(n, "$$exception", who, ts)
+    e.props = [
+        core.Prop { key: core.P_ERROR_KEY, value: .Str(key.clone()) },
+        core.Prop { key: core.P_ERROR_TYPE, value: .Str("TypeError") },
+        core.Prop { key: core.P_ERROR_MESSAGE, value: .Str("Cannot read game $n") },
+    ]
+    e.release = "v$n"
+    e
+}
+
+test "issue inbox keeps a shared fingerprint separate and loads triage before sorting or paging" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "rally", "games", [])?
+        let y = make(d, s, "track", "games", [])?
+        let z = dataset_of(s.catalog(), "rally", .Staging)?.id
+        put(s, x, [fault_event(1, "a", "p", NOON - 60_000), fault_event(2, "a", "p", NOON - 50_000), fault_event(3, "m", "q", NOON - 4_000)])?
+        put(s, y, [fault_event(4, "a", "p", NOON - 5_000), fault_event(5, "a", "q", NOON - 4_000)])?
+        put(s, z, [fault_event(6, "m", "q", NOON - 1_000)])?
+        let a = core.IssuesArgs { sites: ["tag:games"], sort: .People, limit: 1 }
+        let first = d.inbox(s, admin(), a)?
+        assert first.total == 3 && first.events == 5 && first.sites == 2
+        assert first.rows.len() == 1 && first.rows[0].site == "track" && first.rows[0].people == 2 && first.rows[0].events == 2
+        assert first.rows[0].release == "v5" && first.rows[0].message == "Cannot read game 5"
+        assert first.rows[0].bins[23] == 2 && first.rows[0].first == NOON - 5_000
+        let more = core.IssuesArgs { cursor: first.next.clone(), limit: 10, ..a.clone() }
+        let next = d.inbox(s, admin(), more)?
+        assert next.rows.len() == 2 && next.next.is_none() && next.rows[1].people == 1
+        assert code_of(try d.inbox(s, admin(), core.IssuesArgs { sort: .Recent, ..more })) == "bad_cursor"
+        let write = core.IssuesWriteArgs { site: "rally", fingerprint: "a", status: .Some(.Resolved), priority: .Some(.High), assignee: .Some("UI team"), note: .Some("Fixed in 3"), version: .Some(0) }
+        let m = d.triage(s, admin(), write)?
+        assert m.status is .Resolved && m.version == 1 && m.updated == NOON
+        assert code_of(try d.triage(s, admin(), write)) == "conflict"
+        let open = d.inbox(s, admin(), a)?
+        assert open.total == 2 && open.resolved == 1 && open.events == 3
+        let done = d.inbox(s, admin(), core.IssuesArgs { status: .Resolved, search: "team", ..a.clone() })?
+        assert done.total == 1 && done.rows[0].mark == m
+        assert d.inbox(s, admin(), core.IssuesArgs { env: .Staging })?.events == 1
+        assert d.inbox(s, admin(), core.IssuesArgs { sites: ["rally"], where: ["release=v3"] })?.events == 1
+        assert code_of(try d.inbox(s, admin(), core.IssuesArgs { env: .Dev })) == "bad_argument"
+        assert d.inbox(s, admin(), core.IssuesArgs { sites: ["rally"], env: .Dev })?.events == 0
+        let answer = d.issues(s, admin(), core.IssuesArgs { status: .All, sort: .Priority })?
+        assert answer.rows[0][0].text() == "rally" && answer.rows[0][1].text() == "a" && answer.public
+        assert answer.to_text().contains("Fixed in 3")
+    }
+}
+
+test "only a later occurrence reopens an issue. An ignored error stays quiet" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "game", "apps", [])?
+        put(s, x, [fault_event(1, "a|b", "p", NOON - 10), fault_event(2, "a", "p", NOON - 20)])?
+        let a = core.IssuesWriteArgs { site: "game", fingerprint: "a|b", status: .Some(.Resolved) }
+        let _ = d.issues_write(s, admin(), a)?
+        let sel = core.IssuesArgs { sites: ["game"], fingerprint: .Some("a|b") }
+        assert d.inbox(s, admin(), sel)?.total == 0
+        std.sys.Clock.Test.advance(std.time.millis(5_000))
+        put(s, x, [fault_event(3, "a|b", "p", NOON - 1)])?
+        assert d.inbox(s, admin(), sel)?.total == 0
+        put(s, x, [fault_event(4, "a|b", "p", NOON + 1)])?
+        let new = d.inbox(s, admin(), sel)?
+        assert new.total == 1 && new.rows[0].regressed() && new.events == 3 && new.regressed == 1
+        let _ = d.triage(s, admin(), core.IssuesWriteArgs { priority: .Some(.Critical), status: .None, ..a.clone() })?
+        assert d.inbox(s, admin(), sel)?.rows[0].regressed()
+        let _ = d.triage(s, admin(), core.IssuesWriteArgs { status: .Some(.Ignored), ..a.clone() })?
+        put(s, x, [fault_event(5, "a|b", "q", NOON + 3)])?
+        assert d.inbox(s, admin(), sel)?.ignored == 1 && d.inbox(s, admin(), sel)?.total == 0
+        let _ = d.triage(s, admin(), core.IssuesWriteArgs { status: .Some(.Open), ..a.clone() })?
+        assert d.inbox(s, admin(), sel)?.rows[0].status() == "open"
+        assert s.audit(0, 1)?[0].action == "issue.open"
+        s.delete_site("ann", "game")?
+        let id = make(d, s, "game", "apps", [])?
+        put(s, id, [fault_event(6, "a|b", "q", NOON)])?
+        assert d.inbox(s, admin(), sel)?.rows[0].mark.version == 0
+    }
+}
+
+test "issue permissions, edits and exact keys never reveal a hidden site or private identity" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "one", "apps", [])?
+        let _ = make(d, s, "two", "apps", [])?
+        put(s, x, [fault_event(1, "crash", "private-id", NOON - 10)])?
+        let view = agent([.Slug("one")])
+        let edit = core.IssuesWriteArgs { site: "one", fingerprint: "crash", status: .Some(.Resolved) }
+        assert code_of(try d.triage(s, view, edit)) == "forbidden"
+        assert code_of(try d.triage(s, core.Access { sites: [.Slug("two")], ..admin() }, edit)) == "not_found"
+        assert code_of(try d.triage(s, admin(), core.IssuesWriteArgs { fingerprint: "*", ..edit.clone() })) == "not_found"
+        assert code_of(try d.triage(s, admin(), core.IssuesWriteArgs { note: .Some("x".repeat(1_001)), ..edit.clone() })) == "bad_argument"
+        assert code_of(try d.issues(s, view, core.IssuesArgs { where: ["user=private-id"] })) == "forbidden"
+        assert code_of(try d.issues(s, view, core.IssuesArgs { sites: ["two"] })) == "not_found"
+        let visible = d.issues(s, view, core.IssuesArgs {})?
+        assert visible.rows.len() == 1 && !visible.to_json().contains("private-id")
+        let _ = d.triage(s, admin(), core.IssuesWriteArgs { assignee: .Some("ops-team"), note: .Some("internal action"), ..edit.clone() })?
+        let writer = core.Access { scopes: core.Scopes.of([.IssuesWrite]), ..view.clone() }
+        let receipt = d.issues_write(s, writer, core.IssuesWriteArgs { site: "one", fingerprint: "crash", priority: .Some(.Critical) })?
+        assert receipt.cols == ["fingerprint", "version"] && receipt.rows[0] == [.Text("crash"), core.Cell.count(2)]
+        assert !receipt.to_text().contains("ops-team") && !receipt.to_json().contains("internal action")
+    }
+}

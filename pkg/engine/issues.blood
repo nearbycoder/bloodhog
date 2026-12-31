@@ -1,0 +1,116 @@
+/// The triage inbox. One pass in the requested window, without reconstructing events, reading
+/// stack traces, or decoding unrelated columns. Groups never cross a dataset boundary.
+namespace engine
+
+priv struct IssueCount {
+    kind: u32 = 0
+    message: u32 = 0
+    release: u32 = 0
+    events: u64 = 0
+    first: i64 = NEVER
+    last: i64 = PAST
+    bins: [u64; 24] = [0; 24]
+}
+
+priv struct IssueCollection {
+    rows: Vec<core.Issue> = []
+    size: u64 = 0
+}
+
+pub fn issue_rows(ask: Ask) -> (Vec<core.Issue>, Vec<str>) needs { Shelf } fails { core.Error } {
+    let (axis, r) = open(ask)?
+    let out = IssueCollection {}
+    for i in 0..ask.parts.len() {
+        let part = ask.parts[i]
+        if !part.names.contains(ERROR_EVENT) && !part.names.contains(core.OTHER_NAME) { continue }
+        gather_issues(mut r, ask, part, axis.frames[i].range, mut out)?
+    }
+    let notes: Vec<str> = []
+    if r.excluded.note() is .Some(n) { notes.push(n) }
+    if r.daily && daily_note(ask.plan, axis) is .Some(n) { notes.push(n) }
+    (out.rows, notes)
+}
+
+priv fn only_errors(part: Part, range: core.Range, p: core.Plan, facts: Vec<core.Column>) -> Scan fails { core.Error } {
+    let s = plain_scan(part, range.from, range.to, p.traffic)
+    s.tell = .Some(range)
+    add_steps(mut s, part, [core.Step { name: ERROR_EVENT, any: [core.Match { event: ERROR_EVENT }] }], facts)?
+    add_filters(mut s, part, p.where, facts)?
+    s
+}
+
+/// Existence check for a triage write. Stop at the first match, including an unflushed one.
+pub fn has_issue(ask: Ask) -> bool needs { Shelf } fails { core.Error } {
+    let r = new_reader(ask)?
+    let part = ask.parts[0]
+    let range = core.Range { from: PAST, to: NEVER }
+    let s = only_errors(part, range, ask.plan, [])?
+    let list = pieces(ask, part, range.from, range.to)
+    list.reverse()
+    let visits = Visits.none()
+    for piece in list {
+        select(mut r, ask, part, visits, s, piece)?
+        if !r.pick.is_empty() { return true }
+    }
+    false
+}
+
+priv fn gather_issues(mut r: Reader, ask: Ask, part: Part, range: core.Range, mut out: IssueCollection) needs { Shelf } fails { core.Error } {
+    let facts = plan_facts(ask.plan, part)?
+    let visits = if facts.is_empty() || part.dataset.id_mode is .Views { Visits.none() } else { read_visits(mut r, ask, part, range.from - CREDIT_MS, range.to, facts)? }
+    let s = only_errors(part, range, ask.plan, facts)?
+    let looks = [look_for(part, .Prop(k.clone()), facts)? for k in [core.P_ERROR_KEY, core.P_ERROR_TYPE, core.P_ERROR_MESSAGE]]
+    let people = new_crowd(.Person)
+    enter(mut people, part)
+    let affected = Uniq.new()
+    let ids = Words.new(ask.seed)
+    let texts = Words.new(ask.seed)
+    let counts: Vec<IssueCount> = []
+    for piece in pieces(ask, part, range.from, range.to) {
+        select(mut r, ask, part, visits, s, piece)?
+        if r.pick.is_empty() { continue }
+        read_who(mut r, ask, part, mut people)?
+        split(mut r, ask, part, visits, looks[0], mut ids)?
+        let keys = r.codes.clone()
+        split(mut r, ask, part, visits, looks[1], mut texts)?
+        let kinds = r.codes.clone()
+        split(mut r, ask, part, visits, looks[2], mut texts)?
+        let messages = r.codes.clone()
+        split(mut r, ask, part, visits, .Stored(C_RELEASE), mut texts)?
+        load(mut r, ask, part, [C_TS])?
+        let times = r.lanes[lane_of(r, C_TS)].wide.view_of()
+        grow_to(mut counts, ids.len() + 1, IssueCount {})
+        for k in 0..keys.len() {
+            let id = keys[k].to_u64()
+            let ts = times[r.pick[k].to_u64()]
+            if r.who[k] != NOBODY { let _ = affected.add(id, r.who[k].to_u64()) }
+            let bin = (ts - range.from).to_u64() * core.ISSUE_BINS / (range.to - range.from).to_u64()
+            counts[id].bins[bin] += 1
+            counts[id].events += 1
+            counts[id].first = std.num.min(counts[id].first, ts)
+            if ts >= counts[id].last {
+                counts[id].last = ts
+                counts[id].kind = kinds[k]
+                counts[id].message = messages[k]
+                counts[id].release = r.codes[k]
+            }
+        }
+        spend(r, out.size + visits.size() + ids.size() + texts.size() + affected.size() + counts.cap() * std.mem.size_of<IssueCount>())?
+    }
+    let users = affected.counts(counts.len())
+    for id in 0..counts.len() {
+        let c = counts[id]
+        if c.events == 0 { continue }
+        let row = core.Issue {
+            dataset: part.dataset.id,
+            site: part.site.slug.clone(), name: part.site.name.clone(), zone: part.zone.name.clone(),
+            fingerprint: word_text(ids, id.to_u32()), kind: core.trace_label(word_text(texts, c.kind), 200),
+            message: core.trace_label(word_text(texts, c.message), 1_000), release: core.trace_release(word_text(texts, c.release)),
+            events: c.events, people: users[id], views_only: part.dataset.id_mode is .Views,
+            first: c.first, last: c.last, bins: c.bins,
+        }
+        out.size += std.mem.size_of<core.Issue>() + row.site.len() + row.name.len() + row.zone.len() + row.fingerprint.len() + row.message.len() + row.kind.len() + row.release.len() + 64
+        spend(r, out.size + visits.size() + ids.size() + texts.size() + affected.size() + counts.cap() * std.mem.size_of<IssueCount>())?
+        out.rows.push(row)
+    }
+}

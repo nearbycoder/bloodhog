@@ -1,0 +1,18 @@
+namespace ops
+
+test "a legacy collapsed name cannot claim a bare map even when there is only one registration" {
+    let fields = core.TraceSource { stored: true }
+    fields.read(core.P_ERROR_LIST, .Json("[{\"type\":\"E\",\"stacktrace\":{\"frames\":[{\"filename\":\"game.js\",\"lineno\":5}]}}]"))
+    let legacy = core.Occurrence { release: "1.0", errors: fields.finish() }
+    let name = core.MapInfo { file: "game.js", release: "1.0", digest: "test", bytes: 100, added: 0 }
+    let path = core.MapInfo { file: "/games/puzzle/game.js", ..name.clone() }
+    assert frame_batches([legacy.clone()], [name.clone()]).is_empty()
+    assert frame_batches([legacy.clone()], [path.clone(), name.clone()]).is_empty()
+    let literal = legacy.clone()
+    literal.errors[0].frames[0].asset_id = "name"
+    let puzzle = legacy.clone()
+    puzzle.errors[0].frames[0].asset_id = core.script_id(path.file)
+    let batches = frame_batches([legacy, literal, puzzle], [path, name])
+    assert batches.len() == 2 && batches[0].entry == 1 && batches[1].entry == 0
+    assert batches[0].slots == [(1, 0, 0)] && batches[1].slots == [(2, 0, 0)]
+}

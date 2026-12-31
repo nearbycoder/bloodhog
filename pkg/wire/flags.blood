@@ -1,0 +1,55 @@
+/// One decision per key, in the shapes used by the PostHog SDKs. The public endpoint returns no
+/// definition, rule, group, id of a person, or payload for a flag that did not match.
+namespace wire
+
+/// A v2 client reads enabled and variant, v4 reads value, and older clients use the two short maps.
+/// When requested, config carries hasFeatureFlags for the dataset, even on a request for a subset.
+pub fn flags_reply(flags: Vec<core.FlagInfo>, c: core.FlagContext, set: core.Dataset, request_id: std.Uuid, now: i64, config: Option<bool>, revision: str) -> Reply {
+    if config.is_none() && flags.is_empty() { return no_flags(request_id, revision) }
+    let decisions = [f.decide(c, set.id_mode) for f in flags]
+    let w = std.json.Writer.with_capacity(160 + 280 * flags.len())
+    w.begin_object()
+    w.field_object("flags") { mut w =>
+        for i in 0..flags.len() { flag_detail(mut w, flags[i], decisions[i]) }
+    }
+    w.field_object("featureFlags") { mut w =>
+        for i in 0..flags.len() { flag_value(mut w, flags[i].name, flags[i], decisions[i]) }
+    }
+    w.field_object("featureFlagPayloads") { mut w =>
+        for i in 0..flags.len() {
+            if decisions[i].enabled && !flags[i].payload.is_empty() { w.field_str(flags[i].name, flags[i].payload) }
+        }
+    }
+    w.field_bool("errorsWhileComputingFlags", false)
+    w.field_str("requestId", request_id.text())
+    w.field_i64("evaluatedAt", now)
+    w.field_str("bloodhogRevision", revision)
+    w.end_object()
+    let body = w.finish()
+    let .Some(has_flags) = config else { return Reply { status: 200, body } }
+    let settings = config_json(has_flags)
+    Reply { status: 200, body: "${body[..body.len() - 1]},${settings[1..]}" }
+}
+
+priv fn flag_value(mut w: std.json.Writer, key: str, f: core.FlagInfo, d: core.FlagDecision) {
+    if d.enabled && !f.variants.is_empty() { w.field_str(key, d.value) } else { w.field_bool(key, d.enabled) }
+}
+
+priv fn flag_detail(mut w: std.json.Writer, f: core.FlagInfo, d: core.FlagDecision) {
+    w.field_object(f.name) { mut w =>
+        w.field_str("key", f.name)
+        w.field_bool("enabled", d.enabled)
+        if d.enabled && !f.variants.is_empty() { w.field_str("variant", d.value) }
+        flag_value(mut w, "value", f, d)
+        w.field_object("reason") { mut w =>
+            w.field_str("code", d.code)
+            if d.enabled { w.field_u64("condition_index", 0) }
+            w.field_str("description", if d.enabled { "Matched" } else { "Not enabled" })
+        }
+        w.field_object("metadata") { mut w =>
+            w.field_i64("id", f.id)
+            w.field_u64("version", f.version.to_u64())
+            if d.enabled && !f.payload.is_empty() { w.field_str("payload", f.payload) }
+        }
+    }
+}

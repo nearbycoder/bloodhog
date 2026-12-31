@@ -1,0 +1,139 @@
+/// Error mail is separate from both existing subscriptions. A primary-key range over err-watch:
+/// is empty on installations that never opted in. A second row per notified account survives
+/// unsubscription to prevent turning the choice off and on from resending an identical digest.
+namespace store
+
+priv const WATCH_KEY: str = "err-watch:"
+priv const DIGEST_KEY: str = "err-digest:"
+
+pub struct ErrorReader {
+    pub user: User
+    pub zone: str
+    pub since: i64
+}
+
+@derive(std.Json)
+priv struct ErrorDelivery {
+    at: i64
+    mail: i64
+    /// Used only to check read access again before handing a pending mail to the service.
+    datasets: Vec<u32>
+}
+
+priv fn last_delivery(mut c: Conn, id: u32) -> Option<ErrorDelivery> needs { std.sys.Fs } fails { core.Error } {
+    let .Some(raw) = meta_get(mut c, "$DIGEST_KEY$id")? else { return .None }
+    .Some(std.json.decode_bytes<ErrorDelivery>(raw) catch { _ => fail damaged("error mail record") })
+}
+
+priv fn set_error_watch(mut c: Conn, id: u32, on: bool) needs { std.sys.Fs, std.sys.Clock } fails { core.Error } {
+    let key = "$WATCH_KEY$id"
+    if meta_get(mut c, key)?.is_some() == on { return }
+    if on {
+        meta_put_int(mut c, key, now_ms())?
+        return
+    }
+    let _ = conn_run(mut c, "DELETE FROM meta WHERE k=?", [text(key)])?
+    // An already queued mail must not go out even if the person signs up again.
+    if last_delivery(mut c, id)? is .Some(last) {
+        if conn_run(mut c, "UPDATE mail SET state=2, error='unsubscribed', ended=? WHERE id=? AND user=? AND kind=? AND state=0", [int(now_ms()), int(last.mail), int(id.to_i64()), int(mail_code(.ErrorAlert))])? > 0 {
+            wipe_mail(mut c, last.mail)?
+        }
+        // Keep only the cooldown after the reader opts out.
+        let cooldown = ErrorDelivery { at: last.at, mail: 0, datasets: [] }
+        meta_put(mut c, "$DIGEST_KEY$id", std.bytes.of_str(std.json.encode(cooldown)))?
+    }
+}
+
+priv fn drop_error_watch(mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "DELETE FROM meta WHERE k=? OR k=?", [text("$WATCH_KEY$id"), text("$DIGEST_KEY$id")])?
+}
+
+priv fn can_read_errors(u: User) -> bool {
+    !u.disabled && !u.invited && u.access().scopes.has(.QueryRead)
+}
+
+priv fn ready_for_errors(mut c: Conn, id: u32, now: i64) -> bool needs { std.sys.Fs } fails { core.Error } {
+    let .Some(last) = last_delivery(mut c, id)? else { return true }
+    now >= last.at.saturating_add(core.HOUR_MS)
+}
+
+/// Only fetch accounts whose subscriptions are due. In particular do not walk every user
+/// or every mail preference to discover that nobody wants error mail.
+pub fn Store.error_readers(s: view Store) -> Vec<ErrorReader> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let now = now_ms()
+    read<Vec<ErrorReader>, core.Error>(s) { mut c =>
+        let out: Vec<ErrorReader> = []
+        for row in conn_rows(mut c, "SELECT k,v FROM meta WHERE k>='err-watch:' AND k<'err-watch;' ORDER BY k", [])? {
+            let key = as_text(row[0])
+            let id: Option<u32> = try std.num.parse_u32(key[WATCH_KEY.len()..])
+            let .Some(user) = id else { fail damaged("error subscription") }
+            if !ready_for_errors(mut c, user, now)? { continue }
+            let stamp = as_bytes(row[1])
+            if stamp.len() != 8 { fail damaged("error subscription time") }
+            let .Some(u) = conn_first(mut c, "$USER_COLUMNS WHERE id=?", [int(user.to_i64())])? else { continue }
+            let who = user_from(u)?
+            if !can_read_errors(who) { continue }
+            let .Some(choice) = conn_first(mut c, "SELECT zone FROM mail_choice WHERE user=?", [int(user.to_i64())])? else { continue }
+            out.push(ErrorReader { user: who, zone: as_text(choice[0]), since: std.bytes.load_i64_le(stamp, 0) })
+        }
+        out
+    }?
+}
+
+/// Recheck the subscription, membership and catalog under the writer lock. The cooldown and
+/// outbox insert commit together. Two workers or a restart after enqueue cannot duplicate it.
+pub fn Store.put_error_alert(s: view Store, reader: ErrorReader, seen: u64, datasets: Vec<u32>, m: NewMail) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if datasets.is_empty() || !(m.kind is .ErrorAlert) || m.to != reader.user.email || !can_read_errors(reader.user) { return false }
+    let id = reader.user.id
+    with_writer<bool, core.Error>(s) { mut w => conn_tx<bool, core.Error>(mut w.conn) { mut c =>
+        let now = now_ms()
+        if s.version() != seen || !ready_for_errors(mut c, id, now)? { return false }
+        let key = "$WATCH_KEY$id"
+        if meta_get(mut c, key)?.is_none() || meta_int(mut c, key)? != reader.since { return false }
+        let .Some(row) = conn_first(mut c, "$USER_COLUMNS WHERE id=?", [int(id.to_i64())])? else { return false }
+        if user_from(row)? != reader.user { return false }
+        put_mail(mut c, id, m)?
+        let mail = conn_int(mut c, "SELECT last_insert_rowid()", [])?
+        let delivery = ErrorDelivery { at: now, mail, datasets: datasets.clone() }
+        meta_put(mut c, "$DIGEST_KEY$id", std.bytes.of_str(std.json.encode(delivery)))?
+        true
+    }? }?
+}
+
+/// Even an aggregate must not disclose activity on a site the reader can no longer see.
+/// A changed grant, archived site or unsubscribe cancels a waiting retry without rewriting it.
+pub fn Store.may_deliver_errors(s: view Store, m: DueMail) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let seen = s.version()
+    let all = s.catalog()
+    read<bool, core.Error>(s) { mut c =>
+        let .Some(row) = conn_first(mut c, "SELECT user FROM mail WHERE id=? AND mark=? AND kind=? AND state=0", [int(m.id), text(m.mark), int(mail_code(.ErrorAlert))])? else { return false }
+        let id = as_u32(row[0])
+        if meta_get(mut c, "$WATCH_KEY$id")?.is_none() { return false }
+        let .Some(last) = last_delivery(mut c, id)? else { return false }
+        if last.mail != m.id || last.datasets.is_empty() { return false }
+        let .Some(u) = conn_first(mut c, "$USER_COLUMNS WHERE id=?", [int(id.to_i64())])? else { return false }
+        let user = user_from(u)?
+        if !can_read_errors(user) || user.email != m.to { return false }
+        let who = user.access()
+        let active = Set.new<str>()
+        for x in all.sites { if !x.archived && who.sees(x) { let _ = active.insert(x.slug.clone()) } }
+        let allowed = Set.new<u32>()
+        for x in all.datasets { if x.env is .Prod && active.contains(x.site) { let _ = allowed.insert(x.id) } }
+        s.version() == seen && !last.datasets.any({ dataset => !allowed.contains(dataset) })
+    }?
+}
+
+/// Only touch keys found in this short event window. An indexed lookup per distinct issue
+/// avoids walking the full triage history. Neither notes nor assignees leave the store.
+pub fn Store.error_states(s: view Store, mut signals: Vec<engine.ErrorSignal>, until: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if signals.is_empty() { return }
+    read<(), core.Error>(s) { mut c =>
+        for i in 0..signals.len() {
+            if i % 64 == 0 && now_ms() >= until { fail core.Error.new(.Timeout, "error alert scan timed out", "check the server load") }
+            let .Some(raw) = meta_get(mut c, issue_key(signals[i].dataset, signals[i].key))? else { continue }
+            let mark = read_mark(raw)?
+            signals[i].status = mark.status
+            signals[i].resolved = mark.resolved
+        }
+    }?
+}

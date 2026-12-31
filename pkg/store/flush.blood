@@ -28,6 +28,10 @@ priv fn take_jobs(s: view Store) -> Jobs fails { core.Error } {
 
 priv fn give_jobs(s: view Store, move j: Jobs) { let _ = s.jobs.try_send(move j) }
 
+/// Read a single predicate under the live lock. An upkeep worker can check this while waiting,
+/// without taking the writer or advancing the retention and merge jobs on an idle server.
+pub fn Store.flush_due(s: view Store) -> bool { s.live.with { mut l => l.mem.is_full() } }
+
 /// Writes the events in memory to segments when there are enough of them, or any number when `force`.
 /// Answers whether it wrote some.
 pub fn Store.flush(s: view Store, force: bool = false) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Live rollout · bloodhog</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {color-scheme:light dark;--ground:#f5f4f0;--paper:#fff;--ink:#26231e;--line:#dcd9d1;--sub:#676257;--good:#136745;--bad:#b62328;--accent:#953431}
+  @media(prefers-color-scheme:dark){:root{--ground:#181816;--paper:#22221f;--ink:#f7f4ef;--line:#42423b;--sub:#bbb7ac;--good:#78dba3;--bad:#ff9289;--accent:#ff9c90}}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--ground);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+  main{width:min(680px,92vw);margin:5vh auto 10vh}
+  header,.reading,.links{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  header{padding-bottom:18px;border-bottom:1px solid var(--line)}
+  strong.brand{font-size:20px;letter-spacing:-.8px;color:var(--accent)}
+  h1{font-size:clamp(28px,5vw,40px);line-height:1.12;letter-spacing:-.04em;margin:28px 0 12px}
+  h2{font-size:19px;margin:0 0 8px;letter-spacing:-.02em}
+  p{margin:0 0 16px}p,small{color:var(--sub)}
+  section{border:1px solid var(--line);border-radius:14px;padding:clamp(14px,4vw,25px);margin-top:16px;background:var(--paper)}
+  code,output{font:600 .94em ui-monospace,monospace;color:var(--ink)}
+  .reading{padding:13px 0;border-top:1px solid var(--line)}
+  output{text-transform:uppercase;letter-spacing:.035em;font-size:.86rem}
+  output[data-value=on],#result[data-value=ok]{color:var(--good)}
+  output[data-value=unavailable],#result[data-value=error]{color:var(--bad)}
+  a{color:var(--accent);text-underline-offset:3px;font-weight:600}
+  button{background:var(--ink);color:var(--paper);border:0;cursor:pointer;padding:10px 16px;font:inherit;font-weight:600;border-radius:7px}
+  button:disabled{opacity:.6;cursor:wait}
+  #check{font-size:14px;background:var(--paper);color:var(--ink);border:1px solid var(--line)}
+  label{display:flex;gap:9px;align-items:flex-start;margin:0 0 18px;font-size:.925rem}
+  input{margin:4px 0 0;width:16px;height:16px;flex:none;accent-color:var(--accent)}
+  #result{margin:14px 0 0;font-size:.94rem}footer{margin-top:18px}
+  :focus-visible{outline:3px solid var(--accent);outline-offset:4px}
+</style>
+<main>
+  <header><strong class="brand">bloodhog</strong><small>Local demo &nbsp; / &nbsp; Development</small></header>
+  <h1>Test a live rollout</h1>
+  <p>Turn on <code>fast-save</code> in the dashboard and confirm the change. The browser and a running Blood service each watch that flag. A targeting rule can give them different results. Keep both windows visible to see changes.</p>
+  <section>
+    <h2>1. Check both decisions</h2>
+    <p>Use the sign-in details printed in your terminal.</p>
+    <div class="reading">Browser <output id="browser">Connecting…</output></div>
+    <div class="reading">Blood server <output id="server">Connecting…</output></div>
+    <div class="links">
+      <a id="manage" href="BLOODHOG_ORIGIN/features?site=rally&amp;env=dev&amp;flag=fast-save" target="_blank" rel="noopener noreferrer">Open flag ↗</a>
+      <button id="check">Reconnect server</button>
+    </div>
+  </section>
+  <section>
+    <h2>2. Test a save</h2>
+    <p>The new format deliberately raises a browser error. After trying it, inspect the stack in Errors. Switch the flag off and try again to see the original save succeed.</p>
+    <label><input id="replay" type="checkbox"><span>Include the flag decision and up to 60 seconds of coarse interactions with this local error. This stores a demo ID in this browser. Uncheck to withdraw.</span></label>
+    <div class="links">
+      <button id="test" disabled>Try save</button>
+      <a id="inbox" href="BLOODHOG_ORIGIN/errors?site=rally&amp;env=dev&amp;traffic=all" target="_blank" rel="noopener noreferrer">Open Errors ↗</a>
+    </div>
+    <p role="status" id="result">Waiting for the flag…</p>
+  </section>
+  <footer><small>Only this computer runs the demo. Stop it with Ctrl-C in the terminal to discard the sample database.</small></footer>
+</main>
+<script src="BLOODHOG_ORIGIN/t.js?k=PUBLIC_KEY" data-release="demo-1.0" data-replay crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script>
+  const byId = id => document.getElementById(id)
+  const display = (id, text, value = text) => {
+    byId(id).textContent = text
+    byId(id).dataset.value = value
+  }
+  let enabled, stream
+  function followServer() {
+    stream?.close()
+    stream = new EventSource('/server-events')
+    stream.onmessage = e => display('server', e.data)
+    stream.onerror = () => display('server', 'unavailable')
+  }
+  // A targeted edit can change only the server. Keep this independent of watchFlag.
+  addEventListener('pageshow', followServer)
+  addEventListener('pagehide', () => stream?.close())
+  function readCheckpoint(version) {
+    if (version !== 3) throw new RangeError('Unsupported checkpoint version ' + version)
+  }
+  function loadSave() {
+    readCheckpoint(enabled ? 4 : 3)
+  }
+  byId('check').onclick = followServer
+  byId('test').onclick = function trySave() {
+    try {
+      loadSave()
+      display('result', 'Saved with the original format.', 'ok')
+    } catch (error) {
+      bloodhog.error(error, { $exception_fingerprint: 'save-checkpoint' })
+      display('result', 'Save failed. Allow a moment for delivery, then open Errors and select RangeError.', 'error')
+    }
+  }
+  // Each demo uses a new temporary site. Start without storing or identifying anything.
+  byId('replay').checked = false
+  byId('replay').onchange = event => bloodhog.consent(event.target.checked)
+  if (window.bloodhog?.watchFlag) {
+    bloodhog.consent(false)
+    bloodhog.watchFlag('fast-save', on => {
+      enabled = on === true
+      display('browser', enabled ? 'on' : 'off')
+      byId('test').disabled = false
+      display('result', enabled ? 'The new save format is active.' : 'The original save format is active.', 'ready')
+
+    })
+  } else {
+    display('browser', 'unavailable')
+    display('result', 'The browser counter did not load. Check whether this page is blocked.', 'error')
+
+  }
+</script>
+</html>

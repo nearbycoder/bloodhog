@@ -1,0 +1,180 @@
+/// Flag management. The caller's site grants are applied here, before looking up any definition.
+/// Only a detail view with query permission also asks the event engine for exposures.
+namespace ops
+
+pub fn Desk.flag_list(d: view Desk, s: view store.Store, who: core.Access, a: core.FlagsArgs) -> core.FlagList needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    let refs = a.check()?
+    if a.flag is .Some(name) && !core.is_flag_name(name) { fail core.Error.bad("invalid flag name", "send the flag key, or use search for part of it") }
+    if a.search.len() > 200 { fail core.Error.bad("search is too long", "send up to 200 bytes") }
+    let tag = core.args_tag("flags", core.FlagsArgs { limit: 0, cursor: .None, ..a.clone() })
+    let skip: u64 = match core.Cursor.decode(a.cursor, tag)? {
+        .Start => 0,
+        .Row(n) => n,
+        .Event { .. } => fail core.Error.new(.BadCursor, "this is an events cursor", "leave cursor out"),
+    }
+    let trial = flag_trial(a)?
+    let out = settled<core.FlagList>(s) { seen => try flag_rows(s, who, a, refs, skip, trial, seen) }?
+    if out.skipped + out.items.len() < out.total { out.next = core.Cursor.Row(out.skipped + out.items.len()).encode(tag) }
+    if !a.history && !a.config_only && a.flag is .Some(name) && !out.items.is_empty() {
+        if !who.scopes.has(.QueryRead) {
+            out.notes.push("exposures require query:read")
+        } else if a.env is .Dev && (refs.len() != 1 || !(refs[0] is .Slug(_))) {
+            out.notes.push("select one site to see dev exposures")
+        } else {
+            // A busy analytics worker must not make the rollout controls unavailable. An absent
+            // count differs from a real zero. Do not mask a permission, data or consistency error.
+            flag_exposures(d, s, who, a.env, name, mut out) catch { e => {
+                if !(e.code is .Busy | .Timeout | .TooExpensive) { fail e }
+                out.notes.push("exposures unavailable (${e.code.name()}). Try again later or select fewer sites")
+            } }
+        }
+    }
+    out
+}
+
+priv fn flag_trial(a: core.FlagsArgs) -> Option<core.FlagContext> fails { core.Error } {
+    let .Some(json) = a.r#test else {
+        if a.test_enabled { fail core.Error.bad("test_enabled needs a test request", "also send test as a JSON string") }
+        return .None
+    }
+    if json.len() > core.MAX_FLAG_CONTEXT { fail core.Error.bad("the test input is too long", "send at most ${core.MAX_FLAG_CONTEXT} bytes") }
+    let c = core.FlagContext.read(std.bytes.of_str(json)) catch { _ => fail core.Error.bad("the test input is not a valid flag request", "use a JSON object such as {\"distinct_id\":\"player-1\",\"person_properties\":{\"plan\":\"pro\"}}") }
+    if !c.key.is_empty() { fail core.Error.bad("this preview needs no project key", "leave token and api_key out and choose a site") }
+    .Some(c)
+}
+
+priv fn flag_rows(s: view store.Store, who: core.Access, a: core.FlagsArgs, refs: Vec<core.SiteRef>, skip: u64, trial: Option<core.FlagContext>, seen: u64) -> core.FlagList needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let all = s.catalog()
+    let chosen = who.choose(refs, all.sites)?
+    let out = core.FlagList {}
+    let exact: Option<Vec<str>> = match a.flag { .Some(key) => .Some([key.clone()]), .None => .None }
+    let search = std.text.ascii_lower_str(a.search.trim())
+    let hidden = false
+    for i in chosen.at {
+        let site = all.sites[i].slug
+        let set = dataset_of(all, site, a.env)?
+        let include = search.is_empty() || site.contains(search)
+        let flags = if a.history && a.flag is .Some(key) { s.flag_history(set.id, key)? } else { s.flag_subset(set.id, exact) }
+        for f in move flags {
+            if !include && !std.text.ascii_lower_str(f.name).contains(search) { continue }
+            out.total += 1
+            if f.enabled { out.enabled += 1 }
+            if out.total <= skip || out.items.len() == a.limit { continue }
+            let x = store.Flag.info(move f, site)
+            if set.id_mode is .Views { hidden = true }
+            if trial is .Some(c) {
+                x.decision = .Some(if c.disable_flags || (c.keys is .Some(keys) && !keys.contains(x.name)) {
+                    core.FlagDecision { reason: "This request excludes the flag. The SDK response omits it." }
+                } else { x.decide(c, set.id_mode, a.test_enabled) })
+            }
+            out.items.push(x)
+        }
+    }
+    if s.version() != seen { fail core.Error.new(.Conflict, "a setting changed while listing flags", "retry") }
+    out.skipped = std.num.min(out.total, skip)
+    if chosen.partial { out.notes.push("only sites this token can see are included") }
+    if hidden { out.notes.push("views-only sites can enable only an unconditional, 100% boolean flag") }
+    if trial.is_some() { out.notes.push("preview only, using the supplied properties. No profile was read and no exposure was sent") }
+    out
+}
+
+/// A single query even if the same flag appears on hundreds of sites. When looking at one site's
+/// flag, the same pass gives a breakdown by the actual value clients reported, including false.
+priv fn flag_exposures(d: view Desk, s: view store.Store, who: core.Access, env: core.Env, name: str, mut out: core.FlagList) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let single = out.items.len() == 1
+    let q = core.Query {
+        kind: .Trend, sites: [x.site.clone() for x in out.items], env, from: "7d", interval: .Total,
+        events: ["$$feature_flag_called"], measure: "events", where: ["props.$$feature_flag=$name"],
+        by: .Some(if single { "props.$$feature_flag_response" } else { "site" }),
+    }
+    let r = d.query_report(s, who, q)?
+    let .Trend(data) = r.data else { fail core.Error.new(.Internal, "no flag exposure report", "report this") }
+    for x in mut out.items { x.exposures = .Some(0) }
+    let other: u64 = 0
+    for series in data.series {
+        let .Int(n) = series.total else { continue }
+        if n <= 0 { continue }
+        let count = n.to_u64()
+        if !single {
+            if series.key is .Is(site) && out.items.find_index({ x => x.site == site }) is .Some(i) { out.items[i].exposures = .Some(count) }
+            continue
+        }
+        let x = match series.key { .Is(k) => k.clone(), .Missing => "(missing)", _ => "(other)" }
+        out.items[0].exposures = .Some((out.items[0].exposures ?? 0) + count)
+        if out.items[0].outcomes.len() < 24 && x.len() <= 100 && x != "(other)" {
+            out.items[0].outcomes.push((core.one_line(x), count))
+        } else { other += count }
+    }
+    if other > 0 { out.items[0].outcomes.push(("(other)", other)) }
+    for note in r.about.notes { out.notes.push(note.clone()) }
+}
+
+pub fn Desk.flags(d: view Desk, s: view store.Store, who: core.Access, a: core.FlagsArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let list = d.flag_list(s, who, a)?
+    if a.history {
+        let head = "${core.plural(list.total, "version")} of ${a.flag ?? ""} in ${core.wire_name(a.env)}"
+        let answer = version_table(head, list.items, list.skipped, "saved")
+        answer.total = .Some(list.total)
+        answer.skipped = list.skipped
+        answer.next = list.next.clone()
+        answer.notes = list.notes.clone()
+        if list.total == 0 { answer.notes.push("no active flag with this key") }
+        return answer
+    }
+    let detail = a.flag.is_some()
+    let out = core.Answer {
+        head: "${core.plural(list.total, "flag")} in ${core.wire_name(a.env)}, ${list.enabled} enabled",
+        notes: list.notes.clone(), total: .Some(list.total), skipped: list.skipped, next: list.next.clone(),
+        cols: ["site", "flag", "enabled", "rollout_pct", "actor", "version", "variants", "where", "payload", "exposures_7d", "outcomes", "test", "reason"],
+    }
+    if list.total == 0 { out.notes.push("no flags match. Use flags_write set to create one") }
+    for x in list.items {
+        if !x.outcomes.is_empty() { out.public = true }
+        out.rows.push([
+            .Text(x.site.clone()), .Text(x.name.clone()), .Text("${x.enabled}"), .Int(x.rollout.to_i64()), .Text(x.actor.text()), .Int(x.version.to_i64()),
+            text_cell(std.text.join(["${v.name}=${v.percent}" for v in x.variants], ",")),
+            text_cell(if detail { std.text.join([f.text() for f in x.where], " and ") } else if x.where.is_empty() { "" } else { core.plural(x.where.len(), "rule") }),
+            if detail { text_cell(x.payload) } else if x.payload.is_empty() { .Empty } else { .Text("yes") },
+            core.Cell.count_or_empty(x.exposures), text_cell(std.text.join(["${v.0}=${v.1}" for v in x.outcomes], ", ")),
+            match x.decision { .Some(v) => .Text(v.value.clone()), .None => .Empty },
+            match x.decision { .Some(v) => .Text(v.reason.clone()), .None => .Empty },
+        ])
+    }
+    if list.items.any({ x => x.exposures.is_some() }) { out.notes.push("exposures count $$feature_flag_called events in the last 7 days, including false, excluding bots, internal and CI traffic") }
+    drop_empty(out, 6)
+}
+
+/// What a flag example needs. Never read health, linked sites or other datasets' settings from disk.
+@derive(Eq, Show)
+pub struct FlagInstall { pub name: str, pub mode: core.IdMode, pub key: str, pub dataset: u32 }
+
+pub fn Desk.flag_install(_d: view Desk, s: view store.Store, who: core.Access, slug: str, env: core.Env) -> FlagInstall needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    let all = s.catalog()
+    let i = who.one(slug, all.sites)?
+    let set = dataset_of(all, slug, env)?
+    let key = s.flag_public_key(set.id)?
+    FlagInstall { name: all.sites[i].name.clone(), mode: set.id_mode, key, dataset: set.id }
+}
+
+/// Use the same review table for history and for the two definitions in a restore preview.
+priv fn version_table(head: str, items: Vec<core.FlagInfo>, skipped: u64, other: str) -> core.Answer {
+    let out = core.Answer {
+        head: head.clone(),
+        cols: ["site", "flag", "version", "state", "updated_utc", "enabled", "rollout_pct", "actor", "variants", "where", "payload", "test", "reason"],
+        rows: [],
+    }
+    for x in items {
+        let state = if skipped == 0 && out.rows.is_empty() { "current" } else { other.clone() }
+        out.rows.push([
+            .Text(x.site.clone()), .Text(x.name.clone()), .Int(x.version.to_i64()), .Text(state), .Text(second_text(core.Zone.utc(), x.updated)),
+            .Text("${x.enabled}"), .Int(x.rollout.to_i64()), .Text(x.actor.text()),
+            text_cell(std.text.join(["${v.name}=${v.percent}" for v in x.variants], ",")),
+            text_cell(std.text.join([f.text() for f in x.where], " and ")), text_cell(x.payload),
+            match x.decision { .Some(v) => .Text(v.value.clone()), .None => .Empty },
+            match x.decision { .Some(v) => .Text(v.reason.clone()), .None => .Empty },
+        ])
+    }
+    drop_empty(out, 11)
+}

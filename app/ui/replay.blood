@@ -1,0 +1,152 @@
+/// A short exception replay. No page text, selectors or URLs ever enter the player. The list
+/// itself is server-rendered, so all the evidence is also available without WebAssembly.
+namespace ui
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct Moment {
+    ms: u32 = 0
+    action: str = ""
+    x: u32 = 0
+    y: u32 = 0
+}
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct ReplayProps { steps: Vec<Moment> = [] }
+
+@derive(Eq, Show, Default, web.Wire)
+priv struct Player {
+    p: ReplayProps
+    at: u64 = 0
+    running: bool = false
+    speed: u32 = 1
+    turn: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Playback { Play, Back, Forward, Faster, Seek(u64), Tick(u64) }
+
+priv fn replay_part() -> web.App<Player, Playback, ReplayProps> {
+    web.App.from("replay", start_replay, draw_replay, play_step).listen(replay_timer)
+}
+
+priv fn replay_panel(mut v: web.View<()>, f: Frame, steps: Vec<core.ReplayStep>) {
+    if steps.is_empty() { return }
+    let moments = [Moment { ms: x.ago_ms, action: x.kind.clone(), x: x.x, y: x.y } for x in steps]
+    moments.push(Moment { action: "error" })
+    panel(mut v, "Interaction replay", "issue-replay") { v =>
+        say(mut v, "p", "hint", "Approximate positions in the viewport before this error. The page contents weren’t recorded.")
+        let src = f.module()
+        v.mount(replay_part().with(ReplayProps { steps: moments.clone() }), src: src)
+    }
+}
+
+priv fn start_replay(move p: ReplayProps) -> Player { Player { p: move p } }
+
+priv fn play_step(mut s: Player, move m: Playback, mut _c: web.Cmds<Playback>) {
+    let end = s.p.steps.len().saturating_sub(1)
+    match m {
+        .Play => {
+            if s.at >= end { s.at = 0 }
+            s.running = !s.running
+        },
+        .Back => { s.running = false; s.at = s.at.saturating_sub(1) },
+        .Forward => { s.running = false; s.at = std.num.min(s.at + 1, end) },
+        .Seek(i) => { s.running = false; s.at = std.num.min(i, end) },
+        .Faster => s.speed = if s.speed == 1 { 2 } else if s.speed == 2 { 4 } else { 1 },
+        .Tick(turn) => {
+            if !s.running || turn != s.turn { return }
+            s.at = std.num.min(s.at + 1, end)
+        },
+    }
+    if s.at >= end { s.running = false }
+    s.turn += 1
+}
+
+priv fn replay_timer(s: Player, mut on: web.Subs<Playback>) {
+    if !s.running || s.at + 1 >= s.p.steps.len() { return }
+    let wait = s.p.steps[s.at].ms.saturating_sub(s.p.steps[s.at + 1].ms) / s.speed
+    on.after("play${s.turn}", std.time.millis(std.num.max(16, wait.to_i64())), .Tick(s.turn))
+}
+
+priv fn Moment.name(x: Moment) -> str {
+    match x.action {
+        "click" => "Click at ${x.x}%, ${x.y}%",
+        "scroll" => "Scroll to ${x.y}%",
+        "navigate" => "Page changed",
+        "hidden" => "Tab hidden",
+        "visible" => "Tab visible",
+        _ => "Exception",
+    }
+}
+
+priv fn Moment.time(x: Moment) -> str {
+    if x.action == "error" { return "0 s" }
+    if x.ms < 1_000 { return "−${x.ms} ms" }
+    "−${std.text.fmt_f64_fixed(x.ms.to_f64() / 1_000.0, 1)} s"
+}
+
+priv fn play_control(mut v: web.View<Playback>, name: str, message: Playback, disabled: bool = false) {
+    v.el("button", class: if message is .Play { "button" } else { "small" }) { v =>
+        v.attr("type", "button")
+        if disabled { v.attr("disabled", "") }
+        v.on_click(message)
+        v.text(name)
+    }
+}
+
+priv fn draw_replay(s: Player, mut v: web.View<Playback>) {
+    if s.at >= s.p.steps.len() { return }
+    let x = s.p.steps[s.at]
+    let end = s.p.steps.len() - 1
+    v.div(class: "replay-player") { v =>
+        v.div(class: "replay-left") { v =>
+            v.div(class: "replay-window") { v =>
+                v.attr("aria-hidden", "true")
+                if x.action == "click" {
+                    let left = x.x * 4
+                    let top = x.y * 2
+                    let svg = "<svg viewBox=\"0 0 400 200\"><circle cx=\"$left\" cy=\"$top\" r=\"16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"/><circle cx=\"$left\" cy=\"$top\" r=\"6\" fill=\"currentColor\"/></svg>"
+                    v.html(web.Html.trusted(svg))
+                } else {
+                    if x.action == "scroll" {
+                        v.el("progress") { v => v.attr("max", "100"); v.value("${x.y}") }
+                    }
+                    v.span { v => v.text(x.name()) }
+                }
+            }
+            v.div(class: "replay-now") { v =>
+                v.span { v => v.text(x.time()) }
+                v.el("strong") { v => v.text(x.name()) }
+                v.span { v => v.text("${s.at + 1} / ${end + 1}") }
+            }
+            v.div(class: "replay-controls") { v =>
+                v.el("input", label: "Replay position") { v =>
+                    v.attr("type", "range")
+                    v.attr("min", "0")
+                    v.attr("max", "$end")
+                    v.attr("aria-valuetext", "${x.time()} · ${x.name()}")
+                    v.value("${s.at}")
+                    v.on(web.INPUT) { e => .Some(.Seek(std.num.parse_u64(e.value) ?? 0)) }
+                }
+                play_control(mut v, if s.running { "Pause" } else if s.at == end { "Replay" } else { "Play" }, .Play)
+                play_control(mut v, "Back", .Back, s.at == 0)
+                play_control(mut v, "Next", .Forward, s.at == end)
+                play_control(mut v, "${s.speed}×", .Faster)
+            }
+        }
+        v.el("ol", class: "replay-steps", label: "Interactions before the exception") { v =>
+            for i in 0..s.p.steps.len() {
+                let step = s.p.steps[i]
+                v.el("li") { v =>
+                    v.el("button") { v =>
+                        v.attr("type", "button")
+                        if s.at == i { v.attr("aria-current", "step") }
+                        v.on_click(.Seek(i))
+                        v.span { v => v.text(step.time()) }
+                        v.text(step.name())
+                    }
+                }
+            }
+        }
+    }
+}

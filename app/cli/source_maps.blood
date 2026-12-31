@@ -1,0 +1,13 @@
+/// The CLI uses a local file in --map. A REST or MCP request only ever carries map text.
+/// Strip source content here, before it can enter a request, argument list or server log.
+namespace cli_app
+
+priv fn map_input(a: core.SourcemapsWriteArgs) -> str needs { std.sys.Fs } fails { CliError } {
+    a.check() catch { e => fail CliError { code: 1, why: e } }
+    let .Some(path) = a.map else { return std.json.encode(a) }
+    let stat = std.sys.Fs.stat(path) catch { _ => fail failed(.BadArgument, "no map at $path", "pass --map PATH to a local .map file") }
+    if stat.len > core.SOURCE_MAP_RAW_BYTES { fail failed(.TooLarge, "the raw source map exceeds 64 MiB", "generate a map without sourcesContent") }
+    let raw = std.sys.Fs.read(path) catch { _ => fail failed(.BadArgument, "cannot read $path", "check the file permissions") }
+    let compact = core.compact_source_map(raw.into_str_lossy()) catch { e => fail CliError { code: 1, why: e } }
+    std.json.encode(core.SourcemapsWriteArgs { map: .Some(compact), ..a.clone() })
+}

@@ -7,7 +7,7 @@ import { Client as ClientV2, StreamableHTTPClientTransport as HttpV2 } from '@mo
 import { StdioClientTransport as StdioV2 } from '@modelcontextprotocol/client/stdio'
 import { BIN, plainEnv } from './server.mjs'
 
-const POSITIONAL = { query: ['kind'], events: ['site'], sites: ['site'], sites_write: ['action', 'site'] }
+const POSITIONAL = { query: ['kind'], events: ['site'], sites: ['site'], sites_write: ['action', 'site'], flags: ['flag'], flags_write: ['action', 'flag'], issues_write: ['site', 'fingerprint'], trace: ['site', 'fingerprint'], sourcemaps: ['site'], sourcemaps_write: ['action', 'site'] }
 /** Lists that hold commas inside one item, so the option is repeated. */
 const REPEATED = new Set(['where', 'goals'])
 

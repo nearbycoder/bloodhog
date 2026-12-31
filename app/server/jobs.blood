@@ -2,16 +2,18 @@
 namespace server
 
 /// Sleeps about `ms`, or less when the server stops. Says whether to go on.
-priv fn rest(app: view App, ms: i64) -> bool needs { std.sys.Clock } {
+priv fn rest(app: view App, ms: i64, wake_for_flush: bool = false) -> bool needs { std.sys.Clock } {
     let left = ms
     while left > 0 && !app.pulse.is_ending() {
+        if wake_for_flush && app.store.flush_due() { break }
         std.sys.Clock.sleep(std.time.millis(std.num.min(left, 200)))
         left -= 200
     }
     !app.pulse.is_ending()
 }
 
-/// Once a second: moves events into segments, merges, deletes what is too old, and tells `/readyz`.
+/// Run once a second, or as soon as the hot table fills during a burst. The existing 200 ms
+/// shutdown checks double as a pressure signal. Always back off for a full second after a failure.
 priv fn run_upkeep(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     let said = ""
     let turn: u64 = 0
@@ -27,7 +29,7 @@ priv fn run_upkeep(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
         // Queries and flushes take tens of megabytes for a moment. The allocator would keep them, and in ever more pieces.
         turn += 1
         if turn % 60 == 0 { let _ = std.mem.trim_heap() }
-        if !rest(app, 1_000) { return }
+        if !rest(app, 1_000, health.ready && errors.is_empty()) { return }
     }
 }
 

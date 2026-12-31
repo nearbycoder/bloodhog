@@ -1,0 +1,54 @@
+/// Keep a selected page in place as newer events arrive. Backfill or deletion within the page
+/// can still move its rows, so links also check the selected row's bounded diagnostic projection.
+namespace core
+
+pub fn Traces.prepare_links(mut t: Traces, after: Cursor, tag: str) {
+    if t.items.is_empty() { return }
+    let start = if after is .Start { Cursor.Event { ts: t.items[0].ts, seq: 0 } } else { after }
+    t.anchor = start.encode(tag) ?? ""
+    for x in mut t.items { x.stamp = sample_stamp(x, t.anchor) }
+}
+
+/// Exclude the formatted time and mapped source locations. Both can change after capture.
+/// Only the projection available to a report reader enters this digest. It grants no access.
+priv fn sample_stamp(o: Occurrence, anchor: str) -> str {
+    let h = std.hash.Blake3.new()
+    h.update("sample-v1/$anchor/${o.ts}/")
+    stamp_field(mut h, o.release)
+    stamp_field(mut h, o.page)
+    stamp_field(mut h, o.browser)
+    stamp_field(mut h, o.os)
+    stamp_field(mut h, o.device)
+    stamp_field(mut h, o.country)
+    stamp_field(mut h, o.source)
+    h.update("${o.errors.len()}/")
+    for e in o.errors {
+        stamp_field(mut h, e.kind)
+        stamp_field(mut h, e.message)
+        let handled = match e.handled { .Some(true) => "y", .Some(false) => "n", .None => "?" }
+        h.update("$handled/${e.truncated}/${e.frames.len()}/")
+        for f in e.frames {
+            stamp_field(mut h, f.file)
+            if !f.asset_id.is_empty() { stamp_field(mut h, f.asset_id) }
+            stamp_field(mut h, f.function)
+            h.update("${f.line}/${f.column}/${f.in_app}/")
+        }
+    }
+    h.update("${o.replay.len()}/")
+    for s in o.replay {
+        stamp_field(mut h, s.kind)
+        h.update("${s.ago_ms}/${s.x}/${s.y}/")
+    }
+    h.update("${o.flags.len()}/")
+    for (key, value) in o.flags {
+        stamp_field(mut h, key)
+        stamp_field(mut h, value)
+    }
+    let digest: [u8; 32] = h.finish()
+    std.enc.hex_str(digest[..12])
+}
+
+priv fn stamp_field(mut h: std.hash.Blake3, value: str) {
+    h.update("${value.len()}:")
+    h.update(value)
+}

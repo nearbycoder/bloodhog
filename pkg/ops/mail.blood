@@ -103,6 +103,8 @@ pub struct MailArgs {
     pub weekly: Option<bool> = .None
     /// A mail when a site stops sending events, and when it is back
     pub alerts: Option<bool> = .None
+    /// A production regression or 10 occurrences of one active issue in 15 minutes
+    pub errors: Option<bool> = .None
     /// Time zone of the week and of times in mails, such as Europe/London
     pub tz: Option<str> = .None
 }
@@ -134,12 +136,17 @@ pub fn Desk.set_mail_choice(d: view Desk, s: view store.Store, user: store.User,
     let was = c.weekly
     if a.weekly is .Some(x) { c.weekly = x }
     if a.alerts is .Some(x) { c.alerts = x }
+    if a.errors is .Some(x) {
+        if x { user.access().need(.QueryRead)? }
+        c.errors = x
+    }
     if a.tz is .Some(x) { c.zone = x.trim() }
     let zone = core.Zone.named(c.zone)?
     // Whoever asks for it on a Wednesday gets the first one next Monday.
     if c.weekly && !was { c.week = last_due(zone, now_ms()) }
-    if c.weekly || c.alerts { need_mail(d)? }
-    s.set_mail_choice(user.email, user.id, c)?
+    if a.weekly == .Some(true) || a.alerts == .Some(true) || a.errors == .Some(true) { need_mail(d)? }
+    let fields = store.MailFields { weekly: a.weekly.is_some(), alerts: a.alerts.is_some(), errors: a.errors.is_some(), zone: a.tz.is_some() }
+    s.set_mail_choice(user.email, user.id, c, fields)?
     d.show_mail_choice(s, user)?
 }
 
@@ -148,6 +155,7 @@ pub fn Desk.show_mail_choice(d: view Desk, s: view store.Store, user: store.User
     let out = core.Answer { head: "mails to ${user.email}", cols: ["mail", "on", "about"], rows: [
         [.Text("weekly"), .Text(yes_no(c.weekly)), .Text("a summary of the week, on Monday morning in ${c.zone}")],
         [.Text("alerts"), .Text(yes_no(c.alerts)), .Text("when a site that sent events steadily stops, and when it is back")],
+        [.Text("errors"), .Text(yes_no(c.errors)), .Text("production regressions or 10 occurrences of one active issue in 15 minutes, at most once an hour")],
     ] }
     if !d.mail.is_on() { out.notes.push(d.mail.text()) }
     out
@@ -157,9 +165,9 @@ priv fn yes_no(b: bool) -> str { if b { "yes" } else { "no" } }
 
 /// The kinds of mail that one click can end.
 @derive(Copy, Eq, Show)
-pub enum Stop { Weekly, Alerts }
+pub enum Stop { Weekly, Alerts, Errors }
 
-priv fn stop_word(k: Stop) -> str { match k { .Weekly => "weekly", .Alerts => "alerts" } }
+priv fn stop_word(k: Stop) -> str { match k { .Weekly => "weekly", .Alerts => "alerts", .Errors => "errors" } }
 
 /// The address that ends a kind of mail for somebody. It needs no sign-in, can do nothing else, and stays good.
 pub fn stop_url(d: view Desk, s: view store.Store, user: u32, kind: Stop) -> str {
@@ -172,7 +180,7 @@ priv fn read_stop(s: view store.Store, code: str) -> (u32, Stop) fails { core.Er
     let bad = core.Error.new(.NotFound, "this link is not complete", "open the whole link from the mail, or sign in and turn the mails off in the settings")
     let parts = code.trim().split("-")
     if parts.len() != 3 { fail bad }
-    let kind: Stop = match parts[0] { "weekly" => .Weekly, "alerts" => .Alerts, _ => fail bad }
+    let kind: Stop = match parts[0] { "weekly" => .Weekly, "alerts" => .Alerts, "errors" => .Errors, _ => fail bad }
     let id: Option<u32> = try std.num.parse_u32(parts[1])
     let .Some(user) = id else { fail bad }
     if !std.crypto.ct_eq(std.bytes.of_str(parts[2]), std.bytes.of_str(s.seal("stop ${parts[0]}-${parts[1]}"))) { fail bad }
@@ -186,9 +194,10 @@ pub fn stop_kind(s: view store.Store, code: str) -> Stop fails { core.Error } { 
 pub fn stop_mails(s: view store.Store, code: str) -> Stop needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let (id, kind) = read_stop(s, code)?
     if s.mail_choice(id)? is .Some(c) {
-        let is_on = match kind { .Weekly => c.weekly, .Alerts => c.alerts }
-        match kind { .Weekly => c.weekly = false, .Alerts => c.alerts = false }
-        if is_on { s.set_mail_choice("the link in a mail", id, c)? }
+        let is_on = match kind { .Weekly => c.weekly, .Alerts => c.alerts, .Errors => c.errors }
+        match kind { .Weekly => c.weekly = false, .Alerts => c.alerts = false, .Errors => c.errors = false }
+        let fields = store.MailFields { weekly: kind is .Weekly, alerts: kind is .Alerts, errors: kind is .Errors }
+        if is_on { s.set_mail_choice("the link in a mail", id, c, fields)? }
     }
     kind
 }

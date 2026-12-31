@@ -1,0 +1,165 @@
+/// Source map metadata is untrusted. Save offsets into the input, decode only referenced labels,
+/// and never decode sourcesContent, follow URLs or apply a sourceRoot.
+namespace core
+
+priv const MAP_SOURCE_COUNT: u64 = 65_536
+priv const MAP_NAME_COUNT: u64 = 262_144
+priv const MAP_FIELD_BYTES: u64 = 8_192
+priv const MAP_REEXPORT: str = "export one non-indexed version 3 source map for this JavaScript bundle"
+
+priv fn map_bad(what: str) -> Error { Error.bad("invalid source map: $what", MAP_REEXPORT) }
+
+priv fn map_large(what: str) -> Error {
+    Error.new(.TooLarge, "source map $what", "split the bundle or upload a smaller non-indexed map")
+}
+
+/// Offsets in a document of at most 64 MiB. A cursor for every segment or name would cost much more.
+@derive(Copy)
+priv struct MapLabel { start: u32, end: u32 }
+
+priv struct MapData {
+    sources: Vec<MapLabel> = []
+    names: Vec<MapLabel> = []
+    mappings: str = ""
+}
+
+/// Some compilers prepend a UTF-8 byte order mark or an anti-script line.
+priv fn map_document(raw: str) -> view str {
+    let first: u64 = if raw.starts_with("\u{feff}") { 3 } else { 0 }
+    if raw[first..].starts_with(")]}'\n") { return raw[first + 5..] }
+    if raw[first..].starts_with(")]}'\r\n") { return raw[first + 6..] }
+    raw[first..]
+}
+
+priv fn map_data(text: view str) -> MapData fails { Error } {
+    try { read_map_json(text)? } catch {
+        std.json.Bad { at, .. } => fail map_bad("malformed JSON or wrong field type around byte $at"),
+        other => fail other,
+    }
+}
+
+priv fn read_map_json(text: view str) -> MapData fails { Error, std.json.Bad } {
+    let at = std.json.Cursor.new(text)
+    if !(at.kind()? is .Object) { fail map_bad("expected a JSON object") }
+    let data = MapData {}
+    let version = false
+    let mappings = false
+    let sources = false
+    let names = false
+    while at.next_field()? is .Some(f) {
+        let value = f.value
+        if f.key_eq("sections") { fail map_bad("indexed maps with sections are not supported") }
+        if f.key_eq("version") {
+            if version || !(value.kind()? is .Number) || value.as_u64()? != 3 { fail map_bad("expected version 3 once") }
+            version = true
+        } else if f.key_eq("mappings") {
+            if mappings || !(value.kind()? is .Str) { fail map_bad("expected one mappings string") }
+            // Reindexing can shorten long deltas in the input. Bound it before unescaping.
+            if value.raw()?.len() > SOURCE_MAP_BYTES * 3 + 2 { fail map_large("has too many mapping bytes") }
+            data.mappings = value.as_str()?
+            mappings = true
+        } else if f.key_eq("sources") {
+            if sources { fail map_bad("duplicate sources") }
+            data.sources = map_labels(value, at.offset(), false)?
+            sources = true
+        } else if f.key_eq("names") {
+            if names { fail map_bad("duplicate names") }
+            data.names = map_labels(value, at.offset(), true)?
+            names = true
+        }
+    }
+    if !at.at_end() { fail map_bad("trailing content") }
+    if !version || !mappings || !sources { fail map_bad("version, sources and mappings are required") }
+    data
+}
+
+priv fn map_labels(value: std.json.Cursor, end: u64, name: bool) -> Vec<MapLabel> fails { Error, std.json.Bad } {
+    if !(value.kind()? is .Array) { fail map_bad("sources and names must be arrays") }
+    let limit = if name { MAP_NAME_COUNT } else { MAP_SOURCE_COUNT }
+    let start = end - value.raw()?.len()
+    let out: Vec<MapLabel> = []
+    let at = value
+    while at.next_elem()? is .Some(item) {
+        if out.len() >= limit {
+            if name { fail map_large("has more than $limit names") }
+            fail map_large("has more than $limit sources")
+        }
+        let kind = item.kind()?
+        if !(kind is .Str) && (name || !(kind is .Null)) { fail map_bad("expected a source or symbol string") }
+        let stop = start + at.offset()
+        out.push(MapLabel { start: (stop - item.raw()?.len()).to_u32(), end: stop.to_u32() })
+    }
+    out
+}
+
+priv fn source_label(text: view str, item: MapLabel, name: bool) -> str fails { Error } {
+    let start = item.start.to_u64()
+    let end = item.end.to_u64()
+    if end - start > MAP_FIELD_BYTES || text.byte(start) != '"' { return "" }
+    let value = std.json.Cursor.new(text[start..end]).as_str() catch { std.json.Bad { .. } => fail map_bad("invalid source or symbol string") }
+    if name { map_symbol(value) } else { map_file(value) }
+}
+
+/// Names are symbols only. In particular no paths, literals, URLs, JSX or source snippets.
+priv fn map_symbol(value: str) -> str {
+    if value.is_empty() || value.len() > 160 { return "" }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b == '.' || b == '#' || b >= 128 { continue }
+        return ""
+    }
+    if trace_label(value, 160) != value { return "" }
+    value.clone()
+}
+
+/// A source label can be a compiler's virtual file, or user-controlled text in a build. Strip
+/// loaders, escaped URLs, source fragments and markup from the display path.
+priv fn map_part(value: str) -> bool {
+    if value.len() > 200 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_alnum(b) || b >= 128 { continue }
+        if b == '_' || b == '$' || b == '-' || b == '.' || b == '+' || b == ' ' || b == '[' || b == ']' { continue }
+        return false
+    }
+    trace_label(value, 200) == value
+}
+
+/// Give a developer a path relative to their project. Keep src/game.ts even when a build was made
+/// from /Users/someone/work/private-project/src/game.ts, webpack:///./src/game.ts or a remote URL.
+priv fn map_file(value: str) -> str {
+    let file = before_query(value.trim().replace("\\", "/"))
+    if file.is_empty() || file.ends_with("/") { return "" }
+    let low = std.text.ascii_lower_str(file)
+    if low.starts_with("data:") || low.starts_with("blob:") || low.starts_with("javascript:") { return "" }
+    if (try file.find("://")) is .Ok(i) && !file[i + 3..].contains("/") { return "" }
+    let parts = file.split("/")
+    let last = parts.len() - 1
+    let absolute = file.starts_with("/") || file.starts_with("~") || file.contains(":")
+    let start = if absolute { last } else { 0u64 }
+    for i in 0..last {
+        let part = std.text.ascii_lower_str(parts[i])
+        if part == ".." || part == "~" || part == "users" || part == "home" {
+            start = if part == ".." && !absolute { i + 1 } else { last }
+        } else if start == last && (part == "src" || part == "app" || part == "lib" || part == "assets" || part == "packages" || part == "node_modules") {
+            start = i
+        }
+    }
+    let out = ""
+    for i in start..parts.len() {
+        let part = parts[i]
+        if part.is_empty() || part == "." || part == ".." {
+            if i == last { return "" }
+            continue
+        }
+        if !map_part(part) {
+            if i == last { return "" }
+            out = ""
+            continue
+        }
+        if !out.is_empty() { out.push("/") }
+        out.push(part)
+    }
+    if out.len() > 384 { return parts[last].clone() }
+    out
+}

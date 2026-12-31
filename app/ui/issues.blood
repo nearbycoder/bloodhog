@@ -1,0 +1,351 @@
+/// The issue inbox. Keep the filters in the address, including when opening a stack or
+/// moving back to the original cross-site list.
+namespace ui
+
+@derive(Eq, Show)
+pub struct ErrorPlace {
+    pub site: str = ""
+    pub env: core.Env = .Prod
+    pub from: str = "7d"
+    pub to: str = "now"
+    pub status: core.IssueTab = .Active
+    pub priority: Option<core.IssuePriority> = .None
+    pub traffic: core.TrafficSet = .Normal
+    pub sort: core.IssueSort = .Recent
+    pub search: str = ""
+    pub where: Vec<str> = []
+    pub cursor: str = ""
+    /// A selected occurrence of an issue. `back` names the original site filter.
+    pub fingerprint: str = ""
+    pub back: str = ""
+    pub older: str = ""
+    pub occurrence: u64 = 0
+    pub stamp: str = ""
+}
+
+pub fn ErrorPlace.read(f: web.Form) -> ErrorPlace fails { core.Error } {
+    let env: core.Env = match given(f, "env", "prod") {
+        "prod" => .Prod, "staging" => .Staging, "dev" => .Dev,
+        _ => fail core.Error.bad("unknown environment", "choose production, staging or development"),
+    }
+    let site = given(f, "site", "")
+    if !site.is_empty() && !core.is_slug(site) { fail core.Error.bad("choose one site", "use the site picker, or leave it empty for all sites") }
+    let status: core.IssueTab = match given(f, "status", "active") {
+        "active" => .Active, "regressed" => .Regressed, "resolved" => .Resolved, "ignored" => .Ignored, "all" => .All,
+        _ => fail core.Error.bad("unknown issue status", "choose a status from the list"),
+    }
+    let sort: core.IssueSort = match given(f, "sort", "recent") {
+        "events" => .Events, "people" => .People, "priority" => .Priority, "first" => .First, _ => .Recent,
+    }
+    let traffic: core.TrafficSet = match given(f, "traffic", "normal") {
+        "all" => .All, "ci" => .Ci, "internal" => .Internal, "bot" => .Bot, _ => .Normal,
+    }
+    let priority: Option<core.IssuePriority> = match given(f, "priority", "") {
+        "" => .None, x => .Some(issue_priority(x)?),
+    }
+    let key = f.get("issue") ?? ""
+    let older = ""
+    let occurrence = 0u64
+    let stamp = ""
+    if !key.is_empty() {
+        let _ = core.issue_filter(key)?
+        if site.is_empty() { fail core.Error.bad("the issue needs its site", "open it from Errors") }
+        older = given(f, "older", "")
+        let n: Option<u64> = try std.num.parse_u64(f.get("occurrence") ?? "0")
+        let .Some(i) = n else { fail core.Error.bad("invalid occurrence number", "pick an occurrence from the issue") }
+        occurrence = i
+        if f.get("stamp") is .Some(s) {
+            if older.is_empty() || s.len() != 24 || (std.enc.hex_decode_vec(s) ?? []).len() != 12 {
+                fail core.Error.bad("incomplete occurrence link", "pick an occurrence from the issue")
+            }
+            stamp = s.clone()
+        }
+    }
+    let back = given(f, "back", site)
+    let where = [s.trim() for s in f.all("where") if !s.trim().is_empty()]
+    ErrorPlace {
+        site, env, status, priority, sort, traffic, search: given(f, "q", ""), where, fingerprint: key,
+        back: if core.is_slug(back) { back } else { "" }, cursor: given(f, "cursor", ""), older, occurrence, stamp,
+        from: given(f, "from", "7d"), to: given(f, "to", "now"),
+    }
+}
+
+pub fn issue_priority(text: str) -> core.IssuePriority fails { core.Error } {
+    match text {
+        "critical" => .Critical, "high" => .High, "normal" => .Normal, "low" => .Low,
+        _ => fail core.Error.bad("unknown priority", "choose critical, high, normal or low"),
+    }
+}
+
+pub fn ErrorPlace.href(p: ErrorPlace) -> str {
+    let pairs: Vec<(str, str)> = [
+        ("site", p.site.clone()), ("env", if p.env is .Prod { "" } else { core.wire_name(p.env) }),
+        ("from", if p.from == "7d" { "" } else { p.from.clone() }), ("to", if p.to == "now" { "" } else { p.to.clone() }),
+        ("q", p.search.clone()), ("status", if p.status is .Active { "" } else { core.wire_name(p.status) }),
+        ("priority", if p.priority is .Some(x) { core.wire_name(x) } else { "" }),
+        ("traffic", if p.traffic is .Normal { "" } else { core.wire_name(p.traffic) }),
+        ("sort", if p.sort is .Recent { "" } else { core.wire_name(p.sort) }), ("cursor", p.cursor.clone()),
+    ]
+    for w in p.where { pairs.push(("where", w.clone())) }
+    if !p.fingerprint.is_empty() {
+        pairs.push(("issue", p.fingerprint.clone()))
+        pairs.push(("back", if p.back.is_empty() { "*" } else { p.back.clone() }))
+        pairs.push(("older", p.older.clone()))
+        if p.occurrence > 0 { pairs.push(("occurrence", "${p.occurrence}")) }
+        pairs.push(("stamp", p.stamp.clone()))
+    }
+    address("/errors", pairs)
+}
+
+/// Link to the exact selected sample. Keep the surrounding rows and all list filters.
+pub fn ErrorPlace.sample_link(p: ErrorPlace, t: core.Traces, i: u64) -> str {
+    ErrorPlace { older: t.anchor.clone(), occurrence: i, stamp: t.items[i].stamp.clone(), ..p.clone() }.href()
+}
+
+pub fn ErrorPlace.list(p: ErrorPlace) -> str {
+    ErrorPlace { site: p.back.clone(), fingerprint: "", ..p.clone() }.href()
+}
+
+pub fn ErrorPlace.args(p: ErrorPlace) -> core.IssuesArgs {
+    let a = core.IssuesArgs {
+        sites: if p.site.is_empty() { [] } else { [p.site.clone()] }, env: p.env, from: p.from.clone(), to: p.to.clone(),
+        traffic: p.traffic, where: p.where.clone(), limit: 25,
+    }
+    if !p.fingerprint.is_empty() {
+        return core.IssuesArgs { status: .All, fingerprint: .Some(p.fingerprint.clone()), limit: 1, ..a }
+    }
+    core.IssuesArgs {
+        priority: p.priority, search: p.search.clone(), status: p.status, sort: p.sort,
+        cursor: if p.cursor.is_empty() { .None } else { .Some(p.cursor.clone()) }, ..a,
+    }
+}
+
+pub fn ErrorPlace.trace_args(p: ErrorPlace) -> core.TraceArgs {
+    core.TraceArgs {
+        site: p.site.clone(), env: p.env, from: p.from.clone(), to: p.to.clone(), fingerprint: p.fingerprint.clone(),
+        traffic: p.traffic, where: p.where.clone(), limit: 8, cursor: if p.older.is_empty() { .None } else { .Some(p.older.clone()) },
+    }
+}
+
+pub struct ErrorList {
+    pub at: ErrorPlace
+    pub data: core.Inbox
+    pub sites: Vec<(str, str)>
+    pub now: i64
+    pub may_add: bool
+    pub setup: bool = false
+    pub warning: Option<Note> = .None
+    pub mode: Option<core.IdMode> = .None
+}
+
+priv fn issue_status(x: core.Issue) -> str {
+    if x.regressed() { return "Regressed" }
+    match x.mark.status { .Open => "Open", .Resolved => "Resolved", .Ignored => "Ignored" }
+}
+
+priv fn issue_rank(p: core.IssuePriority) -> str {
+    match p { .Low => "Low", .Normal => "Normal", .High => "High", .Critical => "Critical" }
+}
+
+priv fn issue_name(x: core.Issue) -> str { if x.kind.is_empty() { "Exception" } else { x.kind.clone() } }
+
+priv const ISSUE_RANKS: [(str, str); 4] = [("critical", "Critical"), ("high", "High"), ("normal", "Normal"), ("low", "Low")]
+
+pub fn errors_page(f: Frame, p: ErrorList) -> Vec<u8> {
+    let a = p.at
+    let b = p.data
+    page(f, "Errors") { v =>
+        v.div(class: "faults") { v =>
+            let sub = if p.warning.is_some() || p.sites.is_empty() { "Find crashes and inspect their stack traces." } else {
+                "${core.plural(b.events, "occurrence")} in ${core.plural(b.total, "issue")} across ${core.plural(b.sites, "site")} · ${env_name(a.env)}"
+            }
+            heading(mut v, "Errors", sub) { v =>
+                if !p.sites.is_empty() {
+                    let report = Wish { events: ["$$exception"], site: a.site.clone(), measure: "events", look: Look { env: a.env, where: a.where.clone(), from: a.from.clone(), to: a.to.clone() } }
+                    if a.traffic is .Normal { go(mut v, report.href(), "View trend", "plain") }
+                    if !a.site.is_empty() { go(mut v, source_page(a, ""), "Source maps", "plain") }
+                    let setup = address(a.href(), [("setup", "1")])
+                    go(mut v, "$setup#capture", "Set up tracking", "button quiet")
+                }
+            }
+            if p.sites.is_empty() {
+                v.div(class: "none big") { v =>
+                    v.h2 { v => v.text("Start with a site") }
+                    say(mut v, "p", "sub", "Exceptions from a site appear here, grouped by type and stack trace.")
+                    if p.may_add { go(mut v, "/new", "Add a site") }
+                }
+                return
+            }
+            issue_search(mut v, p)
+            notice(mut v, p.warning)
+            if p.warning.is_none() {
+                v.nav(class: "issue-tabs", label: "Issue status") { v =>
+                    for (tab, label, n) in [(core.IssueTab.Active, "Active", b.active), (.Regressed, "Regressed", b.regressed), (.Resolved, "Resolved", b.resolved), (.Ignored, "Ignored", b.ignored), (.All, "All", b.active + b.resolved + b.ignored)] {
+                        let href = ErrorPlace { status: tab, cursor: "", ..a.clone() }.href()
+                        v.link(href) { v =>
+                            if tab == a.status { v.attr("aria-current", "page") }
+                            v.text(label)
+                            say(mut v, "span", "", "$n")
+                        }
+                    }
+                }
+                if b.rows.is_empty() { empty_issues(mut v, p) } else { issue_table(mut v, p) }
+                for n in b.notes { say(mut v, "p", "hint issue-hint", sentence(n)) }
+            }
+            capture_help(mut v, p)
+        }
+    }
+}
+
+priv fn issue_search(mut v: web.View<()>, p: ErrorList) {
+    let a = p.at
+    ask(mut v, "/errors", "issue-filters") { v =>
+        let choices: Vec<(str, str)> = [("", "All sites")]
+        for (slug, name) in p.sites { choices.push((slug.clone(), if name.is_empty() || slug == name { slug.clone() } else { "$name ($slug)" })) }
+        if !a.site.is_empty() && !choices.any({ c => c.0 == a.site }) { choices.push((a.site.clone(), a.site.clone())) }
+        input(mut v, "q", "Find an error", a.search, kind: "search", place: "Type, message, release or team")
+        select(mut v, "site", "Site", a.site, choices)
+        select(mut v, "env", "Environment", core.wire_name(a.env), [("prod", "Production"), ("staging", "Staging"), ("dev", "Development")])
+        let dates = [(RANGES[i].0.clone(), RANGES[i].1.clone()) for i in 0..RANGES.len()]
+        if !dates.any({ r => r.0 == a.from }) { dates.push((a.from.clone(), a.from.clone())) }
+        select(mut v, "from", "Period", a.from, dates)
+        select(mut v, "sort", "Sort by", core.wire_name(a.sort), [("recent", "Last seen"), ("events", "Occurrences"), ("people", "People"), ("priority", "Priority"), ("first", "First in period")])
+        if !(a.status is .Active) { hidden(mut v, "status", core.wire_name(a.status)) }
+        v.submit("Apply", class: "button quiet")
+        v.el("details", class: "issue-extra") { v =>
+            if a.priority.is_some() || !a.where.is_empty() || !(a.traffic is .Normal) || a.to != "now" { v.attr("open", "") }
+            v.el("summary") { v => v.text("More filters") }
+            v.div(class: "extra-options") { v =>
+                let priorities: Vec<(str, str)> = [("", "Any priority")]
+                for i in 0..ISSUE_RANKS.len() { priorities.push(ISSUE_RANKS[i].clone()) }
+                select(mut v, "priority", "Priority", if a.priority is .Some(pr) { core.wire_name(pr) } else { "" }, priorities)
+                select(mut v, "traffic", "Traffic", core.wire_name(a.traffic), [("normal", "Normal"), ("all", "All traffic"), ("internal", "Internal"), ("ci", "CI"), ("bot", "Bots")])
+                for w in a.where { input(mut v, "where", "Event filter", w) }
+                input(mut v, "where", if a.where.is_empty() { "Event filter" } else { "Another filter" }, "", place: "release=1.0 or browser=Safari")
+                if a.to != "now" { input(mut v, "to", "Through", a.to) }
+                go(mut v, "/errors", "Clear filters", "plain")
+            }
+        }
+    }
+}
+
+priv fn empty_issues(mut v: web.View<()>, p: ErrorList) {
+    let a = p.at
+    v.div(class: "issue-empty") { v =>
+        let filtered = !a.search.is_empty() || !a.cursor.is_empty() || !a.where.is_empty() || a.priority.is_some() || !(a.traffic is .Normal)
+        if filtered || !(a.status is .Active | .All) {
+            v.h2 { v => v.text("No matching issues") }
+            v.p { v => v.text("Try another period, status or filter.") }
+            go(mut v, ErrorPlace { site: a.site.clone(), env: a.env, status: .All }.href(), "Show all issues", "plain")
+        } else if p.data.resolved + p.data.ignored > 0 {
+            v.h2 { v => v.text("No active issues") }
+            v.p { v => v.text("If a resolved error happens again, it returns here as a regression.") }
+        } else {
+            v.h2 { v => v.text("No exceptions in this period") }
+            v.p { v => v.text("New errors will appear here with their stack trace, release and affected visitors.") }
+            if !a.site.is_empty() && a.env is .Prod { go(mut v, ErrorPlace { site: a.site.clone(), env: .Dev }.href(), "Check development traffic", "plain") }
+        }
+    }
+}
+
+priv fn issue_table(mut v: web.View<()>, p: ErrorList) {
+    let b = p.data
+    let a = p.at
+    v.div(class: "issue-table") { v =>
+        v.div(class: "issue-row issue-cols") { v =>
+            for label in ["Issue", "Site", "Activity", "Events", "People", "Last seen"] { say(mut v, "span", "", label) }
+        }
+        for x in b.rows {
+            let to = ErrorPlace { site: x.site.clone(), fingerprint: x.fingerprint.clone(), back: a.site.clone(), ..a.clone() }.href()
+            v.link(to, class: "issue-row") { v =>
+                v.span(class: "issue-main") { v =>
+                    v.span(class: "issue-meta") { v =>
+                        issue_badge(mut v, x)
+                        if !(x.mark.priority is .Normal) { say(mut v, "span", "issue-importance ${core.wire_name(x.mark.priority)}", issue_rank(x.mark.priority)) }
+                        if !x.mark.assignee.is_empty() { say(mut v, "span", "issue-assigned", x.mark.assignee) }
+                    }
+                    say(mut v, "strong", "", issue_name(x))
+                    say(mut v, "span", "issue-text", if x.message.is_empty() { "No message" } else { x.message })
+                }
+                v.span(class: "issue-site") { v =>
+                    v.span { v => v.text(if x.name.is_empty() { x.site } else { x.name }) }
+                    if !x.release.is_empty() { say(mut v, "code", "", x.release) }
+                }
+                issue_plot(mut v, x, false)
+                issue_number(mut v, charts.grouped(x.events), "events")
+                issue_number(mut v, if x.views_only { "–" } else { charts.grouped(x.people) }, "people")
+                let seen = "${core.clock_text(core.Zone.utc(), x.last)} UTC"
+                v.span(class: "issue-time", title: seen) { v => v.text(ago(x.last, p.now)) }
+            }
+        }
+    }
+    if b.next.is_some() || b.skipped > 0 {
+        v.div(class: "issue-pages") { v =>
+            v.text("${b.skipped + 1}–${b.skipped + b.rows.len()} of ${b.total}")
+            if b.skipped > 0 { go(mut v, ErrorPlace { cursor: "", ..a.clone() }.href(), "First page", "plain") }
+            if b.next is .Some(c) { go(mut v, ErrorPlace { cursor: c.clone(), ..a.clone() }.href(), "More issues", "button quiet") }
+        }
+    }
+}
+
+priv fn issue_badge(mut v: web.View<()>, x: core.Issue) {
+    say(mut v, "span", "issue-state ${x.status()}", issue_status(x))
+}
+
+priv fn issue_number(mut v: web.View<()>, number: str, label: str) {
+    v.span(class: "issue-number") { v =>
+        v.text(number)
+        say(mut v, "span", "", " $label")
+    }
+}
+
+/// Numeric SVG only. Every bar is an equal fraction of the requested time, including empty slices.
+priv fn issue_plot(mut v: web.View<()>, x: core.Issue, big: bool) {
+    let peak: u64 = 1
+    for i in 0..core.ISSUE_BINS { peak = std.num.max(peak, x.bins[i]) }
+    let svg = "<svg viewBox=\"0 0 119 36\" preserveAspectRatio=\"none\" aria-hidden=\"true\">"
+    for i in 0..core.ISSUE_BINS {
+        let n = x.bins[i]
+        let h: u64 = if n == 0 { 1 } else { std.num.max(3, n * 35 / peak) }
+        svg.push("<rect x=\"${5 * i}\" y=\"${36 - h}\" width=\"4\" height=\"$h\" rx=\"0.6\" class=\"${if n == 0 { "zero" } else { "bar" }}\"><title>${core.plural(n, "event")}</title></rect>")
+    }
+    svg.push("</svg>")
+    let summary = "Activity in 24 equal periods, oldest first. Peak of ${core.plural(peak, "event")}."
+    v.span(class: if big { "issue-plot big" } else { "issue-plot" }, role: "img", label: summary) { v => v.html(web.Html.trusted(svg)) }
+}
+
+priv fn capture_help(mut v: web.View<()>, p: ErrorList) {
+    v.el("details", class: "panel issue-help", id: "capture") { v =>
+        if p.setup || (p.data.active + p.data.ignored + p.data.resolved == 0 && p.warning.is_none()) { v.attr("open", "") }
+        v.el("summary") { v => v.text("Set up error tracking") }
+        if p.mode is .Some(.Views) {
+            v.p { v => v.text("This site only counts views. Its browser counter skips errors. You can send anonymous exceptions from your server.") }
+        } else {
+            v.p { v => v.text("The bloodhog counter catches uncaught errors and rejected promises automatically, except on sites that only count views. Report a handled error from a catch block.") }
+            copyable(mut v, "window.bloodhog = window.bloodhog || []\nwindow.bloodhog.push(['error', error])", "Capture a handled error")
+            v.p { v =>
+                v.text("Use ")
+                v.code { v => v.text("data-release") }
+                v.text(" on your script to identify a build. Add ")
+                v.code { v => v.text("data-replay") }
+                v.text(" to opt in to a short interaction timeline on errors. It requires persistent mode or consent. No page content, form values or keystrokes are recorded.")
+            }
+        }
+        v.p { v => v.text("For a server or game client, send a $$exception event with type, message and stack. PostHog SDK exception lists work too.") }
+        v.el("details") { v =>
+            v.el("summary") { v => v.text("Send a test error from your server") }
+            v.p { v => v.text("Set BLOODHOG_URL to your instance and BLOODHOG_KEY to the server ingest key for the environment you want to test. Keep the key private. This command creates one issue occurrence.") }
+            let cmd = "bloodhog capture '$$exception' \\\n  --prop '$$exception_type=SaveError' \\\n  --prop '$$exception_message=Unexpected save format' \\\n  --prop '$$exception_stack_trace=    at loadSave (game.js:92:11)' \\\n  --prop '$$exception_fingerprint=test-load-save' \\\n  --prop '$$release=1.4.0'"
+            copyable(mut v, cmd, "Send a test error")
+        }
+        v.p { v =>
+            v.link("/settings/account?open=errors#errors") { v => v.text("Set up email alerts") }
+            v.text(" for production regressions and spikes.")
+        }
+        if !p.at.site.is_empty() { go(mut v, "/sites/${p.at.site}/settings#install", "Installation and keys", "plain") }
+    }
+}
+
+priv fn source_page(a: ErrorPlace, release: str) -> str {
+    address("/errors/maps", [("site", a.site.clone()), ("env", core.wire_name(a.env)), ("release", release.clone())])
+}

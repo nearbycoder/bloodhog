@@ -1,0 +1,112 @@
+/// Explicit error reporting from a Blood server. All failures are safe to classify without
+/// echoing a key, URL, exception, response body or transport diagnostic.
+namespace errorclient
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    BadOrigin
+    BadKey
+    BadReport
+    BadFrame
+    BadFlag
+    TooLarge
+    NoRandomness
+    Denied
+    TimedOut
+    Cancelled
+    Unavailable
+    Rejected(u16)
+    Dropped(Drop)
+    InvalidResponse
+}
+
+/// A successful HTTP response can still say the event was dropped.
+@derive(Eq, Show, Copy)
+pub enum Drop { OlderThanRetention, NotStored, TooLarge, Other }
+
+/// Keep the ingest key private, including when a request fails. No derived Show.
+pub struct Client {
+    endpoint: str
+    key: str
+}
+
+/// One origin and a server ingest key for the intended environment. Use a local proxy for
+/// plaintext. Never send a personal access token or embed a secret key in public code.
+pub fn Client.new(origin: str, ingest_key: str) -> Client fails { Error } {
+    if !origin.starts_with("https://") && !origin.starts_with("http://") { fail Error.BadOrigin }
+    if origin.len() > 512 || origin.contains("#") || origin.contains("?") || origin.contains("@") || origin.contains("\\") {
+        fail Error.BadOrigin
+    }
+    let u = http.parse_url(origin) catch { _ => fail Error.BadOrigin }
+    if u.target != "/" || u.host.is_empty() { fail Error.BadOrigin }
+    if u.scheme is .Http && u.host != "localhost" && u.host != "127.0.0.1" && u.host != "[::1]" { fail Error.BadOrigin }
+    if ingest_key.len() != 47 || !ingest_key.starts_with("bhs_") { fail Error.BadKey }
+    let secret = std.enc.base64_decode_vec(ingest_key[4..], .UrlNoPad) catch { _ => fail Error.BadKey }
+    if secret.len() != 32 || std.enc.base64_str(secret, .UrlNoPad) != ingest_key[4..] { fail Error.BadKey }
+    let base = if origin.ends_with("/") { origin[..origin.len() - 1].clone() } else { origin.clone() }
+    Client { endpoint: "$base/v1/events", key: ingest_key.clone() }
+}
+
+/// A single bounded POST. Send the same Report again after an ambiguous failure to retain its
+/// original event time and deduplication ID. Redirects and retries are deliberately absent.
+pub fn Client.send(c: Client, report: Report) needs { http.Client } fails { Error } {
+    if report.body.contains(c.key) { fail Error.BadReport }
+    let request = http.ClientRequest.post(c.endpoint).with_bearer(c.key) catch { _ => fail Error.BadKey }
+    let timeout = http.ClientTimeout { connect_ms: 1_000, headers_ms: 1_500, idle_ms: 1_000, total_ms: 2_500 }
+    let req = request.with_json_body(report.body).with_timeout(timeout).with_max_response_bytes(MAX_REPLY)
+    let response = http.Client.execute(req) catch { e => fail transport_error(e) }
+    if response.status == 401 || response.status == 403 { fail Error.Denied }
+    if response.status != 200 { fail Error.Rejected(response.status) }
+    if response.body.len() > MAX_REPLY { fail Error.InvalidResponse }
+    let result = acknowledgement(response.body, report.id.text()) catch { _ => fail Error.InvalidResponse }
+    if result is .Some(reason) { fail reason }
+}
+
+priv const MAX_REPLY: u64 = 4096
+
+priv fn transport_error(e: http.ClientError) -> Error {
+    match e {
+        .Request { kind: .Timeout { .. }, .. } => .TimedOut,
+        .Request { kind: .Cancelled, .. } => .Cancelled,
+        .Request { .. } => .Unavailable,
+        .Response { .. } => .InvalidResponse,
+    }
+}
+
+/// Bloodhog's /v1/events acknowledges a committed event by omitting its ID from results.
+/// The request always contains exactly one item. A different ID is never an acknowledgement.
+priv fn acknowledgement(body: [u8], id: str) -> Option<Error> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let status = false
+    let results = false
+    let dropped: Option<Error> = .None
+    while root.next_field()? is .Some(field) {
+        match field.key_str()? {
+            "status" => {
+                if status || field.value.as_u64()? != 1 { return .Some(.InvalidResponse) }
+                status = true
+            }
+            "results" => {
+                if results { return .Some(.InvalidResponse) }
+                results = true
+                let items = field.value
+                while items.next_field()? is .Some(item) {
+                    if dropped.is_some() || item.key_str()? != id { return .Some(.InvalidResponse) }
+                    let .Some(result) = item.value.get_field("result")? else { return .Some(.InvalidResponse) }
+                    if result.as_str()? != "drop" { return .Some(.InvalidResponse) }
+                    let .Some(details) = item.value.get_field("details")? else { return .Some(.InvalidResponse) }
+                    let reason: Drop = match details.as_str()? {
+                        "older_than_retention" => .OlderThanRetention,
+                        "not_stored" => .NotStored,
+                        "too_large" => .TooLarge,
+                        _ => .Other,
+                    }
+                    dropped = .Some(.Dropped(reason))
+                }
+            }
+            _ => {},
+        }
+    }
+    if !root.at_end() || !status || !results { return .Some(.InvalidResponse) }
+    dropped
+}

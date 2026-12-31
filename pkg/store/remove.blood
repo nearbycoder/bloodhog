@@ -11,6 +11,9 @@ pub fn Store.delete_site(s: view Store, who: str, slug: str) needs { std.sys.Fs,
         let site = int(site_row(mut c, slug)?)
         for r in conn_rows(mut c, "SELECT id FROM dataset WHERE site=?", [site.clone()])? {
             let _ = conn_run(mut c, "INSERT INTO gone(dataset,at,done) VALUES(?,?,0)", [r[0].clone(), int(now_ms())])?
+            let _ = conn_run(mut c, "DELETE FROM meta WHERE k>=? AND k<?", issue_range(as_u32(r[0])))?
+            drop_maps(mut c, as_u32(r[0]))?
+            let _ = conn_run(mut c, "DELETE FROM meta WHERE k>=? AND k<?", flag_range(as_u32(r[0])))?
             for table in ["ingest_key", "health", "feature"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE dataset=?", [r[0].clone()])? }
         }
         for table in ["dataset", "goal", "group_type", "link_group", "annotation", "doc"] { let _ = conn_run(mut c, "DELETE FROM $table WHERE site=?", [site.clone()])? }

@@ -1,0 +1,186 @@
+/// Version 3 source maps for JavaScript errors. All public positions are one-based, just like a
+/// browser stack. Zero is an unknown coordinate. No source text, URLs or per-segment table is kept.
+namespace core
+
+pub const SOURCE_MAP_RAW_BYTES: u64 = 67_108_864
+pub const SOURCE_MAP_BYTES: u64 = 4_194_304
+pub const SOURCE_MAP_POINTS: u64 = 4_096
+
+@derive(Copy, Eq, Show)
+pub struct MapPoint {
+    pub line: u32
+    /// Zero searches the start of the generated line.
+    pub column: u32 = 0
+}
+
+@derive(Eq, Show)
+pub struct MappedPoint {
+    pub file: str
+    pub line: u32
+    pub column: u32
+    /// A symbol only where the mapping has a name. It need not be a function name.
+    pub name: str = ""
+}
+
+/// Reindex only labels actually referenced by the map. First-use order makes the result stable
+/// when the client strips a map and the server validates it a second time.
+priv struct MapDictionary {
+    ids: Vec<u32>
+    next: u32 = 0
+    previous: u32 = 0
+    json: std.bytes.Bytes
+}
+
+priv fn dictionary(size: u64) -> MapDictionary {
+    MapDictionary { ids: Vec.filled<u32>(size, MAP_MISSING), json: std.bytes.Bytes.new() }
+}
+
+priv fn MapDictionary.emit(mut dict: MapDictionary, id: u32, text: view str, labels: Vec<MapLabel>, name: bool, mut out: std.bytes.Bytes) fails { Error } {
+    let index = id.to_u64()
+    let next = dict.ids[index]
+    if next == MAP_MISSING {
+        let value = source_label(text, labels[index], name)?
+        next = dict.next
+        dict.ids[index] = next
+        dict.next += 1
+        if next > 0 { dict.json.push_byte(',') }
+        if value.is_empty() && !name { dict.json.push_str("null") } else { std.json.push_str(mut dict.json, value) }
+    }
+    encode_delta(mut out, next, dict.previous)
+    dict.previous = next
+}
+
+/// Validate a non-indexed V3 map in one pass over the mapping stream. Emit canonical JSON containing
+/// only source paths, symbol names and mappings. No source code, locations of remote resources or
+/// build metadata leave the machine that read the original map.
+pub fn compact_source_map(raw: str) -> str fails { Error } {
+    if raw.len() > SOURCE_MAP_RAW_BYTES { fail map_large("input exceeds 64 MiB") }
+    let text = map_document(raw)
+    let data = map_data(text)?
+    let sources = dictionary(data.sources.len())
+    let names = dictionary(data.names.len())
+    let mappings = std.bytes.Bytes.with_capacity(std.num.min(data.mappings.len(), SOURCE_MAP_BYTES))
+    let d = MapDecoder {}
+    let row: u32 = 1
+    let col: u32 = 0
+    let line: u32 = 0
+    let column: u32 = 0
+    while next_mapping(mut d, data)? {
+        if row != d.row {
+            if d.row.to_u64() - row.to_u64() + mappings.len() > SOURCE_MAP_BYTES { fail map_large("exceeds 4 MiB after compaction") }
+            while row < d.row { mappings.push_byte(';'); row += 1 }
+            col = 0
+        } else if mappings.len() > 0 { mappings.push_byte(',') }
+        encode_delta(mut mappings, d.col, col)
+        col = d.col
+        if d.mapped {
+            sources.emit(d.source, text, data.sources, false, mut mappings)?
+            encode_delta(mut mappings, d.line, line)
+            encode_delta(mut mappings, d.column, column)
+            line = d.line
+            column = d.column
+            if d.named { names.emit(d.name, text, data.names, true, mut mappings)? }
+        }
+        if mappings.len() + names.json.len() + sources.json.len() > SOURCE_MAP_BYTES { fail map_large("exceeds 4 MiB after compaction") }
+    }
+    if d.row.to_u64() - row.to_u64() + mappings.len() + names.json.len() + sources.json.len() > SOURCE_MAP_BYTES {
+        fail map_large("exceeds 4 MiB after compaction")
+    }
+    while row < d.row { mappings.push_byte(';'); row += 1 }
+    let out = std.bytes.Bytes.with_capacity(mappings.len() + names.json.len() + sources.json.len() + 64)
+    out.push_str("{\"version\":3,\"sources\":[")
+    out.push_bytes(sources.json.view_of())
+    out.push_str("],\"names\":[")
+    out.push_bytes(names.json.view_of())
+    out.push_str("],\"mappings\":\"")
+    out.push_bytes(mappings.view_of())
+    out.push_str("\"}")
+    if out.len() > SOURCE_MAP_BYTES { fail map_large("exceeds 4 MiB after compaction") }
+    out.into_str_lossy()
+}
+
+/// A request covers the generated range after the previous request, up to its own location.
+/// Only the greatest mapping in this range can change the answer. Equal columns use the last entry.
+@derive(Copy)
+priv struct MapRequest {
+    key: u64
+    index: u64
+    matched: u64 = 0
+    source: u32 = MAP_MISSING
+    line: u32 = 0
+    column: u32 = 0
+    name: u32 = MAP_MISSING
+}
+
+/// A sorted compiler output usually stays in one range for many segments. A producer may also
+/// encode columns out of order. Binary search at range changes avoids a quadratic fallback.
+priv fn map_bucket(rows: Vec<MapRequest>, hint: u64, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    if hint > 0 && rows[hint - 1].key >= key {
+        hi = hint
+    } else if hint < rows.len() && rows[hint].key < key {
+        lo = hint + 1
+    } else { return hint }
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Resolve a batch with a single scan, using space proportional to the requests and dictionaries,
+/// independent of segment count. Results follow input order. There is no fallback to another line.
+pub fn map_points(compact: str, points: Vec<MapPoint>) -> Vec<Option<MappedPoint>> fails { Error } {
+    if compact.len() > SOURCE_MAP_BYTES { fail map_large("exceeds 4 MiB after compaction") }
+    if points.len() > SOURCE_MAP_POINTS {
+        fail Error.new(.TooLarge, "more than $SOURCE_MAP_POINTS source map positions", "split the positions into smaller batches")
+    }
+    let rows: Vec<MapRequest> = []
+    for i in 0..points.len() {
+        let p = points[i]
+        if p.line == 0 { continue }
+        let col = if p.column > 0 { p.column - 1 } else { 0u32 }
+        rows.push(MapRequest { key: (p.line.to_u64() << 32) | col.to_u64(), index: i })
+    }
+    let out = Vec.filled<Option<MappedPoint>>(points.len(), .None)
+    if rows.is_empty() { return out }
+    rows.sort_by_key { r => r.key }
+    let text = map_document(compact)
+    let data = map_data(text)?
+    let d = MapDecoder {}
+    let at: u64 = 0
+    while next_mapping(mut d, data)? {
+        let key = (d.row.to_u64() << 32) | d.col.to_u64()
+        at = map_bucket(rows, at, key)
+        if at == rows.len() || rows[at].key >> 32 != d.row.to_u64() || key < rows[at].matched { continue }
+        rows[at].matched = key
+        rows[at].source = if d.mapped { d.source } else { MAP_MISSING }
+        rows[at].line = d.line
+        rows[at].column = d.column
+        rows[at].name = if d.named { d.name } else { MAP_MISSING }
+    }
+    let row: u64 = 0
+    // Adjacent frames in a minified bundle often point back into the same original module.
+    let previous = MAP_MISSING
+    let file = ""
+    let found: Option<MappedPoint> = .None
+    for r in rows {
+        if r.key >> 32 != row { row = r.key >> 32; found = .None }
+        if r.matched != 0 {
+            found = .None
+            if r.source != MAP_MISSING {
+                if r.source != previous {
+                    file = source_label(text, data.sources[r.source.to_u64()], false)?
+                    previous = r.source
+                }
+                if !file.is_empty() {
+                    let name = if r.name == MAP_MISSING { "" } else { source_label(text, data.names[r.name.to_u64()], true)? }
+                    found = .Some(MappedPoint { file: file.clone(), line: r.line + 1, column: r.column + 1, name })
+                }
+            }
+        }
+        out[r.index] = found.clone()
+    }
+    out
+}

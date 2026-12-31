@@ -1,0 +1,145 @@
+/// The flag catalogue. The whole list and every page after it have addresses of their own.
+namespace ui
+
+pub struct FlagBoard {
+    pub site: str
+    pub env: core.Env
+    pub q: str
+    pub cursor: str
+    /// Visible, active sites as slug and display name.
+    pub sites: Vec<(str, str)>
+    /// No operation is needed before the first site exists.
+    pub flags: Option<core.FlagList>
+    pub now: i64
+    pub may_write: bool
+    pub may_add_site: bool
+    pub note: Option<Note> = .None
+}
+
+/// One site and environment for every detail page. A flag in another environment may have different rules.
+pub fn feature_place(site: str, env: core.Env, flag: str = "", ok: str = "") -> str {
+    address("/features", [("site", site.clone()), ("env", core.wire_name(env)), ("flag", flag.clone()), ("ok", ok.clone())])
+}
+
+priv fn FlagBoard.href(p: FlagBoard, cursor: str = "") -> str {
+    address(feature_place(p.site, p.env), [("q", p.q.clone()), ("cursor", cursor.clone())])
+}
+
+priv fn flag_site_field(mut v: web.View<()>, sites: Vec<(str, str)>, site: str, creating: bool) {
+    let choices: Vec<(str, str)> = []
+    if !creating || !sites.any({ s => s.0 == site }) { choices.push(("", if creating { "Choose a site" } else { "All sites" })) }
+    for (slug, name) in sites {
+        let label = if name.is_empty() || name == slug { slug.clone() } else { "$name ($slug)" }
+        choices.push((slug.clone(), label))
+    }
+    select(mut v, "site", "Site", site, choices)
+}
+
+priv fn flag_env_field(mut v: web.View<()>, env: core.Env) {
+    select(mut v, "env", "Environment", core.wire_name(env), [("prod", "Production"), ("staging", "Staging"), ("dev", "Development")])
+}
+
+pub fn flags_page(f: Frame, p: FlagBoard) -> Vec<u8> {
+    page(f, "Feature flags") { v =>
+        v.div(class: "flags") { v =>
+            let title = match p.flags {
+                .Some(list) => "${core.plural(list.total, "flag")} · ${list.enabled} on · ${env_name(p.env)}",
+                .None => "Roll out a change to part of your audience before everyone sees it.",
+            }
+            heading(mut v, "Feature flags", title) { v =>
+                if p.may_write && !p.sites.is_empty() { go(mut v, address(feature_place(p.site, p.env), [("new", "1")]), "New flag") }
+            }
+            notice(mut v, p.note)
+            let .Some(list) = p.flags else {
+                v.div(class: "none big") { v =>
+                    v.h2 { v => v.text("Start with a site") }
+                    v.p { v => v.text("Each flag belongs to a site and an environment. You can try it in development before you use it in production.") }
+                    if p.may_add_site { go(mut v, "/new", "Add a site") }
+                }
+                return
+            }
+            ask(mut v, "/features", "flag-search") { v =>
+                input(mut v, "q", "Search flags", p.q, kind: "search", place: "Flag key or site ID")
+                flag_site_field(mut v, p.sites, p.site, false)
+                flag_env_field(mut v, p.env)
+                v.submit("Apply", class: "button quiet")
+            }
+            if list.items.is_empty() { empty_flags(mut v, p) } else { flag_rows(mut v, p, list) }
+            if !p.may_write { say(mut v, "p", "hint flag-read", "You can inspect these flags and test requests. An editor can change the rollout.") }
+            flag_notes(mut v, list.notes)
+        }
+    }
+}
+
+priv fn empty_flags(mut v: web.View<()>, p: FlagBoard) {
+    v.div(class: "none big") { v =>
+        if !p.q.is_empty() || !p.cursor.is_empty() {
+            v.h2 { v => v.text("No flags match") }
+            say(mut v, "p", "sub", "Try a different key, site or environment.")
+            go(mut v, feature_place(p.site, p.env), "Clear search", "button quiet")
+            return
+        }
+        v.h2 { v => v.text("No flags here yet") }
+        if p.may_write {
+            v.p { v => v.text("Create a flag, choose who can see it and test a request. The flag stays off until you turn it on.") }
+        } else {
+            v.p { v => v.text("When an editor adds a flag, you can check its rules and rollout here.") }
+        }
+        if !p.site.is_empty() { go(mut v, feature_place("", p.env), "See all sites", "plain") }
+    }
+}
+
+priv fn flag_notes(mut v: web.View<()>, notes: Vec<str>) {
+    if !notes.is_empty() { v.ul(class: "notes") { v => for n in notes { say(mut v, "li", "", sentence(n)) } } }
+}
+
+priv fn flag_rows(mut v: web.View<()>, p: FlagBoard, list: core.FlagList) {
+    v.section(class: "flag-table", label: "Flags") { v =>
+        v.div(class: "flag-line flag-cols") { v =>
+            v.attr("aria-hidden", "true")
+            for name in ["Flag key", "Site", "Status", "Rollout", "Targeting", "Updated"] { v.span { v => v.text(name) } }
+        }
+        v.ul { v =>
+            for x in list.items {
+                v.li { v =>
+                    v.link(feature_place(x.site, p.env, x.name), class: "flag-line") { v =>
+                        v.span(class: "flag-key") { v =>
+                            v.code { v => v.text(x.name) }
+                            if !x.variants.is_empty() { say(mut v, "small", "hint", core.plural(x.variants.len(), "variant")) }
+                        }
+                        say(mut v, "span", "flag-slug", x.site)
+                        flag_state(mut v, x.enabled)
+                        v.span(class: if x.enabled { "flag-rate" } else { "flag-rate dormant" }) { v =>
+                            say(mut v, "span", "sr", "Configured rollout ")
+                            flag_bar(mut v, x.rollout.to_u64(), 100)
+                            v.span { v => v.text("${x.rollout}%") }
+                        }
+                        say(mut v, "span", "flag-rules", if x.where.is_empty() { "No rules" } else { core.plural(x.where.len(), "rule") })
+                        let stamp = "${core.clock_text(core.Zone.utc(), x.updated)} UTC"
+                        v.span(class: "flag-time", title: stamp) { v => v.text(ago(x.updated, p.now)) }
+                    }
+                }
+            }
+        }
+    }
+    if !p.cursor.is_empty() || list.next is .Some(_) {
+        v.nav(class: "flag-pages", label: "Flag list pages") { v =>
+            say(mut v, "span", "soft", "${list.skipped + 1}–${list.skipped + list.items.len()} of ${list.total}")
+            if !p.cursor.is_empty() { go(mut v, p.href(), "First page", "plain") }
+            if list.next is .Some(cursor) { go(mut v, p.href(cursor), "Next page", "button quiet") }
+        }
+    }
+}
+
+priv fn flag_state(mut v: web.View<()>, on: bool) {
+    v.span(class: if on { "flag-state on" } else { "flag-state" }) { v => v.text(if on { "On" } else { "Off" }) }
+}
+
+/// A native bar. The adjacent text stays visible without colour.
+priv fn flag_bar(mut v: web.View<()>, amount: u64, total: u64) {
+    v.el("progress") { v =>
+        v.attr("aria-hidden", "true")
+        v.attr("max", "${std.num.max(total, 1)}")
+        v.attr("value", "$amount")
+    }
+}

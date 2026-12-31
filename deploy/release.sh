@@ -49,9 +49,16 @@ done
 cp LICENSE "$work/tree/"
 if [ "$branch" = production ]; then
     cp deploy/.env.example "$work/tree/"
-    # There is no folder `deploy` on that branch.
+    # The compose files move to the root. Other guides and the full README stay with the source.
+    # Link the exact version built here, including releases from a fork.
     mkdir "$work/tree/docs"
-    sed 's|(\.\./deploy/|(../|g' docs/self-hosting.md >"$work/tree/docs/self-hosting.md"
+    repository=${GITHUB_REPOSITORY:-nearbycoder/bloodhog}
+    [[ $repository =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "invalid GitHub repository" >&2; exit 2; }
+    base="https://github.com/$repository/blob/$source"
+    sed -E -e 's|\(\.\./deploy/|(../|g' \
+        -e "s@]\(\.\./README\.md@]($base/README.md@g" \
+        -e "s@]\(([A-Za-z0-9_-]+\.md)([#)])@]($base/docs/\1\2@g" \
+        docs/self-hosting.md >"$work/tree/docs/self-hosting.md"
     cat >"$work/tree/README.md" <<EOF
 # bloodhog, ready to run
 

@@ -38,6 +38,12 @@ priv const R_MANY: u32 = 431
 priv const R_MANY_FORM: u32 = 432
 priv const R_PASSWORD_PAGE: u32 = 433
 priv const R_PASSWORD_FORM: u32 = 434
+priv const R_FEATURES: u32 = 435
+priv const R_FEATURES_FORM: u32 = 436
+priv const R_ERRORS: u32 = 437
+priv const R_ERRORS_FORM: u32 = 438
+priv const R_MAPS: u32 = 439
+priv const R_MAPS_FORM: u32 = 440
 /// Parts of a page, asked for by its script. Every number from here on is one.
 priv const R_PIECE: u32 = 450
 priv const R_LIVE: u32 = 450
@@ -46,7 +52,7 @@ priv const R_ROWS: u32 = 452
 priv const R_FIND: u32 = 453
 priv const R_ASSET: u32 = 460
 
-priv const PAGE_PATHS: [(http.Method, str, u32); 39] = [
+priv const PAGE_PATHS: [(http.Method, str, u32); 45] = [
     (.Get, "/", R_HOME),
     (.Get, "/login", R_LOGIN_PAGE),
     (.Post, "/login", R_LOGIN_FORM),
@@ -62,6 +68,12 @@ priv const PAGE_PATHS: [(http.Method, str, u32); 39] = [
     (.Get, "/compare", R_COMPARE),
     (.Get, "/go", R_GO),
     (.Get, "/reports", R_REPORTS),
+    (.Get, "/errors/maps", R_MAPS),
+    (.Post, "/errors/maps", R_MAPS_FORM),
+    (.Get, "/errors", R_ERRORS),
+    (.Post, "/errors", R_ERRORS_FORM),
+    (.Get, "/features", R_FEATURES),
+    (.Post, "/features", R_FEATURES_FORM),
     (.Get, "/settings", R_SITES),
     (.Get, "/settings/find", R_SEEK),
     (.Get, "/settings/sites/change", R_MANY),
@@ -250,6 +262,12 @@ priv fn route_page(app: view App, route: u32, req: http.Request) -> http.Respons
         R_GO => go_view(app, req, user)?,
         R_FIND => find_view(app, req, user)?,
         R_REPORTS => report_view(app, req, user)?,
+        R_MAPS => maps_view(app, req, user)?,
+        R_MAPS_FORM => maps_form(app, req, user)?,
+        R_ERRORS => errors_view(app, req, user)?,
+        R_ERRORS_FORM => errors_form(app, req, user)?,
+        R_FEATURES => features_view(app, req, user)?,
+        R_FEATURES_FORM => features_form(app, req, user)?,
         R_SITES => sites_view(app, req, user)?,
         R_SEEK => seek_view(app, req, user)?,
         // The sites that were ticked came with a form, so there is nothing here without one.

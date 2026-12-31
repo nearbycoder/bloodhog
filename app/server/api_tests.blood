@@ -17,10 +17,10 @@ test "without a token or a cookie nothing is told, and a revoked token is nothin
             http.TestReq.get("/api/v1/ops").host(HOST).bearer(k.token),
             http.TestReq.get("/api/v1/me").host(HOST).bearer(k.token),
         ])?
-        assert statuses(res) == [401, 401, 200, 400, 404, 200, 200]
+        assert statuses(res) == [401, 401, 200, 400, 200, 200, 200]
         assert res[0].header("WWW-Authenticate") == .Some("Bearer")
         assert body_of(res[3]).contains("fix: ")
-        assert std.text.join([o.name.clone() for o in std.json.decode<Vec<OpInfo>>(body_of(res[5]))?], " ") == "overview query events schema sites sites_write"
+        assert std.text.join([o.name.clone() for o in std.json.decode<Vec<OpInfo>>(body_of(res[5]))?], " ") == "overview query events schema sites sites_write flags flags_write issues issues_write trace sourcemaps sourcemaps_write"
         assert body_of(res[6]).contains("\"user\":false")
         app.store.revoke_token("ann", 1)?
         assert statuses(play(app, [call("/api/v1/overview", k.token, "{}")])?) == [401]

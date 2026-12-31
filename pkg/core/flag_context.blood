@@ -1,0 +1,142 @@
+/// Short-lived request data. A flag never looks a person up by id in the database. A public key and
+/// a guess at somebody's id must not turn into a way to read that person's properties.
+namespace core
+
+pub const MAX_DATASET_FLAGS: u64 = 250
+pub const MAX_FLAG_CONTEXT: u64 = 65_536
+pub const MAX_FLAG_PAYLOAD: u64 = 4_096
+
+@derive(Eq, Show)
+pub struct FlagContext {
+    pub key: str = ""
+    pub size: u64 = 0
+    pub distinct_id: str = ""
+    pub anonymous: str = ""
+    pub device: str = ""
+    pub groups: Vec<GroupKey> = []
+    pub person: Vec<Prop> = []
+    pub group_properties: Vec<(str, Vec<Prop>)> = []
+    pub keys: Option<Vec<str>> = .None
+    pub disable_flags: bool = false
+    pub geoip_disable: bool = false
+    pub opt_out: bool = false
+    pub host: str = ""
+    pub browser: str = ""
+    pub os: str = ""
+    pub device_type: str = ""
+    pub country: str = ""
+}
+
+/// Ids that broken clients send for everybody. A person made of one would join strangers.
+pub fn is_junk_id(id: str) -> bool {
+    let plain = id.trim()
+    if plain.len() > 1 && (plain.starts_with("\"") && plain.ends_with("\"") || plain.starts_with("'") && plain.ends_with("'")) { plain = plain[1..plain.len() - 1].trim() }
+    if plain.is_empty() || plain.len() > core.MAX_ID_BYTES { return true }
+    match std.text.ascii_lower_str(plain) {
+        "anonymous" | "anonymous-user" | "anonymous_user" | "guest" | "unknown" | "distinctid" | "distinct_id" | "id" | "user" | "user_id" | "userid" => true,
+        "not_authenticated" | "email" | "undefined" | "null" | "nil" | "none" | "nan" | "true" | "false" | "0" | "-1" | "[object object]" => true,
+        "backend" | "system" | "$$posthog_cookieless" | "00000000-0000-0000-0000-000000000000" => true,
+        _ => false,
+    }
+}
+
+priv fn flag_word(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match c.kind()? {
+        .Number => std.text.from_utf8_lossy(c.raw()?).trim(),
+        .Str => c.as_str()?.trim(),
+        _ => "",
+    }
+}
+
+priv fn flag_id(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let x = flag_word(c)?.replace("\0", "\u{fffd}")
+    if is_junk_id(x) { "" } else { x }
+}
+
+priv fn flag_props(c: std.json.Cursor) -> Vec<Prop> fails { std.json.Bad } {
+    let out: Vec<Prop> = []
+    if !(c.kind()? is .Object) { return out }
+    let fields = c
+    while fields.next_field()? is .Some(p) {
+        let key = p.key_str()?
+        if key.is_empty() || key.len() > MAX_NAME_BYTES { continue }
+        if out.len() == MAX_PROPS { fail bad_flag_context(c, "at most 200 properties per object") }
+        let value = Value.from_cursor(p.value)?
+        if value.text_bytes() > MAX_TEXT_BYTES { fail bad_flag_context(c, "at most 8192 bytes per property") }
+        out.push(Prop { key, value })
+    }
+    out
+}
+
+priv fn flag_groups(c: std.json.Cursor) -> Vec<GroupKey> fails { std.json.Bad } {
+    let out: Vec<GroupKey> = []
+    if !(c.kind()? is .Object) { return out }
+    let fields = c
+    while fields.next_field()? is .Some(p) {
+        let kind = p.key_str()?
+        let key = flag_word(p.value)?
+        if !is_group_type(kind) || key.is_empty() || key.len() > MAX_ID_BYTES { continue }
+        if out.len() == GROUP_SLOTS { fail bad_flag_context(c, "at most five groups") }
+        out.push(GroupKey { kind, key })
+    }
+    out
+}
+
+priv fn bad_flag_context(c: std.json.Cursor, expected: str) -> std.json.Bad {
+    std.json.Bad { at: c.offset(), field: .None, expected: expected.clone(), found: .Open }
+}
+
+priv fn flag_keys(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let arr = c
+    while arr.next_elem()? is .Some(x) {
+        if out.len() == MAX_DATASET_FLAGS { fail bad_flag_context(c, "at most $MAX_DATASET_FLAGS flag keys") }
+        let name = x.as_str()?
+        if !is_flag_name(name) { fail bad_flag_context(c, "a flag name") }
+        out.push(name)
+    }
+    out
+}
+
+/// Both flags/decide and an authenticated test use this reader and the same evaluator. Additional
+/// SDK fields are ignored. Neither the id nor the test input is included in a reply or an audit row.
+pub fn FlagContext.read(json: [u8]) -> FlagContext fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    if json.len() > MAX_FLAG_CONTEXT { fail bad_flag_context(c, "at most 64 KiB of context") }
+    if !(c.kind()? is .Object) { fail bad_flag_context(c, "a JSON object") }
+    let out = FlagContext { size: json.len() }
+    while c.next_field()? is .Some(f) {
+        let v = f.value
+        match f.key_str()? {
+            "token" | "api_key" | "$$token" => {
+                let key = flag_word(v)?
+                if !out.key.is_empty() && key != out.key { fail bad_flag_context(v, "one project key") }
+                out.key = key
+            },
+            "distinct_id" | "$$distinct_id" => { out.distinct_id = flag_id(v)? },
+            "$$anon_distinct_id" | "anonymous_id" => { out.anonymous = flag_id(v)? },
+            "$$device_id" | "device_id" => { out.device = flag_id(v)? },
+            "groups" | "$$groups" => { out.groups = flag_groups(v)? },
+            "person_properties" | "properties" => { out.person = flag_props(v)? },
+            "group_properties" => if v.kind()? is .Object {
+                let fields = v
+                while fields.next_field()? is .Some(group) {
+                    let kind = group.key_str()?
+                    if !is_group_type(kind) { continue }
+                    if out.group_properties.len() == GROUP_SLOTS { fail bad_flag_context(v, "at most five group properties objects") }
+                    out.group_properties.push((kind, flag_props(group.value)?))
+                }
+            },
+            "flag_keys" | "flag_keys_to_evaluate" => if !(v.kind()? is .Null) { out.keys = .Some(flag_keys(v)?) },
+            "disable_flags" => { out.disable_flags = (try v.as_bool()).ok() ?? false },
+            "geoip_disable" | "$$geoip_disable" => { out.geoip_disable = (try v.as_bool()).ok() ?? false },
+            "consent" | "$$consent" => {
+                let denied = match std.text.ascii_lower_str(flag_word(v)?) { "denied" | "false" | "no" | "0" => true, _ => false }
+                if denied || (try v.as_bool()).ok() == .Some(false) { out.opt_out = true }
+            },
+            _ => {},
+        }
+    }
+    if !c.at_end() { fail bad_flag_context(c, "a single JSON object") }
+    out
+}

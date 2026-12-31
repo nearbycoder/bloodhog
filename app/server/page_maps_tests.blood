@@ -1,0 +1,80 @@
+/// A map page can list build metadata or delete precisely the reviewed artifact.
+namespace server
+
+priv const MAPS_AT: str = "/errors/maps?site=shop&env=prod"
+priv const REMOVE_MAP: str = "do=delete&site=shop&env=prod&release=v1&file=%2Fassets%2Fgame.js&filter=v1"
+
+priv fn sample_map(app: view App, env: core.Env) -> core.MapInfo needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let raw = r#"{"version":3,"names":["hiddenSymbol"],"sources":["src/original.ts"],"sourcesContent":["sensitive source text"],"mappings":"AAAAA"}"#
+    let a = core.SourcemapsWriteArgs { action: .Upload, site: "shop", env, release: "v1", file: "/assets/game.js", map: .Some(raw) }
+    app.desk.change_map(app.store, owner(), a)?.info
+}
+
+test "source map metadata honors site and role grants, and build instructions don't expose sources" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let viewer = join(app, "viewer@example.com", .Viewer)?
+        add_site(app, "other", [])?
+        let _ = ops.set_member(app.store, person(app, "ann@example.com")?, ops.MemberArgs { email: "editor@example.com", password: .Some("only one site"), role: .Some(.Editor), sites: .Some(["other"]) })?
+        let other = "__Host-bh_session=${app.store.login("editor@example.com", "only one site")?.token}"
+        let info = sample_map(app, .Prod)?
+        let r = play(app, [
+            page_get("/errors/maps"), page_get(MAPS_AT, viewer), page_post("/errors/maps", REMOVE_MAP, viewer),
+            page_get(MAPS_AT, other), page_post("/errors/maps", REMOVE_MAP, other), page_get(MAPS_AT, k.cookie),
+            page_get("$MAPS_AT&release=other", k.cookie), page_get("/errors/maps?site=shop&env=dev", k.cookie),
+            page_post("/errors/maps", REMOVE_MAP, k.cookie, "https://not-here.example"),
+            page_get("/errors/maps?site=shop&env=wrong", k.cookie),
+        ])?
+        assert statuses(r) == [303, 200, 403, 404, 404, 200, 200, 200, 403, 400]
+        for i in [1u64, 5u64] {
+            let body = body_of(r[i])
+            assert body.contains(info.file) && body.contains(info.digest) && body.contains("bloodhog sourcemaps-write upload shop --env prod")
+            for private in ["hiddenSymbol", "src/original.ts", "sensitive source text", k.secret.clone(), "type=\"file\""] {
+                assert !body.contains(private)
+            }
+        }
+        assert !body_of(r[1]).contains("map-delete") && body_of(r[5]).contains("map-delete")
+        assert !body_of(r[6]).contains(info.digest) && !body_of(r[7]).contains(info.digest)
+        assert body_of(r[7]).contains("--env dev") && body_of(r[7]).contains("No source maps yet")
+    }
+}
+
+test "a map deletion needs a recent review of the same site, environment, release and file" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let info = sample_map(app, .Prod)?
+        let _ = sample_map(app, .Staging)?
+        let preview = play(app, [
+            page_post("/errors/maps", "$REMOVE_MAP&map=x", k.cookie),
+            page_post("/errors/maps", REMOVE_MAP.replace("env=prod", ""), k.cookie),
+            page_post("/errors/maps", "$REMOVE_MAP&env=dev", k.cookie),
+            page_post("/errors/maps", REMOVE_MAP, k.cookie),
+        ])?
+        assert statuses(preview) == [400, 400, 400, 200]
+        let body = body_of(preview[3])
+        assert body.contains("Confirm deletion") && body.contains(info.digest)
+        assert preview[3].header("Content-Encoding").is_none() && preview[3].header("Cache-Control") == .Some("no-store")
+        let token = ui.url_part(value_in(body, "confirm"))
+        assert !token.is_empty()
+        let post = "$REMOVE_MAP&confirm=$token"
+        let wrong = play(app, [page_post("/errors/maps", post.replace("env=prod", "env=staging"), k.cookie)])?
+        assert wrong[0].status == 409
+        std.sys.Clock.Test.advance(std.time.millis(11 * 60_000))
+        let expired = play(app, [page_post("/errors/maps", post, k.cookie)])?[0]
+        assert expired.status == 409 && body_of(expired).contains("expired")
+        let fresh = ui.url_part(value_in(body_of(expired), "confirm"))
+        assert !fresh.is_empty() && fresh != token
+        let saved = play(app, [
+            page_post("/errors/maps", "$REMOVE_MAP&confirm=$fresh", k.cookie),
+            page_get(MAPS_AT, k.cookie),
+            page_get("/errors/maps?site=shop&env=staging", k.cookie),
+        ])?
+        assert statuses(saved) == [303, 200, 200]
+        assert where_to(saved[0]) == "$MAPS_AT&release=v1&ok=deleted"
+        assert !body_of(saved[1]).contains(info.digest) && body_of(saved[2]).contains(info.digest)
+    }
+}

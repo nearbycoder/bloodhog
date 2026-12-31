@@ -1,0 +1,114 @@
+/// Live flag invalidations. A tab or server process subscribes once for all its decisions.
+/// Only an opaque version crosses this stream. Identities, targeting and responses stay on
+/// the ordinary, scoped POST. The HTTP reactor owns sockets and cleans up subscriptions.
+namespace server
+
+priv const R_FLAG_LIVE: u32 = 90
+priv const LIVE_PATH: str = "/flags/live"
+priv const LIVE_ALL: str = "flags/all"
+priv const LIVE_GROUPS: u64 = 4_000
+
+@derive(Eq, Show)
+priv struct FlagTopic {
+    key: str
+    host: str
+    dataset: u32
+    revision: str
+}
+
+priv struct Listeners {
+    /// Public key + requesting host. Recheck access on edits, including archive and revocation.
+    groups: Map<str, FlagTopic>
+    /// Aggregate connections only. Never keep a subscriber identity or a list of watched keys.
+    counts: Map<u32, u64>
+    seen: u64 = 0
+    dirty: bool = false
+    next_sweep: u64 = 0
+    next_prune: u64 = 0
+}
+
+priv struct Streams { state: std.sync.Mutex<Listeners> }
+
+pub fn Streams.new() -> Streams { Streams { state: std.sync.Mutex.new(Listeners { groups: Map.new<str, FlagTopic>(), counts: Map.new<u32, u64>() }) } }
+priv fn watch_count(s: view Streams, dataset: u32) -> u64 {
+    s.state.with { mut st => st.counts.lookup(dataset) ?? 0 }
+}
+priv fn recount_later(s: view Streams) { s.state.with { mut st => st.next_sweep = 0 } }
+pub fn Streams.close(move s: Streams) {
+    let Streams { state } = move s
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn live_frame(revision: str) -> http.SseFrame {
+    http.SseFrame.data("{\"revision\":${std.json.encode(revision)}}")
+}
+
+priv fn stream_full() -> http.Outcome {
+    .Reply(client_reply(wire.busy(5)).with_header("Cache-Control", "no-store"))
+}
+
+/// The global cap leaves most sockets free for ingest, reports and ordinary decisions.
+/// A deployment without streaming support can use /flags/revision with the same key.
+priv fn watch_flags(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { http.SseHub } {
+    let r = wire_request(req, 0)
+    let key = r.key()
+    let host = flag_origin(req, r)
+    if key.len() > 256 || host.len() > 255 { return .Reply(client_reply(wire.unknown_key())) }
+    let .Some((dataset, revision)) = flag_stamp(app, key, host) else { return .Reply(client_reply(wire.unknown_key())) }
+    let conn = meta.conn_id
+    let cap = std.num.min(LIVE_GROUPS, app.cfg.max_conns / 3)
+    if http.SseHub.subscriber_count(LIVE_ALL) >= cap { return stream_full() }
+    let topic = "flags/${std.enc.hex_32(std.hash.blake3("$key\n$host"))}"
+    let ok = app.streams.state.with { mut s =>
+        if s.groups.contains(topic) { s.next_sweep = 0; return true }
+        if s.groups.len() >= cap { return false }
+        s.groups.insert(topic.clone(), FlagTopic { key: key.clone(), host: host.clone(), dataset, revision: revision.clone() })
+        // An edit may have committed between the stamp read and registration.
+        s.dirty = true
+        true
+    }
+    if !ok { return stream_full() }
+    if !http.SseHub.subscribe(conn, LIVE_ALL) || !http.SseHub.subscribe(conn, topic) || !http.SseHub.push_to(conn, live_frame(revision)) {
+        http.SseHub.unsubscribe_all(conn)
+        return stream_full()
+    }
+    .Sse { head: http.ResponseHead.sse(), config: .{ heartbeat_ms: 15_000, max_queue_bytes: 8_192, write_timeout_ms: 15_000 } }
+}
+
+/// One cheap generation check per tick, regardless of clients. Only a settings change
+/// revalidates keys. Dedupe by topic so thousands of players on a site cost one lookup.
+/// Never call the hub or take a store lock while holding the registry mutex.
+priv fn tick_flags(app: view App, now: u64) -> bool needs { http.SseHub } {
+    let version = app.store.version()
+    let (prune, changed, topics): (bool, bool, Vec<str>) = app.streams.state.with { mut s =>
+        let prune = s.next_prune <= now
+        if prune { s.next_prune = now + 1_000 }
+        let changed = s.dirty || s.seen != version
+        if !changed && now < s.next_sweep { let none: Vec<str> = []; return (prune, false, none) }
+        s.seen = version
+        s.dirty = false
+        s.next_sweep = now + 10_000
+        (prune, changed, s.groups.keys())
+    }
+    if topics.is_empty() { return prune }
+    let totals = Map.new<u32, u64>()
+    for name in topics {
+        let count = http.SseHub.subscriber_count(name)
+        if count == 0 {
+            app.streams.state.with { mut s => let _ = s.groups.remove(name) }
+            continue
+        }
+        let .Some(topic) = app.streams.state.with { mut s => s.groups.lookup(name) } else { continue }
+        let (dataset, next) = if changed {
+            flag_stamp(app, topic.key, topic.host) ?? (topic.dataset, "")
+        } else { (topic.dataset, topic.revision.clone()) }
+        if !next.is_empty() { totals.insert(dataset, (totals.lookup(dataset) ?? 0) + count) }
+        if topic.revision == next { continue }
+        let accepted = http.SseHub.publish(name, live_frame(next))
+        app.streams.state.with { mut s =>
+            if accepted < count { s.dirty = true } else { s.groups.insert(name.clone(), FlagTopic { dataset, revision: next.clone(), ..topic.clone() }) }
+        }
+    }
+    app.streams.state.with { mut s => s.counts = move totals }
+    prune
+}

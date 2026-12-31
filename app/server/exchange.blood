@@ -36,27 +36,52 @@ priv fn api_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Op
     .Some(refusal(req, core.Error.new(.Unauthorized, "sign in or send a bearer token", "send the header Authorization: Bearer TOKEN")))
 }
 
-pub layer Exchange.Main(app: view App): http.Exchange needs { Limits, Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+/// Management requests share the receive budget with SDKs. The worker checks credentials.
+/// In particular, an arbitrary bearer string must never grant a trusted upload allowance.
+priv fn management_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
+    if meta.route_id == http.NO_ROUTE {
+        // An unmatched route inherits the global body limit. It never needs that body.
+        if req.head().chunked || req.head().content_length > 0 { return .Some(unmatched(app, req)) }
+    } else if meta.route_id >= R_API {
+        let no = if meta.route_id >= R_PAGE { page_head(app, meta, req) } else { api_head(app, meta, req) }
+        if no.is_some() { return move no }
+    }
+    let bytes = receive_size(meta, req)
+    let ip: Option<std.sys.IpAddr> = if bytes <= FEW_BYTES { .None } else { client_ip(forwarded_for(req), app.cfg.proxy_hops) }
+    if Limits.book(meta.conn_id, ip, bytes, std.sys.Clock.now()) { return .None }
+    .Some(refusal(req, core.Error.new(.Busy, "too many uploads in progress", "try again in a few seconds")))
+}
+
+priv fn unmatched(app: view App, req: http.Request) -> http.Response {
+    let path = text_of(req.path())
+    if req.method() is .Options && (wire.Route.of(path) is .Some(_) || path == LIVE_PATH || path == "$LIVE_PATH/") { with_cors(http.Response.empty(204)) } else if wants_page(req) { lost_page(app, req) } else { http.unmatched_response(req) ?? refusal(req, core.Error.new(.NotFound, "no such path", "GET /api/v1/ops lists the operations")) }
+}
+
+pub layer Exchange.Main(app: view App): http.Exchange needs { http.SseHub, Limits, Courier, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b)? }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        let no = if meta.route_id == http.NO_ROUTE || meta.route_id < R_LIGHT { return .Proceed } else if meta.route_id >= R_PAGE { page_head(app, meta, req) } else if meta.route_id >= R_API { api_head(app, meta, req) } else { wire_head(app, meta, req) }
+        let sdk = meta.route_id >= R_LIGHT && meta.route_id < R_API
+        let no = if sdk { wire_head(app, meta, req) } else { management_head(app, meta, req) }
         match move no {
-            .Some(r) => .Reply(move r),
+            .Some(r) => {
+                // An early refusal also proves any partial request on the old slot has gone.
+                let _ = Limits.book(meta.conn_id, .None, 0, 0)
+                .Reply(move r)
+            },
             .None => .Proceed,
         }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == R_FLAG_LIVE || meta.route_id == R_FLAG_LIVE + 1 { return watch_flags(app, meta, req) }
         .Reply(match meta.route_id {
             id if id == R_HEALTH => http.Response.text(200, "ok"),
             id if id == R_READY => {
                 let h = app.pulse.now()
                 http.Response.text(if h.ready { 200 } else { 503 }, std.json.encode(h)).with_content_type(JSON).with_header("Cache-Control", "no-store")
             }
-            id if id == http.NO_ROUTE => {
-                if req.method() is .Options && wire.Route.of(text_of(req.path())) is .Some(_) { with_cors(http.Response.empty(204)) } else if wants_page(req) { lost_page(app, req) } else { http.unmatched_response(req) ?? refusal(req, core.Error.new(.NotFound, "no such path", "GET /api/v1/ops lists the operations")) }
-            }
+            id if id == http.NO_ROUTE => unmatched(app, req),
             _ => answer(app, meta, req),
         })
     }
@@ -66,7 +91,10 @@ pub layer Exchange.Main(app: view App): http.Exchange needs { Limits, Courier, s
         head.headers.set("X-Content-Type-Options", "nosniff") ?? ()
     }
 
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { Limits.unbook(meta.conn_id.slot) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id == R_FLAG_LIVE || meta.route_id == R_FLAG_LIVE + 1 { recount_later(app.streams) }
+        Limits.unbook(meta.conn_id)
+    }
 }
 
 priv fn with_cors(move r: http.Response) -> http.Response {
@@ -76,9 +104,9 @@ priv fn with_cors(move r: http.Response) -> http.Response {
 }
 
 /// Housekeeping of the reactor. Keep it to microseconds.
-pub layer Ticker.Main: http.Ticker needs { Limits } {
+pub layer Ticker.Main(app: view App): http.Ticker needs { Limits, http.SseHub } {
     fn on_tick(now_ms: u64) -> http.TickAction {
-        Limits.prune(now_ms * 1_000_000)
+        if tick_flags(app, now_ms) { Limits.prune(now_ms * 1_000_000) }
         .Continue
     }
 }

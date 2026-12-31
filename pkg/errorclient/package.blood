@@ -1,0 +1,8 @@
+/// Server-side error reports. The host supplies a single-hop http.Client.
+Package {
+    name: "errorclient"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

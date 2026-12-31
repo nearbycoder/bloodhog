@@ -119,3 +119,18 @@ priv fn zones_of(sites: Vec<core.Site>) -> Vec<core.Zone> fails { core.Error } {
     }
     out
 }
+
+/// Site and environment pickers need only these names. In particular, looking at a flag must
+/// not ask the health table for the last visit to every other site.
+pub fn Desk.site_choices(_d: view Desk, s: view store.Store, who: core.Access) -> Vec<(str, str)> fails { core.Error } {
+    who.need(.ConfigRead)?
+    let choices = [(x.slug.clone(), x.name.clone()) for x in s.catalog().sites if !x.archived && who.sees(x)]
+    choices.sort_by { x, y => if x.1 == y.1 { x.0.cmp(y.0) } else { x.1.cmp(y.1) } }
+    choices
+}
+
+/// Read a site's current collection policy without building a health report or loading any keys.
+pub fn Desk.site_mode(_d: view Desk, s: view store.Store, who: core.Access, site: str, env: core.Env) -> core.IdMode fails { core.Error } {
+    who.need(.ConfigRead)?
+    pick(s, who, [.Slug(site.clone())], env)?.datasets[0].id_mode
+}

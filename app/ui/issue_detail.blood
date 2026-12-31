@@ -1,0 +1,299 @@
+/// One issue in one environment. All event fields are projected on the server before they
+/// reach this view. Show stacks as inert text, including when a file name looks like a URL.
+namespace ui
+
+pub struct ErrorDetail {
+    pub at: ErrorPlace
+    pub issue: core.Issue
+    pub traces: core.Traces
+    pub can_edit: bool
+    pub now: i64
+    pub origin: str
+    pub notice: Option<Note> = .None
+    pub draft: Option<core.IssuesWriteArgs> = .None
+}
+
+priv fn ErrorPlace.trace_page(p: ErrorPlace, cursor: str = "") -> str {
+    ErrorPlace { older: cursor.clone(), occurrence: 0, stamp: "", ..p.clone() }.href()
+}
+
+priv fn ErrorPlace.selected(p: ErrorPlace, t: core.Traces) -> bool {
+    p.occurrence < t.items.len() && (p.stamp.is_empty() || (p.older == t.anchor && p.stamp == t.items[p.occurrence].stamp))
+}
+
+/// Navigation keeps the reader's own filters. Avoid copying a personal query into a shared link.
+priv fn ErrorPlace.shareable(p: ErrorPlace) -> bool {
+    if core.trace_release(p.fingerprint) != p.fingerprint || core.trace_label(p.search, 200) != p.search { return false }
+    if core.trace_label(p.cursor, 30) != p.cursor { return false }
+    for w in p.where {
+        let .Ok(f) = try core.Filter.parse(w) else { return false }
+        if f.field.is_personal() || f.field is .Group(_) | .GroupProp { .. } | .Column(.Click) { return false }
+        if f.field is .Prop(name) {
+            if !name.starts_with(core.FEATURE_PREFIX) { return false }
+            let key = name[core.FEATURE_PREFIX.len()..].clone()
+            if !core.is_flag_name(key) || core.trace_label(key, 100) != key { return false }
+        }
+        for value in f.values {
+            if f.field is .Column(.Release) && core.trace_release(value) == value { continue }
+            if core.trace_label(value, 200) != value { return false }
+        }
+    }
+    true
+}
+
+pub fn issue_detail_page(f: Frame, p: ErrorDetail) -> Vec<u8> {
+    let a = p.at
+    let x = p.issue
+    let site = if x.name.is_empty() { x.site.clone() } else { x.name.clone() }
+    let look = Look { env: a.env, from: a.from.clone(), to: a.to.clone() }
+    page(f, "${issue_name(x)} · Errors") { v =>
+        v.div(class: "faults fault") { v =>
+            v.nav(class: "issue-path", label: "Issue location") { v =>
+                go(mut v, a.list(), "← Errors", "plain")
+                v.text("/")
+                go(mut v, look.href("/sites/${x.site}"), site, "plain")
+                v.text("/ ${env_name(a.env)}")
+            }
+            v.div(class: "issue-title") { v =>
+                issue_badge(mut v, x)
+                v.h1 { v => v.text(issue_name(x)) }
+                if p.can_edit { issue_actions(mut v, p) }
+            }
+            if !x.message.is_empty() { say(mut v, "p", "issue-message", x.message) }
+            notice(mut v, p.notice)
+            issue_totals(mut v, p)
+            v.div(class: "issue-detail") { v =>
+                v.div(class: "issue-evidence") { v =>
+                    if a.selected(p.traces) {
+                        let o = p.traces.items[a.occurrence]
+                        let link = if p.origin.is_empty() || !a.shareable() { "" } else { "${p.origin}${a.sample_link(p.traces, a.occurrence)}" }
+                        stack(mut v, o, p.traces.zone, a, link)
+                        if !p.traces.notice.is_empty() { say(mut v, "p", "hint", p.traces.notice) }
+                        replay_panel(mut v, f, o.replay)
+                        occurrence_info(mut v, o, x, a)
+                    } else {
+                        v.div(class: "panel") { v =>
+                            v.h2 { v => v.text("Occurrence unavailable") }
+                            v.p { v => v.text("This occurrence has moved or expired. Choose another occurrence or return to the latest one.") }
+                            go(mut v, a.trace_page(), "Latest occurrence", "plain")
+                        }
+                    }
+                }
+                v.div(class: "issue-notes") { v =>
+                    occurrence_picker(mut v, p)
+                    triage_panel(mut v, p)
+                }
+            }
+        }
+    }
+}
+
+priv fn issue_actions(mut v: web.View<()>, p: ErrorDetail) {
+    let x = p.issue
+    let version = "${x.mark.version}"
+    let to = p.at.href()
+    v.div(class: "issue-actions") { v =>
+        if !(x.mark.status is .Ignored) {
+            act(mut v, to, "ignored", "") { v =>
+                hidden(mut v, "version", version)
+                v.submit("Ignore", class: "button quiet")
+            }
+        }
+        if !(x.mark.status is .Open) && !x.regressed() {
+            act(mut v, to, "open", "") { v =>
+                hidden(mut v, "version", version)
+                v.submit("Reopen", class: "button")
+            }
+        }
+        if !(x.mark.status is .Resolved) || x.regressed() {
+            act(mut v, to, "resolved", "") { v =>
+                hidden(mut v, "version", version)
+                v.submit("Resolve", class: if x.mark.status is .Ignored { "button quiet" } else { "button" })
+            }
+        }
+    }
+}
+
+priv fn issue_totals(mut v: web.View<()>, p: ErrorDetail) {
+    let x = p.issue
+    v.section(class: "issue-totals", label: "Activity in this period") { v =>
+        issue_plot(mut v, x, true)
+        for (k, value) in [("Occurrences", charts.grouped(x.events)), ("People", if x.views_only { "–" } else { charts.grouped(x.people) }),
+            ("First in period", moment_text(x.first, x.zone)), ("Last seen", moment_text(x.last, x.zone))] {
+            v.div { v =>
+                v.span { v => v.text(k) }
+                v.el("strong") { v => v.text(value) }
+            }
+        }
+        say(mut v, "span", "issue-range", "${p.at.from} – ${p.at.to} · ${x.zone}")
+    }
+}
+
+priv fn occurrence_picker(mut v: web.View<()>, p: ErrorDetail) {
+    let a = p.at
+    let t = p.traces
+    panel(mut v, "Occurrences", "issue-occurrences") { v =>
+        v.nav(label: "Choose an occurrence") { v =>
+            for i in 0..t.items.len() {
+                let o = t.items[i]
+                v.link(a.sample_link(t, i), class: "issue-sample") { v =>
+                    if i == a.occurrence && a.selected(t) { v.attr("aria-current", "true") }
+                    v.span { v => v.text(o.time) }
+                    if !o.replay.is_empty() { say(mut v, "span", "has-replay", "Replay") }
+                    let names = [x.clone() for x in [o.release.clone(), o.browser.clone(), o.os.clone()] if !x.is_empty()]
+                    if !names.is_empty() { say(mut v, "span", "issue-device", std.text.join(names, " · ")) }
+                }
+            }
+        }
+        if !a.older.is_empty() || t.next.is_some() {
+            v.div(class: "issue-pages") { v =>
+                if !a.older.is_empty() { go(mut v, a.trace_page(), "Newest", "plain") }
+                if t.next is .Some(c) { go(mut v, a.trace_page(c), "Older →", "plain") }
+            }
+        }
+    }
+}
+
+priv fn stack(mut v: web.View<()>, o: core.Occurrence, zone: str, at: ErrorPlace, link: str) {
+    v.section(class: "panel issue-stack", label: "Stack trace") { v =>
+        v.div(class: "stack-heading") { v =>
+            v.h2 { v => v.text("Stack trace") }
+            v.div(class: "issue-actions") { v =>
+                if !o.errors.is_empty() {
+                    let e = o.errors[0]
+                    let text = "${e.kind}: ${e.message}\n${core.stack_text(o.errors)}"
+                    v.el("button", class: "small") { v =>
+                        v.attr("type", "button")
+                        v.tap(.Copy { text: text.clone(), done: "Copied" })
+                        v.text("Copy trace")
+                    }
+                }
+                if !link.is_empty() {
+                    v.el("button", class: "small") { v =>
+                        v.attr("type", "button")
+                        v.tap(.Copy { text: link.clone(), done: "Copied" })
+                        v.text("Copy link")
+                    }
+                }
+            }
+        }
+        say(mut v, "p", "hint", "${o.time} $zone")
+        if o.errors.is_empty() { say(mut v, "p", "sub", "No stack trace was sent with this occurrence.") }
+        for i in 0..o.errors.len() {
+            let e = o.errors[i]
+            v.div(class: "stack-error") { v =>
+                if i > 0 { say(mut v, "span", "stack-cause", "Caused by") }
+                v.el("strong") { v => v.text(if e.kind.is_empty() { "Exception" } else { e.kind }) }
+                if e.handled is .Some(h) { say(mut v, "span", "handled", if h { "Handled" } else { "Unhandled" }) }
+                if !e.message.is_empty() { v.p { v => v.text(e.message) } }
+            }
+            if e.frames.is_empty() {
+                say(mut v, "p", "hint", "No stack frames were reported for this error.")
+            } else {
+                v.el("ol", class: "stack-frames", label: "Stack frames, most recent first") { v =>
+                    for j in 0..e.frames.len() { stack_frame(mut v, e.frames[j], j + 1) }
+                }
+            }
+            if e.truncated { say(mut v, "p", "hint", "This trace was shortened during capture.") }
+        }
+        v.div(class: "stack-maps") { v =>
+            if o.release.is_empty() { say(mut v, "span", "hint", "Send a release to map bundled frames to the original code.") }
+            go(mut v, source_page(at, o.release), "Source maps", "plain")
+        }
+    }
+}
+
+priv fn stack_frame(mut v: web.View<()>, f: core.TraceFrame, n: u64) {
+    let place = f.file.clone()
+    if f.line > 0 { place.push(":${f.line}") }
+    if f.column > 0 { place.push(":${f.column}") }
+    v.el("li", class: if f.in_app { "in-app" } else { "" }) { v =>
+        v.span(class: "frame-index") { v => v.text("$n") }
+        v.div { v =>
+            if f.original is .Some(o) {
+                let symbol = if o.name.is_empty() { f.function.clone() } else { o.name.clone() }
+                if !symbol.is_empty() { say(mut v, "code", "frame-function", symbol) }
+                say(mut v, "code", "frame-original", "${o.file}:${o.line}:${o.column}")
+                v.el("details", class: "frame-generated") { v =>
+                    v.el("summary") { v => v.text("Generated location") }
+                    if !f.function.is_empty() { say(mut v, "code", "frame-function", f.function) }
+                    say(mut v, "code", "frame-file", place)
+                }
+            } else {
+                if !f.function.is_empty() { say(mut v, "code", "frame-function", f.function) }
+                if !place.is_empty() { say(mut v, "code", "frame-file", place) }
+            }
+        }
+        if f.in_app { say(mut v, "span", "frame-app", "In app") }
+    }
+}
+
+priv fn occurrence_info(mut v: web.View<()>, o: core.Occurrence, x: core.Issue, at: ErrorPlace) {
+    if !o.flags.is_empty() {
+        panel(mut v, "Flags at the time of the error", "issue-flag-list") { v =>
+            for (key, value) in o.flags {
+                let related = ErrorPlace {
+                    site: x.site.clone(), env: at.env, status: .All, traffic: at.traffic,
+                    from: at.from.clone(), to: at.to.clone(), where: ["props.$$feature/$key=$value"],
+                }
+                v.div { v =>
+                    go(mut v, feature_place(x.site, at.env, key), key, "plain")
+                    v.code { v => v.text(value) }
+                    go(mut v, related.href(), "Similar errors", "plain")
+                }
+            }
+        }
+    }
+    panel(mut v, "Event details", "issue-context") { v =>
+        v.el("dl") { v =>
+            for (k, value) in [("Release", o.release.clone()), ("Page", o.page.clone()), ("Browser", o.browser.clone()), ("OS", o.os.clone()), ("Device", o.device.clone()), ("Country", o.country.clone()), ("Source", o.source.clone()), ("Fingerprint", x.fingerprint.clone())] {
+                if value.is_empty() { continue }
+                v.el("dt") { v => v.text(k) }
+                v.el("dd") { v => v.text(value) }
+            }
+        }
+        if o.replay.is_empty() { say(mut v, "p", "hint", "No interaction replay was attached to this event.") }
+    }
+}
+
+priv fn triage_panel(mut v: web.View<()>, p: ErrorDetail) {
+    let m = p.issue.mark
+    panel(mut v, "Triage", "issue-triage") { v =>
+        if p.can_edit {
+            let priority = m.priority
+            let owner = m.assignee.clone()
+            let note = m.note.clone()
+            if p.draft is .Some(draft) {
+                priority = draft.priority ?? priority
+                owner = draft.assignee.clone() ?? owner
+                note = draft.note.clone() ?? note
+            }
+            act(mut v, p.at.href(), "edit", "triage-form") { v =>
+                hidden(mut v, "version", "${m.version}")
+                select(mut v, "priority", "Priority", core.wire_name(priority), ISSUE_RANKS)
+                input(mut v, "assignee", "Assigned to", owner, place: "Name or team")
+                v.div(class: "field") { v =>
+                    v.label { v =>
+                        v.span { v => v.text("Shared note") }
+                        v.el("textarea") { v =>
+                            v.attr("name", "note")
+                            v.attr("rows", "4")
+                            v.attr("maxlength", "1000")
+                            v.text(note)
+                        }
+                    }
+                }
+                v.submit("Save details", class: "button quiet")
+            }
+        } else {
+            say(mut v, "p", "issue-importance ${core.wire_name(m.priority)}", "${issue_rank(m.priority)} priority")
+            if !m.assignee.is_empty() { v.p { v => v.text("Assigned to ${m.assignee}") } }
+            if !m.note.is_empty() { say(mut v, "p", "issue-note", m.note) }
+        }
+        if m.version > 0 { say(mut v, "p", "hint", "Updated ${ago(m.updated, p.now)} · v${m.version}") }
+        let tip = if m.status is .Ignored { "Ignored issues stay here until you reopen or resolve them." } else if p.issue.regressed() {
+            "This error returned after it was resolved on ${moment_text(m.resolved, p.issue.zone)}."
+        } else { "A resolved error reopens automatically if it happens again." }
+        say(mut v, "p", "hint", tip)
+    }
+}

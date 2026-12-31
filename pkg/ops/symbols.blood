@@ -1,0 +1,82 @@
+/// Resolve all the occurrences on a trace page together, after the event snapshot is released.
+/// The inbox never reads mappings. There is no URL fetch or use of source text on this path.
+namespace ops
+
+priv struct FrameBatch {
+    entry: u64
+    points: Vec<core.MapPoint> = []
+    slots: Vec<(u64, u64, u64)> = []
+}
+
+priv fn frame_batches(items: Vec<core.Occurrence>, entries: Vec<core.MapInfo>) -> Vec<FrameBatch> {
+    let keys = Map.new<str, u64>()
+    let hidden = Map.new<str, u64>()
+    let need_ids = items.any({ o => o.errors.any({ e => e.frames.any({ f => f.asset_id.len() == 32 }) }) })
+    for d in 0..entries.len() {
+        let entry = entries[d]
+        keys.insert("${entry.release}\n${entry.file}", d)
+        if need_ids && entry.file.starts_with("/") {
+            hidden.insert("${entry.release}\n${core.script_id(entry.file)}", d)
+        }
+    }
+    let at = Map.new<u64, u64>()
+    let batches: Vec<FrameBatch> = []
+    for i in 0..items.len() {
+        let o = items[i]
+        if o.release.is_empty() { continue }
+        for j in 0..o.errors.len() {
+            let e = o.errors[j]
+            for k in 0..e.frames.len() {
+                let f = e.frames[k]
+                if f.line == 0 || f.file.is_empty() { continue }
+                // Never guess from a basename. It may belong to an old record with no
+                // path metadata, a private filesystem path, or a different web bundle.
+                let exact: Option<u64> = if f.file.contains("/") || f.asset_id == "name" {
+                    keys.lookup("${o.release}\n${f.file}")
+                } else {
+                    if f.asset_id.is_empty() { continue }
+                    let .Some(d) = hidden.lookup("${o.release}\n${f.asset_id}") else { continue }
+                    if !entries[d].file.ends_with("/${f.file}") { continue }
+                    .Some(d)
+                }
+                let entry = if exact is .Some(d) { d } else {
+                    let short = core.asset_path(f.file)
+                    if short == f.file { continue }
+                    let .Some(d) = keys.lookup("${o.release}\n$short") else { continue }
+                    d
+                }
+                let n = at.lookup(entry) ?? batches.len()
+                if n == batches.len() {
+                    at.insert(entry, n)
+                    batches.push(FrameBatch { entry })
+                }
+                batches[n].slots.push((i, j, k))
+                batches[n].points.push(core.MapPoint { line: f.line, column: f.column })
+            }
+        }
+    }
+    batches
+}
+
+priv fn apply_maps(s: view store.Store, t: Turn, id: u32, mut traces: core.Traces) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if !traces.items.any({ o => !o.release.is_empty() && o.errors.any({ e => !e.frames.is_empty() }) }) { return }
+    let entries = s.maps(id)?
+    if entries.is_empty() { return }
+    let batches = frame_batches(traces.items, entries)
+    let remaining = std.num.min(t.memory / 8, core.SOURCE_MAP_BYTES * 2)
+    for b in 0..batches.len() {
+        let batch = batches[b]
+        let info = entries[batch.entry]
+        if b >= 16 || info.bytes > remaining || now_ms() >= t.until {
+            traces.notice = "Some frames use generated locations because this page reached the source map limit. Try a smaller selection."
+            break
+        }
+        remaining -= info.bytes
+        let .Some(json) = s.source_map(id, info)? else { continue }
+        let originals = core.map_points(json, batch.points)?
+        for n in 0..batch.slots.len() {
+            let (i, j, k) = batch.slots[n]
+            traces.items[i].errors[j].frames[k].original = originals[n].clone()
+        }
+    }
+}

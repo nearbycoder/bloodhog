@@ -1,0 +1,109 @@
+/// A real browser watcher and a separate Blood service watching the same development flag.
+/// Only the local setup script manages the disposable site. This program only has a public key.
+namespace live_example
+
+priv const TOPIC: str = "server/fast-save"
+
+priv fn decision(flags: view flagclient.Reader) -> str {
+    match flags.get("fast-save").value {
+        .On => "on",
+        .Off => "off",
+        .Missing => "missing",
+        .Variant(_) => "variant",
+        .Unavailable => "unavailable",
+    }
+}
+
+/// This is just the display channel from the example service to the page. The service already
+/// watches Bloodhog independently, so a server-only change can reach an unchanged browser.
+layer Exchange.Live(flags: view flagclient.Reader, page: str): http.Exchange needs { http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/decision", 2)?
+        b.add(.Get, "/server-events", 3)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict { .Proceed }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(answer) { return .Reply(move answer) }
+        if req.route_id == 1 {
+            return .Reply(http.Response.text(200, page.clone()).with_content_type("text/html; charset=utf-8")
+                .with_header("Cache-Control", "no-store")
+                .with_header("Referrer-Policy", "no-referrer")
+                .with_header("X-Frame-Options", "DENY"))
+        }
+        if req.route_id == 2 {
+            return .Reply(http.Response.text(200, decision(flags)).with_header("Cache-Control", "no-store"))
+        }
+        let id = meta.conn_id
+        if !http.SseHub.subscribe(id, TOPIC) || !http.SseHub.push_to(id, http.SseFrame.data(decision(flags))) {
+            http.SseHub.unsubscribe_all(id)
+            return .Reply(http.Response.empty(503))
+        }
+        .Sse { head: http.ResponseHead.sse(), config: .{ heartbeat_ms: 15_000, max_queue_bytes: 4_096 } }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut _head: http.ResponseHead) {}
+}
+
+layer Ticker.Live(flags: view flagclient.Reader, last: view std.sync.Mutex<str>): http.Ticker needs { http.SseHub } {
+    fn on_tick(_now: u64) -> http.TickAction {
+        if flags.error().is_some() { return .Stop }
+        let count = http.SseHub.subscriber_count(TOPIC)
+        if count > 0 {
+            // One local lookup for all display connections, with no upstream request.
+            let value = decision(flags)
+            let changed = last.with { mut previous => previous != value }
+            if changed && http.SseHub.publish(TOPIC, http.SseFrame.data(value.clone())) == count {
+                last.with { mut previous => previous = value.clone() }
+            }
+        }
+        .Continue
+    }
+}
+
+priv fn port(name: str) -> u16 needs { std.sys.Env } fails { flagclient.Error } {
+    let n = std.num.parse_u64(std.sys.Env.var(name) ?? "") catch { _ => fail flagclient.Error.BadOrigin }
+    if n < 1_024 || n > 65_535 { fail flagclient.Error.BadOrigin }
+    n.to_u16()
+}
+
+pub fn main() -> u8 fails { flagclient.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let origin = "http://127.0.0.1:${port("BLOODHOG_PORT")?}"
+        let local = port("DEMO_PORT")?
+        let key = std.sys.Env.var("BLOODHOG_KEY") ?? ""
+        let client = flagclient.Client.new(origin, key)?
+        let raw = std.sys.Fs.read("index.html") catch { _ => {
+            std.sys.Stdio.eprintln("Start the example from the directory containing index.html")
+            return 1
+        } }
+        let page = std.text.from_utf8_lossy(raw).replace("BLOODHOG_ORIGIN", origin).replace("PUBLIC_KEY", key)
+        let config = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+        provide { http.DnsLookup, tls.Unaudited, http.Client.Reactor(config) } {
+            client.with_live(["fast-save"], flagclient.Context { distinct_id: "save-service" }) { flags =>
+                let last = std.sync.Mutex.new("")
+                defer { let _ = std.sync.Mutex.into_inner(move last) }
+                try {
+                    provide { http.SseHub.Memory(.{ max_pending_per_conn: 4, max_topics_per_conn: 1 }), http.WorkerLane.None, http.PipeLane.None } {
+                        let signals = std.sys.Signals.open([.Int, .Term])?
+                        defer signals.close() ?? ()
+                        let (server, handle) = http.BoundServer.bind(.{
+                            addr: 0x7f00_0001, port: local, max_conns: 64, drain_ms: 500,
+                            tick_ms: .Some(100), config: .{ max_body: 1_024 },
+                        })?
+                        defer handle.release()
+                        provide { Exchange.Live(flags, page.clone()), Ticker.Live(flags, last) } {
+                            server.run_on_signals(signals)?
+                        }
+                    }
+                    0u8
+                } catch { _ => {
+                    std.sys.Stdio.eprintln("Cannot serve the local example on port $local")
+                    1u8
+                } }
+            }?
+        }
+    }
+}

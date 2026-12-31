@@ -1,0 +1,60 @@
+/// The mailer only needs a count and a latest time per production issue. Avoid the inbox's
+/// people, messages, releases, chart buckets and sort. Never reconstruct an event or stack.
+namespace engine
+
+pub struct ErrorSignal {
+    pub dataset: u32
+    pub key: str
+    pub events: u64
+    pub last: i64
+    /// Filled from issue settings after the event snapshot is released.
+    pub status: core.IssueState = .Open
+    pub resolved: i64 = 0
+}
+
+@derive(Copy)
+priv struct SignalCount {
+    events: u64 = 0
+    last: i64 = PAST
+}
+
+pub fn error_signals(ask: Ask) -> Vec<ErrorSignal> needs { Shelf } fails { core.Error } {
+    let r = new_reader(ask)?
+    let out: Vec<ErrorSignal> = []
+    let held: u64 = 0
+    for part in ask.parts {
+        if !(part.dataset.env is .Prod) || part.site.archived { continue }
+        if !part.names.contains(ERROR_EVENT) && !part.names.contains(core.OTHER_NAME) { continue }
+        let range = ask.plan.frame(part.zone, part.site.week_start, ask.now)?.range
+        let scan = only_errors(part, range, ask.plan, [])?
+        let key = look_for(part, .Prop(core.P_ERROR_KEY.clone()), [])?
+        let visits = Visits.none()
+        let words = Words.new(ask.seed)
+        let counts: Vec<SignalCount> = []
+        for piece in pieces(ask, part, range.from, range.to) {
+            select(mut r, ask, part, visits, scan, piece)?
+            if r.pick.is_empty() { continue }
+            split(mut r, ask, part, visits, key, mut words)?
+            load(mut r, ask, part, [C_TS])?
+            let times = r.lanes[lane_of(r, C_TS)].wide.view_of()
+            grow_to(mut counts, words.len() + 1, SignalCount {})
+            spend(r, held + words.size() + counts.cap() * std.mem.size_of<SignalCount>())?
+            for i in 0..r.pick.len() {
+                let id = r.codes[i].to_u64()
+                let ts = times[r.pick[i].to_u64()]
+                counts[id].events += 1
+                counts[id].last = std.num.max(counts[id].last, ts)
+            }
+        }
+        for i in 0..counts.len() {
+            let x = counts[i]
+            if x.events == 0 { continue }
+            let name = word_text(words, i.to_u32())
+            if name.is_empty() { continue }
+            held += name.len() + 2 * std.mem.size_of<ErrorSignal>()
+            spend(r, held + words.size() + counts.cap() * std.mem.size_of<SignalCount>())?
+            out.push(ErrorSignal { dataset: part.dataset.id, key: name, events: x.events, last: x.last })
+        }
+    }
+    out
+}

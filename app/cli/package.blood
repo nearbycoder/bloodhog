@@ -5,6 +5,7 @@ Package {
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "core" }
+        Dep { name: "flagclient", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ops", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }

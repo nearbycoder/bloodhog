@@ -29,6 +29,22 @@ pub enum Cmd {
     Sites(core.SitesArgs)
     @cli.Command(help: "Create, change or delete sites, replace or block a key, or test goals")
     SitesWrite(core.SitesWriteArgs)
+    @cli.Command(help: "List flags, test rules or compare saved versions")
+    Flags(core.FlagsArgs)
+    @cli.Command(help: "Set, restore or delete a feature flag")
+    FlagsWrite(core.FlagsWriteArgs)
+    @cli.Command(help: "Watch live flag values from a running server. Use --json for one snapshot per line")
+    FlagsWatch(FlagsWatchArgs)
+    @cli.Command(help: "Find error groups, regressions and affected releases")
+    Issues(core.IssuesArgs)
+    @cli.Command(help: "Resolve, ignore, reopen or assign an error group")
+    IssuesWrite(core.IssuesWriteArgs)
+    @cli.Command(help: "Read stack traces and diagnostic replays for an issue")
+    Trace(core.TraceArgs)
+    @cli.Command(help: "List the source maps for a site and release")
+    Sourcemaps(core.SourcemapsArgs)
+    @cli.Command(help: "Upload a local v3 source map (--map FILE) or remove one")
+    SourcemapsWrite(core.SourcemapsWriteArgs)
     @cli.Command(help: "Call any operation with JSON arguments")
     Call {
         @cli.Command(positional: true, help: "Name of the operation")
@@ -66,7 +82,7 @@ pub struct App {
 }
 
 priv fn call_op(c: Remote, common: Common, op: str, args: str) -> u8 needs { http.Client, std.sys.Process, std.sys.Stdio } fails { CliError, std.sys.IoError } {
-    show(common, send(c, common.transport, Ask { path: "/api/v1/$op", body: .Some(args.clone()), accept: accept_of(common), again: op != "sites_write" })?)?
+    show(common, send(c, common.transport, Ask { path: "/api/v1/$op", body: .Some(args.clone()), accept: accept_of(common), again: !op.ends_with("_write") })?)?
 }
 
 priv fn accept_of(common: Common) -> str { if common.json { "application/json" } else { "text/plain" } }
@@ -82,13 +98,14 @@ priv fn show(common: Common, r: Reply) -> u8 needs { std.sys.Stdio } fails { std
 }
 
 priv fn dispatch(app: App) -> u8
-    needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Tty }
+    needs { http.Client, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.sys.Tty }
     fails { CliError, std.sys.IoError, mcp.Error, mcp.stdio.Error }
 {
     let common = app.common
     match app.cmd {
         .Login(a) => return login(common, a)?,
         .Healthcheck(a) => return healthcheck(a)?,
+        .FlagsWatch(a) => return flags_watch(common, a)?,
         .Capture(a) => return capture(common, a)?,
         .Tokens(a) => return tokens(common, a)?,
         .Members(a) => return members(common, a)?,
@@ -107,6 +124,13 @@ priv fn dispatch(app: App) -> u8
         .Schema(a) => call_op(c, common, "schema", std.json.encode(a))?,
         .Sites(a) => call_op(c, common, "sites", std.json.encode(a))?,
         .SitesWrite(a) => call_op(c, common, "sites_write", std.json.encode(a))?,
+        .Flags(a) => call_op(c, common, "flags", std.json.encode(a))?,
+        .FlagsWrite(a) => call_op(c, common, "flags_write", std.json.encode(a))?,
+        .Issues(a) => call_op(c, common, "issues", std.json.encode(a))?,
+        .IssuesWrite(a) => call_op(c, common, "issues_write", std.json.encode(a))?,
+        .Sourcemaps(a) => call_op(c, common, "sourcemaps", std.json.encode(a))?,
+        .SourcemapsWrite(a) => call_op(c, common, "sourcemaps_write", map_input(a)?)?,
+        .Trace(a) => call_op(c, common, "trace", std.json.encode(a))?,
         .Call { op, args } => {
             let raw = args ?? "{}"
             let json = if raw == "-" { std.sys.Stdio.read_all_bytes(1_048_576)?.into_str_lossy() } else { raw }
@@ -152,6 +176,7 @@ priv fn target_url(app: App) -> str needs { std.sys.Env, std.sys.Fs } {
     match app.cmd {
         .Login(a) => a.url.trim(),
         .Healthcheck(_) => LOOPBACK.clone(),
+        .FlagsWatch(a) => a.url.clone() ?? saved_or_none(),
         .Capture(a) => a.url.clone() ?? saved_or_none(),
         _ => saved_or_none(),
     }

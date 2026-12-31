@@ -54,7 +54,7 @@ test "JSON calls name what is wrong" {
         assert d.call(s, admin(), .Sites, "{}")?.rows.len() == 3
         assert (try d.call(s, admin(), .Query, "{\"kind\":\"trend\",\"site\":\"shop\"}")) is .Err(e) && e.message == "no argument 'site'" && e.fix.contains("sites")
         assert (try d.call(s, admin(), .Overview, "[]")) is .Err(e) && e.code == .BadArgument
-        assert code_of(try d.call(s, admin(), .Flags, "{}")) == "not_found"
-        assert [o.name() for o in served(agent([.All]))] == ["overview", "query", "schema", "sites"]
+        assert d.call(s, admin(), .Flags, "{}")?.rows.is_empty()
+        assert [o.name() for o in served(agent([.All]))] == ["overview", "query", "schema", "sites", "flags", "issues", "trace", "sourcemaps"]
     }
 }

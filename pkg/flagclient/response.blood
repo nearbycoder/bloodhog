@@ -1,0 +1,76 @@
+/// Read the compact v2 maps directly. Unknown keys never become decisions, and only enabled
+/// flags can return a payload. Each snapshot carries the revision of the exact evaluation.
+namespace flagclient
+
+priv struct Snapshot {
+    revision: str
+    items: Vec<Decision>
+}
+
+priv fn snapshot(q: Query, body: [u8]) -> Snapshot fails { Error } {
+    let result = read_snapshot(q, body) catch { _ => fail Error.InvalidResponse }
+    let .Some(s) = result else { fail Error.InvalidResponse }
+    if s.revision.is_empty() { fail Error.Denied }
+    s
+}
+
+priv fn read_snapshot(q: Query, body: [u8]) -> Option<Snapshot> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let revision: Option<str> = .None
+    let flags = false
+    let payloads = false
+    let computed = false
+    let items = [Decision { key: k.clone() } for k in q.names]
+    while root.next_field()? is .Some(f) {
+        match f.key_str()? {
+            "bloodhogRevision" => {
+                if revision.is_some() { return .None }
+                revision = .Some(f.value.as_str()?)
+            }
+            "errorsWhileComputingFlags" => {
+                if computed || f.value.as_bool()? { return .None }
+                computed = true
+            }
+            "featureFlags" => {
+                if flags || !read_map(mut items, q.positions, f.value, false)? { return .None }
+                flags = true
+            }
+            "featureFlagPayloads" => {
+                if payloads || !read_map(mut items, q.positions, f.value, true)? { return .None }
+                payloads = true
+            }
+            _ => {},
+        }
+    }
+    let .Some(stamp) = revision else { return .None }
+    if !root.at_end() || !flags || !computed || stamp.len() > 256 { return .None }
+    for item in mut items {
+        if !item.enabled() { item.payload = .None }
+    }
+    .Some(Snapshot { revision: stamp, items })
+}
+
+priv fn read_map(mut items: Vec<Decision>, positions: Map<str, u64>, object: std.json.Cursor, payload: bool) -> bool fails { std.json.Bad } {
+    let fields = object
+    while fields.next_field()? is .Some(f) {
+        let key = f.key_str()?
+        let .Some(i) = positions.lookup(key) else { continue }
+        if payload {
+            let json = f.value.as_str()?
+            if items[i].payload.is_some() || json.len() > 4_096 || !valid_json(json, false) { return false }
+            items[i].payload = .Some(json)
+            continue
+        }
+        if !(items[i].value is .Missing) { return false }
+        items[i].value = match f.value.kind()? {
+            .Bool => if f.value.as_bool()? { .On } else { .Off },
+            .Str => {
+                let variant = f.value.as_str()?
+                if !safe_name(variant, true) || variant == "true" || variant == "false" { return false }
+                .Variant(variant)
+            }
+            _ => return false,
+        }
+    }
+    true
+}

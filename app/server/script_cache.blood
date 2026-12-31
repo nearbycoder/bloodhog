@@ -1,0 +1,38 @@
+/// The script ETag is a digest of the exact uncompressed body, including the public key, id mode
+/// and goals. Authorization and conditional requests are handled before opening this cache.
+namespace server
+
+priv const SCRIPT_SLOTS: u64 = 256
+priv const SCRIPT_BYTES: u64 = 8_192
+
+/// Keep at most two MiB of compressed bodies per app. Reads never change the eviction order.
+priv struct Scripts {
+    bodies: Map<str, Vec<u8>>
+    fifo: Vec<str> = []
+    next: u64 = 0
+}
+
+priv fn new_scripts() -> std.sync.Mutex<Scripts> {
+    std.sync.Mutex.new(Scripts { bodies: Map.new<str, Vec<u8>>() })
+}
+
+priv fn remember_script(mut s: Scripts, tag: str, gz: Vec<u8>) {
+    // A second worker may have packed the same body while the lock was free.
+    if gz.len() > SCRIPT_BYTES || s.bodies.contains(tag) { return }
+    if s.fifo.len() < SCRIPT_SLOTS { s.fifo.push(tag.clone()) }
+    else {
+        let _ = s.bodies.remove(s.fifo[s.next])
+        s.fifo[s.next] = tag.clone()
+        s.next = (s.next + 1) % SCRIPT_SLOTS
+    }
+    s.bodies.insert(tag.clone(), gz.clone())
+}
+
+priv fn gzip_script(cache: view std.sync.Mutex<Scripts>, tag: str, body: str) -> Vec<u8> {
+    let found = cache.with { mut s => s.bodies.lookup(tag) }
+    if found is .Some(bytes) { return bytes }
+    // Gzip is the expensive step. Other workers can read the cache while this runs.
+    let gz = std.compress.gzip.compress_level(body, 9)
+    if gz.len() <= SCRIPT_BYTES { cache.with { mut s => remember_script(mut s, tag, gz) } }
+    gz
+}

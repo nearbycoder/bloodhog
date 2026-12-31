@@ -14,6 +14,8 @@ priv enum Look {
     Outside { at: u64, column: u32, person: bool }
     /// A property without a column of its own.
     Extra(str)
+    /// A diagnostic field. Apply its privacy policy before filtering, grouping or measuring.
+    Diagnostic(Diagnostic)
     /// A fact of the visit the event belongs to.
     Visit(u64)
 }
@@ -24,6 +26,7 @@ priv fn look_for(part: Part, field: core.Field, facts: Vec<core.Column>) -> Look
         .Column(c) => {
             if c is .Site { return .Same(.Str(part.site.slug.clone())) }
             if c is .Event { return .Name }
+            if c is .Release && has_exceptions(part) { return .Diagnostic(Diagnostic { kind: .Release, column: C_RELEASE, conditional: true }) }
             if c is .User { return outside_look(part, field, C_AID, false)? }
             if c is .Source | .Trusted | .Traffic | .IdKind { return .Enum { of: c, column: stored_column(c) ?? 0 } }
             if stored_column(c) is .Some(column) { return .Stored(column) }
@@ -34,11 +37,7 @@ priv fn look_for(part: Part, field: core.Field, facts: Vec<core.Column>) -> Look
             let .Some(i) = at else { fail core.Error.new(.Internal, "no visits were read for ${c.name()}", "report this") }
             .Visit(i)
         }
-        .Prop(name) => {
-            let id = part.keys.find_index({ k => k == name }) ?? 0
-            if id == 0 || id >= (COLUMN_LIMIT - C_PROPS).to_u64() { return .Extra(name.clone()) }
-            .Stored(C_PROPS + id.to_u32())
-        }
+        .Prop(name) => property_look(part, name),
         .Person(_) => outside_look(part, field, C_AID, true)?,
         .Group(kind) => group_look(part, field, kind)?,
         .GroupProp { kind, name: _ } => group_look(part, field, kind)?,
@@ -66,6 +65,7 @@ priv fn look_columns(look: Look) -> Vec<u32> {
         .Name => [C_NAME, C_SPELLED],
         .Outside { at: _, column, person: _ } => [column],
         .Extra(_) => [C_PROPS],
+        .Diagnostic(d) => if d.conditional { [d.column, C_NAME, C_SPELLED] } else { [d.column] },
         // `load_visit_columns` knows which of them a piece needs.
         .Visit(_) => [],
     }
@@ -92,6 +92,7 @@ priv fn look_up(mut r: Reader, ask: Ask, part: Part, visits: Visits, look: Look)
     load(mut r, ask, part, look_columns(look))?
     match look {
         .Same(_) => .One,
+        .Diagnostic(field) => diagnostic_codes(mut r, ask, part, field)?,
         .Stored(column) => {
             let l = lane_of(r, column)
             let shape = r.lanes[l].shape
@@ -173,6 +174,7 @@ priv fn look_value(r: Reader, part: Part, visits: Visits, look: Look, code: u64)
         _ if code == 0 => .Null,
         .Stored(column) => code_value(r.lanes[lane_of(r, column)], code, is_property(column)),
         .Extra(name) => member(r.lanes[lane_of(r, C_PROPS)].text(code), name),
+        .Diagnostic(field) => diagnostic_value(r, field, code),
         .Name => {
             let known = part.names.len()
             if code < known { .Str(part.names[code].clone()) } else { code_value(r.lanes[lane_of(r, C_SPELLED)], code - known, false) }

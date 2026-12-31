@@ -1,0 +1,147 @@
+/// Error inbox and triage. Read only aggregate fields here. `trace` opens an individual sanitized
+/// sample and `events` (which needs a different permission) is the raw event stream.
+namespace ops
+
+pub fn Desk.inbox(d: view Desk, s: view store.Store, who: core.Access, a: core.IssuesArgs) -> core.Inbox needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    let plan = a.plan(now_ms())?
+    need_all(who, plan.scopes())?
+    let skip: u64 = match core.Cursor.decode(a.cursor, plan.tag)? {
+        .Start => 0,
+        .Row(n) => n,
+        .Event { .. } => fail core.Error.new(.BadCursor, "that cursor is for events", "start again without cursor"),
+    }
+    let chosen = pick(s, who, plan.sites, a.env)?
+    let sets = ids_of(chosen)
+    let box = admitted<core.Inbox, core.Error>(d) { t =>
+        let (rows, notes) = scan_issues(s, t, sets, plan)?
+        s.issue_marks(mut rows, t.memory / 4)?
+        let answer = page_issues(rows, a, plan.tag, skip)
+        answer.notes = notes
+        if now_ms() > t.until { fail core.Error.new(.Timeout, "finding issues took too long", "use fewer sites or a shorter time range") }
+        answer
+    }?
+    for n in chosen.notes { box.notes.push(n.clone()) }
+    box
+}
+
+priv fn scan_issues(s: view store.Store, t: Turn, sets: Vec<u32>, plan: core.Plan) -> (Vec<core.Issue>, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot(sets, t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, sets, plan, t.memory)?
+    provide { store.StoredShelf(snap) } { engine.issue_rows(ask)? }
+}
+
+priv fn matches_issue(x: core.Issue, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    std.text.ascii_lower_str(x.site).contains(needle) || std.text.ascii_lower_str(x.name).contains(needle)
+        || std.text.ascii_lower_str(x.kind).contains(needle) || std.text.ascii_lower_str(x.message).contains(needle)
+        || std.text.ascii_lower_str(x.fingerprint).contains(needle) || std.text.ascii_lower_str(x.release).contains(needle)
+        || std.text.ascii_lower_str(x.mark.assignee).contains(needle)
+}
+
+/// Order indices, then copy only the requested page. Filtering and status counts run before
+/// the limit, so a rare unresolved error is never hidden behind a thousand ignored ones.
+priv fn page_issues(rows: Vec<core.Issue>, a: core.IssuesArgs, tag: str, skip: u64) -> core.Inbox {
+    let needle = std.text.ascii_lower_str(a.search.trim())
+    let box = core.Inbox {}
+    let order: Vec<u64> = []
+    let sites = Set.new<u32>()
+    for i in 0..rows.len() {
+        let x = rows[i]
+        if a.priority is .Some(p) && x.mark.priority != p { continue }
+        if !matches_issue(x, needle) { continue }
+        if x.active() {
+            box.active += 1
+            if x.regressed() { box.regressed += 1 }
+        } else if x.mark.status is .Ignored { box.ignored += 1 } else { box.resolved += 1 }
+        if !x.in_tab(a.status) { continue }
+        box.events += x.events
+        let _ = sites.insert(x.dataset)
+        order.push(i)
+    }
+    order.sort_by { i, j =>
+        let x = rows[i]
+        let y = rows[j]
+        let cmp = match a.sort {
+            .Recent => y.last.cmp(x.last),
+            .First => y.first.cmp(x.first),
+            .Events => y.events.cmp(x.events),
+            .People => y.people.cmp(x.people),
+            .Priority => y.mark.priority.rank().cmp(x.mark.priority.rank()),
+        }
+        if cmp != .Equal { return cmp }
+        if x.last != y.last { return y.last.cmp(x.last) }
+        if x.site != y.site { return x.site.cmp(y.site) }
+        x.fingerprint.cmp(y.fingerprint)
+    }
+    box.sites = sites.len()
+    box.total = order.len()
+    box.skipped = std.num.min(skip, box.total)
+    let end = std.num.min(box.skipped.saturating_add(a.limit), box.total)
+    box.rows = [rows[order[i]].clone() for i in box.skipped..end]
+    if end < box.total { box.next = core.Cursor.Row(end).encode(tag) }
+    box
+}
+
+pub fn Desk.issues(d: view Desk, s: view store.Store, who: core.Access, a: core.IssuesArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let box = d.inbox(s, who, a)?
+    let head = "${core.plural(box.total, "issue")} (${core.wire_name(a.status)}) on ${core.plural(box.sites, "site")}, ${core.plural(box.events, "occurrence")}, ${core.wire_name(a.env)} ${a.from} to ${a.to}"
+    let out = core.Answer {
+        head, notes: box.notes, public: true, total: .Some(box.total), skipped: box.skipped, next: box.next,
+        cols: ["site", "fingerprint", "status", "priority", "events", "people", "type", "message", "release", "first", "last", "version", "assignee", "note"],
+    }
+    if box.rows.is_empty() {
+        out.notes.push("no matches on this page. Try status=all or a longer range")
+    } else {
+        out.notes.push("first and last are in this range, shown in UTC. Use trace SITE FINGERPRINT for stack frames")
+    }
+    for x in box.rows {
+        out.rows.push([
+            .Text(x.site.clone()), .Text(x.fingerprint.clone()), .Text(x.status()), .Text(core.wire_name(x.mark.priority)),
+            core.Cell.count(x.events), if x.views_only { .Empty } else { core.Cell.count(x.people) },
+            text_cell(x.kind), text_cell(x.message), text_cell(x.release),
+            .Text(second_text(core.Zone.utc(), x.first)), .Text(second_text(core.Zone.utc(), x.last)), core.Cell.count(x.mark.version),
+            text_cell(x.mark.assignee), text_cell(x.mark.note),
+        ])
+    }
+    drop_empty(out, 12)
+}
+
+/// Confirm the issue exists on the permitted dataset before touching its state. A metadata
+/// change between choosing the site and writing invalidates that choice.
+pub fn Desk.triage(d: view Desk, s: view store.Store, who: core.Access, a: core.IssuesWriteArgs) -> core.IssueMark needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.IssuesWrite)?
+    a.check()?
+    let seen = s.version()
+    let id = pick(s, who, [.Slug(a.site.clone())], a.env)?.datasets[0].id
+    let plan = core.IssuesArgs { sites: [a.site.clone()], env: a.env, fingerprint: .Some(a.fingerprint.clone()), traffic: .All }.plan(now_ms())?
+    let found = admitted<bool, core.Error>(d) { t => issue_exists(s, t, id, plan)? }?
+    if !found { fail core.Error.new(.NotFound, "no such issue in this environment", "run issues with status=all and check the site, environment and fingerprint") }
+    s.edit_issue(who.who, id, seen, a)?
+}
+
+pub fn Desk.issues_write(d: view Desk, s: view store.Store, who: core.Access, a: core.IssuesWriteArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let m = d.triage(s, who, a)?
+    let head = "saved on ${a.site} (${core.wire_name(a.env)})"
+    // A writer may be a service that has no access to the inbox. A partial edit must
+    // never read back another operator's note, assignee, priority or resolution.
+    if !who.scopes.has(.QueryRead) {
+        return core.Answer {
+            head, public: true, cols: ["fingerprint", "version"],
+            rows: [[.Text(a.fingerprint.clone()), core.Cell.count(m.version)]],
+        }
+    }
+    core.Answer {
+        head, public: true,
+        cols: ["fingerprint", "status", "priority", "assignee", "note", "version"],
+        rows: [[.Text(a.fingerprint.clone()), .Text(core.wire_name(m.status)), .Text(core.wire_name(m.priority)), text_cell(m.assignee), text_cell(m.note), core.Cell.count(m.version)]],
+    }
+}
+
+priv fn issue_exists(s: view store.Store, t: Turn, id: u32, plan: core.Plan) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot([id], t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, [id], plan, t.memory)?
+    provide { store.StoredShelf(snap) } { engine.has_issue(ask)? }
+}

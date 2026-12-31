@@ -1,0 +1,156 @@
+namespace ops
+
+priv fn switch_flag(site: str, enabled: bool) -> core.FlagsWriteArgs {
+    core.FlagsWriteArgs { action: .Set, sites: [site.clone()], flag: "music", enabled: .Some(enabled) }
+}
+
+priv fn approve_flag(d: view Desk, s: view store.Store, a: core.FlagsWriteArgs) -> core.FlagsWriteArgs needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let preview = d.flags_write(s, admin(), a)?
+    assert preview.head.starts_with("preview:") && !token_in(preview).is_empty()
+    core.FlagsWriteArgs { confirm: .Some(token_in(preview)), ..a.clone() }
+}
+
+test "flags are scoped, sorted, searched and paged, even when no sites or flags exist" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        assert d.flags(s, admin(), core.FlagsArgs {})?.rows.is_empty()
+        fill(d, s)?
+        assert d.flag_list(s, admin(), core.FlagsArgs {})?.total == 0
+        let all = approve_flag(d, s, switch_flag("*", true))?
+        assert d.change_flags(s, admin(), all)?.sites == ["blog", "kiosk", "shop"]
+        let _ = d.change_flags(s, admin(), core.FlagsWriteArgs { flag: "menu", ..switch_flag("blog", false) })?
+        let _ = d.change_flags(s, admin(), core.FlagsWriteArgs { env: .Dev, ..switch_flag("shop", false) })?
+        let a = core.FlagsArgs { limit: 2 }
+        let first = d.flag_list(s, admin(), a)?
+        assert first.total == 4 && first.enabled == 3 && first.skipped == 0 && first.next.is_some()
+        assert [x.name.clone() for x in first.items] == ["menu", "music"]
+        let more = core.FlagsArgs { cursor: first.next, ..a }
+        let second = d.flag_list(s, admin(), more)?
+        assert second.skipped == 2 && second.next.is_none()
+        assert [x.site.clone() for x in second.items] == ["kiosk", "shop"]
+        assert code_of(try d.flag_list(s, admin(), core.FlagsArgs { env: .Dev, ..more })) == "bad_cursor"
+        assert d.flag_list(s, admin(), core.FlagsArgs { search: "MuSI" })?.total == 3
+        assert d.flag_list(s, admin(), core.FlagsArgs { search: "BLOG" })?.total == 2
+        assert d.flag_list(s, admin(), core.FlagsArgs { env: .Dev })?.total == 1
+        assert d.flag_list(s, admin(), core.FlagsArgs { env: .Staging })?.total == 0
+        let small = agent([.Tag("apps")])
+        let visible = d.flags(s, small, core.FlagsArgs {})?
+        assert visible.rows.len() == 2 && note(visible, "only sites") && !visible.to_text().contains("blog")
+        assert code_of(try d.flags(s, small, core.FlagsArgs { sites: ["blog"] })) == "not_found"
+        assert code_of(try d.flags_write(s, small, switch_flag("shop", true))) == "forbidden"
+        let editor = core.Access { scopes: core.Role.Editor.scopes(), ..small.clone() }
+        assert code_of(try d.flags_write(s, editor, switch_flag("blog", true))) == "not_found"
+        assert code_of(try d.flag_install(s, editor, "blog", .Prod)) == "not_found"
+        let install = d.flag_install(s, editor, "shop", .Dev)?
+        assert install.key.starts_with("bhp_") && install.name == "shop" && install.mode == .Persistent
+        assert s.door(install.key) is .Some(door) && door.main.env == .Dev
+        let sdk = core.Access { scopes: core.Scopes.of([.FlagsEval]), ..small }
+        assert code_of(try d.flag_list(s, sdk, core.FlagsArgs {})) == "forbidden"
+        assert code_of(try d.flag_install(s, sdk, "shop", .Prod)) == "forbidden"
+    }
+}
+
+test "flag confirmations bind caller, arguments, site set, dataset and revision" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let _ = make(d, s, "shop", "apps", [])?
+        let all = switch_flag("tag:apps", true)
+        // A tag with a single match also needs confirmation.
+        let one = approve_flag(d, s, all)?
+        assert code_of(try d.change_flags(s, core.Access { who: "bob", ..admin() }, one)) == "needs_confirm"
+        assert code_of(try d.change_flags(s, admin(), core.FlagsWriteArgs { enabled: .Some(false), ..one.clone() })) == "needs_confirm"
+        let _ = make(d, s, "blog", "apps", [])?
+        assert code_of(try d.change_flags(s, admin(), one)) == "needs_confirm"
+        let both = approve_flag(d, s, all)?
+        assert d.change_flags(s, admin(), both)?.done
+        assert code_of(try d.change_flags(s, admin(), both)) == "needs_confirm"
+        let next = approve_flag(d, s, switch_flag("*", false))?
+        let edit = core.FlagsWriteArgs { version: .Some(1), ..switch_flag("blog", false) }
+        assert d.change_flags(s, admin(), edit)?.done
+        assert code_of(try d.change_flags(s, admin(), edit)) == "conflict"
+        assert code_of(try d.change_flags(s, admin(), next)) == "needs_confirm"
+        let shop = core.FlagsArgs { sites: ["shop"] }
+        assert d.flag_list(s, admin(), shop)?.enabled == 1
+        let guarded = approve_flag(d, s, core.FlagsWriteArgs { review: true, ..switch_flag("shop", false) })?
+        s.delete_site("ann", "shop")?
+        let _ = make(d, s, "shop", "apps", [])?
+        let add = core.FlagsWriteArgs { version: .Some(0), ..switch_flag("shop", true) }
+        assert d.change_flags(s, admin(), add)?.done
+        assert code_of(try d.change_flags(s, admin(), add)) == "conflict"
+        assert code_of(try d.change_flags(s, admin(), guarded)) == "needs_confirm"
+        let remove = core.FlagsWriteArgs { action: .Delete, sites: ["shop"], flag: "music" }
+        let token = approve_flag(d, s, remove)?
+        assert d.change_flags(s, admin(), token)?.done
+        assert d.change_flags(s, admin(), add)?.done
+        assert code_of(try d.change_flags(s, admin(), token)) == "needs_confirm"
+        assert d.flag_list(s, admin(), shop)?.items[0].version == 2
+    }
+}
+
+priv fn exposure(n: u64, flag: str, response: core.Value) -> core.Event {
+    let e = event(n, "$$feature_flag_called", "ann", NOON - 1_000)
+    e.props = [core.Prop { key: "$$feature_flag", value: .Str(flag.clone()) }, core.Prop { key: "$$feature_flag_response", value: response.clone() }]
+    e
+}
+
+test "flag detail counts only real exposures, including false, scoped to the correct environment and time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let shop = make(d, s, "shop", "apps", [])?
+        let blog = make(d, s, "blog", "apps", [])?
+        let _ = d.change_flags(s, admin(), approve_flag(d, s, switch_flag("*", true))?)?
+        let _ = d.change_flags(s, admin(), core.FlagsWriteArgs { env: .Dev, ..switch_flag("shop", true) })?
+        let dev = dataset_of(s.catalog(), "shop", .Dev)?.id
+        let ignored = exposure(5, "music", .Bool(true))
+        ignored.traffic = .Bot
+        let old = exposure(6, "music", .Bool(true))
+        old.ts = NOON - 8 * DAY
+        put(s, shop, [exposure(1, "music", .Bool(false)), exposure(2, "music", .Str("quiet")), exposure(3, "other", .Bool(true)), ignored, old])?
+        put(s, blog, [exposure(4, "music", .Str("quiet"))])?
+        put(s, dev, [exposure(7, "music", .Bool(true))])?
+        let all = core.FlagsArgs { flag: .Some("music") }
+        let totals = d.flags(s, admin(), all)?
+        assert cell(totals, "shop", "exposures_7d") == "2" && cell(totals, "blog", "exposures_7d") == "1"
+        let one = core.FlagsArgs { sites: ["shop"], ..all.clone() }
+        let detail = d.flag_list(s, admin(), one)?.items[0]
+        assert detail.exposures == .Some(2) && detail.outcomes == [("false", 1), ("quiet", 1)]
+        assert d.flag_list(s, admin(), core.FlagsArgs { env: .Dev, ..one.clone() })?.items[0].outcomes == [("true", 1)]
+        assert d.flag_list(s, admin(), core.FlagsArgs { env: .Dev, ..all })?.items[0].exposures.is_none()
+        assert d.flag_list(s, admin(), core.FlagsArgs { config_only: true, ..one.clone() })?.items[0].exposures.is_none()
+        let overloaded = Desk.new(Limits { memory: 1 }, "")?
+        let fallback = overloaded.flags(s, admin(), one)?
+        assert note(fallback, "exposures unavailable") && !fallback.cols.contains("exposures_7d")
+        assert cell(fallback, "shop", "flag") == "music"
+        let reader = core.Access { scopes: core.Scopes.of([.ConfigRead]), ..admin() }
+        let limited = d.flags(s, reader, one)?
+        assert !limited.cols.contains("exposures_7d") && note(limited, "query:read")
+    }
+}
+
+test "flag preview tests off flags without changing them, recording exposures or reading profiles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let _ = make(d, s, "shop", "apps", [])?
+        let _ = d.change_flags(s, admin(), core.FlagsWriteArgs { where: ["person.plan=pro"], ..switch_flag("shop", false) })?
+        let a = core.FlagsArgs { sites: ["shop"], flag: .Some("music"), r#test: .Some("{\"distinct_id\":\"p1\",\"person_properties\":{\"plan\":\"pro\"}}") }
+        assert cell(d.flags(s, admin(), a)?, "shop", "test") == "false"
+        let what_if = core.FlagsArgs { test_enabled: true, ..a }
+        let trial = d.flags(s, admin(), what_if)?
+        assert cell(trial, "shop", "test") == "true" && cell(trial, "shop", "enabled") == "false"
+        assert note(trial, "preview only") && cell(trial, "shop", "exposures_7d") == "0"
+        let without = core.FlagsArgs { r#test: .Some("{\"distinct_id\":\"p1\"}"), ..what_if.clone() }
+        assert cell(d.flags(s, admin(), without)?, "shop", "test") == "false"
+        let examples: Vec<Option<str>> = [.None, .Some("{"), .Some("{\"api_key\":\"unused\"}")]
+        for invalid in examples {
+            assert code_of(try d.flag_list(s, admin(), core.FlagsArgs { r#test: invalid.clone(), ..what_if.clone() })) == "bad_argument"
+        }
+    }
+}

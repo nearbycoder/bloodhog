@@ -1,0 +1,65 @@
+namespace engine
+
+priv layer Shelf.TraceLate(): Shelf {
+    fn read(segment: u64, column: u32, mut out: std.bytes.Bytes) fails { core.Error } { fail core.Error.new(.Internal, "read after deadline", "") }
+    fn check() fails { core.Error } { fail core.Error.new(.Timeout, "too late", "") }
+}
+
+priv fn trace_code(r: Result<core.Traces, core.Error>) -> str {
+    match r { .Ok(_) => "ok", .Err(e) => core.wire_name(e.code) }
+}
+
+/// In particular the reader must not go back and look up the rest of an event to show one trace.
+test "trace selection ignores unrelated properties and enforces deadlines and memory" {
+    let c = new_case(614, 3_000, 1, 7)?
+    let a = core.TraceArgs { site: "site-1", fingerprint: "f1", from: "2026-09-30", traffic: .All }
+    let ask = test_ask(c, core.Query { kind: .Trend })?
+    ask.plan = a.check(c.now)?
+    let all = provide { Shelf.Memory(c.stored.blobs) } { list_traces(ask, .Start)? }
+    assert !all.items.is_empty()
+    assert trace_code(provide { Shelf.TraceLate() } { try list_traces(ask, .Start) }) == "timeout"
+    let count: u64 = 0
+    for s in c.stored.segments {
+        for column in s.columns {
+            if column <= C_PROPS || column == C_PROPS + 5 { continue }
+            let _ = c.stored.blobs.held.remove(blob_key(s.id, column))
+            count += 1
+        }
+    }
+    assert count > 0
+    assert provide { Shelf.Memory(c.stored.blobs) } { list_traces(ask, .Start)? } == all
+    let missing = Blobs.new()
+    assert trace_code(provide { Shelf.Memory(missing) } { try list_traces(ask, .Start) }) == "corrupt"
+    ask.memory = 100
+    assert trace_code(provide { Shelf.Memory(c.stored.blobs) } { try list_traces(ask, .Start) }) == "too_expensive"
+}
+
+/// Compare the same filtered report across pages with an independent row-by-row answer. Some
+/// sessions have events later than the page's last occurrence and must continue to match.
+test "trace pagination under event, visit and person filters agrees with a row scan" {
+    let c = new_case(617, 2_400, 1, 7)?
+    let count: u64 = 0
+    let filters: Vec<Vec<str>> = [[], ["person.tier=gold"], ["channel=Direct"], ["release=1.1"], ["country=DE|US"]]
+    for i in 0..filters.len() {
+        let a = core.TraceArgs { site: "site-1", fingerprint: "f${i % 3}", from: "2026-09-30", traffic: .All, where: filters[i].clone(), limit: 2 }
+        let ask = test_ask(c, core.Query { kind: .Trend, where: a.where.clone() })?
+        ask.plan = a.check(c.now)?
+        let t = new_truth(c, move ask)
+        let expected = [h.ts for h in hits(t, c, 0, frame_for(t, 0)?.range, false, false)?]
+        expected.sort_by { a, b => b.cmp(a) }
+        let found: Vec<i64> = []
+        let after: core.Cursor = .Start
+        while true {
+            let page = provide { Shelf.Memory(c.stored.blobs) } { list_traces(t.ask, after)? }
+            assert page.items.len() <= a.limit
+            for item in page.items { found.push(item.ts) }
+            assert found.len() <= expected.len()
+            if page.next.is_none() { break }
+            assert !page.items.is_empty()
+            after = core.Cursor.decode(page.next, t.ask.plan.tag)?
+        }
+        assert found == expected
+        count += found.len()
+    }
+    assert count >= 12
+}

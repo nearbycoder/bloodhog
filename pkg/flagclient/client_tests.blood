@@ -1,0 +1,177 @@
+/// In-memory first-party HTTP provider. No host credentials, network or database required.
+namespace flagclient
+
+priv const HOST: str = "https://stats.example.com"
+priv const OFF: str = r#"{"bloodhogRevision":"a","featureFlags":{"layout":false},"errorsWhileComputingFlags":false}"#
+priv const ON: str = r#"{"bloodhogRevision":"b","featureFlags":{"layout":true},"errorsWhileComputingFlags":false}"#
+
+priv fn demo_key() -> str { "bhp_${"a".repeat(43)}" }
+
+test "invalid credentials, non-local plain HTTP and malformed input never start a request" {
+    let key = demo_key()
+    for bad in ["", "bhs_${"b".repeat(43)}", "bhp_invalid", "bhp_${"b".repeat(42)}&"] {
+        assert (try Client.new(HOST, bad)) is .Err(.BadKey)
+    }
+    for url in ["http://outside.example", "https://bad@stats.example", "$HOST/#x", "$HOST/?y", "$HOST/path", "file:///tmp/other"] {
+        assert (try Client.new(url, key)) is .Err(.BadOrigin)
+    }
+    let c = Client.new("http://127.0.0.1:8080", key)?
+    provide { http.Client.Stub(.empty()) } {
+        for k in ["", "a/b", "__proto__", "two words", "x".repeat(101)] { assert (try c.get(k)) is .Err(.BadFlag) }
+        assert (try c.get_many(["layout", "layout"])) is .Err(.BadFlag)
+        for json in ["[]", "{", "true", "{},\"token\":\"other\"", "{}{}", "{} x"] {
+            assert (try c.get("layout", person_properties: json.clone())) is .Err(.BadContext)
+        }
+        assert (try c.get("layout", group_properties: " ".repeat(65_537))) is .Err(.BadContext)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "one POST checks each key in order, distinguishing missing, off, on and a variant with JSON" {
+    let reply = r#"{"featureFlagPayloads":{"layout":"{\"blue\":true}","paused":"23"},"featureFlags":{"layout":"v2","paused":false,"plain":true,"other":true},"errorsWhileComputingFlags":false,"bloodhogRevision":"a"}"#
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/flags/", 200, reply)
+        let c = Client.new("$HOST/", demo_key())?
+        let ctx = Context { distinct_id: "abc\"def", device_id: "dev1", person_properties: "{\"score\":5}", groups: "{\"team\":\"team-2\"}", group_properties: "{\"team\":{\"size\":3}}" }
+        let items = c.get_many(["plain", "paused", "layout", "missing"], ctx)?
+        assert items.len() == 4
+        assert items[0].value is .On && items[0].enabled()
+        assert items[1].value is .Off && !items[1].enabled() && items[1].payload.is_none()
+        assert items[2].value == .Variant("v2") && items[2].payload == .Some("{\"blue\":true}") && items[2].enabled()
+        assert items[3].value is .Missing && !items[3].enabled()
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "$HOST/flags/?v=2" && sent[0].headers.get("Origin").is_none()
+        let assert .Json { data } = sent[0].body
+        assert data.contains("\"distinct_id\":\"abc\\\"def\"") && data.contains("\"flag_keys\":[\"plain\",\"paused\",\"layout\",\"missing\"]")
+        assert data.contains("\"group_properties\":{\"team\":{\"size\":3}}") && data.contains("\"score\":5")
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "bad replies, redirects and denied requests fail without forwarding context or echoing a response" {
+    provide { http.Client.Stub(.empty()) } {
+        let c = Client.new(HOST, demo_key())?
+        let h = http.ClientHeaders.new()
+        h.set("Location", "https://other.example/copy")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 307, h, []))
+        assert (try c.get("layout", distinct_id: "private")) is .Err(.Rejected(307))
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/flags/", 401, "sensitive details")
+        assert (try c.get("layout")) is .Err(.Denied)
+        for reply in ["{}", "$ON extra", ON.replace("true", "42"), ON.replace(":false", ":true"), ON.replace("\"layout\":true", "\"layout\":true,\"layout\":false"), ON.replace("\"b\"", "\"\"")] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/flags/", 200, reply)
+            assert (try c.get("layout")) is .Err(.InvalidResponse) | .Err(.Denied)
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "one-off checks report bounded retry delays without exposing the response body" {
+    let c = Client.new(HOST, demo_key())?
+    for status in [429u16, 503u16] {
+        provide { http.Client.Stub(.empty()) } {
+            let headers = http.ClientHeaders.new()
+            headers.set("Retry-After", "3")?
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Exact { path: "/flags/" }, status, headers, std.bytes.of_str("private")))
+            assert (try c.get("layout")) is .Err(.RetryAfter(3))
+        }
+    }
+    assert (try check_status(429, .Some("120"))) is .Err(.RetryAfter(60))
+    assert (try check_status(503, .Some("invalid"))) is .Err(.Unavailable)
+}
+
+priv fn events(body: str) -> http.StubRoute fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type", "text/event-stream; charset=utf-8")?
+    http.StubRoute.ok(.Get, .Exact { path: "/flags/live/" }, 200, h, std.bytes.of_str(body))
+}
+
+test "one-byte SSE chunks, CRLF, comments, duplicate stamps and stopping from the callback" {
+    let stream = events(": ping\r\n\r\ndata: {\"revision\":\"a\"}\r\n\r\ndata: {\"revision\":\"b\"}\n\n")?
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_chunk_size(1)
+        http.ClientStubCtrl.on_post("/flags/", 200, OFF)
+        let c = Client.new(HOST, demo_key())?
+        let seen: Vec<Value> = []
+        c.watch("layout", Context {}) { d =>
+            seen.push(d.value.clone())
+            if seen.len() > 1 { return false }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.add_route(stream.clone())
+            http.ClientStubCtrl.on_post("/flags/", 200, ON)
+            true
+        }?
+        assert seen == [.Off, .On]
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 3 && requests[1].url == "$HOST/flags/live/?token=${demo_key()}"
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a proxy without streaming uses a light revision request, then refreshes a changed batch" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/flags/", 200, OFF)
+        let c = Client.new(HOST, demo_key())?
+        let calls: Vec<Vec<Decision>> = []
+        c.watch_many(["layout", "old"], Context {}) { items =>
+            calls.push(items.clone())
+            if calls.len() > 1 { return false }
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/flags/live/", 404, "")
+            http.ClientStubCtrl.on_get("/flags/revision/", 200, "{\"revision\":\"b\"}")
+            http.ClientStubCtrl.on_post("/flags/", 200, ON)
+            true
+        }?
+        assert calls.len() == 2 && calls[0][0].value is .Off && calls[1][0].value is .On
+        assert calls[0][1].value is .Missing && calls[1][1].value is .Missing
+        assert http.ClientStubCtrl.request_count() == 4 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "changes elsewhere do not notify, but revocation clears an enabled value and stops" {
+    let stream = events("data: {\"revision\":\"other\"}\n\ndata: {\"revision\":\"\"}\n\n")?
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/flags/", 200, ON)
+        http.ClientStubCtrl.add_route(stream)
+        let c = Client.new(HOST, demo_key())?
+        let seen: Vec<Value> = []
+        let outcome = try {
+            c.watch("layout", Context {}) { d => seen.push(d.value.clone()); true }?
+        }
+        assert outcome is .Err(.Denied) && seen == [.On, .Unavailable]
+        assert http.ClientStubCtrl.request_count() == 3 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "without consent the player, device, group and property data never leave the process" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/flags/", 200, OFF)
+        let c = Client.new(HOST, demo_key())?
+        let ctx = Context {
+            distinct_id: "secret-1", device_id: "secret-2", person_properties: "{\"plan\":\"secret-3\"}",
+            groups: "{\"org\":\"secret-4\"}", group_properties: "{\"org\":{\"name\":\"secret-5\"}}", consent: false,
+        }
+        assert !c.get("layout", ctx)?.enabled()
+        let sent = http.ClientStubCtrl.requests()
+        let assert .Json { data } = sent[0].body
+        assert !data.contains("secret-") && data.contains("\"consent\":false")
+    }
+}
+
+test "the largest batch indexes replies in key order even if the server sends a different order" {
+    let names = ["flag-$i" for i in 0..250]
+    let values = ["\"flag-${249 - i}\":true" for i in 0..250]
+    let body = "{\"bloodhogRevision\":\"r1\",\"featureFlags\":{${std.text.join(values, ",")}},\"errorsWhileComputingFlags\":false}"
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/flags/", 200, body)
+        let c = Client.new(HOST, demo_key())?
+        let decisions = c.get_many(names)?
+        assert decisions.len() == 250
+        for i in 0..decisions.len() { assert decisions[i].key == names[i] && decisions[i].enabled() }
+        names.push("another")
+        assert (try c.get_many(names)) is .Err(.BadFlag)
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

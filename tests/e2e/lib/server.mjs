@@ -18,7 +18,7 @@ export function tempFolder() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'bloodhog-e2e-'))
 }
 
-function freePort() {
+export function freePort() {
   return new Promise((done, failed) => {
     const s = net.createServer().on('error', failed)
     s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)) })
@@ -50,8 +50,9 @@ export class Server {
     this.log = ''
   }
 
-  static async start({ folder = tempFolder(), env = {} } = {}) {
+  static async start({ folder = tempFolder(), env = {}, normalLimits = false } = {}) {
     const s = new Server(folder, env)
+    s.normalLimits = normalLimits
     await s.boot()
     return s
   }
@@ -59,8 +60,9 @@ export class Server {
   async boot() {
     this.port ??= await freePort()
     this.url = `http://127.0.0.1:${this.port}`
+    const limits = this.normalLimits ? {} : { BLOODHOG_IP_PER_SEC: '100000', BLOODHOG_IP_BURST: '100000', BLOODHOG_KEY_PER_SEC: '100000', BLOODHOG_KEY_BURST: '100000' }
     this.child = spawn(BIN, ['serve', '--local', '--port', String(this.port), '--data', this.data], {
-      env: plainEnv({ BLOODHOG_SETUP_TOKEN: SETUP, BLOODHOG_IP_PER_SEC: '100000', BLOODHOG_IP_BURST: '100000', BLOODHOG_KEY_PER_SEC: '100000', BLOODHOG_KEY_BURST: '100000', ...this.env }),
+      env: plainEnv({ BLOODHOG_SETUP_TOKEN: SETUP, ...limits, ...this.env }),
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     const note = b => { this.log += b }

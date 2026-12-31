@@ -1,0 +1,8 @@
+/// Standalone server-side feature evaluations. The host provides a single-hop http.Client.
+Package {
+    name: "flagclient"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

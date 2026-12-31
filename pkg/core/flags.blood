@@ -1,0 +1,211 @@
+/// Shared by the SDK endpoint and the preview on the settings page. The only inputs to a decision are
+/// the flag, the site's privacy mode and the facts supplied with this request.
+namespace core
+
+/// Previous versions kept for each active flag, in addition to its current definition.
+pub const MAX_FLAG_HISTORY: u64 = 20
+
+@derive(Eq, Show)
+pub struct FlagInfo {
+    /// Stable database row number returned in SDK metadata.
+    pub id: i64 = 0
+    pub site: str
+    pub name: str
+    pub enabled: bool
+    pub rollout: u32
+    pub variants: Vec<Variant> = []
+    pub where: Vec<Filter> = []
+    pub actor: Actor = .Person
+    pub version: u32 = 0
+    pub updated: i64 = 0
+    /// A JSON value encoded as text. Empty means no payload.
+    pub payload: str = ""
+    /// Only for the detail page. Counts of $feature_flag_called during the last seven days.
+    pub exposures: Option<u64> = .None
+    pub outcomes: Vec<(str, u64)> = []
+    pub decision: Option<FlagDecision> = .None
+}
+
+@derive(Eq, Show)
+pub struct FlagList {
+    pub items: Vec<FlagInfo> = []
+    pub total: u64 = 0
+    pub enabled: u64 = 0
+    pub skipped: u64 = 0
+    pub next: Option<str> = .None
+    pub notes: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct FlagChange {
+    pub done: bool = false
+    pub token: str = ""
+    pub sites: Vec<str> = []
+    pub notes: Vec<str> = []
+    /// For a restore, the current version and then the saved definition being reviewed.
+    pub versions: Vec<FlagInfo> = []
+}
+
+@derive(Eq, Show)
+pub struct FlagDecision {
+    /// true, false or the name of a variant. If enabled, a variant takes precedence over true.
+    pub value: str = "false"
+    pub enabled: bool = false
+    /// For an authenticated preview only. The public endpoint never echoes a condition or a property.
+    pub reason: str
+    pub code: str = "no_condition_match"
+}
+
+/// The first 60 bits of SHA-1 as in the PostHog SDKs. A stable bucket, never a secret. In particular
+/// neither a rollout change nor a key rotation reshuffles the players of an existing flag.
+priv fn flag_fraction(flag: str, id: str, salt: str) -> f64 {
+    let digest: [u8; 20] = std.crypto.sha1("$flag.$id$salt")
+    (std.bytes.load_u64_be(digest, 0) >> 4).to_f64() / 1_152_921_504_606_846_975.0
+}
+
+priv fn flag_variant(f: FlagInfo, id: str) -> str {
+    let x = flag_fraction(f.name, id, "variant")
+    let top: f64 = 0.0
+    let last = ""
+    for v in f.variants {
+        if v.percent == 0 { continue }
+        top += v.percent.to_f64() / 100.0
+        if x < top { return v.name.clone() }
+        last = v.name.clone()
+    }
+    // Cumulative rounding and the very last bucket both belong to the last non-empty variant.
+    last
+}
+
+/// In views-only mode or after opt-out the only available flags are unconditional boolean switches. A
+/// negative rule such as person.plan!=free cannot silently match when identity was suppressed.
+pub fn FlagInfo.decide(f: FlagInfo, c: FlagContext, mode: IdMode, test_enabled: bool = false) -> FlagDecision {
+    if !f.enabled && !test_enabled { return FlagDecision { code: "flag_disabled", reason: "The flag is off." } }
+    if f.rollout == 0 { return FlagDecision { code: "out_of_rollout_bound", reason: "The rollout is 0%." } }
+    let needs_id = f.rollout < 100 || !f.variants.is_empty() || !(f.actor is .Person)
+    if (mode is .Views || c.opt_out) && (needs_id || !f.where.is_empty()) {
+        return FlagDecision { reason: "Only unconditional, 100% boolean flags are available in views-only mode or on a privacy opt-out." }
+    }
+    let id = match f.actor {
+        .Person => if c.distinct_id.is_empty() { c.anonymous.clone() } else { c.distinct_id.clone() },
+        .Device => c.device.clone(),
+        .Group(kind) => c.group(kind),
+        .Session => "",
+    }
+    if needs_id && id.is_empty() {
+        let key = match f.actor { .Person => "distinct_id", .Device => "device_id", .Group(k) => "groups.$k", .Session => "session" }
+        return FlagDecision { code: if f.actor is .Group(_) { "no_group_type" } else { "no_condition_match" }, reason: "Supply $key for this rollout." }
+    }
+    for i in 0..f.where.len() {
+        let rule = f.where[i]
+        if !rule.accepts(c.field(rule.field, f.site)) {
+            return FlagDecision { reason: "Rule ${i + 1} did not match · ${rule.text()}." }
+        }
+    }
+    if f.rollout < 100 && flag_fraction(f.name, id, "") > f.rollout.to_f64() / 100.0 {
+        return FlagDecision { code: "out_of_rollout_bound", reason: "Outside the ${f.rollout}% rollout for ${f.actor.text()}." }
+    }
+    let value = if f.variants.is_empty() { "true" } else { flag_variant(f, id) }
+    let why = if f.where.is_empty() { "In the ${f.rollout}% rollout." } else { "All rules matched. In the ${f.rollout}% rollout." }
+    FlagDecision { enabled: true, value, reason: why, code: "condition_match" }
+}
+
+priv fn flag_prop(props: Vec<Prop>, key: str) -> Value {
+    for p in props { if p.key == key { return p.value.clone() } }
+    .Null
+}
+
+priv fn FlagContext.group(c: FlagContext, kind: str) -> str {
+    for g in c.groups { if g.kind == kind { return g.key.clone() } }
+    ""
+}
+
+priv fn FlagContext.field(c: FlagContext, f: Field, site: str) -> Value {
+    match f {
+        .Prop(key) | .Person(key) => flag_prop(c.person, key),
+        .Column(.Site) => .Str(site.clone()),
+        .Column(.User) => text_value(c.distinct_id),
+        .Column(col) => c.column(col),
+        .Group(kind) => text_value(c.group(kind)),
+        .GroupProp { kind, name } => {
+            if c.group(kind).is_empty() { return .Null }
+            for g in c.group_properties { if g.0 == kind { return flag_prop(g.1, name) } }
+            .Null
+        },
+    }
+}
+
+/// Explicit values first, then the SDK spelling, then a browser fact from this request.
+priv fn FlagContext.column(c: FlagContext, col: Column) -> Value {
+    let direct = flag_prop(c.person, col.name())
+    if !(direct is .Null) { return direct }
+    let other = match col {
+        .Country => "$$geoip_country_code",
+        .Region => "$$geoip_subdivision_1_code",
+        .Host => "$$host",
+        .Page => "$$pathname",
+        .Screen => "$$screen_name",
+        .Release => "$$app_version",
+        .Browser => "$$browser",
+        .Os => "$$os",
+        .DeviceType => "$$device_type",
+        _ => "",
+    }
+    if !other.is_empty() {
+        let sdk = flag_prop(c.person, other)
+        if !(sdk is .Null) { return sdk }
+    }
+    match col {
+        .Country => text_value(c.country),
+        .Host => text_value(c.host),
+        .Browser => text_value(c.browser),
+        .Os => text_value(c.os),
+        .DeviceType => text_value(c.device_type),
+        _ => .Null,
+    }
+}
+
+pub fn flag_filterable(field: Field) -> bool {
+    match field {
+        .Column(c) => c is .User | .Country | .Region | .Host | .Page | .Screen | .Browser | .Os | .DeviceType | .Release | .Site,
+        _ => true,
+    }
+}
+
+/// The database keeps one condition per line. Check the stored spelling before it reaches the
+/// catalog, so a newline in an argument cannot put a second condition into a flag or break startup.
+priv fn flag_rules(input: Vec<str>) -> Vec<Filter> fails { Error } {
+    for rule in input {
+        if rule.len() > 512 || rule != one_line(rule) { fail Error.bad("a rule must fit on one line of 512 bytes", "send one short condition per rule") }
+    }
+    let out = parse_filters(input)?
+    for f in out {
+        if !flag_filterable(f.field) {
+            fail Error.bad("${f.field.text()} is not available at evaluation time", "try user, country, browser, person.plan, props.level or group.company.name")
+        }
+        let key_bytes = match f.field {
+            .Prop(key) | .Person(key) => key.len(),
+            .GroupProp { name, .. } => name.len(),
+            _ => 0,
+        }
+        if key_bytes > MAX_NAME_BYTES { fail Error.bad("the property name is too long for a flag request", "use at most $MAX_NAME_BYTES bytes") }
+        if Filter.parse(f.text())? != f { fail Error.bad("this rule cannot be saved", "check the spelling of ${f.text()}") }
+    }
+    out
+}
+
+
+/// The client can supply only five group memberships. Count required groups once, even if several
+/// rules use the same group. Negative rules also match an absent group, so do not require one.
+pub fn check_flag_groups(actor: Actor, rules: Vec<Filter>) fails { Error } {
+    let required: std.Set<str> = std.Set.new()
+    if actor is .Group(kind) { required.insert(kind.clone()) }
+    for f in rules {
+        if f.how is .Absent | .Not | .HasNot { continue }
+        match f.field {
+            .Group(k) | .GroupProp { kind: k, .. } => { required.insert(k.clone()) },
+            _ => {},
+        }
+    }
+    if required.len() > GROUP_SLOTS { fail Error.bad("this flag requires too many groups", "choose at most $GROUP_SLOTS group types across the actor and rules") }
+}

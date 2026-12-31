@@ -1,0 +1,79 @@
+/// Immutable release maps in the existing SQLite file. A lookup or a listing reads only
+/// the small directory entries. Fetch mapping data only when a trace names that artifact.
+namespace store
+
+priv fn map_slot(dataset: u32, release: str, file: str) -> str {
+    "source:$dataset:i:${std.enc.hex_32(std.hash.blake3("$release\n$file"))}"
+}
+
+priv fn map_body_key(id: u32, info: core.MapInfo) -> str {
+    "${map_slot(id, info.release, info.file).replace(":i:", ":v:")}:${info.digest}"
+}
+
+priv fn drop_maps(mut c: Conn, id: u32) needs { std.sys.Fs } fails { core.Error } {
+    let _ = conn_run(mut c, "DELETE FROM meta WHERE k>=? AND k<?", [text("source:$id:"), text("source:$id;")])?
+}
+
+priv fn map_directory(mut c: Conn, id: u32) -> Vec<core.MapInfo> needs { std.sys.Fs } fails { core.Error } {
+    let rows: Vec<core.MapInfo> = []
+    for row in conn_rows(mut c, "SELECT v FROM meta WHERE k>=? AND k<?", [text("source:$id:i:"), text("source:$id:i;")])? {
+        let info = std.json.decode_bytes<core.MapInfo>(as_bytes(row[0])) catch { _ => fail damaged("source map directory") }
+        rows.push(info)
+    }
+    rows
+}
+
+pub fn Store.maps(s: view Store, id: u32) -> Vec<core.MapInfo> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    read<Vec<core.MapInfo>, core.Error>(s) { mut c => map_directory(mut c, id)? }?
+}
+
+/// If the operator removed or replaced the map since the directory read, leave the original
+/// frames alone. The content digest in the key prevents an older request using a newer map.
+pub fn Store.source_map(s: view Store, id: u32, info: core.MapInfo) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let raw = read<Option<Vec<u8>>, core.Error>(s) { mut c => meta_get(mut c, map_body_key(id, info))? }?
+    let .Some(bytes) = move raw else { return .None }
+    let json = bytes.into_str_lossy()
+    if json.len() != info.bytes || std.enc.hex_32(std.hash.blake3(json)) != info.digest { fail damaged("source map body") }
+    .Some(json)
+}
+
+pub fn Store.add_map(s: view Store, who: str, id: u32, seen: u64, info: core.MapInfo, compact: str) -> core.MapInfo needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let log = log_of(who, "sourcemap.upload", "$id", "${info.release} ${info.file}")
+    change<core.MapInfo>(s, log, false) { mut c, mut _ => try {
+        need_version(s, .Some(seen))?
+        need_dataset(mut c, id)?
+        let entries = map_directory(mut c, id)?
+        let same: Option<core.MapInfo> = .None
+        let bytes = compact.len()
+        for old in entries {
+            if old.file == info.file && old.release == info.release {
+                if old.digest != info.digest {
+                    fail core.Error.new(.Conflict, "this release already has a different map for the file", "use a new release or remove the old map first")
+                }
+                same = .Some(old.clone())
+            }
+            bytes += old.bytes
+        }
+        if same is .Some(active) { active.clone() } else {
+            if entries.len() >= core.SOURCE_MAP_FILES || bytes > core.SOURCE_MAP_TOTAL {
+                fail core.Error.new(.TooLarge, "the source map library is full", "remove unused releases before uploading another map")
+            }
+            meta_put(mut c, map_body_key(id, info), std.bytes.of_str(compact))?
+            meta_put(mut c, map_slot(id, info.release, info.file), std.bytes.of_str(std.json.encode(info)))?
+            info.clone()
+        }
+    } }?
+}
+
+pub fn Store.remove_map(s: view Store, who: str, id: u32, seen: u64, info: core.MapInfo) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let log = log_of(who, "sourcemap.delete", "$id", "${info.release} ${info.file}")
+    change<()>(s, log, false) { mut c, mut _ => try {
+        need_version(s, .Some(seen))?
+        need_dataset(mut c, id)?
+        let slot = map_slot(id, info.release, info.file)
+        if meta_get(mut c, slot)? != .Some(std.bytes.of_str(std.json.encode(info))) {
+            fail core.Error.new(.Conflict, "the source map changed", "review the current release first")
+        }
+        let _ = conn_run(mut c, "DELETE FROM meta WHERE k=? OR k=?", [text(slot), text(map_body_key(id, info))])?
+    } }?
+}

@@ -1,0 +1,90 @@
+/// The dashboard uses the same scoped reads and versioned writes as the CLI and the MCP tools.
+namespace server
+
+priv fn errors_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    who.need(.QueryRead)?
+    let f = query_of(req)
+    let at = ui.ErrorPlace.read(f)?
+    if !at.fingerprint.is_empty() {
+        let done = match field(f, "ok") {
+            "resolved" => "Issue resolved. A new occurrence will reopen it.",
+            "ignored" => "Issue ignored. It stays ignored until you change its status.",
+            "open" => "Issue reopened.",
+            "edit" => "Triage details saved.",
+            _ => "",
+        }
+        let note: Option<ui.Note> = if done.is_empty() { .None } else { .Some(ui.Note { good: true, text: done }) }
+        return show_issue(app, req, user, at, 200, note, .None)?
+    }
+    let sites = app.desk.site_choices(app.store, who)?
+    let mode: Option<core.IdMode> = if at.site.is_empty() { .None } else { .Some(app.desk.site_mode(app.store, who, at.site, at.env)?) }
+    let report = ui.ErrorList {
+        at: at.clone(), sites, now: now_ms(), mode, data: core.Inbox {}, may_add: who.scopes.has(.SitesWrite), setup: field(f, "setup") == "1",
+    }
+    let status: u16 = 200
+    if !report.sites.is_empty() {
+        match try { app.desk.inbox(app.store, who, at.args())? } {
+            .Ok(box) => report.data = box,
+            .Err(e) => {
+                if e.code is .Forbidden | .NotFound || e.code.status() >= 500 { fail e.clone() }
+                status = e.code.status()
+                report.warning = .Some(ui.Note.of(e))
+            },
+        }
+    }
+    html(req, status, ui.errors_page(frame(req, user.email, "errors"), report))
+}
+
+priv fn show_issue(app: view App, req: http.Request, user: store.User, at: ui.ErrorPlace, status: u16, notice: Option<ui.Note>, draft: Option<core.IssuesWriteArgs>) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    let data = app.desk.inbox(app.store, who, at.args())?
+    if data.rows.is_empty() { fail core.Error.new(.NotFound, "this issue has no occurrences in this selection", "open Errors and check the site, environment and time range") }
+    let traces = app.desk.traces(app.store, who, at.trace_args(), true)?
+    // Old bookmarks only had an offset. Resolve it once, then keep this sample on reload.
+    if req.method() is .Get && at.stamp.is_empty() && at.occurrence > 0 && at.occurrence < traces.items.len() {
+        return see(at.sample_link(traces, at.occurrence))
+    }
+    let p = ui.ErrorDetail {
+        at: at.clone(), issue: data.rows[0].clone(), traces, now: now_ms(), can_edit: who.scopes.has(.IssuesWrite),
+        origin: origin_of(app, req), notice: notice.clone(), draft: draft.clone(),
+    }
+    html(req, status, ui.issue_detail_page(frame(req, user.email, "errors"), p))
+}
+
+priv fn issue_edit(at: ui.ErrorPlace, f: web.Form) -> core.IssuesWriteArgs fails { core.Error } {
+    if at.site.is_empty() || at.fingerprint.is_empty() { fail core.Error.bad("select an issue", "open it from Errors") }
+    let number: Option<u64> = try std.num.parse_u64(field(f, "version"))
+    let .Some(version) = number else { fail core.Error.bad("missing issue version", "reload the issue") }
+    let edit = core.IssuesWriteArgs { site: at.site.clone(), fingerprint: at.fingerprint.clone(), env: at.env, version: .Some(version) }
+    match field(f, "do") {
+        "resolved" => edit.status = .Some(.Resolved),
+        "ignored" => edit.status = .Some(.Ignored),
+        "open" => edit.status = .Some(.Open),
+        "edit" => {
+            if f.get("assignee").is_none() || f.get("note").is_none() { fail core.Error.bad("incomplete issue edit", "reload the issue") }
+            edit.priority = .Some(ui.issue_priority(field(f, "priority"))?)
+            edit.assignee = .Some(field(f, "assignee"))
+            edit.note = .Some(field(f, "note"))
+        },
+        _ => fail core.Error.bad("unknown issue action", "use the buttons on the issue page"),
+    }
+    edit
+}
+
+priv fn errors_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    who.need(.IssuesWrite)?
+    let at = ui.ErrorPlace.read(query_of(req))?
+    let f = form_of(req)
+    let edit = issue_edit(at, f)?
+    match try { app.desk.triage(app.store, who, edit)? } {
+        .Ok(_) => see(ui.address(at.href(), [("ok", field(f, "do"))])),
+        .Err(e) => {
+            if !(e.code is .BadArgument | .TooLarge | .Conflict) { fail e.clone() }
+            // On a conflict show the current values. A validation error keeps the form draft.
+            let draft: Option<core.IssuesWriteArgs> = if e.code is .Conflict { .None } else { .Some(edit.clone()) }
+            show_issue(app, req, user, at, e.code.status(), .Some(ui.Note.of(e)), draft)?
+        },
+    }
+}

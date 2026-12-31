@@ -1,0 +1,115 @@
+/// Exercise the scoped local reader with the first-party in-memory HTTP client.
+namespace flagclient
+
+priv const READY: str = r#"{"bloodhogRevision":"one","featureFlags":{"ranked":true,"physics":"swift"},"featureFlagPayloads":{"physics":"42"},"errorsWhileComputingFlags":false}"#
+
+priv fn local_client() -> Client fails { Error } {
+    Client.new("https://stats.example.org", "bhp_${"A".repeat(43)}")?
+}
+
+priv fn wait_for(ok: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..500 {
+        if ok() { return true }
+        if (try std.tasks.sleep(std.time.millis(5))).is_err() { return false }
+    }
+    false
+}
+
+priv fn read_latest(r: view Reader) -> bool {
+    for _ in 0..500 {
+        if !r.enabled("ranked") || !r.enabled("physics") || r.enabled("unknown") { return false }
+    }
+    let result = r.get("physics")
+    result.value == .Variant("swift") && result.payload == .Some("42")
+}
+
+test "scoped concurrent readers never issue their own requests or retain access to the client" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/flags/", 200, READY)
+        http.ClientStubCtrl.on_get("/flags/live/", 503, "")
+        http.ClientStubCtrl.on_get("/flags/revision/", 200, "{\"revision\":\"one\"}")
+        let c = local_client()?
+        let count = c.with_live(["ranked", "physics", "deleted"], Context { distinct_id: "eu" }) { r =>
+            assert wait_for({ => http.ClientStubCtrl.request_count() == 3 && r.enabled("ranked") })
+            assert r.get("unknown").value is .Unavailable && r.get("deleted").value is .Missing
+            assert !r.enabled("deleted") && r.error().is_none()
+            scope {
+                let worker = fork { read_latest(r) }
+                let local = read_latest(r)
+                assert worker.join_ok() && local
+            }
+            http.ClientStubCtrl.request_count()
+        }?
+        assert count == 3 && http.ClientStubCtrl.open_body_count() == 0
+        let req = http.ClientStubCtrl.requests()
+        let assert .Json { data } = req[0].body
+        assert data.contains("\"flag_keys\":[\"ranked\",\"physics\",\"deleted\"]")
+        assert data.contains("\"distinct_id\":\"eu\"")
+    }
+}
+
+test "the cache closes on cancellation and starts empty" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let c = local_client()?
+        let keys = ["ranked", "physics"]
+        let r = Reader { index: query(c, keys, Context {})?.positions, current: std.sync.Mutex.new(Current {}) }
+        defer release_reader(move r)
+        assert !r.enabled("ranked") && r.get("physics").value is .Unavailable
+        http.ClientStubCtrl.on_post("/flags/", 200, READY)
+        http.ClientStubCtrl.on_get("/flags/live/", 503, "")
+        http.ClientStubCtrl.on_get("/flags/revision/", 200, "{\"revision\":\"one\"}")
+        scope {
+            let worker = fork { feed(r, c, keys, Context {}) }
+            assert wait_for({ => r.enabled("ranked") })
+            assert read_latest(r)
+            worker.cancel()
+        }
+        assert !r.enabled("ranked") && r.get("physics").value is .Unavailable
+        assert r.get("physics").payload.is_none() && r.error().is_none()
+    }
+}
+
+test "a failed revision check invalidates every cached decision while the watcher backs off" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let c = local_client()?
+        http.ClientStubCtrl.on_post("/flags/", 200, READY)
+        http.ClientStubCtrl.on_get("/flags/live/", 503, "")
+        http.ClientStubCtrl.on_get("/flags/revision/", 503, "")
+        c.with_live(["physics", "ranked"], Context {}) { r =>
+            assert wait_for({ => http.ClientStubCtrl.request_count() >= 3 && !r.enabled("ranked") })
+            assert r.error().is_none() && r.get("physics").value is .Unavailable
+            assert r.get("physics").payload.is_none()
+        }?
+    }
+}
+
+test "revocation clears a batch and reports the terminal error before and after leaving the callback" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let c = local_client()?
+        http.ClientStubCtrl.on_post("/flags/", 200, READY)
+        let h = http.ClientHeaders.new()
+        h.set("Content-Type", "text/event-stream")?
+        let data = std.bytes.of_str("data: {\"revision\":\"\"}\n\n")
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Any, 200, h, data))
+        let result = try {
+            c.with_live(["physics", "ranked"], Context {}) { r =>
+                assert wait_for({ => r.error() == .Some(.Denied) })
+                assert !r.enabled("ranked") && r.get("physics").value is .Unavailable
+                assert r.get("physics").payload.is_none()
+            }?
+        }
+        assert result is .Err(.Denied) && http.ClientStubCtrl.request_count() == 2
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "invalid batches never start the callback or a network request" {
+    provide { std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        let c = local_client()?
+        let ran = false
+        let bad = try {
+            c.with_live(["ranked", "ranked"], Context {}) { _ => ran = true }?
+        }
+        assert bad is .Err(.BadFlag) && !ran && http.ClientStubCtrl.request_count() == 0
+    }
+}

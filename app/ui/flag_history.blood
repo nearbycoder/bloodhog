@@ -1,0 +1,218 @@
+/// Read previous configurations without a report scan. A restore gets a separate comparison and
+/// a fresh confirmation from the operation, never a link that performs the change.
+namespace ui
+
+pub struct FlagHistory {
+    pub env: core.Env
+    /// The current version, then the retained snapshots, newest first.
+    pub versions: Vec<core.FlagInfo>
+    pub may_write: bool
+    pub note: Option<Note> = .None
+    pub notes: Vec<str> = []
+    pub trial: Option<str> = .None
+    /// During a restore, versions contains just the current and requested snapshots.
+    pub token: str = ""
+}
+
+priv fn history_href(x: core.FlagInfo, env: core.Env) -> str {
+    address(feature_place(x.site, env, x.name), [("history", "1")])
+}
+
+priv fn flag_live_hint(mut v: web.View<()>) {
+    v.p(class: "flag-live-hint") { v =>
+        v.el("strong") { v => v.text("Live update") }
+        v.text("Connected games and servers watching this flag receive changes without reloading.")
+    }
+}
+
+priv fn flag_timestamp(x: core.FlagInfo) -> str {
+    if x.updated <= 0 { return "Date unavailable" }
+    let second = (x.updated / 1_000) % 60
+    let pad = if second < 10 { "0" } else { "" }
+    "${core.clock_text(core.Zone.utc(), x.updated)}:$pad$second UTC"
+}
+
+pub fn flag_history_page(f: Frame, p: FlagHistory) -> Vec<u8> {
+    let current = p.versions[0]
+    let review = !p.token.is_empty()
+    let heading_text = if review { "Restore version ${p.versions[1].version}?" } else { "Version history" }
+    let flag = feature_place(current.site, p.env, current.name)
+    let location = "${current.name} · ${current.site} · ${env_name(p.env)}"
+    page(f, "$heading_text · ${current.name}") { v =>
+        v.div(class: "flags flag-history") { v =>
+            v.nav(class: "flag-trail", label: "Location") { v =>
+                go(mut v, feature_place("", p.env), "Feature flags", "")
+                v.text(" / ")
+                go(mut v, feature_place(current.site, p.env), current.site, "")
+                v.text(" / ")
+                go(mut v, flag, current.name, "")
+            }
+            heading(mut v, heading_text, location) { v =>
+                if review { go(mut v, history_href(current, p.env), "Back to history", "plain") }
+                else { go(mut v, flag, "Back to flag", "plain") }
+            }
+            notice(mut v, p.note)
+            flag_notes(mut v, p.notes)
+            if review {
+                flag_restore_review(mut v, current, p.versions[1], p.env, p.token)
+                return
+            }
+            v.p(class: "hint flag-history-help") { v =>
+                if p.versions.len() == 1 { v.text("No earlier versions yet. Each saved change adds a version.") }
+                else if p.may_write { v.text("Review an earlier version to compare its settings with the current rollout. Restoring saves a new version.") }
+                else { v.text("Expand a version to inspect its settings. An editor can restore an earlier version.") }
+            }
+            if p.versions.len() > 1 { flag_history_test(mut v, current, p.env, p.trial) }
+            v.el("ol", class: "flag-timeline") { v =>
+                for x in p.versions {
+                    v.li { v => flag_revision(mut v, current, x, p.env, p.may_write) }
+                }
+            }
+            if p.versions.len() > 1 {
+                say(mut v, "p", "hint flag-retention", "Bloodhog keeps up to ${core.MAX_FLAG_HISTORY} previous versions. Deleting this flag also removes its history.")
+            }
+        }
+    }
+}
+
+priv fn flag_history_test(mut v: web.View<()>, current: core.FlagInfo, env: core.Env, trial: Option<str>) {
+    v.el("details", class: "flag-history-trial") { v =>
+        if trial.is_some() { v.attr("open", "") }
+        v.el("summary") { v => v.text("Test the same request across versions") }
+        act(mut v, "/features", "test-history", "flag-probe") { v =>
+            hidden(mut v, "site", current.site)
+            hidden(mut v, "env", core.wire_name(env))
+            hidden(mut v, "flag", current.name)
+            hidden(mut v, "version", "${current.version}")
+            let example = flag_example(current)
+            flag_area(mut v, "test", "Example request in JSON", trial ?? example.clone(), example: example, rows: 4,
+                help: "Use made-up values. Each version uses its saved on or off status and today's privacy settings. No exposure is recorded.")
+            v.div(class: "side") { v =>
+                v.submit("Test all versions", class: "button quiet")
+                if trial.is_some() { go(mut v, history_href(current, env), "Clear results", "plain") }
+            }
+        }
+    }
+}
+
+priv fn version_values(x: core.FlagInfo) -> Vec<(str, str)> {
+    let rules = if x.where.is_empty() { "No rules" } else { std.text.join([r.text() for r in x.where], "\n") }
+    let variants = if x.variants.is_empty() { "True or false" } else { std.text.join(["${a.name}  ${a.percent}%" for a in x.variants], "\n") }
+    [
+        ("Status", if x.enabled { "On" } else { "Off" }),
+        ("Rollout", "${x.rollout}%"),
+        ("Assigned by", flag_actor(x)),
+        ("Targeting", rules),
+        ("Variants", variants),
+        ("JSON payload", if x.payload.is_empty() { "None" } else { x.payload.clone() }),
+    ]
+}
+
+priv fn flag_revision(mut v: web.View<()>, current: core.FlagInfo, x: core.FlagInfo, env: core.Env, may_write: bool) {
+    let first = current.version == x.version
+    let title = "Version ${x.version}"
+    v.section(class: "panel flag-revision", label: title) { v =>
+        v.div(class: "flag-revision-head") { v =>
+            v.div(class: "flag-revision-title") { v =>
+                v.h2 { v => v.text(title) }
+                if first { say(mut v, "span", "flag-current", "Current") }
+            }
+            say(mut v, "span", "flag-date", flag_timestamp(x))
+            flag_state(mut v, x.enabled)
+            v.div(class: if x.enabled { "flag-rate" } else { "flag-rate dormant" }) { v =>
+                say(mut v, "span", "sr", "Configured rollout ")
+                flag_bar(mut v, x.rollout.to_u64(), 100)
+                v.span { v => v.text("${x.rollout}%") }
+            }
+            if !first && may_write {
+                act(mut v, "/features", "restore", "flag-restore") { v =>
+                    restore_hidden(mut v, current, x, env)
+                    let label = "Review restore of version ${x.version}"
+                    v.submit("Review restore", class: "button quiet", label: label)
+                }
+            }
+        }
+        if x.decision is .Some(d) {
+            v.div(class: "flag-version-result") { v =>
+                v.text("Returns ")
+                v.code { v => v.text(if d.enabled && !x.variants.is_empty() { std.json.encode(d.value) } else { d.value.clone() }) }
+                say(mut v, "span", "soft", d.reason)
+            }
+        }
+        v.el("details", class: "flag-revision-body") { v =>
+            if first { v.attr("open", "") }
+            v.el("summary") { v =>
+                let rules = if x.where.is_empty() { "No rules" } else { core.plural(x.where.len(), "rule") }
+                let outcome = if x.variants.is_empty() { "Boolean" } else { core.plural(x.variants.len(), "variant") }
+                let payload = if x.payload.is_empty() { "" } else { " · JSON payload" }
+                v.text("$rules · $outcome$payload")
+            }
+            let values = version_values(x)
+            v.el("dl") { v =>
+                for i in 2..values.len() {
+                    say(mut v, "dt", "", values[i].0)
+                    v.el("dd") { v => v.code { v => v.text(values[i].1) } }
+                }
+            }
+        }
+    }
+}
+
+priv fn restore_hidden(mut v: web.View<()>, current: core.FlagInfo, target: core.FlagInfo, env: core.Env) {
+    hidden(mut v, "site", current.site)
+    hidden(mut v, "env", core.wire_name(env))
+    hidden(mut v, "flag", current.name)
+    hidden(mut v, "version", "${current.version}")
+    hidden(mut v, "from_version", "${target.version}")
+}
+
+priv fn flag_restore_review(mut v: web.View<()>, current: core.FlagInfo, target: core.FlagInfo, env: core.Env, token: str) {
+    let was = version_values(current)
+    let next = version_values(target)
+    v.section(class: "flag-warn flag-review", label: "Review restore") { v =>
+        v.h2 { v => v.text("Save the settings from version ${target.version} as a new version") }
+        v.p { v => v.text("Version ${current.version} will stay in the history. Restoring also applies the original on or off status.") }
+        flag_live_hint(mut v)
+    }
+    v.div(class: "flag-compare") { v =>
+        v.el("table") { v =>
+            v.attr("aria-label", "Compare flag versions")
+            v.el("thead") { v =>
+                v.el("tr") { v =>
+                    say(mut v, "th", "", "Setting")
+                    flag_compare_column(mut v, "Current · Version", current)
+                    flag_compare_column(mut v, "After restore · Copy of version", target)
+                }
+            }
+            v.el("tbody") { v =>
+                for i in 0..was.len() {
+                    let changed = was[i].1 != next[i].1
+                    v.el("tr", class: if changed { "flag-different" } else { "" }) { v =>
+                        v.el("th") { v =>
+                            v.attr("scope", "row")
+                            v.text(was[i].0)
+                            if changed { say(mut v, "span", "flag-changed", "Changed") }
+                        }
+                        for value in [was[i].1.clone(), next[i].1.clone()] {
+                            v.el("td") { v => v.code { v => v.text(value) } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    act(mut v, "/features", "restore", "side flag-apply") { v =>
+        restore_hidden(mut v, current, target, env)
+        hidden(mut v, "confirm", token)
+        v.submit("Restore as new version", class: "button")
+        go(mut v, history_href(current, env), "Cancel", "plain")
+    }
+}
+
+priv fn flag_compare_column(mut v: web.View<()>, label: str, x: core.FlagInfo) {
+    v.el("th") { v =>
+        v.attr("scope", "col")
+        v.text("$label ${x.version}")
+        say(mut v, "span", "flag-date", flag_timestamp(x))
+    }
+}

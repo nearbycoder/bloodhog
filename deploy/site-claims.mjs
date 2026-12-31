@@ -9,6 +9,8 @@ const root = path.resolve(process.argv[2] ?? path.join(import.meta.dirname, '..'
 const CLAIMS = [
   ['looks countries up in a table of its own', [['pkg/geo', /^namespace geo$/m]]],
   ['Pick up to eight', [['pkg/charts', /\bPICKED: u64 = 8$/m], ['app/ui', /"growth"/]]],
+  ['Open a grouped error', [['app/ui', /\bfn issue_detail_page\(/], ['app/ui', /\bfn replay_part\(/], ['pkg/ops', /\bfn Desk\.sourcemaps_write\(/]]],
+  ['Live feature flags update', [['app/server', /\bfn watch_flags\(/], ['pkg/core', /\bfn FlagInfo\.decide\(/], ['pkg/flagclient', /\bfn Client\.watch_many\(/]]],
 ]
 
 const sources = dir => fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true }).filter(f => f.endsWith('.blood') && !f.endsWith('_tests.blood')).map(f => fs.readFileSync(path.join(dir, f), 'utf8')) : []

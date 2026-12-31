@@ -1,0 +1,68 @@
+/// Exception detail is a fixed diagnostic projection, separate from the raw event and its person.
+namespace ops
+
+pub fn Desk.traces(d: view Desk, s: view store.Store, who: core.Access, a: core.TraceArgs, links: bool = false) -> core.Traces needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.QueryRead)?
+    let p = a.check(now_ms())?
+    need_all(who, p.scopes())?
+    let after = core.Cursor.decode(p.cursor, p.tag)?
+    if after is .Row(_) { fail core.Error.new(.BadCursor, "this cursor is not for traces", "leave cursor out to start again") }
+    let picked = pick(s, who, p.sites, p.env)?
+    let ids = ids_of(picked)
+    admitted<core.Traces, core.Error>(d) { t =>
+        let traces = run_traces(s, t, ids, p, after)?
+        if links { traces.prepare_links(after, p.tag) }
+        apply_maps(s, t, ids[0], mut traces)?
+        traces
+    }?
+}
+
+priv fn run_traces(s: view store.Store, t: Turn, ids: Vec<u32>, p: core.Plan, after: core.Cursor) -> core.Traces needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let snap = s.snapshot(ids, t.until - now_ms())?
+    defer s.release(move snap)
+    let ask = s.ask(mut snap, ids, p, t.memory)?
+    let out = provide { store.StoredShelf(snap) } { engine.list_traces(ask, after)? }
+    for item in mut out.items { item.time = second_text(ask.parts[0].zone, item.ts) }
+    out
+}
+
+pub fn Desk.trace(d: view Desk, s: view store.Store, who: core.Access, a: core.TraceArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let traces = d.traces(s, who, a)?
+    let out = core.Answer {
+        head: "newest traces on ${a.site.trim()} (${core.wire_name(a.env)})",
+        notes: ["times in ${traces.zone}, nearest frame first. [app] marks application code"],
+        cols: ["time", "type", "message", "handled", "stack", "release", "page", "source", "browser", "os", "device", "country", "replay", "flags"],
+        rows: [trace_cells(x) for x in traces.items],
+        next: traces.next.clone(),
+        public: true,
+        whole: a.full,
+    }
+    if !traces.notice.is_empty() { out.notes.push(traces.notice.clone()) }
+    if traces.items.is_empty() { out.notes.push("no occurrence matches. Check the fingerprint, dates, traffic and environment in issues") }
+    if a.full && a.limit > 3 { out.notes.push("full text shows up to 3 occurrences per page") }
+    if !a.full && out.rows.any({ row => row.any({ cell => cell is .Text(text) && text.len() > core.MAX_CELL_BYTES }) }) {
+        out.notes.push("text cells over ${core.MAX_CELL_BYTES} bytes are shortened. Send full=true (--full) or use JSON for complete cells")
+    }
+    if traces.items.any({ x => x.errors.any({ e => e.truncated }) }) {
+        out.notes.push("some exception data was cut during capture. Each occurrence keeps up to 4 errors and 30 frames per error")
+    }
+    if traces.items.any({ x => !x.replay.is_empty() }) {
+        out.notes.push("replay steps are [ms before error, action, x%, y%] for clicks, [ms, scroll, progress%] or [ms, action], oldest first")
+    }
+    if traces.items.any({ x => !x.flags.is_empty() }) {
+        out.notes.push("the flags column shows up to ${core.TRACE_FLAGS} decisions at capture. Filter with props.$$feature/FLAG=VALUE")
+    }
+    drop_empty(out, 5)
+}
+
+priv fn trace_cells(x: core.Occurrence) -> Vec<core.Cell> {
+    let first = x.errors[0]
+    let handled: core.Cell = match first.handled { .Some(b) => .Text("$b"), .None => .Empty }
+    let replay: core.Cell = if x.replay.is_empty() { .Empty } else { .Text(core.replay_json(x.replay).text()) }
+    let flags: core.Cell = if x.flags.is_empty() { .Empty } else { .Text(core.trace_flags_json(x.flags).text()) }
+    [
+        .Text(x.time.clone()), text_cell(first.kind), text_cell(first.message), handled, text_cell(core.stack_text(x.errors)),
+        text_cell(x.release), text_cell(x.page), text_cell(x.source), text_cell(x.browser), text_cell(x.os),
+        text_cell(x.device), text_cell(x.country), replay, flags,
+    ]
+}

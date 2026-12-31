@@ -170,3 +170,34 @@ pub fn alert(base: str, stopped: Vec<Silence>, back: Vec<Silence>, zone: str, st
 }
 
 priv fn named(list: Vec<Silence>) -> str { if list.len() == 1 { "${core.clip(list[0].name, 80)} is" } else { "${core.plural(list.len(), "site")} are" } }
+
+/// Aggregate production activity only. Never pass an issue, event or site label to the letter.
+pub struct ErrorDigest {
+    pub issues: u64 = 0
+    pub sites: u64 = 0
+    pub events: u64 = 0
+    pub regressed: u64 = 0
+    pub bursts: u64 = 0
+    /// The same interval in the reader's zone and at exact UTC boundaries for the link.
+    pub window: str
+    pub from: str
+    pub to: str
+}
+
+pub fn error_alert(base: str, a: ErrorDigest, stop: str) -> Letter {
+    let title = "${counted(a.issues, "production issue")} across ${counted(a.sites, "site")}"
+    let blocks: Vec<Block> = [
+        .Say("${counted(a.events, "occurrence")} in 15 minutes, ${a.window}."),
+        .Table {
+            cols: ["Active issues", "Count"],
+            rows: [["Returned after resolution", core.grouped(a.regressed)], ["At least 10 occurrences", core.grouped(a.bursts)]],
+        },
+    ]
+    if a.regressed + a.bursts > a.issues { blocks.push(.Say("Some issues met both conditions.")) }
+    blocks.push(.Button { text: "Open Errors", url: "$base/errors?from=${a.from}&to=${a.to}&sort=events" })
+    Draft {
+        subject: title.clone(), title, blocks, base: base.clone(),
+        why: "You asked for production error alerts. We send at most one per hour. Sign in to inspect the affected issues and their stack traces.",
+        stop: stop.clone(),
+    }.letter()
+}

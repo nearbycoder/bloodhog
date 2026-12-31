@@ -1,0 +1,126 @@
+/// Event construction is independent of HTTP. A prepared report owns a bounded JSON body
+/// with no arbitrary properties, identities, local variables or interaction history.
+namespace errorclient
+
+/// Use a project-relative source path. Provide frames from the oldest caller to the failure.
+/// A line or column of zero means the position is unknown.
+pub struct Frame {
+    pub function: str = ""
+    pub file: str = ""
+    pub line: u32 = 0
+    pub column: u32 = 0
+    pub in_app: bool = true
+}
+
+/// Causes follow their containing exception, down to the root cause.
+pub struct Cause {
+    pub kind: str
+    pub message: str = ""
+    pub frames: Vec<Frame> = []
+    pub stack: str = ""
+    pub handled: bool = true
+}
+
+/// Only the observed value is attached to a flag. No targeting facts or payloads.
+pub enum Outcome { On, Off, Variant(str) }
+
+pub struct Details {
+    pub release: str = ""
+    pub fingerprint: str = ""
+    pub handled: bool = true
+    pub frames: Vec<Frame> = []
+    /// Optional, already-sanitized stack text in place of structured frames.
+    pub stack: str = ""
+    pub causes: Vec<Cause> = []
+    pub flags: Vec<(str, Outcome)> = []
+}
+
+/// Prepared once at the point of failure. Neither the text nor the id can be changed on retry.
+pub struct Report {
+    id: std.Uuid
+    body: str
+}
+
+pub fn Report.uuid(r: Report) -> std.Uuid { r.id }
+
+/// A UUIDv7 supplies both a new event ID and the millisecond time when the error was observed.
+pub fn Report.new(kind: str, message: str, details: Details = Details {}) -> Report needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    if details.causes.len() > 3 || details.flags.len() > 16 || details.release.len() > 100 || details.fingerprint.len() > 100 {
+        fail Error.TooLarge
+    }
+    if !label(details.release) || !label(details.fingerprint) { fail Error.BadReport }
+    let items: Vec<str> = [exception_json(kind, message, details.handled, details.frames, details.stack)?]
+    for cause in details.causes {
+        items.push(exception_json(cause.kind, cause.message, cause.handled, cause.frames, cause.stack)?)
+    }
+    let props: Vec<str> = ["\"$$exception_list\":[${std.text.join(items, ",")}]"]
+    if !details.fingerprint.is_empty() { props.push("\"$$exception_fingerprint\":${std.json.encode(details.fingerprint)}") }
+    add_flags(mut props, details.flags)?
+    let id = std.Uuid.v7() catch { _ => fail Error.NoRandomness }
+    let ms = id.hi >> 16
+    let event: Vec<str> = [
+        "\"event\":\"$$exception\"", "\"source\":\"server\"", "\"uuid\":\"${id.text()}\"", "\"timestamp\":$ms",
+        "\"properties\":{${std.text.join(props, ",")}}",
+    ]
+    if !details.release.is_empty() { event.push("\"release\":${std.json.encode(details.release)}") }
+    let body = "{\"batch\":[{${std.text.join(event, ",")}}]}"
+    if body.len() > 65_536 { fail Error.TooLarge }
+    Report { id, body }
+}
+
+priv fn label(text: str) -> bool {
+    text.trim() == text && !text.contains("\r") && !text.contains("\n")
+}
+
+priv fn exception_json(kind: str, message: str, handled: bool, frames: [Frame], stack: str) -> str fails { Error } {
+    if kind.len() > 200 || message.len() > 1_000 || stack.len() > 32_768 || frames.len() > 30 { fail Error.TooLarge }
+    if kind.is_empty() || !label(kind) || message.contains("\n") || message.contains("\r") { fail Error.BadReport }
+    if !stack.is_empty() && frames.len() > 0 { fail Error.BadReport }
+    let fields: Vec<str> = [
+        "\"type\":${std.json.encode(kind)}", "\"value\":${std.json.encode(message)}", "\"mechanism\":{\"handled\":$handled}",
+    ]
+    if !stack.is_empty() {
+        fields.push("\"stacktrace\":${std.json.encode(stack)}")
+    } else if frames.len() > 0 {
+        let rows: Vec<str> = []
+        for f in frames { rows.push(frame_json(f)?) }
+        fields.push("\"stacktrace\":{\"frames\":[${std.text.join(rows, ",")}]}")
+    }
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn frame_json(f: Frame) -> str fails { Error } {
+    if f.function.len() > 160 || f.file.len() > 384 { fail Error.TooLarge }
+    if !label(f.function) || !label(f.file) || (f.function.is_empty() && f.file.is_empty()) { fail Error.BadFrame }
+    // Require clean paths. A filename copied from an address bar can carry signed parameters.
+    if f.file.contains("?") || f.file.contains("#") || f.file.contains("@") { fail Error.BadFrame }
+    let location = "\"filename\":${std.json.encode(f.file)},\"function\":${std.json.encode(f.function)}"
+    "{$location,\"lineno\":${f.line},\"colno\":${f.column},\"in_app\":${f.in_app}}"
+}
+
+priv fn flag_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 || s == "__proto__" || s == "constructor" || s == "prototype" { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '_' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn add_flags(mut props: Vec<str>, flags: [(str, Outcome)]) fails { Error } {
+    let keys: Vec<str> = []
+    for (name, outcome) in flags {
+        if !flag_name(name) || keys.contains(name) { fail Error.BadFlag }
+        keys.push(name.clone())
+        let value = match outcome {
+            .On => "true",
+            .Off => "false",
+            .Variant(v) => {
+                if v == "true" || v == "false" || !flag_name(v) { fail Error.BadFlag }
+                std.json.encode(v)
+            }
+        }
+        props.push("\"$$feature/$name\":$value")
+    }
+}
