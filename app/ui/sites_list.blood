@@ -175,7 +175,7 @@ priv fn sites_rows(mut v: web.View<web.Empty>, p: SitesPage, found: Vec<SiteItem
     v.el("table", class: if p.picks() { "listed ticked" } else { "listed" }) { v =>
         v.el("thead") { v => v.el("tr") { v =>
             if p.picks() { v.el("td", class: "bx") { _ => } }
-            for (text, class) in [("Site", ""), ("Tags", "xx"), ("Visitors told apart", ""), ("Old events", "xx old"), ("Time zone", "xx wide"), ("Last event", "end")] { column(mut v, text, class) }
+            for (text, class) in [("Site", ""), ("Tags", "xx"), ("Visitors told apart", ""), ("Old events", "xx old"), ("Last event", "end")] { column(mut v, text, class) }
         } }
         v.el("tbody") { v => for i in 0..shown { site_item(mut v, found[i], p, picked.contains(found[i].site.slug)) } }
     }
@@ -236,7 +236,6 @@ priv fn site_item(mut v: web.View<web.Empty>, x: SiteItem, p: SitesPage, picked:
         v.el("td", class: "xx") { v => tag_list(mut v, x.site.tags) }
         say(mut v, "td", "by", way_short(x.mode))
         say(mut v, "td", if x.keep_days == 0 { "xx old soft" } else { "xx old" }, if x.keep_days == 0 { "Kept" } else { "Deleted after ${x.keep_days} days" })
-        say(mut v, "td", "xx wide soft", x.site.zone)
         v.el("td", class: "end") { v =>
             match x.last {
                 .Some(at) => say(mut v, "span", if x.stopped { "warn" } else { "soft" }, if x.stopped { "Stopped ${ago(at, now)}" } else { ago(at, now) }),

@@ -91,7 +91,13 @@ pub fn ServerState.email(s: ServerState) -> Fact {
     if !s.mail_on { return Fact { dot: "off", text: "Off", more: "How to turn it on" } }
     if !s.mails.rows.is_empty() && cell_at(s.mails, 0, "state") == "given up" { return Fact { dot: "look", text: "On", more: "The last mail could not be sent" } }
     let n = s.lost()
-    Fact { dot: "good", text: "On", more: if n > 0 { "$n could not be sent in 30 days" } else { "From ${s.mail_from}" } }
+    Fact { dot: "good", text: "On", more: if n > 0 { "$n could not be sent in 30 days" } else { bare_address(s.mail_from) } }
+}
+
+/// `a@b.example` of `Name <a@b.example>`. In a narrow box the name takes the room of the address.
+priv fn bare_address(from: str) -> str {
+    let parts = from.split("<")
+    if parts.len() == 2 { parts[1].replace(">", "").trim() } else { from.clone() }
 }
 
 /// Whether the navigation points at the server.
