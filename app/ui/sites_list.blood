@@ -270,7 +270,16 @@ priv fn glance(mut v: web.View<web.Empty>, g: ServerState, p: SitesPage) {
                     dot(mut v, fact.dot)
                     v.text(fact.text)
                 }
-                say(mut v, "span", "gs", fact.more)
+                v.span(class: "gs") { v =>
+                    // An address that is too long for the box goes on after its @.
+                    let parts = fact.more.split("@")
+                    v.text(parts[0])
+                    for i in 1..parts.len() {
+                        v.text("@")
+                        v.el("wbr") { _ => }
+                        v.text(parts[i])
+                    }
+                }
             }
         }
     }
