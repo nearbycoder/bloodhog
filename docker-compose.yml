@@ -10,7 +10,7 @@
 name: bloodhog
 services:
   bloodhog:
-    image: ghcr.io/nearbycoder/bloodhog@sha256:99794af98fa42f1a2a8d88bffa327e8db52eed1323438eb48ec058e8ca96e894
+    image: ghcr.io/nearbycoder/bloodhog@sha256:adfde0a3079db7eb8c2dd8787ef8599dc0dbc446ec5c1ec882ea8e6bcfc397ea
     restart: unless-stopped
     # Longer than the 5 seconds the server gives open requests.
     stop_grace_period: 30s
