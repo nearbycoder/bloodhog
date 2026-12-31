@@ -39,7 +39,15 @@ async function offer(t, s, { path = maps, length, token = 'invalid', ip, agent =
   return {
     ...await first.promise, req,
     finish: async (rest = '{}') => { req.end(rest); return (await final.promise).status },
-    broken: async line => { req.socket.write(line + '\r\n'); return (await final.promise).status },
+    broken: async line => {
+      // Receipt of the response body may precede the peer closing the parser's slot.
+      // Register before writing so the close cannot race the listener.
+      const socket = req.socket
+      const closed = new Promise(resolve => socket.once('close', resolve))
+      socket.write(line + '\r\n')
+      await closed
+      return (await final.promise).status
+    },
     abort: async () => {
       // A local destroy can finish before the reactor notices the disconnect. Send EOF
       // mid-body and wait for the peer to close its side. A timeout must fail this test.
@@ -95,16 +103,10 @@ test('partial source map uploads and events share the receive budget before auth
   assert.equal((await s.op('sourcemaps', { site: 'shop' })).rows.length, 1)
 })
 
-test('a disconnected source map releases space on slot reuse while other requests stay open', async t => {
-  const s = await setup(t)
-  const stuck = await offer(t, s)
-  const dropped = await offer(t, s)
-  assert.deepEqual([stuck.status, dropped.status], [100, 100])
-  busy(await offer(t, s))
-  await dropped.abort()
+async function checkSlotReuse(t, s) {
   // The reactor frees closed slots at the end of a turn, then reuses them before growing.
   // Hold distinct slots through 100 Continue, covering the startup check, busy response and
-  // dropped request regardless of their order. Six bytes cannot make a leaked booking fit.
+  // aborted or rejected upload in any order. Six bytes cannot make a leaked booking fit.
   const held = []
   for (let i = 0; i < 3; i++) {
     const probe = await offer(t, s, { length: 2 })
@@ -116,6 +118,16 @@ test('a disconnected source map releases space on slot reuse while other request
   busy(await offer(t, s))
   assert.equal(await replacement.finish(), 401)
   for (const probe of held) assert.equal(await probe.finish('}'), 401)
+}
+
+test('a disconnected source map releases space on slot reuse while other requests stay open', async t => {
+  const s = await setup(t)
+  const stuck = await offer(t, s)
+  const dropped = await offer(t, s)
+  assert.deepEqual([stuck.status, dropped.status], [100, 100])
+  busy(await offer(t, s))
+  await dropped.abort()
+  await checkSlotReuse(t, s)
   const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
   t.after(() => agent.destroy())
   for (let i = 0; i < 4; i++) {
@@ -128,18 +140,18 @@ test('a disconnected source map releases space on slot reuse while other request
 })
 
 test('a parser refusal after 100 Continue never permanently consumes a source map reservation', async t => {
-  const s = await setup(t)
-  const other = await offer(t, s)
-  assert.equal(other.status, 100)
   for (const [line, expected] of [['invalid-size', 400], [mapCap.toString(16), 413]]) {
+    // Start each case with a known set of slots, independent of the preceding probes.
+    const s = await setup(t)
+    const other = await offer(t, s)
+    assert.equal(other.status, 100)
     // The first byte was already sent, so a declared chunk of mapCap bytes is too large.
     const a = await offer(t, s)
     assert.equal(a.status, 100)
     assert.equal(await a.broken(line), expected)
-    a.req.destroy()
+    // Verify the full reservation is recovered after each refusal, while the original
+    // upload still occupies its share. A third full-size request must still be refused.
+    await checkSlotReuse(t, s)
+    assert.equal(await other.finish(), 401)
   }
-  const ok = await offer(t, s)
-  assert.equal(ok.status, 100)
-  assert.equal(await ok.finish(), 401)
-  assert.equal(await other.finish(), 401)
 })

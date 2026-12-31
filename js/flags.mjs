@@ -102,11 +102,12 @@ export function createFlagClient(host, token, { onError = noop, onExposure = noo
     const ticket = ++entry.ticket
     const expected = revision
     if (expected === '') { entry.revision = ''; entry.waiting = false; return deliver(entry, off()) }
+    entry.waiting = true
     const result = await ask(entry.key, entry.context)
     if (paused || ticket !== entry.ticket || !watching.has(entry)) return
-    // A subscription may start during a commit. Compare its first evaluation with the opening
-    // message even when they arrive out of order. Subsequent messages invalidate older tickets.
-    if (expected === undefined && revision && result.revision && result.revision !== revision) return update(entry)
+    // A revision can arrive before the response, even while opening the stream. Recheck
+    // only if that response lacks the newest edit. Failures must observe Retry-After.
+    if (expected !== revision && revision && result.revision && result.revision !== revision) return update(entry)
     entry.revision = result.revision
     entry.waiting = false
     deliver(entry, result)
@@ -126,8 +127,8 @@ export function createFlagClient(host, token, { onError = noop, onExposure = noo
     revision = next
     if (changed) for (const callback of observers) invoke(callback, next)
     for (const e of watching) {
-      // Coalesce new revisions during a server-directed wait. The retry reads the newest value.
-      if (next && (e.retry || first && e.waiting)) continue
+      // Let a pending evaluation finish before making more requests. Revocation is immediate.
+      if (next && (e.retry || e.waiting)) continue
       if (e.revision !== next || (!first && changed)) update(e)
     }
   }
@@ -209,7 +210,7 @@ export function createFlagClient(host, token, { onError = noop, onExposure = noo
 
   function watch(key, context, callback) {
     if (closed || typeof callback !== 'function') return noop
-    const entry = { key, context, callback, ticket: 0, waiting: true }
+    const entry = { key, context, callback, ticket: 0 }
     watching.add(entry)
     update(entry)
     if (!channel && interested() === 1) connect()
