@@ -13,6 +13,7 @@ on:
       - site/**
       - app/site/**
       - tests/site/**
+      - tests/ui/browser.mjs
       - deploy/site.Dockerfile
       - deploy/site.Dockerfile.dockerignore
       - deploy/docker-compose.site.yml
@@ -79,8 +80,10 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --label org.opencontainers.image.licenses=MIT .
       - name: Smoke test
+        timeout-minutes: 6
         run: deploy/smoke-site.sh "bloodhog-site:$ARCH"
       - name: Start and stop, with the program of the image
+        timeout-minutes: 6
         run: |
           id=$(docker create "bloodhog-site:$ARCH")
           docker cp "$id:/opt/bloodhog-site/bloodhog-site" "$RUNNER_TEMP/bloodhog-site"
