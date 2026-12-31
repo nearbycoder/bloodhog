@@ -2,6 +2,6 @@
 
 This branch is made by a machine. Its compose files name the newest image that passed every check:
 
-    ghcr.io/nearbycoder/bloodhog@sha256:a51e46dd9903b45bbe8fcd88e8acbe0558f992efbc52d0d3825d7c486de5adda
+    ghcr.io/nearbycoder/bloodhog@sha256:931f149258eb32a5d0f7982d26a6bf35fb348a4583ea64872c7346cb8b4de68b
 
-It was built from commit 3cfbf2d2e97b3ed0288a367085abb06628244ef6. [docs/self-hosting.md](docs/self-hosting.md) says how to run it. The source is on the main branch.
+It was built from commit e3398bb7f9f92c542de440d31224f32dc64aa50d. [docs/self-hosting.md](docs/self-hosting.md) says how to run it. The source is on the main branch.
