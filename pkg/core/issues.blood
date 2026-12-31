@@ -1,0 +1,179 @@
+/// An issue is one fingerprint on one site in one environment. The inbox and the CLI show
+/// the very same groups, even if several sites run the same release of an app.
+namespace core
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum IssueState { Open, Resolved, Ignored }
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum IssuePriority { Low, Normal, High, Critical }
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum IssueTab { Active, Regressed, Resolved, Ignored, All }
+
+@derive(Copy, Eq, Show, cli.Value, std.Json, std.JsonSchema)
+@std.Json(rename_all: "snake_case")
+pub enum IssueSort { Recent, Events, People, First, Priority }
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct IssuesArgs {
+    /// Site ids, tag:NAME or *. Defaults to all visible active sites
+    @cli.Command(delimiter: ",")
+    pub sites: Vec<str> = []
+    pub env: Env = .Prod
+    pub from: str = "7d"
+    pub to: str = "now"
+    pub traffic: TrafficSet = .Normal
+    /// Filters on the events, such as release=1.2 or browser=Firefox
+    pub where: Vec<str> = []
+    /// Active includes resolved errors that occurred again
+    pub status: IssueTab = .Active
+    pub priority: Option<IssuePriority> = .None
+    /// Look for a type, message, site, assignee, most recent release or fingerprint
+    pub search: str = ""
+    /// Exact fingerprint, including any punctuation
+    pub fingerprint: Option<str> = .None
+    pub sort: IssueSort = .Recent
+    pub limit: u64 = 25
+    pub cursor: Option<str> = .None
+}
+
+pub fn IssuesArgs.plan(a: IssuesArgs, now: i64) -> Plan fails { Error } {
+    if a.search.len() > 256 { fail Error.bad("the search is over 256 bytes", "use a shorter part of the message") }
+    let p = Query {
+        kind: .Errors, sites: a.sites.clone(), env: a.env, from: a.from.clone(), to: a.to.clone(),
+        where: a.where.clone(), traffic: a.traffic, limit: a.limit, cursor: a.cursor.clone(),
+    }.check(now)?
+    if a.fingerprint is .Some(key) { p.where.push(issue_filter(key)?) }
+    p.tag = args_tag("issues", IssuesArgs { limit: 0, cursor: .None, ..a.clone() })
+    p
+}
+
+/// A fingerprint can contain `|`, `*` or a backslash. It never becomes part of a filter expression.
+pub fn issue_filter(key: str) -> Filter fails { Error } {
+    if key.is_empty() || key.len() > 100 || key != one_line(key) {
+        fail Error.bad("invalid error fingerprint", "copy the fingerprint from issues")
+    }
+    Filter { field: .Prop(P_ERROR_KEY.clone()), how: .Is, values: [key.clone()] }
+}
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct IssuesWriteArgs {
+    @cli.Command(positional: true)
+    pub site: str
+    /// Exact grouping key from issues
+    @cli.Command(positional: true)
+    pub fingerprint: str
+    pub env: Env = .Prod
+    /// Resolve, ignore until manually reopened, or open again
+    pub status: Option<IssueState> = .None
+    pub priority: Option<IssuePriority> = .None
+    /// Short name of the person or team responsible. Empty removes it
+    pub assignee: Option<str> = .None
+    /// A shared triage note, up to 1,000 bytes. Empty removes it
+    pub note: Option<str> = .None
+    /// Version from issues. Refuses to overwrite a newer edit
+    pub version: Option<u64> = .None
+}
+
+pub fn IssuesWriteArgs.check(a: IssuesWriteArgs) fails { Error } {
+    let _ = one_site(a.site)?
+    let _ = issue_filter(a.fingerprint)?
+    if a.status.is_none() && a.priority.is_none() && a.assignee.is_none() && a.note.is_none() {
+        fail Error.bad("no issue setting was given", "send status, priority, assignee or note")
+    }
+    if a.assignee is .Some(who) && (who.len() > 100 || who != one_line(who)) {
+        fail Error.bad("the assignee must fit on one line of 100 bytes", "use a name or team")
+    }
+    if a.note is .Some(note) && note.len() > 1_000 { fail Error.bad("the note is over 1,000 bytes", "shorten it") }
+}
+
+/// Only manual edits are stored. A regression is derived from the event time, so delayed batches
+/// and retries of old events do not undo a resolution.
+@derive(Eq, Show, std.Json)
+pub struct IssueMark {
+    pub status: IssueState = .Open
+    pub priority: IssuePriority = .Normal
+    pub assignee: str = ""
+    pub note: str = ""
+    pub resolved: i64 = 0
+    pub updated: i64 = 0
+    pub version: u64 = 0
+}
+
+pub fn IssueMark.edited(m: IssueMark, a: IssuesWriteArgs, now: i64) -> IssueMark fails { Error } {
+    if a.version is .Some(v) && v != m.version {
+        fail Error.new(.Conflict, "someone changed this issue", "reload it and check their changes before saving")
+    }
+    let next = m.clone()
+    if a.status is .Some(status) {
+        next.status = status
+        next.resolved = if status is .Resolved { now } else { 0 }
+    }
+    if a.priority is .Some(priority) { next.priority = priority }
+    if a.assignee is .Some(who) { next.assignee = who.trim() }
+    if a.note is .Some(note) { next.note = note.trim() }
+    next.version += 1
+    next.updated = now
+    next
+}
+
+/// Twenty-four equal intervals from the selected start up to the end, even across a time change.
+pub const ISSUE_BINS: u64 = 24
+
+@derive(Eq, Show)
+pub struct Issue {
+    pub dataset: u32
+    pub site: str
+    pub name: str
+    pub zone: str
+    pub fingerprint: str
+    pub kind: str
+    pub message: str
+    pub release: str
+    pub events: u64
+    pub people: u64
+    pub views_only: bool
+    /// First and last in the selection.
+    pub first: i64
+    pub last: i64
+    pub bins: [u64; 24]
+    pub mark: IssueMark = IssueMark {}
+}
+
+pub fn Issue.regressed(x: Issue) -> bool { x.mark.status is .Resolved && x.last > x.mark.resolved }
+pub fn Issue.active(x: Issue) -> bool { x.mark.status is .Open || x.regressed() }
+pub fn Issue.status(x: Issue) -> str { if x.regressed() { "regressed" } else { wire_name(x.mark.status) } }
+
+pub fn Issue.in_tab(x: Issue, tab: IssueTab) -> bool {
+    match tab {
+        .All => true,
+        .Active => x.active(),
+        .Regressed => x.regressed(),
+        .Resolved => x.mark.status is .Resolved && !x.regressed(),
+        .Ignored => x.mark.status is .Ignored,
+    }
+}
+
+pub fn IssuePriority.rank(p: IssuePriority) -> u32 { match p { .Low => 0, .Normal => 1, .High => 2, .Critical => 3 } }
+
+/// Tab counts include the current filters. Occurrences and affected sites are for the selected tab.
+@derive(Eq, Show)
+pub struct Inbox {
+    pub rows: Vec<Issue> = []
+    pub notes: Vec<str> = []
+    pub active: u64 = 0
+    pub regressed: u64 = 0
+    pub resolved: u64 = 0
+    pub ignored: u64 = 0
+    pub events: u64 = 0
+    pub sites: u64 = 0
+    pub total: u64 = 0
+    pub skipped: u64 = 0
+    pub next: Option<str> = .None
+}

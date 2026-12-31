@@ -198,3 +198,39 @@ test "a summary that fails is tried again after an hour and not every minute" {
         assert t.later == [(ann.id, now_ms() + core.HOUR_MS)]
     }
 }
+
+test "error alerts follow the five-minute clock, retry one mark and cancel if the reader loses access" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null, Courier.Tape } {
+        let app = open_app(mail_config())?
+        defer App.close(move app)
+        let _ = furnish(app)?
+        let t = Mailer { up_since: now_ms() }
+        mail_round(app, mut t)
+        let id = app.store.add_user("ann", "ops@example.com", "long enough password", store.Member { name: "Ops", role: .Viewer, sites: [.Slug("shop")] })?
+        let .Some(user) = app.store.users()?.find({ u => u.id == id }) else { assert false; return }
+        let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { errors: .Some(true) })?
+        let .Some(x) = app.store.catalog().datasets.find({ d => d.env is .Prod }) else { assert false; return }
+        let events = [core.Event {
+            ts: NOON - 1_000, received_at: NOON, name: "$$exception", uuid: std.Uuid.v7_from(NOON.to_u64(), i, i),
+            props: [core.Prop { key: core.P_ERROR_KEY, value: .Str("private-key") }],
+        } for i in 0..10u64]
+        assert app.store.ingest(store.Batch { dataset: x.id, events })?.stored == 10
+        std.sys.Clock.Test.advance(std.time.millis(299_999))
+        mail_round(app, mut t)
+        assert Tape.given().is_empty()
+        Tape.answer([later(.None), later(.None)])
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        mail_round(app, mut t)
+        assert Tape.given().len() == 1 && Tape.given()[0].to == "ops@example.com"
+        assert !Tape.given()[0].text.contains("private-key") && Tape.given()[0].stop.contains("unsubscribe?u=errors-")
+        std.sys.Clock.Test.advance(std.time.millis(30_000))
+        mail_round(app, mut t)
+        assert Tape.given().len() == 2 && Tape.given()[0] == Tape.given()[1]
+        app.store.update_user("ann", id, store.Member { name: "Ops", role: .Viewer, sites: [.Slug("other")] })?
+        std.sys.Clock.Test.advance(std.time.millis(60_000))
+        mail_round(app, mut t)
+        assert Tape.given().len() == 2 && app.store.due_mail()?.is_none()
+        let row = app.store.mails(1)?[0]
+        assert row.kind is .ErrorAlert && row.state is .GivenUp && row.error.contains("access")
+    }
+}

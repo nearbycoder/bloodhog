@@ -1,10 +1,11 @@
-/// The four parts of a page that come alive in the browser. The server draws each of them first, and
+/// The parts of a page that come alive in the browser. The server draws each of them first, and
 /// a page without WebAssembly keeps that drawing.
 namespace ui
 
 /// All parts by name, for the one module that holds them.
 pub fn parts(mut m: web.Mounts) {
     m.mount(chart_part())
+    m.mount(replay_part())
     m.mount(many_part())
     m.mount(find_part())
     m.mount(live_part())

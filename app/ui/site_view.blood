@@ -49,6 +49,9 @@ pub fn site_page(f: Frame, p: SitePage) -> Vec<u8> {
                 }
             }
             v.div(class: "side") { v =>
+                let env = core.wire_name(p.look.env)
+                go(mut v, address("/errors", [("site", p.site.slug.clone()), ("env", env.clone()), ("from", p.look.from.clone()), ("to", p.look.to.clone())]), "Errors", "plain")
+                go(mut v, address("/features", [("site", p.site.slug.clone()), ("env", env)]), "Feature flags", "plain")
                 go(mut v, "${p.path()}/settings?open=tag#install", "Install", "plain")
                 go(mut v, "${p.path()}/settings", "Site settings", "plain")
             }

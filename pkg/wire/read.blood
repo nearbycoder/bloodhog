@@ -240,6 +240,7 @@ priv fn Reader.build(r: Reader, f: Facts, index: u64, rules: Rules, mut seen: Ta
     }
     lift_money(f, r.site.currency, mut e, mut seen)
     finish_props(f, agent, views, mut e)
+    if f.name == "$$exception" { mark_failure(f.crash, if f.cookieless { .Cookieless } else { set.id_mode }, mut e, mut seen) }
     Accepted { dataset: set.id, event: e, geo_ip }
 }
 
@@ -373,7 +374,6 @@ priv fn finish_props(f: Facts, agent: Agent, views: bool, mut e: core.Event) {
         put(mut e.props, core.P_ENGAGED_MS, .Int(if ms > core.SESSION_MAX_MS.to_f64() { core.SESSION_MAX_MS } else { ms.to_i64() }))
     }
     if e.entry is .None && f.lib != "web" { keep_tags(f.tagged, mut e.props) }
-    if f.name == "$$exception" { mark_failure(mut e) }
 }
 
 /// Campaign fields a backend set by hand. There is no visit to hold them.
@@ -381,19 +381,6 @@ priv fn keep_tags(t: core.Entry, mut props: Vec<core.Prop>) {
     for (key, value) in [("utm_source", t.utm_source.clone()), ("utm_medium", t.utm_medium.clone()), ("utm_campaign", t.utm_campaign.clone()), ("utm_term", t.utm_term.clone()), ("utm_content", t.utm_content.clone())] {
         if !value.is_empty() { put(mut props, key, .Str(value.clone())) }
     }
-}
-
-/// A client may name its own grouping key. The rest is worked out here, so every SDK groups alike.
-priv fn mark_failure(mut e: core.Event) {
-    let made = match e.prop("$$exception_list") {
-        .Json(list) => (try read_failure(list)).ok() ?? Failure {},
-        _ => Failure {},
-    }
-    if made.key.is_empty() { made = plain_failure(e.prop(core.P_ERROR_TYPE).text(), e.prop(core.P_ERROR_MESSAGE).text()) }
-    let own = if e.prop(core.P_ERROR_KEY) is .Str(s) { core.one_line(s.trim()) } else { "" }
-    put(mut e.props, core.P_ERROR_KEY, .Str(if own.is_empty() || own.len() > 100 { made.key } else { own }))
-    put(mut e.props, core.P_ERROR_TYPE, .Str(made.kind))
-    put(mut e.props, core.P_ERROR_MESSAGE, .Str(made.message))
 }
 
 priv fn put(mut props: Vec<core.Prop>, key: str, move value: core.Value) {

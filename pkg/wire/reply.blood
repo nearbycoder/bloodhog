@@ -93,54 +93,17 @@ pub fn config_script(key: str, has_flags: bool) -> Reply {
 }
 
 /// The answer of a site without flags, in the shapes of all versions at once.
-pub fn no_flags(request_id: std.Uuid) -> Reply {
-    Reply { status: 200, body: "{\"flags\":{},\"featureFlags\":{},\"featureFlagPayloads\":{},\"errorsWhileComputingFlags\":false,\"requestId\":\"${request_id.text()}\"}" }
+pub fn no_flags(request_id: std.Uuid, revision: str = "") -> Reply {
+    let extra = if revision.is_empty() { "" } else { ",\"bloodhogRevision\":${std.json.encode(revision)}" }
+    Reply { status: 200, body: "{\"flags\":{},\"featureFlags\":{},\"featureFlagPayloads\":{},\"errorsWhileComputingFlags\":false,\"requestId\":\"${request_id.text()}\"$extra}" }
 }
 
-/// Who asks for flags, from a body to `/flags/` or `/decide/`. Nothing here is stored.
-@derive(Eq, Show)
-pub struct FlagCall {
-    pub key: str
-    pub distinct_id: str = ""
-    pub anonymous: str = ""
-    pub device: str = ""
-    pub groups: Vec<core.GroupKey> = []
-    pub person: Vec<core.Prop> = []
-}
-
-pub fn Request.flag_call(r: Request, body: [u8]) -> FlagCall fails { Refusal } {
-    let json = read_json(r, body, SMALL_BODY_BYTES)?
-    let (inside, out) = read_flag_call(json) catch { std.json.Bad { .. } => fail Refusal.NotJson }
-    out.key = one_key(r.key(), inside)?
+/// Who asks for flags, from a body to /flags or /decide. Nothing here is stored.
+pub fn Request.flag_call(r: Request, body: [u8]) -> core.FlagContext fails { Refusal } {
+    let json = read_json(r, body, core.MAX_FLAG_CONTEXT)?
+    let out = core.FlagContext.read(json) catch { std.json.Bad { .. } => fail Refusal.NotJson }
+    out.key = one_key(r.key(), out.key)?
     if !is_key(out.key) { fail .NoKey }
+    out.opt_out = out.opt_out || r.opt_out
     out
-}
-
-priv fn read_flag_call(json: [u8]) -> (str, FlagCall) fails { std.json.Bad } {
-    let at = std.json.Cursor.new(json)
-    let key = ""
-    let out = FlagCall { key: "" }
-    if !(at.kind()? is .Object) { return (key, out) }
-    let f = Facts {}
-    let seen = Tally {}
-    while at.next_field()? is .Some(field) {
-        let v = field.value
-        match field.key_str()? {
-            "token" | "api_key" | "$$token" => fill(mut key, text_of(v)?),
-            "distinct_id" | "$$distinct_id" => fill(mut out.distinct_id, id_of(v)?),
-            "$$anon_distinct_id" => { out.anonymous = id_of(v)? },
-            "$$device_id" | "device_id" => fill(mut out.device, text_of(v)?),
-            "groups" | "$$groups" => read_groups(v, mut f, mut seen)?,
-            "person_properties" => if v.kind()? is .Object {
-                let fields = v
-                while out.person.len() < core.MAX_PROPS && fields.next_field()? is .Some(p) {
-                    out.person.push(core.Prop { key: cut(p.key_str()?, MAX_KEY_BYTES), value: core.Value.from_cursor(p.value)? })
-                }
-            },
-            _ => {},
-        }
-    }
-    if is_junk_id(out.distinct_id) { out.distinct_id = "" }
-    out.groups = f.groups.clone()
-    (key, out)
 }

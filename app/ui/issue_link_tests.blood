@@ -1,0 +1,39 @@
+namespace ui
+
+test "trace links round-trip both inbox and occurrence cursors with independent filters" {
+    let at = ErrorPlace {
+        site: "game", env: .Staging, from: "30d", to: "yesterday", status: .All, priority: .Some(.High),
+        traffic: .All, sort: .Events, search: "déjà vu", where: ["browser=Chrome", "props.$$feature/loading=fast"],
+        cursor: "r25.12345678", fingerprint: "count|total*", back: "",
+    }
+    let t = core.Traces { items: [core.Occurrence { ts: 300 }, core.Occurrence { ts: 200 }] }
+    t.prepare_links(.Start, "trace")
+    for i in 0..t.items.len() {
+        let link = at.sample_link(t, i)
+        let pinned = ErrorPlace.read(web.Form.from_urlencoded(link.split("?")[1]))?
+        assert pinned == ErrorPlace { older: t.anchor.clone(), occurrence: i, stamp: t.items[i].stamp.clone(), ..at.clone() }
+        assert pinned.sample_link(t, i) == link
+        assert pinned.trace_args().cursor == .Some(t.anchor.clone())
+        assert pinned.args().cursor.is_none()
+        let list = ErrorPlace.read(web.Form.from_urlencoded(pinned.list().split("?")[1]))?
+        assert list.site.is_empty() && list.older.is_empty() && list.stamp.is_empty() && list.occurrence == 0
+        assert list.args().cursor == .Some(at.cursor.clone()) && list.where == at.where && list.search == at.search
+    }
+}
+
+test "trace links reject truncated stamps and malformed offsets without selecting the latest" {
+    for bad in [
+        "stamp=0123456789abcdef01234567",
+        "older=x&stamp=",
+        "older=x&stamp=abc",
+        "older=x&stamp=zzzzzzzzzzzzzzzzzzzzzzzz",
+        "occurrence=-1",
+        "occurrence=two",
+        "occurrence=18446744073709551616",
+    ] {
+        let f = web.Form.from_urlencoded("site=game&issue=collide&$bad")
+        assert (try ErrorPlace.read(f)).is_err()
+    }
+    let list = ErrorPlace.read(web.Form.from_urlencoded("site=game&older=x&occurrence=1&stamp=x"))?
+    assert list.older.is_empty() && list.stamp.is_empty() && list.occurrence == 0
+}

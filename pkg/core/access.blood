@@ -21,10 +21,12 @@ pub enum Scope {
     KeysWrite
     LinksWrite
     MembersWrite
+    IssuesWrite
+    SourcemapsWrite
 }
 
 /// Every scope by name. The position is the stored bit.
-pub const SCOPES: [(Scope, str); 15] = [
+pub const SCOPES: [(Scope, str); 17] = [
     (.Ingest, "ingest"),
     (.IngestTrusted, "ingest:trusted"),
     (.FlagsEval, "flags:eval"),
@@ -40,6 +42,8 @@ pub const SCOPES: [(Scope, str); 15] = [
     (.KeysWrite, "keys:write"),
     (.LinksWrite, "links:write"),
     (.MembersWrite, "members:write"),
+    (.IssuesWrite, "issues:write"),
+    (.SourcemapsWrite, "sourcemaps:write"),
 ]
 
 priv fn scope_bit(s: Scope) -> u32 {
@@ -110,7 +114,7 @@ pub enum Role {
 /// `persons:read` is in none of them and has to be granted by name.
 pub fn Role.scopes(r: Role) -> Scopes {
     let viewer = Scopes.of([.QueryRead, .ConfigRead])
-    let editor = viewer.union(Scopes.of([.ConfigWrite, .AnnotationsWrite, .FlagsWrite]))
+    let editor = viewer.union(Scopes.of([.ConfigWrite, .AnnotationsWrite, .FlagsWrite, .IssuesWrite, .SourcemapsWrite]))
     let admin = editor.union(Scopes.of([.SitesWrite, .KeysWrite, .PersonsDelete]))
     match r {
         .Viewer => viewer,

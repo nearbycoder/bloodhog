@@ -23,7 +23,7 @@ priv const OF_SITE: [(str, str, str); 18] = [
     ("/sites/*/settings?open=delete#delete", "Delete the site", "remove erase events data"),
 ]
 
-priv const OF_YOU: [(str, str, str); 9] = [
+priv const OF_YOU: [(str, str, str); 10] = [
     ("/settings/account", "Your account", "profile me email role"),
     ("/settings/account?open=name#name", "Your name", "rename call"),
     ("/settings/account#sign-ins", "Where you are signed in", "sessions browsers devices logout sign out login"),
@@ -32,6 +32,7 @@ priv const OF_YOU: [(str, str, str); 9] = [
     ("/settings/account?open=token#token", "Make a token", "new agent claude code mcp api cli"),
     ("/settings/account?open=weekly#weekly", "Weekly summary", "mail email report digest"),
     ("/settings/account?open=alerts#alerts", "Mail when a site stops", "alert email down silent"),
+    ("/settings/account?open=errors#errors", "Error alerts", "mail email regression burst crash production notifications"),
     ("/settings?state=archived", "Archived sites", "restore back hidden"),
 ]
 

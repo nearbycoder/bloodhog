@@ -1,0 +1,79 @@
+/// The source map library. Original code is removed on the upload path, and is never
+/// returned by this API. Map removal is reviewed against one immutable build and file.
+namespace ops
+
+pub fn Desk.map_list(_d: view Desk, s: view store.Store, who: core.Access, a: core.SourcemapsArgs) -> core.MapList needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.ConfigRead)?
+    a.check()?
+    let tag = core.args_tag("sourcemaps", core.SourcemapsArgs { limit: 0, cursor: .None, ..a.clone() })
+    let skip: u64 = match core.Cursor.decode(a.cursor, tag)? {
+        .Start => 0,
+        .Row(n) => n,
+        .Event { .. } => fail core.Error.new(.BadCursor, "this cursor is for events", "start without a cursor"),
+    }
+    let id = pick(s, who, [.Slug(a.site.clone())], a.env)?.datasets[0].id
+    let rows = s.maps(id)?
+    if !a.release.is_empty() { rows.retain { r => r.release == a.release } }
+    rows.sort_by { x, y =>
+        if x.added != y.added { y.added.cmp(x.added) }
+        else if x.release != y.release { x.release.cmp(y.release) }
+        else { x.file.cmp(y.file) }
+    }
+    let end = std.num.min(skip.saturating_add(a.limit), rows.len())
+    core.MapList {
+        rows: [rows[i].clone() for i in std.num.min(end, skip)..end],
+        next: if end < rows.len() { core.Cursor.Row(end).encode(tag) } else { .None },
+        total: rows.len(), skipped: std.num.min(skip, rows.len()),
+    }
+}
+
+pub fn Desk.change_map(d: view Desk, s: view store.Store, who: core.Access, a: core.SourcemapsWriteArgs) -> core.MapChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.SourcemapsWrite)?
+    a.check()?
+    let version = s.version()
+    let id = pick(s, who, [.Slug(a.site.clone())], a.env)?.datasets[0].id
+    if a.action is .Delete {
+        let entries = s.maps(id)?
+        let .Some(info) = entries.find({ m => m.release == a.release && m.file == a.file }) else {
+            fail core.Error.new(.NotFound, "no map for this file and release", "check the list with sourcemaps")
+        }
+        let tag = core.args_tag("sourcemaps_write", core.SourcemapsWriteArgs { confirm: .None, ..a.clone() })
+        let what = "${who.who}\n$tag\n$id\n${info.digest}\n${info.added}"
+        let .Some(token) = a.confirm else { return core.MapChange { info: info.clone(), token: confirm_token(d, what) } }
+        check_confirm(d, token, what)?
+        s.remove_map(who.who, id, version, info)?
+        return core.MapChange { info: info.clone(), done: true }
+    }
+    let .Some(raw) = a.map else { fail core.Error.bad("no map", "supply a map") }
+    let compact = admitted<str, core.Error>(d) { _ => core.compact_source_map(raw)? }?
+    let info = core.MapInfo {
+        file: a.file.clone(), release: a.release.clone(), bytes: compact.len(), added: now_ms(),
+        digest: std.enc.hex_32(std.hash.blake3(compact)),
+    }
+    core.MapChange { info: s.add_map(who.who, id, version, info, compact)?, done: true }
+}
+
+priv fn map_answer(head: str, entries: Vec<core.MapInfo>) -> core.Answer {
+    let answer = core.Answer { head: head.clone(), cols: ["release", "file", "bytes", "added_utc", "digest"], public: true }
+    for m in entries {
+        answer.rows.push([.Text(m.release.clone()), .Text(m.file.clone()), core.Cell.count(m.bytes), .Text(second_text(core.Zone.utc(), m.added)), .Text(m.digest.clone())])
+    }
+    answer
+}
+
+pub fn Desk.sourcemaps(d: view Desk, s: view store.Store, who: core.Access, a: core.SourcemapsArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let list = d.map_list(s, who, a)?
+    let answer = map_answer("${core.plural(list.total, "source map")} on ${a.site} (${core.wire_name(a.env)})", list.rows)
+    answer.total = .Some(list.total)
+    answer.next = list.next.clone()
+    answer.skipped = list.skipped
+    answer
+}
+
+pub fn Desk.sourcemaps_write(d: view Desk, s: view store.Store, who: core.Access, a: core.SourcemapsWriteArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let done = d.change_map(s, who, a)?
+    let verb = if a.action is .Upload { "uploaded" } else if done.done { "deleted" } else { "preview: delete" }
+    let out = map_answer("$verb source map on ${a.site} (${core.wire_name(a.env)})", [done.info.clone()])
+    if !done.done { out.notes.push(confirm_note(done.token)) }
+    out
+}

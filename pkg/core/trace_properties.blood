@@ -1,0 +1,58 @@
+/// The diagnostic fields available to ordinary analytics. Only the typed trace reader can return
+/// stacks and replay data. Apply the same projection to old events as to newly captured reports.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum TraceProperty { Plain, Hidden, Kind, Message, Handled, Fingerprint, Flag, Release }
+
+/// Plain SDK aliases and $feature/KEY are special only on exception events. Reserve the internal
+/// $exception_* namespace even on other event types so copying an attachment cannot expose it.
+pub fn trace_property(key: str, exception: bool) -> TraceProperty {
+    match key {
+        "$$exception_type" => .Kind,
+        "$$exception_message" => .Message,
+        "$$exception_handled" => .Handled,
+        "$$exception_fingerprint" => .Fingerprint,
+        _ if key.starts_with("$$exception_") => .Hidden,
+        _ if !exception => .Plain,
+        "type" => .Kind,
+        "message" => .Message,
+        "handled" => .Handled,
+        "stack" | "stack_trace" | "stacktrace" => .Hidden,
+        _ if key.starts_with(FEATURE_PREFIX) => .Flag,
+        _ => .Plain,
+    }
+}
+
+/// Keep the literal grouping keys accepted by capture. Old sensitive keys still group and link
+/// by the same digest a new capture would give them.
+pub fn trace_fingerprint(key: str) -> str {
+    if trace_release(key) == key { return key.clone() }
+    let h = std.hash.Blake3.new()
+    h.update("custom-fingerprint\n")
+    h.update(key)
+    let hash: [u8; 32] = h.finish()
+    std.enc.hex_str(hash[..16])
+}
+
+/// A scalar projection. A number or object in place of a diagnostic string must never fall
+/// through to a generic numeric aggregation or JSON sample.
+pub fn trace_scalar(kind: TraceProperty, v: Value) -> Value {
+    if kind is .Handled && v is .Bool(b) { return .Bool(b) }
+    let .Str(s) = v else { return .Null }
+    match kind {
+        .Kind => .Str(trace_label(s, MAX_NAME_BYTES)),
+        .Message => .Str(trace_label(s, 1_000)),
+        .Fingerprint => .Str(trace_fingerprint(s)),
+        .Release => .Str(trace_release(s)),
+        _ => .Null,
+    }
+}
+
+/// A regular decision property is queryable only when it agrees, including type, with the
+/// bounded projection the trace reader would show. Never trust an extra legacy property alone.
+pub fn trace_decision(flags: Vec<(str, str)>, key: str, v: Value) -> bool {
+    if !key.starts_with(FEATURE_PREFIX) { return false }
+    let name = key[FEATURE_PREFIX.len()..]
+    flags.any({ f => f.0 == name && trace_flag_value(f.1) == v })
+}

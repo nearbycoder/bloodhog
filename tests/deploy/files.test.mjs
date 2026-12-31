@@ -35,6 +35,7 @@ test('.env.example names every setting an operator may need, and none that does 
 test('both compose files keep the same limits, one volume at /data and an alias', () => {
   for (const f of COMPOSE) {
     const text = read(f)
+    assert.ok(text.includes('BLOODHOG_BYTES_IN_FLIGHT: "${BLOODHOG_BYTES_IN_FLIGHT:-134217728}"'), f)
     for (const line of ['    read_only: true', '    cap_drop:\n      - ALL', '      - no-new-privileges:true', '      - data:/data', '      BLOODHOG_DATA: /data', '    stop_grace_period: 30s', '          - ${BLOODHOG_ALIAS:-bloodhog}']) assert.ok(text.includes(`\n${line}\n`), `${f} lacks ${line}`)
     assert.doesNotMatch(text, /replicas|scale/, f)
   }
@@ -66,7 +67,8 @@ test('every link in the README and the docs leads to a file and a heading that e
   const plain = text => text.replace(/^```[^]*?^```$/gm, '')
   // As GitHub makes them.
   const headings = f => [...plain(read(f)).matchAll(/^#+ (.*)$/gm)].map(([, t]) => t.replace(/<[^>]*>/g, '').trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replaceAll(' ', '-'))
-  for (const f of ['README.md', 'SECURITY.md', 'docs/DESIGN.md', 'docs/install.md', 'docs/self-hosting.md']) {
+  const guides = fs.readdirSync(path.join(ROOT, 'docs')).filter(f => f.endsWith('.md')).map(f => 'docs/' + f)
+  for (const f of ['README.md', 'SECURITY.md', ...guides]) {
     const text = plain(read(f))
     const links = [...text.matchAll(/\]\(([^)\s]+)\)|(?:src|srcset|href)="([^"]+)"/g)].map(m => m[1] ?? m[2]).filter(l => !/^https?:/.test(l))
     for (const link of links) {
@@ -124,7 +126,7 @@ test('the website is released from the original repository only, and when someth
   for (const f of paths) assert.ok(fs.existsSync(path.join(ROOT, f.replace('/**', ''))), `${f} does not exist`)
   for (const f of fs.readdirSync(path.join(ROOT, 'deploy')).filter(f => f.includes('site'))) assert.ok(paths.includes(`deploy/${f}`), `a change of deploy/${f} would not be released`)
   // What the image is built from, apart from the sources of bloodhog.
-  for (const [, from] of read('deploy/site.Dockerfile').matchAll(/^COPY ([\w./-]+) /gm)) if (!['app', 'bench', 'pkg', 'site'].includes(from)) assert.ok(paths.includes(from), `a change of ${from} would not be released`)
+  for (const [, from] of read('deploy/site.Dockerfile').matchAll(/^COPY ([\w./-]+) /gm)) if (!['app', 'bench', 'examples', 'pkg', 'site'].includes(from)) assert.ok(paths.includes(from), `a change of ${from} would not be released`)
   assert.match(text.slice(text.indexOf('\n  check:'), text.indexOf('\n  image:')), /^ {6}- run: node deploy\/site-claims\.mjs$/m)
 })
 
@@ -134,7 +136,12 @@ test('the website is not released while it tells of something that bloodhog does
   const run = () => { const r = spawnSync(process.execPath, [path.join(ROOT, 'deploy/site-claims.mjs'), dir], { encoding: 'utf8' }); return [r.status, r.stderr.trim().split('\n').length, r.stderr] }
   try {
     put('site/index.html', read('site/index.html'))
-    assert.deepEqual(run().slice(0, 2), [1, 3])
+    assert.deepEqual(run().slice(0, 2), [1, 9])
+    put('app/ui/issues.blood', 'pub fn issue_detail_page() {}\npriv fn replay_part() {}')
+    put('pkg/ops/maps.blood', 'pub fn Desk.sourcemaps_write() {}')
+    put('app/server/flags.blood', 'priv fn watch_flags() {}')
+    put('pkg/core/flags.blood', 'pub fn FlagInfo.decide() {}')
+    put('pkg/flagclient/watch.blood', 'pub fn Client.watch_many() {}')
     put('pkg/geo/geo.blood', '/// Countries.\nnamespace geo\n')
     put('pkg/charts/many_tests.blood', 'pub const PICKED: u64 = 8\n')
     put('app/ui/compare.blood', 'priv const GROWTH: str = "growth"\n')

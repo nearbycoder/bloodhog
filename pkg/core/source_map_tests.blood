@@ -1,0 +1,167 @@
+namespace core
+
+priv fn source_fixture(code: str) -> str {
+    "{\"version\":3,\"sources\":[\"one.ts\",\"two.ts\",\"three.ts\"],\"names\":[\"a\",\"b\",\"c\"],\"mappings\":${std.json.encode(code)}}"
+}
+
+priv fn generated(line: u32, column: u32 = 0) -> MapPoint { MapPoint { line, column } }
+
+priv fn original(file: str, line: u32, column: u32, name: str = "") -> Option<MappedPoint> {
+    .Some(MappedPoint { file: file.clone(), line, column, name: name.clone() })
+}
+
+/// Generated with the tracker's Terser using module=true, compress=false, mangle=true. Reference
+/// locations from @jridgewell/trace-mapping on the generated code. Only the map is needed at runtime.
+test "source map resolves a real minified game bundle in request order" {
+    let code = "AAAA,SAASA,EAAOC,EAAMC,GAClB,IAAKA,EAAM,MAAM,IAAIC,UAAU,gBAC/BF,EAAKG,EAAIF,EAAKE,EAAI,EAClB,OAAOH,CACX,QCJO,SAASI,KAAKJ,EAAMC,GACvBD,EAAKG,GAAK,EACV,OAAOJ,EAAOC,EAAMC,EACxB"
+    let raw = "{\"version\":3,\"file\":\"game.min.js\",\"names\":[\"bounce\",\"hero\",\"wall\",\"TypeError\",\"y\",\"tick\"],\"sources\":[\"src/physics.ts\",\"src/game.ts\"],\"sourcesContent\":[\"private code\",\"private code\"],\"mappings\":\"$code\",\"ignoreList\":[]}"
+    let compact = compact_source_map(raw)?
+    assert !compact.contains("private") && !compact.contains("file") && !compact.contains("ignoreList")
+    assert compact_source_map(compact)? == compact
+    let found = map_points(compact, [generated(1, 94), generated(1, 33), generated(1, 23), generated(1, 107), generated(1, 44), generated(1, 94), generated(1, 61)])?
+    assert found == [
+        original("src/game.ts", 1, 17, "tick"),
+        original("src/physics.ts", 2, 26, "TypeError"),
+        original("src/physics.ts", 2, 16),
+        original("src/game.ts", 2, 10, "y"),
+        original("src/physics.ts", 2, 36),
+        original("src/game.ts", 1, 17, "tick"),
+        original("src/physics.ts", 3, 10, "y"),
+    ]
+}
+
+test "source map has unmapped holes, resets columns and never carries across a newline" {
+    // Decoded zero-based segments from @jridgewell/sourcemap-codec:
+    // [0,1,4,8,1] [4] [9,0,1,0] [14,1,6,7,0] ; empty ; [3,1,5,0,1].
+    let compact = compact_source_map(source_fixture("ACIQC,I,KDHR,KCKOD;;GADPC"))?
+    let found = map_points(compact, [
+        generated(1), generated(1, 4), generated(1, 5), generated(1, 9), generated(1, 10), generated(1, 70),
+        generated(2, 900), generated(3, 3), generated(3, 4), generated(4, 30), generated(0), generated(1, 9),
+    ])?
+    assert found == [
+        original("two.ts", 5, 9, "b"), original("two.ts", 5, 9, "b"), .None, .None, original("one.ts", 2, 1), original("two.ts", 7, 8, "a"),
+        .None, .None, original("two.ts", 6, 1, "b"), .None, .None, .None,
+    ]
+    assert map_points(compact_source_map(source_fixture(";;;"))?, [generated(2, 1)])? == [.None]
+}
+
+test "source map supports decreasing generated columns and explicit unmapped spans" {
+    // On disk the generated columns are 4,8,2,0,9. Read by generated position, not by offset.
+    let compact = compact_source_map(source_fixture("IEGIE,IDFHD,N,FACDA,SAIOC"))?
+    assert map_points(compact, [generated(1, 3), generated(1, 10), generated(1, 9), generated(1, 8), generated(1, 1)])? == [
+        .None, original("two.ts", 7, 8, "c"), original("two.ts", 2, 2, "b"), original("three.ts", 4, 5, "c"), original("two.ts", 3, 1, "b"),
+    ]
+    let duplicate = compact_source_map(source_fixture("AAAA,A"))?
+    assert map_points(duplicate, [generated(1, 1), generated(1, 2)])? == [.None, .None]
+}
+
+test "source map compaction drops code, remote roots, unused entries and identifying paths" {
+    let raw = ")]}'\n { \"version\" : 3, \"file\": \"private.js\", \"sources\" : [\"private\", \"C:\\\\Users\\\\private\\\\game\\\\src\\\\foo.ts\", \"webpack:///./src/bar.ts?token=private\"], \"sourceRoot\": \"https://private\", \"names\": [\"private\",\"tick\",\"wall\"], \"mappings\": \"ACAAC,E,ECACC\", \"x_vendor\": {\"data\": [\"private\"]}, \"sourcesContent\": [null,\"private\"] }"
+    let compact = compact_source_map(raw)?
+    assert compact == "{\"version\":3,\"sources\":[\"src/foo.ts\",\"src/bar.ts\"],\"names\":[\"tick\",\"wall\"],\"mappings\":\"AAAAA,E,ECACC\"}"
+    assert compact_source_map(compact)? == compact
+    assert map_points(compact, [generated(1, 6)])? == [original("src/bar.ts", 1, 2, "wall")]
+    for (input, clean) in [
+        ("../src/game.ts", "src/game.ts"), ("./src/actors/start.ts", "src/actors/start.ts"),
+        ("file:///Users/private/secret/work.ts", "work.ts"), ("https://private@assets.example/game/lib/ship.ts?private", "lib/ship.ts"),
+        ("https://private", ""), ("data:text/javascript,private", ""), ("blob:https://private/app", ""),
+        ("src/<script>alert(1)", ""), ("webpack:///src/Player Scene.ts", "src/Player Scene.ts"),
+        ("src/private@example.org/game.ts", "game.ts"), ("src/name%40private.com/mail.ts", "mail.ts"),
+    ] {
+        assert map_file(input) == clean
+        assert map_file(clean) == clean
+    }
+    for label in ["private@example.com", "fn(arg)", "token=private", "api key", "sk_live_19private", "a\nb"] { assert map_symbol(label) == "" }
+    let hidden = compact_source_map("{\"version\":3,\"sources\":[null],\"mappings\":\"AAAA\"}")?
+    assert map_points(hidden, [generated(1, 1)])? == [.None]
+}
+
+test "source map rejects wrong shapes, invalid references, incomplete segments and overflows" {
+    for broken in [
+        "", "[]", "x", "{}", "{\"version\":3,\"sections\":[]}", "{\"version\":3,\"mappings\":\"\"}",
+        "{\"version\":3,\"sources\":[]}", "{\"version\":2,\"sources\":[],\"mappings\":\"\"}",
+        "{\"version\":\"3\",\"sources\":[],\"mappings\":\"\"}", "{\"version\":3,\"sources\":[5],\"mappings\":\"\"}",
+        "{\"version\":3,\"sources\":[],\"names\":[null],\"mappings\":\"\"}", "{\"version\":3,\"sources\":[],\"mappings\":false}",
+        "{\"version\":3,\"sources\":[],\"mappings\":\"\",\"sections\":[]}", "{\"version\":3,\"sources\":[],\"sources\":[],\"mappings\":\"\"}",
+        "{\"version\":3,\"sources\":[],\"mappings\":\"\",\"mappings\":\"B\"}", "{\"version\":3,\"sources\":[],\"mappings\":\"\"}{}",
+        "{\"version\":3,\"sources\":[],\"mappings\":\"\",\"m\\u0061ppings\":\"B\"}",
+    ] {
+        assert (try compact_source_map(broken)).is_err()
+    }
+    for code in [
+        "AA", "AAA", "AAAAAA", "A,", ",A", "A,,A", "A,;", ";,", "g", "g,", "g;", "g?", "A ", "é", "$$", "-",
+        "D", "B", "ADAA", "AADA", "AAAD", "AAAAD", "AGAA", "AAAAG", "ggggggE", "gggggggA", "+/////D,C",
+    ] {
+        assert (try compact_source_map(source_fixture(code))).is_err()
+        assert (try map_points(source_fixture(code), [generated(1, 12)])).is_err()
+    }
+    assert (try compact_source_map("{\"version\":3,\"sources\":[\"a\"],\"mappings\":\"AAAAA\"}")).is_err()
+    let large = source_fixture("A".repeat(SOURCE_MAP_BYTES))
+    assert (try map_points(large, [generated(1)])).err() is .Some(e) && e.code is .TooLarge
+    assert (try map_points(source_fixture("AAAA"), Vec.filled<MapPoint>(SOURCE_MAP_POINTS + 1, generated(1)))).is_err()
+}
+
+test "source map VLQ accepts valid 32-bit extremes and is bounded on arbitrary input" (_seed: u64, mut t: std.Tape) {
+    let pos: u64 = 0
+    assert map_vlq("iB", mut pos)? == 17 && pos == 2
+    pos = 0
+    assert map_vlq("V", mut pos)? == -10 && pos == 1
+    pos = 0
+    assert map_vlq("B", mut pos)? == -2_147_483_648
+    pos = 0
+    assert map_vlq("+/////D", mut pos)? == 2_147_483_647
+    let text = std.text.from_utf8_lossy(t.bytes(512))
+    if (try compact_source_map(source_fixture(text))) is .Ok(clean) { assert compact_source_map(clean)? == clean }
+}
+
+test "source map batch lookups of unsorted segments agree with a linear reference" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let generated_columns: Vec<u32> = []
+    let code = std.bytes.Bytes.new()
+    let col: u32 = 0
+    let line: u32 = 0
+    let to: u32 = 0
+    for i in 0..160u32 {
+        if i > 0 { code.push_byte(',') }
+        let next = rng.below(350).to_u32()
+        generated_columns.push(next)
+        encode_delta(mut code, next, col)
+        col = next
+        if i % 9 == 0 { continue }
+        code.push_byte('A')
+        encode_delta(mut code, i, line)
+        encode_delta(mut code, next, to)
+        line = i
+        to = next
+    }
+    let map = compact_source_map(source_fixture(code.into_str_lossy()))?
+    let points = [generated(1, rng.below(380).to_u32() + 1) for _ in 0..80]
+    let resolved = map_points(map, points)?
+    for i in 0..points.len() {
+        let best: Option<u64> = .None
+        for k in 0..generated_columns.len() {
+            if generated_columns[k] >= points[i].column { continue }
+            if best is .Some(last) && generated_columns[k] < generated_columns[last] { continue }
+            best = .Some(k)
+        }
+        if best is .Some(k) && k % 9 != 0 {
+            assert resolved[i] == original("one.ts", k.to_u32() + 1, generated_columns[k] + 1)
+        } else { assert resolved[i].is_none() }
+    }
+}
+
+test "source map compaction and batch lookup near the size limit" {
+    let code = "AAAAA${",CAAGA".repeat(640_000)}"
+    let map = "{\"version\":3,\"sources\":[\"src/physics.ts\"],\"names\":[\"tick\"],\"mappings\":\"$code\"}"
+    assert compact_source_map(map)? == map
+    let points = [generated(1, (1 + 155 * i).to_u32()) for i in 0..SOURCE_MAP_POINTS]
+    let found = map_points(map, points)?
+    assert found.len() == SOURCE_MAP_POINTS
+    for i in 0..found.len() {
+        assert found[i] == original("src/physics.ts", 1, (1 + 465 * i).to_u32(), "tick")
+    }
+    let big = source_fixture(";".repeat(SOURCE_MAP_BYTES))
+    assert (try compact_source_map(big)).err() is .Some(e) && e.code is .TooLarge
+    let raw = "{\"version\":3,\"sources\":[\"main.ts\"],\"mappings\":\"AAAA\",\"sourcesContent\":[\"${"x".repeat(SOURCE_MAP_BYTES)}\"]}"
+    assert compact_source_map(raw)? == "{\"version\":3,\"sources\":[\"main.ts\"],\"names\":[],\"mappings\":\"AAAA\"}"
+}

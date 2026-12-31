@@ -180,15 +180,19 @@ test('the server never gets a cookie of the site, not even one for the whole dom
   await person.close()
 })
 
-test('the script is asked for once, although the tag waits for it before it runs it', { skip: BROWSER === 'webkit' && 'its test profile keeps no cache' }, async () => {
+test('the script is cached after the first page, including when the tag waits for it before import', { skip: BROWSER === 'webkit' && 'its test profile keeps no cache' }, async () => {
   const person = await web.person()
   const page = await person.newPage()
   await page.goto('http://views.example/')
   await ready(page)
+  // Firefox can use separate cache entries for the first cross-origin fetch and module import.
+  // Both entries must be reused when opening another page on the same site.
+  const before = web.calls.filter(c => c.path === '/t.js').length
+  assert.ok(before === 1 || (BROWSER === 'firefox' && before === 2), before)
   await page.goto('http://views.example/two')
   await ready(page)
   await web.until(l => l.length === 2)
-  assert.equal(web.calls.filter(c => c.path === '/t.js').length, 1)
+  assert.equal(web.calls.filter(c => c.path === '/t.js').length, before)
   await person.close()
 })
 

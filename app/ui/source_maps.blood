@@ -1,0 +1,186 @@
+/// Metadata only. The CLI strips embedded source text before an upload leaves the build machine.
+namespace ui
+
+pub struct MapsPage {
+    pub at: core.SourcemapsArgs
+    pub sites: Vec<(str, str)> = []
+    pub data: core.MapList = core.MapList {}
+    pub now: i64
+    pub can_write: bool
+    pub can_add_site: bool = false
+    pub review: Option<core.MapChange> = .None
+    pub note: Option<Note> = .None
+}
+
+pub fn maps_href(a: core.SourcemapsArgs, cursor: str = "", deleted: bool = false) -> str {
+    address("/errors/maps", [
+        ("site", a.site.clone()), ("env", core.wire_name(a.env)), ("release", a.release.clone()),
+        ("cursor", cursor.clone()), ("ok", if deleted { "deleted" } else { "" }),
+    ])
+}
+
+pub fn source_maps_page(f: Frame, p: MapsPage) -> Vec<u8> {
+    let a = p.at
+    let where = if a.site.is_empty() { env_name(a.env) } else { "${a.site} · ${env_name(a.env)}" }
+    page(f, "Source maps") { v =>
+        v.div(class: "source-maps") { v =>
+            if p.review is .Some(change) {
+                heading(mut v, "Delete source map?", where) { _ => }
+                map_review(mut v, p, change)
+                return
+            }
+            let errors = ErrorPlace { site: a.site.clone(), env: a.env }.href()
+            heading(mut v, "Source maps", "Match minified stack frames to the original files and lines.") { v =>
+                go(mut v, errors, "Back to errors", "plain")
+            }
+            notice(mut v, p.note)
+            if p.sites.is_empty() {
+                v.div(class: "none big") { v =>
+                    v.h2 { v => v.text("Start with a site") }
+                    v.p { v => v.text("Each site keeps separate source maps for production, staging and development.") }
+                    if p.can_add_site { go(mut v, "/new", "Add a site") }
+                }
+                return
+            }
+            ask(mut v, "/errors/maps", "map-filters") { v =>
+                flag_site_field(mut v, p.sites, a.site, true)
+                flag_env_field(mut v, a.env)
+                input(mut v, "release", "Release", a.release, kind: "search", place: "All releases")
+                v.submit("Apply", class: "button quiet")
+            }
+            if a.site.is_empty() {
+                nothing(mut v, "Choose a site", "Select a site and environment to see its source maps and upload command.")
+                return
+            }
+            map_upload(mut v, a, p.data.rows.is_empty())
+            if p.data.rows.is_empty() {
+                v.div(class: "map-empty") { v =>
+                    if !a.release.is_empty() || a.cursor.is_some() {
+                        v.h2 { v => v.text("No matching maps") }
+                        v.p { v => v.text("Check the exact release sent by the build.") }
+                        go(mut v, maps_href(core.SourcemapsArgs { site: a.site.clone(), env: a.env }), "See all releases", "plain")
+                    } else {
+                        v.h2 { v => v.text("No source maps yet") }
+                        v.p { v => v.text("After the first upload, this list will show the files for $where.") }
+                    }
+                }
+            } else {
+                map_files(mut v, p, where)
+            }
+            if !p.can_write { say(mut v, "p", "hint map-read", "You can inspect uploads. An editor can add or delete maps.") }
+        }
+    }
+}
+
+priv fn map_upload(mut v: web.View<()>, a: core.SourcemapsArgs, open: bool) {
+    // Never insert arbitrary search text into a shell command.
+    let release = if core.is_flag_name(a.release) && !a.release.starts_with("-") { a.release.clone() } else { "1.2.0" }
+    let cmd = "bloodhog sourcemaps-write upload ${a.site} --env ${core.wire_name(a.env)} --release $release --file /assets/game.js --map dist/game.js.map"
+    v.el("details", class: "map-help") { v =>
+        if open { v.attr("open", "") }
+        v.el("summary") { v => v.text("Upload from your build pipeline") }
+        v.div(class: "map-instructions") { v =>
+            v.p { v =>
+                v.text("Run this after building each bundle. Use a CLI token with ")
+                v.code { v => v.text("sourcemaps:write") }
+                v.text(" for ${a.site}.")
+            }
+            copyable(mut v, cmd, "CLI upload command")
+            v.p { v =>
+                v.text("Match ")
+                v.code { v => v.text("--release") }
+                v.text(" to the exact release sent with the error. Set ")
+                v.code { v => v.text("--file") }
+                v.text(" to the generated script’s path or full URL without query parameters. Point ")
+                v.code { v => v.text("--map") }
+                v.text(" to the local map. To replace an existing map, delete it first.")
+            }
+            say(mut v, "p", "hint", "Use a non-indexed version 3 JSON map up to 64 MiB. The CLI removes sourcesContent before sending. The stripped map must fit in 4 MiB. Each environment can hold ${core.SOURCE_MAP_FILES} maps and 128 MiB in total.")
+        }
+    }
+}
+
+priv fn map_size(n: u64) -> str { if n < 1_000 { "$n B" } else { size_text(n) } }
+
+priv fn map_files(mut v: web.View<()>, p: MapsPage, where: str) {
+    let a = p.at
+    let list = p.data
+    v.div(class: "map-summary") { v =>
+        v.h2 { v => v.text("${core.plural(list.total, "map")} · $where") }
+        if !a.release.is_empty() { go(mut v, maps_href(core.SourcemapsArgs { site: a.site.clone(), env: a.env }), "See all releases", "plain") }
+    }
+    v.section(class: if p.can_write { "map-files" } else { "map-files readonly" }, label: "Uploaded maps") { v =>
+        v.div(class: "map-line map-cols") { v =>
+            v.attr("aria-hidden", "true")
+            for col in ["Generated file", "Release", "Size", "Uploaded"] { v.span { v => v.text(col) } }
+        }
+        v.ul { v =>
+            for info in list.rows {
+                v.li(class: "map-line") { v =>
+                    v.div(class: "map-file") { v =>
+                        v.code { v => v.text(info.file) }
+                        v.el("details") { v =>
+                            v.el("summary") { v => v.text("Map details") }
+                            say(mut v, "p", "", "${charts.grouped(info.bytes)} bytes · ${core.clock_text(core.Zone.utc(), info.added)} UTC")
+                            say(mut v, "code", "", info.digest)
+                        }
+                    }
+                    let release = maps_href(core.SourcemapsArgs { site: a.site.clone(), env: a.env, release: info.release.clone() })
+                    v.link(release) { v =>
+                        say(mut v, "span", "sr", "Filter by release ")
+                        v.text(info.release)
+                    }
+                    say(mut v, "span", "", map_size(info.bytes))
+                    say(mut v, "span", "soft", ago(info.added, p.now))
+                    if p.can_write {
+                        act(mut v, "/errors/maps", "delete", "map-delete") { v =>
+                            map_hidden(mut v, a, info)
+                            let label = "Delete map for ${info.file} in ${info.release}"
+                            v.submit("Delete", label: label, class: "plain")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if list.next.is_some() || a.cursor.is_some() {
+        v.nav(class: "map-pages", label: "Source map pages") { v =>
+            say(mut v, "span", "soft", "${list.skipped + 1}–${list.skipped + list.rows.len()} of ${list.total}")
+            if a.cursor.is_some() { go(mut v, maps_href(a), "First page", "plain") }
+            if list.next is .Some(cursor) { go(mut v, maps_href(a, cursor), "Next page", "button quiet") }
+        }
+    }
+}
+
+priv fn map_hidden(mut v: web.View<()>, a: core.SourcemapsArgs, info: core.MapInfo) {
+    hidden(mut v, "site", a.site)
+    hidden(mut v, "env", core.wire_name(a.env))
+    hidden(mut v, "release", info.release)
+    hidden(mut v, "file", info.file)
+    if !a.release.is_empty() { hidden(mut v, "filter", a.release) }
+    if a.cursor is .Some(mark) { hidden(mut v, "cursor", mark) }
+}
+
+priv fn map_review(mut v: web.View<()>, p: MapsPage, change: core.MapChange) {
+    let x = change.info
+    let cancel = maps_href(p.at, p.at.cursor ?? "")
+    notice(mut v, p.note)
+    v.section(class: "map-review", label: "Confirm source map deletion") { v =>
+        v.el("dl") { v =>
+            for (name, value) in [
+                ("Generated file", x.file.clone()), ("Release", x.release.clone()), ("Size", "${charts.grouped(x.bytes)} bytes"),
+                ("Uploaded", "${core.clock_text(core.Zone.utc(), x.added)} UTC"), ("Digest", x.digest.clone()),
+            ] {
+                say(mut v, "dt", "", name)
+                v.el("dd") { v => v.code { v => v.text(value) } }
+            }
+        }
+        say(mut v, "p", "map-warning", "Stored errors will remain. Bloodhog will lose this mapping from the generated script to the original files and lines.")
+        act(mut v, "/errors/maps", "delete", "side") { v =>
+            map_hidden(mut v, p.at, x)
+            hidden(mut v, "confirm", change.token)
+            v.submit("Confirm deletion", class: "button strong")
+            go(mut v, cancel, "Cancel", "plain")
+        }
+    }
+}

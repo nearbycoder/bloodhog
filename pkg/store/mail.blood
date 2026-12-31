@@ -14,6 +14,7 @@ pub enum MailKind {
     Changed
     Weekly
     Alert
+    ErrorAlert
 }
 
 /// Stands in the texts for the secret of a link, which is kept apart so that it can be wiped.
@@ -70,11 +71,11 @@ pub struct MailLine {
     pub at: i64
 }
 
-priv const KINDS: [MailKind; 5] = [.Invitation, .NewPassword, .Changed, .Weekly, .Alert]
-priv fn mail_code(k: MailKind) -> i64 { match k { .Invitation => 0, .NewPassword => 1, .Changed => 2, .Weekly => 3, .Alert => 4 } }
-priv fn mail_from(code: i64) -> MailKind { if code >= 0 && code < 5 { KINDS[code.to_u64()] } else { .Alert } }
+priv const KINDS: [MailKind; 6] = [.Invitation, .NewPassword, .Changed, .Weekly, .Alert, .ErrorAlert]
+priv fn mail_code(k: MailKind) -> i64 { match k { .Invitation => 0, .NewPassword => 1, .Changed => 2, .Weekly => 3, .Alert => 4, .ErrorAlert => 5 } }
+priv fn mail_from(code: i64) -> MailKind { if code >= 0 && code < KINDS.len().to_i64() { KINDS[code.to_u64()] } else { .Alert } }
 
-pub fn MailKind.text(k: MailKind) -> str { match k { .Invitation => "invitation", .NewPassword => "new password", .Changed => "password changed", .Weekly => "weekly summary", .Alert => "alert" } }
+pub fn MailKind.text(k: MailKind) -> str { match k { .Invitation => "invitation", .NewPassword => "new password", .Changed => "password changed", .Weekly => "weekly summary", .Alert => "alert", .ErrorAlert => "error alert" } }
 
 /// A name no other mail has. The service takes letters, digits and a few signs, without spaces.
 pub fn new_mail_mark() -> str needs { std.sys.Random } fails { core.Error } { new_token("bloodhog-")? }
@@ -161,15 +162,16 @@ priv fn mail_line(r: Vec<bsqlite.OwnedVal>) -> MailLine {
 pub struct MailChoice {
     pub weekly: bool = false
     pub alerts: bool = false
+    pub errors: bool = false
     /// Whose days and times the mails use, such as `Europe/London`.
     pub zone: str = "UTC"
     /// The Monday of the last week that was dealt with, such as `2026-10-05`. No earlier one is sent any more.
     pub week: str = ""
 }
 
-priv const CHOICE_COLUMNS: str = "SELECT weekly, alerts, zone, week, user FROM mail_choice"
+priv const CHOICE_COLUMNS: str = "SELECT weekly, alerts, zone, week, user, EXISTS(SELECT 1 FROM meta WHERE k='err-watch:'||mail_choice.user) FROM mail_choice"
 
-priv fn choice_from(r: Vec<bsqlite.OwnedVal>) -> MailChoice { MailChoice { weekly: as_int(r[0]) != 0, alerts: as_int(r[1]) != 0, zone: as_text(r[2]), week: as_text(r[3]) } }
+priv fn choice_from(r: Vec<bsqlite.OwnedVal>) -> MailChoice { MailChoice { weekly: as_int(r[0]) != 0, alerts: as_int(r[1]) != 0, zone: as_text(r[2]), week: as_text(r[3]), errors: as_int(r[5]) != 0 } }
 
 /// `.None` when the user never chose.
 pub fn Store.mail_choice(s: view Store, user: u32) -> Option<MailChoice> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
@@ -177,7 +179,7 @@ pub fn Store.mail_choice(s: view Store, user: u32) -> Option<MailChoice> needs {
     match row { .Some(r) => .Some(choice_from(r)), .None => .None }
 }
 
-/// Everybody who gets any of these mails and may sign in.
+/// Readers of weekly summaries and silence alerts. Error alerts have their own indexed lookup.
 pub fn Store.mail_readers(s: view Store) -> Vec<(User, MailChoice)> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let rows = read<Vec<Vec<bsqlite.OwnedVal>>, core.Error>(s) { mut c => conn_rows(mut c, "$CHOICE_COLUMNS WHERE weekly=1 OR alerts=1 ORDER BY user", [])? }?
     if rows.is_empty() { return [] }
@@ -187,11 +189,35 @@ pub fn Store.mail_readers(s: view Store) -> Vec<(User, MailChoice)> needs { std.
     out
 }
 
-pub fn Store.set_mail_choice(s: view Store, who: str, user: u32, m: MailChoice) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let detail = "weekly=${m.weekly} alerts=${m.alerts} zone=${m.zone}"
-    change<()>(s, log_of(who, "user.mail", "user $user", detail), false) { mut c, mut _ => try {
+/// Forms and unsubscribe links only own the choices named in a request. A save on another
+/// tab must not opt the reader back into a mail they stopped a moment earlier.
+@derive(Copy)
+pub struct MailFields {
+    pub weekly: bool = false
+    pub alerts: bool = false
+    pub errors: bool = false
+    pub zone: bool = false
+}
+
+priv const ALL_MAIL: MailFields = MailFields { weekly: true, alerts: true, errors: true, zone: true }
+
+pub fn Store.set_mail_choice(s: view Store, who: str, user: u32, m: MailChoice, fields: MailFields = ALL_MAIL) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let detail: Vec<str> = []
+    if fields.weekly { detail.push("weekly=${m.weekly}") }
+    if fields.alerts { detail.push("alerts=${m.alerts}") }
+    if fields.errors { detail.push("errors=${m.errors}") }
+    if fields.zone { detail.push("zone=${m.zone}") }
+    change<()>(s, log_of(who, "user.mail", "user $user", std.text.join(detail, " ")), false) { mut c, mut _ => try {
         let _ = user_row(mut c, user)?
-        let _ = conn_run(mut c, "INSERT INTO mail_choice(user,weekly,alerts,zone,week) VALUES(?,?,?,?,?) ON CONFLICT(user) DO UPDATE SET weekly=excluded.weekly, alerts=excluded.alerts, zone=excluded.zone, week=max(week, excluded.week)", [int(user.to_i64()), flag(m.weekly), flag(m.alerts), text(m.zone), text(m.week)])?
+        if fields.errors { set_error_watch(mut c, user, m.errors)? }
+        let _ = conn_run(mut c, """
+            INSERT INTO mail_choice(user,weekly,alerts,zone,week) VALUES(?,?,?,?,?)
+            ON CONFLICT(user) DO UPDATE SET
+                weekly=CASE WHEN ? THEN excluded.weekly ELSE weekly END,
+                alerts=CASE WHEN ? THEN excluded.alerts ELSE alerts END,
+                zone=CASE WHEN ? THEN excluded.zone ELSE zone END,
+                week=max(week, excluded.week)
+            """, [int(user.to_i64()), flag(m.weekly), flag(m.alerts), text(m.zone), text(m.week), flag(fields.weekly), flag(fields.alerts), flag(fields.zone)])?
     } }?
 }
 

@@ -1,0 +1,159 @@
+namespace core
+
+priv fn boss_flag() -> FlagInfo {
+    FlagInfo { name: "boss-music", site: "games", enabled: true, rollout: 100 }
+}
+
+test "flag buckets match PostHog's vectors and a larger rollout never loses an actor" {
+    assert (flag_fraction("boss-music", "player-1", "") - 0.25089948217603625).abs() < 0.000000000000001
+    assert (flag_fraction("boss-music", "player-1", "variant") - 0.4194247365481683).abs() < 0.000000000000001
+    let f = boss_flag()
+    let c = FlagContext { distinct_id: "player-1" }
+    f.rollout = 25
+    assert !f.decide(c, .Persistent).enabled
+    f.rollout = 26
+    assert f.decide(c, .Persistent).enabled
+    f.variants = parse_variants(["quiet=40", "loud=60"])?
+    assert f.decide(c, .Persistent).value == "loud"
+    f.rollout = 100
+    assert f.decide(c, .Persistent).value == "loud"
+    assert f.decide(FlagContext { distinct_id: "player-3" }, .Persistent).value == "quiet"
+    let low = FlagInfo { rollout: 13, ..f.clone() }
+    let more = FlagInfo { rollout: 66, version: 2, ..f.clone() }
+    let in_low: u64 = 0
+    for i in 0..1_000u64 {
+        let user = FlagContext { distinct_id: "p$i" }
+        if low.decide(user, .Persistent).enabled {
+            assert low.decide(user, .Persistent).value == more.decide(user, .Persistent).value
+            in_low += 1
+        }
+    }
+    assert in_low > 90 && in_low < 170
+}
+
+test "flag context supports SDK spellings and person, device and group targeting" {
+    let c = FlagContext.read("""
+        {"distinct_id":"player-1","$$device_id":"player-3","groups":{"team":42},
+         "person_properties":{"plan":"pro","level":7,"$$geoip_country_code":"DE","$$browser":"Chrome"},
+         "group_properties":{"team":{"size":51}},"flag_keys_to_evaluate":["boss-music"]}
+    """)?
+    assert c.groups == [GroupKey { kind: "team", key: "42" }] && c.keys == .Some(["boss-music"])
+    let f = boss_flag()
+    f.where = flag_rules(["site=games", "person.plan=pro|vip", "user=player-1", "props.level>=7", "country=FR|DE", "group.team=42", "group.team.size>50", "browser~chrome"])?
+    f.variants = parse_variants(["quiet=40", "loud=60"])?
+    assert f.decide(c, .Persistent).value == "loud"
+    f.actor = .Device
+    assert f.decide(c, .Persistent).value == "quiet"
+    f.actor = .Group("team")
+    assert f.decide(c, .Persistent).enabled
+    let no_group = FlagContext { groups: [], ..c.clone() }
+    assert !f.decide(no_group, .Persistent).enabled
+    f.where = flag_rules(["group.team.size<51"])?
+    assert !f.decide(c, .Persistent).enabled
+    f.where = []
+    let mate = FlagContext { distinct_id: "player-4", device: "other", ..c.clone() }
+    assert f.decide(c, .Persistent).value == f.decide(mate, .Persistent).value
+}
+
+test "flags never assign an empty id to a rollout, variant, device or group" {
+    let nobody = FlagContext.read("{\"distinct_id\":\"undefined\",\"device_id\":\"null\"}")?
+    let f = boss_flag()
+    // A kill switch works even on sites that never know who a person is.
+    assert f.decide(nobody, .Views).enabled && f.decide(nobody, .Persistent).enabled
+    f.rollout = 0
+    assert !f.decide(nobody, .Persistent).enabled
+    f.rollout = 95
+    assert !f.decide(nobody, .Persistent).enabled
+    f.rollout = 100
+    f.variants = parse_variants(["first=100", "second=0"])?
+    assert !f.decide(nobody, .Persistent).enabled
+    f.variants = []
+    for a in [Actor.Device, Actor.Group("org")] {
+        f.actor = a.clone()
+        assert !f.decide(nobody, .Persistent).enabled
+    }
+}
+
+test "flag privacy mode suppresses identity even for a negated rule and an enabled preview" {
+    let f = boss_flag()
+    let c = FlagContext { distinct_id: "player-1" }
+    f.enabled = false
+    assert !f.decide(c, .Persistent).enabled && f.decide(c, .Persistent, true).enabled
+    f.where = flag_rules(["person.plan!=free"])?
+    assert !f.decide(c, .Views, true).enabled
+    f.where = []
+    f.rollout = 99
+    assert !f.decide(c, .Views, true).enabled
+    f.rollout = 100
+    f.variants = parse_variants(["quiet=50", "loud=50"])?
+    assert !f.decide(c, .Views, true).enabled
+    f.variants = []
+    f.actor = .Device
+    assert !f.decide(FlagContext { device: "known" }, .Views, true).enabled
+}
+
+test "flag edits cannot corrupt the line based catalog or save a malformed payload" {
+    let a = FlagsWriteArgs { action: .Set, flag: "welcome", sites: ["shop"], payload: .Some("  {\"x\": 3} ") }
+    assert a.check()?.payload == .Some("{\"x\": 3}")
+    for bad in ["", "nope", "[]{}", "\"${"a".repeat(4095)}\""] {
+        assert (try FlagsWriteArgs { payload: .Some(bad.clone()), ..a.clone() }.check()).is_err()
+    }
+    for rule in ["person.plan=x\ny", "country=xx\nperson.password=*", "props.x=\0", "event=opened", "props.x=${"a".repeat(512)}"] {
+        assert (try FlagsWriteArgs { where: [rule.clone()], ..a.clone() }.check()).is_err()
+    }
+    for key in ["__proto__", "prototype", "constructor"] {
+        assert (try FlagsWriteArgs { flag: key.clone(), ..a.clone() }.check()).is_err()
+    }
+    assert (try FlagsWriteArgs { clear: ["payload"], ..a.clone() }.check()).is_err()
+    assert FlagsWriteArgs { clear: ["payload"], payload: .None, ..a.clone() }.check()?.payload == .Some("")
+    assert (try FlagsWriteArgs { sites: ["*"], version: .Some(1), ..a.clone() }.check()).is_err()
+}
+
+test "a flag test request must be one bounded JSON object" {
+    for text in ["null", "[]", "{}{}", "{\"a\":", "{\"flag_keys\":42}", "{\"token\":\"k\",\"api_key\":\"j\"}"] {
+        assert (try FlagContext.read(text)).is_err()
+    }
+    let c = FlagContext.read("{\"token\":\"k\",\"disable_flags\":true,\"consent\":\"denied\",\"geoip_disable\":true,\"groups\":{\"team\":\"42\"}}")?
+    assert c.key == "k" && c.disable_flags && c.opt_out && c.geoip_disable
+}
+
+test "a flag can only require properties and group contexts that fit in a request" {
+    let a = FlagsWriteArgs { action: .Set, flag: "music", sites: ["shop"], actor: .Some("group:clan") }
+    for field in ["person.", "props.", "group.team."] {
+        assert (try FlagsWriteArgs { where: ["$field${"x".repeat(MAX_NAME_BYTES + 1)}=yes"], ..a.clone() }.check()).is_err()
+    }
+    let rules: Vec<str> = ["group.a=*", "group.b=*", "group.c=*", "group.d=*", "group.e.size>1"]
+    assert (try FlagsWriteArgs { where: rules.clone(), ..a.clone() }.check()).is_err()
+    // A second condition on the same group needs no extra slot, nor does testing for absence.
+    assert (try FlagsWriteArgs { actor: .Some("group:e"), where: rules, ..a.clone() }.check()).is_ok()
+    let allowed: Vec<str> = ["group.a=*", "group.b=*", "group.c=*", "group.d=*", "group.d.size>1", "group.e!=*"]
+    assert (try FlagsWriteArgs { where: allowed, ..a }.check()).is_ok()
+}
+
+test "flag history and restore each require one exact site and key, and restore never accepts replacement settings" {
+    let history = FlagsArgs { history: true, sites: ["shop"], flag: .Some("music") }
+    assert (try history.check()).is_ok()
+    let restore = FlagsWriteArgs { action: .Restore, flag: "music", sites: ["shop"], from_version: .Some(1) }
+    assert (try restore.check()).is_ok()
+    let bad_sites: Vec<Vec<str>> = [[], ["*"], ["tag:apps"], ["shop", "blog"]]
+    for sites in bad_sites {
+        assert (try FlagsArgs { sites: sites.clone(), ..history.clone() }.check()).is_err()
+        assert (try FlagsWriteArgs { sites: sites.clone(), ..restore.clone() }.check()).is_err()
+    }
+    assert (try FlagsArgs { flag: .None, ..history.clone() }.check()).is_err()
+    assert (try FlagsArgs { search: "other", ..history }.check()).is_err()
+    for b in [
+        FlagsWriteArgs { from_version: .None, ..restore.clone() },
+        FlagsWriteArgs { from_version: .Some(0), ..restore.clone() },
+        FlagsWriteArgs { version: .Some(0), ..restore.clone() },
+        FlagsWriteArgs { enabled: .Some(true), ..restore.clone() },
+        FlagsWriteArgs { rollout: .Some(1), ..restore.clone() },
+        FlagsWriteArgs { actor: .Some("person"), ..restore.clone() },
+        FlagsWriteArgs { variants: ["old=100"], ..restore.clone() },
+        FlagsWriteArgs { where: ["person.plan=free"], ..restore.clone() },
+        FlagsWriteArgs { payload: .Some("{}"), ..restore.clone() },
+        FlagsWriteArgs { clear: ["payload"], ..restore.clone() },
+        FlagsWriteArgs { action: .Set, enabled: .Some(false), ..restore.clone() },
+        FlagsWriteArgs { action: .Delete, ..restore },
+    ] { assert (try b.check()).is_err() }
+}

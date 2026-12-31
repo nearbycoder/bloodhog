@@ -20,7 +20,7 @@ priv fn day_text(ms: i64, zone: str) -> str {
 priv const NEW_SECRET: str = "new-secret"
 
 priv fn key_rows(mut v: web.View<()>, s: SiteRows) {
-    sec(mut v, "keys", "Keys", "A public key is in the code of your site and can only send events. A secret key is for your servers, and what it sends is trusted.") { v =>
+    sec(mut v, "keys", "Keys", "A public key lets your site send events and evaluate feature flags. A secret key is for your servers, and what it sends is trusted.") { v =>
         if !s.secret.is_empty() {
             v.div(class: "pad once", id: NEW_SECRET, role: "status") { v =>
                 v.p { v =>

@@ -1,0 +1,155 @@
+/// Server-side flag checks through Blood's own HTTP client. One public key selects one environment.
+/// Decisions are never an authorization check. A lookup never records a player exposure.
+namespace flagclient
+
+/// No server body, key, property, user ID or transport URL is included in these errors.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    BadOrigin
+    BadKey
+    BadFlag
+    BadContext
+    Denied
+    Unavailable
+    /// Server-requested backoff in seconds, bounded to one minute.
+    RetryAfter(u64)
+    Rejected(u16)
+    InvalidResponse
+}
+
+/// Missing means an evaluation succeeded but that flag no longer exists. Unavailable is sent
+/// to a watcher when the previous evaluation cannot be trusted, including after a revocation.
+@derive(Eq, Show)
+pub enum Value { Missing, Off, On, Variant(str), Unavailable }
+
+@derive(Eq, Show)
+pub struct Decision {
+    pub key: str
+    pub value: Value = .Missing
+    /// JSON text. A present payload of "null" is distinct from no payload.
+    pub payload: Option<str> = .None
+}
+
+pub fn Decision.enabled(d: Decision) -> bool { d.value is .On | .Variant(_) }
+
+/// The three property fields accept JSON objects. Empty strings omit those fields entirely.
+/// Keep the context stable for the lifetime of a watch. Do not put application secrets in it.
+pub struct Context {
+    pub distinct_id: str = ""
+    pub device_id: str = ""
+    pub person_properties: str = ""
+    pub groups: str = ""
+    pub group_properties: str = ""
+    pub consent: bool = true
+}
+
+/// Constructor fields stay private. No derived Show on the client, a context or its request.
+pub struct Client {
+    origin: str
+    token: str
+}
+
+/// Plain HTTP is limited to a loopback server or a local reverse proxy.
+pub fn Client.new(origin: str, public_key: str) -> Client fails { Error } {
+    let u = http.parse_url(origin) catch { _ => fail Error.BadOrigin }
+    if u.target != "/" || origin.contains("#") || origin.contains("?") { fail Error.BadOrigin }
+    if u.scheme is .Http && u.host != "localhost" && u.host != "127.0.0.1" && u.host != "[::1]" { fail Error.BadOrigin }
+    if public_key.len() != 47 || !public_key.starts_with("bhp_") || !safe_name(public_key, false) { fail Error.BadKey }
+    let base = if origin.ends_with("/") { origin[..origin.len() - 1].clone() } else { origin.clone() }
+    Client { origin: base, token: public_key.clone() }
+}
+
+priv fn safe_name(s: str, dot: bool) -> bool {
+    if s.is_empty() || s.len() > 100 || s == "__proto__" || s == "constructor" || s == "prototype" { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '_' && b != '-' && !(dot && b == '.') { return false }
+    }
+    true
+}
+
+/// Validate the entire value before embedding it, including any bytes after the first object.
+priv fn valid_json(s: str, object: bool) -> bool {
+    let plain = s.trim()
+    let c = std.json.Cursor.new(std.bytes.of_str(plain))
+    if object && (try c.kind()).ok() != .Some(.Object) { return false }
+    let .Ok(raw) = try c.raw() else { return false }
+    raw.len() == plain.len()
+}
+
+priv struct Query {
+    url: str
+    names: Vec<str>
+    positions: Map<str, u64>
+    body: str
+}
+
+priv fn query(c: Client, names: [str], x: Context) -> Query fails { Error } {
+    if names.len() == 0 || names.len() > 250 { fail Error.BadFlag }
+    let positions = Map.new<str, u64>()
+    let keys: Vec<str> = []
+    for key in names {
+        if !safe_name(key, true) || positions.contains(key) { fail Error.BadFlag }
+        positions.insert(key.clone(), keys.len())
+        keys.push(key.clone())
+    }
+    let fields: Vec<str> = ["\"token\":${std.json.encode(c.token)}", "\"flag_keys\":${std.json.encode(keys)}"]
+    if x.consent {
+        add_context(mut fields, x)?
+    } else {
+        // Suppress identifying properties before the request ever reaches the network.
+        fields.push("\"consent\":false")
+    }
+    let body = "{${std.text.join(fields, ",")}}"
+    if body.len() > 65_536 { fail Error.BadContext }
+    Query { names: keys, positions, url: "${c.origin}/flags/?v=2", body }
+}
+
+priv fn add_context(mut fields: Vec<str>, x: Context) fails { Error } {
+    if x.distinct_id.len() > 400 || x.device_id.len() > 400 { fail Error.BadContext }
+    if x.person_properties.len() > 65_536 || x.groups.len() > 65_536 || x.group_properties.len() > 65_536 { fail Error.BadContext }
+    if !x.distinct_id.is_empty() { fields.push("\"distinct_id\":${std.json.encode(x.distinct_id)}") }
+    if !x.device_id.is_empty() { fields.push("\"device_id\":${std.json.encode(x.device_id)}") }
+    for (name, json) in [("person_properties", x.person_properties.trim()), ("groups", x.groups.trim()), ("group_properties", x.group_properties.trim())] {
+        if json.is_empty() { continue }
+        if !valid_json(json, true) { fail Error.BadContext }
+        fields.push("\"$name\":$json")
+    }
+}
+
+priv fn check_status(status: u16, after: Option<str> = .None) fails { Error } {
+    if status == 200 { return }
+    if status == 401 || status == 403 { fail Error.Denied }
+    if (status == 429 || status == 503) && after is .Some(raw) {
+        let seconds: Option<u64> = try std.num.parse_u64(raw.trim())
+        if seconds is .Some(s) && s > 0 { fail Error.RetryAfter(std.num.min(60, s)) }
+    }
+    if status == 408 || status == 429 || status >= 500 { fail Error.Unavailable }
+    fail Error.Rejected(status)
+}
+
+/// Single hop. In particular a redirect must not forward an identity or a project key.
+priv fn request(move req: http.ClientRequest, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    let timeout = http.ClientTimeout { connect_ms: 3_000, headers_ms: 5_000, idle_ms: 5_000, total_ms: 8_000 }
+    let bounded = req.with_timeout(timeout).with_max_response_bytes(max_bytes)
+    let response = http.Client.execute(bounded) catch { _ => fail Error.Unavailable }
+    check_status(response.status, response.headers.get("Retry-After"))?
+    response.body
+}
+
+priv fn fetch(q: Query) -> Snapshot needs { http.Client } fails { Error } {
+    let req = http.ClientRequest.post(q.url).with_json_body(q.body)
+    let body = request(move req, 8_192 + q.names.len() * 32_768)?
+    snapshot(q, body)?
+}
+
+/// One answer per input key, in input order. A single POST evaluates the batch.
+pub fn Client.get_many(c: Client, names: [str], context: Context = Context {}) -> Vec<Decision> needs { http.Client } fails { Error } {
+    fetch(query(c, names, context)?)?.items
+}
+
+pub fn Client.get(c: Client, key: str, context: Context = Context {}) -> Decision needs { http.Client } fails { Error } {
+    let answers = c.get_many([key.clone()], context)?
+    answers[0].clone()
+}

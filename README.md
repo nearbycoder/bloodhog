@@ -2,7 +2,7 @@
 
 **Open source analytics for all your sites, run by you.** bloodhog counts visitors, sources, sign-ups and sales for every website, app and backend you have, in one container. You and your AI agents ask it the same questions and get the same answers. MIT licensed, all of it is here.
 
-[bloodhog.com](https://bloodhog.com) · [Install](docs/install.md) · [Self-hosting](docs/self-hosting.md) · [Design](docs/DESIGN.md) · [Security](SECURITY.md) · [MIT licence](LICENSE) · [Buy me a coffee](https://buymeacoffee.com/nearbycoder)
+[bloodhog.com](https://bloodhog.com) · [Install](docs/install.md) · [Self-hosting](docs/self-hosting.md) · [Errors](docs/errors.md) · [Feature flags](docs/flags.md) · [Design](docs/DESIGN.md) · [Security](SECURITY.md) · [MIT licence](LICENSE) · [Buy me a coffee](https://buymeacoffee.com/nearbycoder)
 
 ```sh
 git clone --branch production --single-branch https://github.com/nearbycoder/bloodhog.git
@@ -17,7 +17,9 @@ docker compose logs bloodhog | grep 'setup token'    # enter it at http://127.0.
 </picture>
 </p>
 
-- **One line for a website.** The script is 2.5 to 3.7 KB and needs no configuration. PostHog's SDKs work too: change their host and key, keep your code.
+- **One line for a website.** The counter starts at 2.5 KB gzipped for views only and about 5.3 KB with error tracking. The optional live flag client loads on first use. PostHog SDKs can use your host and key.
+- **[Error tracking](docs/errors.md).** Group crashes across releases, read stack traces with source maps, inspect recent flag outcomes and replay the last few interactions when enabled. Assign, resolve or ignore an issue and see if it returns. Send caught failures from a [Blood service](docs/error-client.md).
+- **[Live feature flags](docs/flags.md).** Target a player or team, test a gradual rollout and restore an earlier version. Watchers in the browser and on a [Blood server](docs/flag-client.md) update without a restart.
 - **Reports** over one site or all: trends, breakdowns, funnels, retention, visits and their sources, revenue, errors, lifecycle, and people who use several of your sites.
 - **Made for agents.** An MCP server, a REST API and a command line run the same operations, and answer in short tables.
 - **Honest numbers.** An answer says what was left out, capped or still incomplete. Somebody who came on two days is one visitor, not two.
@@ -56,6 +58,25 @@ The sites and their traffic are made up. The pages are real, and work without Ja
   <img src="docs/images/map-light.webp" alt="A world map with the visitors of one site by country, beside a list of the ten largest with their conversion rate">
 </picture>
 </p>
+
+<details>
+<summary><b>Investigate a crash and inspect a live rollout</b></summary>
+
+[Errors](docs/errors.md) shows the original TypeScript location, the cause chain, recent interactions and the version of the physics model in use.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/errors-dark.webp">
+  <img src="docs/images/errors-light.webp" alt="Error details with the original location, replay and feature flag outcomes">
+</picture>
+
+In [Flags](docs/flags.md), test who receives the change, compare saved versions and restore the previous rollout if needed.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/flags-dark.webp">
+  <img src="docs/images/flags-light.webp" alt="Physics flag with targeting rules, exposure counts and the test panel">
+</picture>
+
+</details>
 
 **On a phone** it is the same page.
 
@@ -112,6 +133,16 @@ docker compose exec bloodhog bloodhog sites-write create my-app --preset saas --
 
 To receive events from the internet, put a proxy with TLS in front: [docs/self-hosting.md](docs/self-hosting.md) has examples, the steps for Coolify, backups and upgrades.
 
+### Try a rollout and a crash locally
+
+From a source checkout with Blood 0.0.28, Clang, Bash and curl, run [examples/live/run.sh](examples/live/run.sh). Open the printed address in a private browser window and use the temporary sign-in. This starts Bloodhog and a separate [Blood service](examples/live/main.blood) on loopback, with an empty database and a development flag. It ignores your saved CLI settings.
+
+1. Open **Flags**, switch on `fast-save` and confirm. The example shows independent decisions for the browser and the running server.
+2. Optionally check the replay box. Click **Try save** and open **Errors**. Select the error to see the stack and any recorded context.
+3. Switch the flag off. Saving now succeeds. To target just the server, edit the rule to `user=save-service` and turn it on again.
+
+Close the private window and press Ctrl-C in the terminal to stop both services and delete the demo database. See [live updates](docs/flags.md) and [error tracking](docs/errors.md) to connect your own applications.
+
 ## Send events
 
 From a website:
@@ -164,6 +195,8 @@ Then ask: *Which of my sites grew this week, and where did the visitors come fro
 
 `bloodhog mcp` serves clients that only speak over stdin. `bloodhog query --help` shows the same reports on the command line, and `GET /api/v1/ops` lists the operations of the REST API with their arguments.
 
+An agent can inspect `issues`, open a `trace` and check `sourcemaps`. Use `flags` with a synthetic test context to predict a player's result. Grant `issues:write`, `sourcemaps:write` or `flags:write` explicitly to let an agent make the corresponding changes. A flag change can affect running clients immediately.
+
 Event names, addresses and error messages were written by strangers. Give an agent that can also act elsewhere a token that only reads.
 
 ## Email
@@ -176,8 +209,9 @@ Optional. Without it everything else works, and you pass passwords on yourself. 
 | A link for a new password, and a notice after each change | Whoever asks on the sign-in page |
 | A summary of the week, on Monday morning | Whoever turns it on under **Settings, Your account** |
 | An alert when a site stops sending events, and when it is back | Whoever turns it on there |
+| [Production error counts](docs/errors.md#production-error-alerts) on regressions or a spike | Whoever turns on **Error alerts** there |
 
-Mails go through [Nightmail](https://nightmail.dev), an email API. **It is an outside service: it sees the addresses and the texts of these mails.** That includes the links, and the names of your sites with their weekly totals and sources. Nothing else about your visitors is sent.
+Mails go through [Nightmail](https://nightmail.dev), an email API. **It is an outside service: it sees the addresses and the texts of these mails.** That includes the links, and the names of your sites with their weekly totals and sources. Error alerts share aggregate counts and a time window. Issue text, traces and replays stay on your instance.
 
 1. Create an account at <https://nightmail.dev>.
 2. Under **Domains**, add your domain and publish the DNS records it shows. Wait until it says that the domain is verified. Nightmail lets go of a domain whose records are not there after 72 hours; add it again then.
@@ -206,16 +240,17 @@ What is missing or limited:
 
 | | |
 |---|---|
-| Feature flags | None. SDKs that ask get no flags |
-| Session replay, surveys, heatmaps | None. Replay data is accepted and thrown away |
+| Feature flags | Evaluated on request from supplied facts. Live updates require a watcher. There are no scheduled rollouts |
+| Error replay | Opt-in, up to 24 coarse actions in the minute before an error. No video or DOM capture. Full PostHog session recordings are discarded |
+| Surveys and heatmaps | None |
 | SQL | None |
 | Countries | No regions, no cities. The table is wrong for a few addresses in a hundred and as old as your release. A header of your CDN wins if you name one. Events from before you had it stay without a country |
 | Compare | Eight sites at once. The overview takes all of them |
 | Email | Through one service, [Nightmail](#email), or none |
 | Tested SDKs | posthog-js and posthog-node. Others speak the same protocol but were not tried |
-| Tested browsers | The script in Chrome and WebKit, the web pages in Chrome |
+| Tested browsers | The counter and its flag client in Chrome, Firefox and WebKit, the dashboard in Chrome |
 | MCP sign-in | A token. No OAuth, so clients that insist on it cannot connect |
-| Size | One server, one copy. Measured on a laptop: 5 million events take about 105 MB, and a report over them well under a second. We expect it to stay comfortable to about 25 million events on a small server, but have not measured that |
+| Size | One server, one copy. A [local load test](docs/DESIGN.md#mixed-errors-and-flag-workload) counted 25 million synthetic events, including 1.25 million exceptions, while 1,000 subscribers watched flag changes. Size your server for your own data |
 
 ## Develop
 
@@ -225,7 +260,12 @@ You need the Blood release named in `workspace.blood`, Clang, LLD, Node 22.13 or
 scripts/check.sh                        # types, lint and tests
 scripts/e2e.sh                          # the built program, driven by real SDKs, MCP clients and a browser
 scripts/ui.sh                           # its web pages in Chrome
+node --test tests/e2e/blood-clients.mjs # build both standalone guides with BLOODHOG_BIN set and Blood packages fetched
+node --test tests/e2e/live-example.mjs  # run the example with BLOODHOG_BIN and BLOODHOG_DEMO_BIN set to the two programs
+node --test tests/e2e/posthog-live.mjs  # optional, set BLOODHOG_BIN and POSTHOG_JS (posthog-js/dist/array.js)
+node scripts/bench-errors-flags.mjs     # synthetic load test with BLOODHOG_BIN set to an absolute path
 node tests/ui/readme-shots.mjs           # the pictures above again, with BLOODHOG_BIN set to a built program
+node tests/ui/feature-shots.mjs          # the pictures for the errors and flags guides
 scripts/build.sh out                    # what a release holds
 node scripts/build-geo.mjs              # fetches the newest table of countries, which then belongs into a commit
 deploy/smoke.sh program out/bloodhog    # start, first login, hand-over, kill, backup, restore

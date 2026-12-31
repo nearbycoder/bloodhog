@@ -257,6 +257,7 @@ priv fn no_edit() -> SiteEdit {
 pub enum FlagAction {
     Set
     Delete
+    Restore
 }
 
 @derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
@@ -270,20 +271,29 @@ pub struct FlagsWriteArgs {
     @cli.Command(delimiter: ",")
     pub sites: Vec<str>
     pub env: Env = .Prod
+    @cli.Command(negatable: true, negate: "--disabled", help: "Turn the flag on", negate_help: "Turn the flag off")
     pub enabled: Option<bool> = .None
-    /// Percent of actors, 0 to 100
+    /// Percent of actors, 0 to 100. A new flag stays off until explicitly enabled
     pub rollout: Option<u32> = .None
     /// Replaces the list. Shares that add up to 100, such as control=50,blue=50
     @cli.Command(delimiter: ",")
     pub variants: Vec<str> = []
     /// Replaces the list. Who can get it, same conditions as in query
     pub where: Vec<str> = []
-    /// Settings to empty: variants or where
+    /// JSON text for clients when the flag is on. Public, never put a secret here
+    pub payload: Option<str> = .None
+    /// Optional version guard for a single site. 0 requires a new flag
+    pub version: Option<u32> = .None
+    /// For restore only. Publish this saved version as a new revision after confirmation
+    pub from_version: Option<u32> = .None
+    /// Settings to empty: variants, where or payload
     @cli.Command(delimiter: ",")
     pub clear: Vec<str> = []
     /// person, device, or group:TYPE to give a whole group the same variant
     pub actor: Option<str> = .None
-    /// Token from the preview. Needed for delete, or when more than one site changes
+    /// Show a preview and ask for confirmation even for one site
+    pub review: bool = false
+    /// Token from the preview. Needed for delete, restore, review or a change across sites
     pub confirm: Option<str> = .None
 }
 
@@ -302,11 +312,12 @@ pub struct FlagEdit {
     pub variants: Option<Vec<Variant>>
     pub where: Option<Vec<Filter>>
     pub actor: Option<Actor>
+    pub payload: Option<str> = .None
 }
 
 /// Letters, digits, `_`, `-` and `.`, at most 100 bytes.
 pub fn is_flag_name(s: str) -> bool {
-    if s.is_empty() || s.len() > 100 { return false }
+    if s.is_empty() || s.len() > 100 || s == "__proto__" || s == "constructor" || s == "prototype" { return false }
     for i in 0..s.len() {
         let b = s.byte(i)
         let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
@@ -317,6 +328,7 @@ pub fn is_flag_name(s: str) -> bool {
 
 priv fn parse_variants(list: Vec<str>) -> Vec<Variant> fails { Error } {
     let help = "send NAME=PERCENT with shares that add up to 100, such as control=50 and blue=50"
+    if list.len() > 20 { fail Error.bad("too many variants", "use at most 20 variants") }
     let out: Vec<Variant> = []
     let sum: u64 = 0
     for text in list {
@@ -325,6 +337,7 @@ priv fn parse_variants(list: Vec<str>) -> Vec<Variant> fails { Error } {
         if parts.len() != 2 || !is_flag_name(parts[0].trim()) { fail bad }
         let share: Option<u32> = try std.num.parse_u32(parts[1].trim())
         let .Some(percent) = share else { fail bad }
+        if parts[0].trim() == "true" || parts[0].trim() == "false" { fail Error.bad("true and false are boolean outcomes", "choose a different variant name") }
         if out.any({ v => v.name == parts[0].trim() }) { fail Error.bad("the variant ${parts[0].trim()} is there twice", help) }
         sum += percent.to_u64()
         out.push(Variant { name: parts[0].trim(), percent })
@@ -339,20 +352,41 @@ pub fn FlagsWriteArgs.check(a: FlagsWriteArgs) -> FlagEdit fails { Error } {
     if a.rollout is .Some(n) && n > 100 { fail Error.bad("rollout is $n", "send a percentage from 0 to 100") }
     let edit = FlagEdit { sites: parse_site_refs(a.sites)?, enabled: a.enabled, rollout: a.rollout, variants: .None, where: .None, actor: .None }
     if !a.variants.is_empty() { edit.variants = .Some(parse_variants(a.variants)?) }
-    if !a.where.is_empty() { edit.where = .Some(parse_filters(a.where)?) }
-    check_clear(a.clear, ["variants", "where"])?
+    if !a.where.is_empty() { edit.where = .Some(flag_rules(a.where)?) }
+    if a.version.is_some() && (edit.sites.len() != 1 || !(edit.sites[0] is .Slug(_))) {
+        fail Error.bad("version applies to a single flag", "name one site or leave out version")
+    }
+    if a.payload is .Some(raw) {
+        let value = raw.trim()
+        if value.len() > MAX_FLAG_PAYLOAD { fail Error.bad("the payload is too large", "send at most $MAX_FLAG_PAYLOAD bytes of JSON") }
+        if (try Value.from_json(value)).is_err() { fail Error.bad("the payload is not JSON", "send a JSON value, or clear payload") }
+        edit.payload = .Some(value)
+    }
+    check_clear(a.clear, ["variants", "where", "payload"])?
     for name in a.clear {
-        let both = if name == "variants" { edit.variants is .Some(_) } else { edit.where is .Some(_) }
+        let both = match name { "variants" => edit.variants.is_some(), "where" => edit.where.is_some(), _ => edit.payload.is_some() }
         if both { fail Error.bad("$name is both set and cleared", "send $name, or name it in clear") }
-        if name == "variants" { edit.variants = .Some([]) } else { edit.where = .Some([]) }
+        if name == "variants" { edit.variants = .Some([]) } else if name == "where" { edit.where = .Some([]) } else { edit.payload = .Some("") }
     }
     if a.actor is .Some(text) {
         let actor = Actor.parse(text)?
         if actor is .Session { fail Error.bad("a flag cannot change with every session", "send person, device or group:TYPE") }
         edit.actor = .Some(actor)
     }
-    let changes = edit.enabled is .Some(_) || edit.rollout is .Some(_) || edit.variants is .Some(_) || edit.where is .Some(_) || edit.actor is .Some(_)
+    if edit.where is .Some(rules) { check_flag_groups(edit.actor ?? .Person, rules)? }
+    let changes = edit.enabled is .Some(_) || edit.rollout is .Some(_) || edit.variants is .Some(_) || edit.where is .Some(_) || edit.actor is .Some(_) || edit.payload.is_some()
+    if a.action is .Restore {
+        if edit.sites.len() != 1 || !(edit.sites[0] is .Slug(_)) {
+            fail Error.bad("restore applies to a single flag", "name one literal site id")
+        }
+        if (a.from_version ?? 0) == 0 || a.version == .Some(0) {
+            fail Error.bad("restore needs a previous version", "use flags with history, then send its version number as from_version")
+        }
+        if changes { fail Error.bad("restore takes no new settings", "choose a saved version, or edit with action set") }
+    } else if a.from_version.is_some() {
+        fail Error.bad("from_version is only for restore", "use action restore or leave out from_version")
+    }
     if a.action is .Delete && changes { fail Error.bad("delete takes no settings", "send only flag, sites, env and confirm, or use action set") }
-    if a.action is .Set && !changes { fail Error.bad("set changes nothing", "send at least one of enabled, rollout, variants, where, actor or clear") }
+    if a.action is .Set && !changes { fail Error.bad("set changes nothing", "send at least one of enabled, rollout, variants, where, actor, payload or clear") }
     edit
 }

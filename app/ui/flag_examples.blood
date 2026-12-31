@@ -1,0 +1,161 @@
+/// Examples use the configured property names with made-up values. A real test request is never copied into a snippet.
+namespace ui
+
+priv fn sample_props(keys: Vec<str>) -> str {
+    let fields: Vec<str> = []
+    for key in keys {
+        let value = match key { "country" => "\"US\"", "plan" => "\"pro\"", "level" | "size" => "5", _ => "\"example\"" }
+        fields.push("${std.json.encode(key)}: $value")
+    }
+    "{${std.text.join(fields, ", ")}}"
+}
+
+priv fn sample_person(x: core.FlagInfo) -> Vec<str> {
+    let person: Vec<str> = []
+    for r in x.where {
+        if r.how is .Absent { continue }
+        match r.field {
+            .Prop(k) | .Person(k) => if !person.contains(k) { person.push(k.clone()) },
+            .Column(c) => if !(c is .User | .Site) && !person.contains(c.name()) { person.push(c.name()) },
+            _ => {},
+        }
+    }
+    person
+}
+
+priv fn sample_groups(x: core.FlagInfo) -> Vec<str> {
+    let groups: Vec<str> = []
+    if x.actor is .Group(g) { groups.push(g.clone()) }
+    for r in x.where {
+        if r.how is .Absent { continue }
+        if r.field is .Group(g) | .GroupProp { kind: g, .. } && !groups.contains(g) { groups.push(g.clone()) }
+    }
+    groups
+}
+
+priv fn sample_group_props(x: core.FlagInfo, groups: Vec<str>) -> Vec<str> {
+    let props: Vec<str> = []
+    for g in groups {
+        let keys: Vec<str> = []
+        for r in x.where {
+            if r.how is .Absent { continue }
+            if r.field is .GroupProp { kind, name } && kind == g && !keys.contains(name) { keys.push(name.clone()) }
+        }
+        if !keys.is_empty() { props.push("${std.json.encode(g)}: ${sample_props(keys)}") }
+    }
+    props
+}
+
+priv fn flag_example(x: core.FlagInfo, public_key: str = "", views_only: bool = false) -> str {
+    let fields: Vec<str> = []
+    if !public_key.is_empty() {
+        fields.push("\"token\": ${std.json.encode(public_key)}")
+        fields.push("\"flag_keys\": [${std.json.encode(x.name)}]")
+    }
+    if views_only { return "{\n  ${std.text.join(fields, ",\n  ")}\n}" }
+    fields.push("\"distinct_id\": \"demo-1\"")
+    if x.actor is .Device { fields.push("\"device_id\": \"device-1\"") }
+    let groups = sample_groups(x)
+    let person = sample_person(x)
+    if !person.is_empty() { fields.push("\"person_properties\": ${sample_props(person)}") }
+    if !groups.is_empty() {
+        let ids = ["${std.json.encode(g)}: \"team-1\"" for g in groups]
+        fields.push("\"groups\": {${std.text.join(ids, ", ")}}")
+        let props = sample_group_props(x, groups)
+        if !props.is_empty() { fields.push("\"group_properties\": {${std.text.join(props, ", ")}}") }
+    }
+    "{\n  ${std.text.join(fields, ",\n  ")}\n}"
+}
+
+priv fn flag_install(mut v: web.View<()>, p: FlagDetail) {
+    let x = p.flag
+    let key = std.json.encode(x.name)
+    let site = "/sites/${x.site}/settings"
+    panel(mut v, "Use this flag", "flag-panel flag-use") { v =>
+        let values = if x.variants.is_empty() { "true or false" } else { "a variant name or false" }
+        say(mut v, "p", "hint", "Expect $values. Anyone with a public key can evaluate flags. Enforce permissions on your server.")
+        flag_connections(mut v, p)
+        if p.key.is_empty() {
+            v.p { v => v.text("This environment needs a public key. "); v.link("$site#keys") { v => v.text("Open keys") } }
+            return
+        }
+        let origin = if p.origin.is_empty() { "https://stats.example.com" } else { p.origin.clone() }
+        let groups = x.actor is .Group(_) || x.where.any({ r => r.field is .Group(_) | .GroupProp { .. } })
+        if !(p.mode is .Views) { flag_counter(mut v, p, origin) }
+        v.el("details", class: "twin") { v =>
+            v.el("summary") { v => v.text("Watch on a running server") }
+            let sample = if p.mode is .Views { "{}" } else { flag_example(x) }
+            let url = origin.replace("'", "'\\''")
+            let token = p.key.replace("'", "'\\''")
+            let flag = x.name.replace("'", "'\\''")
+            let cmd = "BLOODHOG_URL='$url' BLOODHOG_KEY='$token' \\\n  bloodhog --json flags-watch '$flag' --context - <<'CONTEXT'\n$sample\nCONTEXT"
+            copyable(mut v, cmd, "Watch on a server")
+            say(mut v, "p", "hint", "Run with the bloodhog CLI. Each line gives the current decision for this context. Replace the sample values with your own. Use --once for a single check.")
+            say(mut v, "p", "hint", "Use a trusted loopback proxy for production TLS. Return to a safe default if the watcher stops.")
+        }
+        v.el("details", class: "twin") { v =>
+            v.el("summary") { v => v.text("With posthog-js") }
+            let extra = if x.payload.is_empty() { "" } else { "\n  const payload = value === false ? null : posthog.getFeatureFlagPayload($key)" }
+            let init = posthog_text(origin, p.key, p.mode)
+            let read = "posthog.onFeatureFlags((_keys, _values, status) => {\n  const value = status?.errorsLoading ? false : posthog.getFeatureFlag($key) ?? false$extra\n})"
+            copyable(mut v, "$init\n$read", "PostHog JavaScript")
+            if groups || !x.where.is_empty() { say(mut v, "p", "hint", "Include the targeting properties in your SDK request. Only values in that request are available to the evaluator.") }
+            v.h3 { v => v.text("Live changes with posthog-js") }
+            say(mut v, "p", "hint", "Keep posthog.init. Replace the callback above with this module code. It updates an initially hidden element with the ID ${x.name}. Share one live connection across flags and call stop() on teardown.")
+            copyable(mut v, live_posthog(origin, p.key, key), "Live PostHog updates")
+        }
+        v.el("details", class: "twin") { v =>
+            v.el("summary") { v => v.text("Over HTTP") }
+            let url = "$origin/flags/?v=2".replace("'", "'\\''")
+            let data = flag_example(x, p.key, p.mode is .Views)
+            let cmd = "curl '$url' -H 'Content-Type: application/json' -d '${data.replace("'", "'\\''")}'"
+            copyable(mut v, cmd, "HTTP evaluation")
+            say(mut v, "p", "hint", "A lookup over HTTP does not count as an exposure.")
+        }
+    }
+}
+
+/// A running app can receive a switch, then a variant or a deletion without changing its code.
+priv fn show_flag_js(key: str) -> str {
+    "  const el = document.getElementById($key)\n  if (!el) return\n  el.hidden = value === false\n  if (typeof value === 'string') el.dataset.variant = value\n  else delete el.dataset.variant"
+}
+
+priv fn live_posthog(origin: str, token: str, key: str) -> str {
+    let module = std.json.encode("$origin/flags.js")
+    let client = "const { createFlagClient } = await import($module)\nconst live = createFlagClient(${std.json.encode(origin)}, ${std.json.encode(token)})"
+    let show = "function render(value, payload) {\n${show_flag_js(key)}\n}"
+    let read = "let online = false\nconst unsubscribe = posthog.onFeatureFlags((_keys, _values, status) => {\n  if (!online || status?.errorsLoading) return render(false, null)\n  const value = posthog.getFeatureFlag($key) ?? false\n  render(value, value === false ? null : posthog.getFeatureFlagPayload($key))\n})"
+    let watch = "live.onRevision(revision => {\n  online = !!revision\n  if (online) posthog.reloadFeatureFlags()\n  else render(false, null)\n})"
+    "$client\n$show\n$read\n$watch\nfunction stop() { unsubscribe(); live.close() }"
+}
+
+/// Calling watchFlag and flag with the same facts must put a player in the same rollout.
+priv fn flag_counter(mut v: web.View<()>, p: FlagDetail, origin: str) {
+    let x = p.flag
+    let key = std.json.encode(x.name)
+    let person = sample_person(x)
+    let groups = sample_groups(x)
+    let props = sample_group_props(x, groups)
+    let setup = std.text.join(["window.bloodhog.group(${std.json.encode(g)}, \"team-1\")\n" for g in groups], "")
+    let args = if person.is_empty() && props.is_empty() { "" } else { ", ${sample_props(person)}" }
+    if !props.is_empty() { args.push(", {${std.text.join(props, ", ")}}") }
+    args = args.replace("<", "\\u003c")
+    v.h3 { v => v.text("Live browser updates") }
+    v.p(class: "hint") { v =>
+        v.text("Give the element the ID ${x.name} and hide it initially. Run this after the counter loads.")
+        if !groups.is_empty() || !person.is_empty() { v.text(" Replace the sample values with your own.") }
+    }
+    let watch = "${setup}const stop = window.bloodhog.watchFlag($key, (value, payload) => {\n${show_flag_js(key)}\n}$args)"
+    copyable(mut v, watch, "Watch this flag")
+    say(mut v, "p", "hint", "The callback runs on the first result and whenever the value or payload changes. Call stop() when you leave the screen.")
+    v.el("details", class: "twin") { v =>
+        v.el("summary") { v => v.text("Check once in the browser") }
+        copyable(mut v, "${setup}const value = await window.bloodhog?.flag?.($key$args) ?? false", "Check this flag")
+        say(mut v, "p", "hint", "This returns the current value without subscribing to later changes. Both examples report exposures when permitted.")
+    }
+    v.el("details", class: "twin") { v =>
+        v.el("summary") { v => v.text("Install the counter for ${env_name(p.env)}") }
+        say(mut v, "p", "hint", "If the page has no counter yet, put this before </head>.")
+        copyable(mut v, core.tracker_tag(origin, p.key), "Script tag")
+    }
+}

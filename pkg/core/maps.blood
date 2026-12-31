@@ -1,0 +1,103 @@
+/// Source maps are release artifacts. Scope them by physical dataset and exact generated file.
+/// The lookup path is derived from an already sanitized stack frame. It never opens a URL.
+namespace core
+
+@derive(Copy, Eq, Show, std.Json, std.JsonSchema, cli.Value)
+@std.Json(rename_all: "snake_case")
+pub enum SourceAction { Upload, Delete }
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SourcemapsArgs {
+    /// Site ID
+    @cli.Command(positional: true)
+    pub site: str
+    pub env: Env = .Prod
+    /// Exact build identifier, or omit to list all releases
+    pub release: str = ""
+    pub limit: u64 = 50
+    pub cursor: Option<str> = .None
+}
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct SourcemapsWriteArgs {
+    @cli.Command(positional: true)
+    pub action: SourceAction
+    /// Site ID
+    @cli.Command(positional: true)
+    pub site: str
+    pub env: Env = .Prod
+    /// Exact release sent by this build
+    pub release: str
+    /// Generated asset URL, path or file name as shown in the stack, without a query
+    pub file: str
+    /// Version 3 JSON as a string, stripped of source content. In the CLI pass a local .map path
+    pub map: Option<str> = .None
+    /// Return the token from the preview to delete one map
+    pub confirm: Option<str> = .None
+}
+
+/// Limit storage independently for each environment, even if the builds are a CI loop.
+pub const SOURCE_MAP_FILES: u64 = 512
+pub const SOURCE_MAP_TOTAL: u64 = 134_217_728
+
+@derive(Eq, Show, std.Json)
+pub struct MapInfo {
+    pub file: str
+    pub release: str
+    pub bytes: u64
+    pub added: i64
+    pub digest: str
+}
+
+@derive(Eq, Show)
+pub struct MapList {
+    pub rows: Vec<MapInfo> = []
+    pub total: u64 = 0
+    pub skipped: u64 = 0
+    pub next: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct MapChange {
+    pub info: MapInfo
+    pub done: bool = false
+    pub token: str = ""
+}
+
+/// Path-only registrations work with more than one CDN. A registered full URL wins.
+pub fn asset_path(file: str) -> str {
+    if file.starts_with("http://") || file.starts_with("https://") {
+        let start: u64 = if file.starts_with("https://") { 8 } else { 7 }
+        if (try file.find_from("/", start)) is .Ok(i) { return file[i..].clone() }
+    }
+    file.clone()
+}
+
+pub fn SourcemapsWriteArgs.check(a: SourcemapsWriteArgs) fails { Error } {
+    let _ = one_site(a.site)?
+    if a.release.is_empty() || a.release.len() > 100 || a.release != trace_release(a.release) {
+        fail Error.bad("invalid release", "use the build label from the error, up to 100 bytes")
+    }
+    let f = a.file
+    let remote = f.starts_with("https://") || f.starts_with("http://")
+    if f.is_empty() || f.len() > 384 || f != one_line(f) || f.ends_with("/") || f.starts_with("//") || f.contains("\\") ||
+        f.contains("?") || f.contains("#") || f.contains("..") || f.contains("@") || (remote && f == asset_path(f)) ||
+        (if remote { trace_file(f) } else { trace_asset_path(f) }) != f {
+        fail Error.bad("invalid generated file", "use a public asset path like /assets/game.js or its complete URL without parameters")
+    }
+    match a.action {
+        .Upload => {
+            if a.map.is_none() { fail Error.bad("no source map was given", "send a v3 map, or use --map FILE with the CLI") }
+            if a.confirm.is_some() { fail Error.bad("upload does not use confirm", "omit confirm") }
+        },
+        .Delete => if a.map.is_some() { fail Error.bad("delete does not take a map", "omit map") },
+    }
+}
+
+pub fn SourcemapsArgs.check(a: SourcemapsArgs) fails { Error } {
+    let _ = one_site(a.site)?
+    if a.release.len() > 100 { fail Error.bad("invalid release", "choose a release from the list") }
+    if a.limit == 0 || a.limit > 100 { fail Error.bad("invalid source map page size", "choose from 1 to 100") }
+}

@@ -1,0 +1,119 @@
+/// The SDK may send much more than a stack: source context, locals, request headers, replay data.
+/// Keep only the known diagnostics. The replay gate needs the dataset and privacy after routing.
+namespace wire
+
+@derive(Eq, Show)
+priv struct ErrorCapture {
+    fields: core.TraceSource = core.TraceSource {}
+    key: str = ""
+    replay: Vec<core.ReplayStep> = []
+    flags: Vec<(str, str)> = []
+}
+
+/// Accept plain fields on a native exception as well as PostHog properties. Consume these before
+/// the generic property parser so it cannot retain the unfiltered input under another copy of a key.
+priv fn read_detail(mut e: ErrorCapture, name: str, v: std.json.Cursor) -> bool fails { std.json.Bad } {
+    // Ignore the protected projection even if a client supplies it before the real properties.
+    if name == core.P_ERROR_FLAGS { return true }
+    if name.starts_with(core.FEATURE_PREFIX) {
+        if name.len() <= core.FEATURE_PREFIX.len() + 100 && e.flags.len() < core.TRACE_FLAGS &&
+            (v.kind()? is .Str | .Bool) && v.raw()?.len() <= 602 {
+            let key = name[core.FEATURE_PREFIX.len()..].clone()
+            if !is_secret_name(key) { let _ = core.trace_flag_add(mut e.flags, key, core.Value.from_cursor(v)?) }
+        }
+        return true
+    }
+    if name == core.P_ERROR_KEY {
+        if e.key.is_empty() && v.kind()? is .Str {
+            let key = core.one_line(v.as_str()?.trim())
+            if key.len() <= 100 { e.key = key }
+        }
+        return true
+    }
+    if name == core.P_ERROR_REPLAY {
+        if e.replay.is_empty() && v.kind()? is .Array && v.raw()?.len() <= 1_536 { e.replay = core.replay_steps(core.Value.from_cursor(v)?) }
+        return true
+    }
+    let known = name == "type" || name == "message" || name == "handled"
+    for key in core.TRACE_PROPS { if key == name { known = true; break } }
+    if !known { return false }
+    e.fields.read(name, core.Value.from_cursor(v)?)
+    true
+}
+
+/// A client may name its own grouping key. Derive the rest from the nearest frames. The normalized
+/// list on disk works with the same readers as the old one, but carries no arbitrary nested fields.
+priv fn mark_failure(capture: ErrorCapture, mode: core.IdMode, mut e: core.Event, mut seen: Tally) {
+    let list = capture.fields.clone().finish()
+    let first = list[0]
+    let stack = !capture.fields.errors.is_empty() || !first.frames.is_empty() || first.handled.is_some() || first.truncated
+    let replay = !capture.replay.is_empty() && core.may_replay(mode, e.source, e.privacy)
+    let flags = !capture.flags.is_empty() && core.may_trace_flags(mode, e.source, e.privacy, e.trusted)
+    let room = 3u64 + (if stack { 1 } else { 0 }) + (if replay { 1 } else { 0 }) + (if flags { 1 + capture.flags.len() } else { 0 })
+    if e.props.len() > core.MAX_PROPS - room {
+        e.props.truncate(core.MAX_PROPS - room)
+        seen.add(.TooManyProps)
+    }
+    if list.any({ item => item.truncated }) { seen.add(.TextCut) }
+    let key = if capture.key.is_empty() { failure_key(first) } else { custom_key(capture.key, mut seen) }
+    put(mut e.props, core.P_ERROR_KEY, .Str(key))
+    put(mut e.props, core.P_ERROR_TYPE, .Str(first.kind.clone()))
+    put(mut e.props, core.P_ERROR_MESSAGE, .Str(first.message.clone()))
+    if stack { put(mut e.props, core.P_ERROR_LIST, stack_json(list)) }
+    if replay { put(mut e.props, core.P_ERROR_REPLAY, core.replay_json(capture.replay)) }
+    if flags {
+        let decisions = capture.flags.clone()
+        decisions.sort_by { x, y => x.0.cmp(y.0) }
+        for (name, text) in decisions {
+            e.props.push(core.Prop { key: "${core.FEATURE_PREFIX}$name", value: core.trace_flag_value(text) })
+        }
+        e.props.push(core.Prop { key: core.P_ERROR_FLAGS, value: core.trace_flags_json(decisions) })
+    }
+    e.release = core.trace_release(e.release)
+}
+
+/// A grouping key is visible even without access to individual events. Keep ordinary literal ids,
+/// including build hashes, and group sensitive ones by a digest instead of displaying the input.
+priv fn custom_key(key: str, mut seen: Tally) -> str {
+    let fingerprint = core.trace_fingerprint(key)
+    if fingerprint != key { seen.add(.SecretRemoved) }
+    fingerprint
+}
+
+/// The names match the PostHog shape. SDK frames run from the outermost call to the crash.
+priv fn stack_json(list: Vec<core.TraceError>) -> core.Value {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..list.len() {
+        let e = list[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"type\":")
+        std.json.push_str(mut out, e.kind)
+        out.push_str(",\"value\":")
+        std.json.push_str(mut out, e.message)
+        if e.handled is .Some(b) { out.push_str(",\"mechanism\":{\"handled\":$b}") }
+        if e.truncated { out.push_str(",\"truncated\":true") }
+        if !e.frames.is_empty() {
+            out.push_str(",\"stacktrace\":{\"type\":\"raw\",\"frames\":[")
+            for j in 0..e.frames.len() {
+                if j > 0 { out.push_byte(',') }
+                let f = e.frames[e.frames.len() - 1 - j]
+                out.push_str("{\"filename\":")
+                std.json.push_str(mut out, f.file)
+                if !f.asset_id.is_empty() {
+                    out.push_str(",\"bh_asset\":")
+                    std.json.push_str(mut out, f.asset_id)
+                }
+                out.push_str(",\"function\":")
+                std.json.push_str(mut out, f.function)
+                if f.line != 0 { out.push_str(",\"lineno\":${f.line}") }
+                if f.column != 0 { out.push_str(",\"colno\":${f.column}") }
+                out.push_str(",\"in_app\":${f.in_app}}")
+            }
+            out.push_str("]}")
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    .Json(out.into_str_lossy())
+}

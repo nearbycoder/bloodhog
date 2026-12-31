@@ -1,0 +1,99 @@
+/// Only writes and explicit history requests touch these keys. The active definition stays in
+/// feature. No user identity, audit metadata, exposure or test input is part of a revision.
+namespace store
+
+@derive(std.Json)
+priv struct SavedFlag {
+    id: i64
+    version: u32
+    updated: i64
+    enabled: bool
+    rollout: u32
+    variants: str
+    rules: str
+    actor: str
+    payload: str
+}
+
+/// Flag names contain neither ':' nor ';'. Fixed-width numbers sort in version order on meta.k.
+priv fn history_key(d: u32, name: str, version: u32) -> str {
+    let n = "$version"
+    "flag:$d:h:$name:${"0".repeat(10 - n.len())}$n"
+}
+
+priv fn history_range(d: u32, name: str) -> Vec<bsqlite.OwnedVal> {
+    [text("flag:$d:h:$name:"), text("flag:$d:h:$name;")]
+}
+
+/// Save the exact settings being superseded, before changing either the live row or its payload.
+/// The next number is one greater even after a restore, so expiry needs just one key lookup.
+priv fn archive_flag(mut c: Conn, d: u32, name: str, row: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs } fails { core.Error } {
+    let saved = SavedFlag {
+        enabled: as_int(row[0]) != 0, rollout: as_u32(row[1]), variants: as_text(row[2]),
+        rules: as_text(row[3]), actor: as_text(row[4]), version: as_u32(row[5]), updated: as_int(row[6]), id: as_int(row[7]),
+        payload: std.text.from_utf8_lossy(meta_get(mut c, "flag:$d:p:$name")? ?? []),
+    }
+    let key = history_key(d, name, saved.version)
+    let _ = conn_run(mut c, "INSERT INTO meta(k,v) VALUES(?,?)", [text(key), blob(std.bytes.of_str(std.json.encode(saved)))])?
+    if saved.version.to_u64() > core.MAX_FLAG_HISTORY {
+        let oldest = saved.version - core.MAX_FLAG_HISTORY.to_u32()
+        let _ = conn_run(mut c, "DELETE FROM meta WHERE k=?", [text(history_key(d, name, oldest))])?
+    }
+}
+
+priv fn history_flag(d: u32, name: str, key: str, bytes: [u8]) -> Flag fails { core.Error } {
+    let f = std.json.decode_bytes<SavedFlag>(bytes) catch { _ => fail damaged("flag history") }
+    if f.version == 0 || key != history_key(d, name, f.version) || f.rollout > 100 { fail damaged("flag history") }
+    Flag {
+        dataset: d, name: name.clone(), id: f.id, enabled: f.enabled, rollout: f.rollout, version: f.version, updated: f.updated,
+        actor: core.Actor.parse(f.actor)?, variants: read_variants(f.variants)?,
+        where: [core.Filter.parse(x)? for x in f.rules.split("\n") if !x.is_empty()], payload: f.payload,
+    }
+}
+
+priv fn prior_flag(mut c: Conn, d: u32, name: str, version: u32) -> Flag needs { std.sys.Fs } fails { core.Error } {
+    let key = history_key(d, name, version)
+    let .Some(bytes) = meta_get(mut c, key)? else {
+        fail core.Error.new(.NotFound, "no saved version $version of $name", "read this flag with history to see which versions are available")
+    }
+    history_flag(d, name, key, bytes)?
+}
+
+/// Pin one read snapshot across the active row, its payload and the per-key history. In particular
+/// a simultaneous commit can never show the current version twice, or give it the wrong payload.
+pub fn Store.flag_history(s: view Store, d: u32, name: str) -> Vec<Flag> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    read<Vec<Flag>, core.Error>(s) { mut c =>
+        let _ = conn_run(mut c, "BEGIN", [])?
+        errdefer roll_back(mut c)
+        let out: Vec<Flag> = []
+        if conn_first(mut c, "$FLAG_SELECT WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])? is .Some(live) {
+            out.push(read_flag(mut c, live)?)
+            for r in conn_rows(mut c, "SELECT k,v FROM meta WHERE k>=? AND k<? ORDER BY k DESC LIMIT ${core.MAX_FLAG_HISTORY}", history_range(d, name))? {
+                let f = history_flag(d, name, as_text(r[0]), as_bytes(r[1]))?
+                if f.id != out[0].id || f.version >= out[out.len() - 1].version { fail damaged("flag history") }
+                out.push(f)
+            }
+        }
+        let _ = conn_run(mut c, "COMMIT", [])?
+        out
+    }?
+}
+
+/// Preview and confirmation read exactly one source row. The writer rechecks it before replacing
+/// anything, including when the chosen version is the oldest one and expires on this write.
+pub fn Store.flag_version(s: view Store, d: u32, name: str, version: u32) -> Flag needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    read<Flag, core.Error>(s) { mut c => prior_flag(mut c, d, name, version)? }?
+}
+
+priv struct RestoreFlag { current: u32, source: Flag }
+
+/// A restore is an edit of a live flag. Explicit empty lists and an empty payload clear settings
+/// acquired after the selected version. Nothing in history can create a missing definition.
+pub fn Store.restore_flag(s: view Store, who: str, current: u32, source: Flag, seen: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let edit = core.FlagEdit {
+        sites: [], enabled: .Some(source.enabled), rollout: .Some(source.rollout), variants: .Some(source.variants.clone()),
+        where: .Some(source.where.clone()), actor: .Some(source.actor.clone()), payload: .Some(source.payload.clone()),
+    }
+    let log = log_of(who, "flag.restore", source.name, "dataset ${source.dataset} from version ${source.version} over $current")
+    write_flags(s, log, [source.dataset], source.name, edit, .Some(seen), .Some(RestoreFlag { current, source: source.clone() }))?
+}

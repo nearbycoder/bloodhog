@@ -1,0 +1,53 @@
+namespace server
+
+test "receive budget can hold one maximum chunked request and reserves room for a small request" {
+    assert read_env([("BLOODHOG_BYTES_IN_FLIGHT", "$MIN_RECEIVE_BYTES")])?.bytes_in_flight == MIN_RECEIVE_BYTES
+    assert (try read_env([("BLOODHOG_BYTES_IN_FLIGHT", "${MIN_RECEIVE_BYTES - 1}")])) is .Err(BadConfig { name: "BLOODHOG_BYTES_IN_FLIGHT", .. })
+    provide { std.sys.Random.Live } {
+        provide { Limits.Memory(Config { bytes_in_flight: MIN_RECEIVE_BYTES }) } {
+            assert Limits.book(conn(1), .None, wire.MAX_WIRE_BYTES * 2 + CHUNK_FRAMING, 0)
+            assert !Limits.book(conn(2), .None, FEW_BYTES + 1, 0)
+            assert Limits.book(conn(3), .None, FEW_BYTES, 0)
+            assert !Limits.book(conn(4), .None, 1, 0)
+            assert Limits.book(conn(5), .None, 0, 0)
+        }
+    }
+}
+
+test "receive budget replaces an abandoned partial body and cannot be freed by a stale close" {
+    provide { std.sys.Random.Live } {
+        provide { Limits.Memory(Config { bytes_in_flight: 100 }) } {
+            let old = conn(1)
+            let fresh = http.ConnId { slot: old.slot, gen: old.gen + 1 }
+            assert Limits.book(old, .None, 70, 0) && !Limits.book(conn(2), .None, 31, 0)
+            assert Limits.book(fresh, .None, 90, 10)
+            Limits.unbook(old)
+            Limits.prune(BOOKING_NS + 1)
+            assert !Limits.book(conn(2), .None, 11, BOOKING_NS + 1)
+            Limits.prune(BOOKING_NS + 11)
+            assert Limits.book(conn(2), .None, 100, BOOKING_NS + 11)
+        }
+    }
+}
+
+test "receive budget follows jobs after disconnect, across slot reuse, and past the upload deadline" {
+    provide { std.sys.Random.Live } {
+        provide { Limits.Memory(Config { bytes_in_flight: 100 }) } {
+            let old = conn(1)
+            let fresh = http.ConnId { slot: old.slot, gen: old.gen + 1 }
+            assert Limits.book(old, .None, 90, 0)
+            Limits.submitted(old)
+            Limits.unbook(old)
+            Limits.prune(BOOKING_NS + 1)
+            assert !Limits.book(fresh, .None, 11, BOOKING_NS + 1)
+            assert Limits.book(fresh, .None, 10, BOOKING_NS + 1)
+            Limits.submitted(fresh)
+            Limits.finished(old)
+            Limits.finished(old)
+            assert !Limits.book(conn(2), .None, 91, BOOKING_NS + 1)
+            assert Limits.book(conn(2), .None, 90, BOOKING_NS + 1)
+            Limits.finished(fresh)
+            assert Limits.book(conn(3), .None, 10, BOOKING_NS + 1)
+        }
+    }
+}

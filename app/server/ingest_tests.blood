@@ -4,7 +4,7 @@ namespace server
 test "every registered client path means something to wire" {
     for path in CLIENT_PATHS { assert wire.Route.of(path) is .Some(r) && !(r is .Config { .. } | .Tracker) }
     assert wire.Route.of(TRACKER_PATH) is .Some(.Tracker)
-    for path in LIGHT_PATHS { assert wire.Route.of(path.replace("{key}", "pk")) is .Some(.Config { .. }) }
+    for path in LIGHT_PATHS { assert wire.Route.of(path.replace("{key}", "pk")) is .Some(r) && r is .Config { .. } | .FlagRevision }
 }
 
 test "an accepted event is in the next report, once, whatever way it came" {
@@ -89,19 +89,42 @@ test "an eager address waits, its neighbour and a backend do not" {
     }
 }
 
+test "a flag refresh storm leaves the last request for telemetry without raising the key or address cap" {
+    for by_key in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+            let cfg = if by_key { Config { key_per_sec: 1, key_burst: 10, ..test_config() } } else { Config { ip_per_sec: 1, ip_burst: 10, ..test_config() } }
+            let app = open_app(cfg)?
+            defer App.close(move app)
+            let k = furnish(app)?
+            let requests: Vec<http.TestReq> = []
+            let context = "{\"token\":\"${k.public}\"}"
+            for _ in 0..3 {
+                requests.push(post("/flags/", context))
+                requests.push(post("/decide/", context))
+                requests.push(http.TestReq.get("/flags/revision/?token=${k.public}").host(HOST).header("X-Forwarded-For", "203.0.113.9"))
+            }
+            requests.push(post("/flags/", context))
+            for i in 0..2 { requests.push(post("/i", batch(k.public, i, 1))) }
+            let res = play(app, requests)?
+            assert statuses(res) == [200, 200, 200, 200, 200, 200, 200, 200, 200, 429, 200, 429]
+            assert res[9].header("Retry-After") == .Some("1")
+        }
+    }
+}
+
 test "bodies in flight are capped, and a request that broke off is forgotten" {
     provide { std.sys.Random.Live } {
         provide { Limits.Memory(Config { bytes_in_flight: 100 }) } {
-            assert Limits.book(1, .None, 60, 0)
-            assert !Limits.book(2, .None, 60, 0)
-            assert Limits.book(2, .None, 40, 0)
+            assert Limits.book(conn(1), .None, 60, 0)
+            assert !Limits.book(conn(2), .None, 60, 0)
+            assert Limits.book(conn(2), .None, 40, 0)
             // The next request of connection 1 replaces its booking.
-            assert Limits.book(1, .None, 10, 0) && Limits.book(3, .None, 50, 0) && !Limits.book(4, .None, 1, 0)
-            Limits.unbook(3)
-            assert Limits.book(4, .None, 1, 0)
+            assert Limits.book(conn(1), .None, 10, 0) && Limits.book(conn(3), .None, 50, 0) && !Limits.book(conn(4), .None, 1, 0)
+            Limits.unbook(conn(3))
+            assert Limits.book(conn(4), .None, 1, 0)
             Limits.prune(BOOKING_NS + 1)
             // One body may be larger than the cap when nothing else is on its way.
-            assert Limits.book(5, .None, 1_000, 0) && !Limits.book(6, .None, 1, 0)
+            assert Limits.book(conn(5), .None, 1_000, 0) && !Limits.book(conn(6), .None, 1, 0)
         }
     }
 }
@@ -112,11 +135,11 @@ test "one address never has more bodies on their way than there is room for othe
             let bad = client_ip("203.0.113.1", 1)
             let good = client_ip("203.0.113.2", 1)
             let mine: u64 = 0
-            for conn in 0u32..100 { if Limits.book(conn, bad, 10, 0) { mine += 1 } }
-            assert mine == 5 && Limits.book(200, good, 20, 0) && !Limits.book(100, bad, 10, 0)
+            for slot in 0u32..100 { if Limits.book(conn(slot), bad, 10, 0) { mine += 1 } }
+            assert mine == 5 && Limits.book(conn(200), good, 20, 0) && !Limits.book(conn(100), bad, 10, 0)
             // What ends makes room again, also for that address.
-            for conn in 0u32..100 { Limits.unbook(conn) }
-            assert Limits.book(100, bad, 40, 0) && !Limits.book(101, bad, 1, 0) && Limits.book(201, good, 5, 0)
+            for slot in 0u32..100 { Limits.unbook(conn(slot)) }
+            assert Limits.book(conn(100), bad, 40, 0) && !Limits.book(conn(101), bad, 1, 0) && Limits.book(conn(201), good, 5, 0)
         }
     }
 }
@@ -232,7 +255,8 @@ test "the counter is made for the site of its key, and changes with it" {
         assert statuses(first) == [200, 401, 401, 200]
         assert body_of(first[0]).ends_with("\"m\":\"persistent\",\"g\":[]});\n")
         assert first[0].header("Cache-Control") == .Some("public, max-age=600") && first[0].header("Set-Cookie") is .None
-        assert first[3].header("Content-Encoding") == .Some("gzip") && first[3].body.len() < 4_500
+        assert first[3].header("Content-Encoding") == .Some("gzip") && first[3].body.len() < 5_500
+        assert std.compress.gzip.decompress(first[3].body, 65_536)? == first[0].body
         let tag = "${first[0].header("ETag") ?? ""}"
         assert !tag.is_empty() && first[3].header("ETag") == .Some(tag.clone())
 
@@ -240,7 +264,15 @@ test "the counter is made for the site of its key, and changes with it" {
         let second = play(app, [get.clone().header("If-None-Match", tag)])?
         assert statuses(second) == [200] && body_of(second[0]).ends_with("\"m\":\"views\",\"g\":[\"/play\"]});\n")
         let now = "${second[0].header("ETag") ?? ""}"
-        let same = play(app, [get.header("If-None-Match", now)])?
-        assert statuses(same) == [304] && same[0].body.is_empty()
+        let gzip = get.clone().header("Accept-Encoding", "gzip")
+        let same = play(app, [get.clone().header("If-None-Match", now), gzip.clone()])?
+        assert statuses(same) == [304, 200] && same[0].body.is_empty()
+        assert std.compress.gzip.decompress(same[1].body, 65_536)? == second[0].body && script_count(app) == 2
+
+        // A goal edit alone also changes the exact script that a cached public key receives.
+        let _ = app.desk.sites_write(app.store, owner(), core.SitesWriteArgs { action: .Update, site: "shop", goals: ["invite=/invite"] })?
+        let changed = play(app, [gzip.header("If-None-Match", now), get])?
+        assert statuses(changed) == [200, 200] && body_of(changed[1]).contains("/invite")
+        assert std.compress.gzip.decompress(changed[0].body, 65_536)? == changed[1].body && script_count(app) == 3
     }
 }

@@ -22,7 +22,7 @@ async function newToken(args) {
 
 describe('access', () => {
   test('without a token there is nothing to see', async () => {
-    for (const op of ['overview', 'query', 'events', 'schema', 'sites', 'sites_write', 'backup', 'tokens', 'members']) {
+    for (const op of ['overview', 'query', 'events', 'schema', 'sites', 'sites_write', 'issues', 'issues_write', 'trace', 'flags', 'flags_write', 'sourcemaps', 'sourcemaps_write', 'backup', 'tokens', 'members']) {
       assert.equal((await server.post(`/api/v1/${op}`, {})).status, 401, op)
       assert.equal((await server.post(`/api/v1/${op}`, {}, { authorization: 'Bearer bht_wrong' })).status, 401, op)
     }
@@ -37,7 +37,7 @@ describe('access', () => {
     try {
       for (const [name, client] of Object.entries(ask.clients)) {
         const names = (await client.listTools()).tools.map(t => t.name).sort()
-        assert.deepEqual(names, ['overview', 'query', 'schema', 'sites'], name)
+        assert.deepEqual(names, ['flags', 'issues', 'overview', 'query', 'schema', 'sites', 'sourcemaps', 'trace'], name)
       }
       for (const [name, call] of Object.entries(ask.text)) {
         const seen = await call('sites', {})

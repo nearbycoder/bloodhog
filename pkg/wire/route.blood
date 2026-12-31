@@ -12,6 +12,8 @@ pub enum Route {
     /// The browser counter, made for the site whose key is in the query.
     Tracker
     Flags
+    /// Opaque revision for clients watching for changes.
+    FlagRevision
     /// Session recordings, which are accepted and thrown away: an error would be retried for ever.
     Replay
     /// A product we do not have. Answered with 400, because SDKs retry 404.
@@ -27,6 +29,7 @@ pub fn Route.of(path: str) -> Option<Route> {
         "/i/v0/ai" | "/i/v0/ai/batch" => .Some(.Events),
         "/engage" => .Some(.Engage),
         "/flags" | "/decide" => .Some(.Flags),
+        "/flags/revision" => .Some(.FlagRevision),
         "/s" => .Some(.Replay),
         "/t.js" => .Some(.Tracker),
         "/flags/definitions" | "/api/surveys" | "/api/early_access_features" | "/api/web_experiments" | "/api/push_subscriptions" | "/api/feature_flag/local_evaluation" => .Some(.NotSupported),

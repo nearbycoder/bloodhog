@@ -146,6 +146,45 @@ script=$(curl -fsS -m 5 "$(address a)/t.js?k=$key") || fail "there is no counter
 [[ $script == *'"m":"consent"'* ]] || fail "the counter does not know the mode of its site"
 ok "the pages, their files and the browser script are there"
 
+# A live change has to reach the published port. Neither the stream nor the watcher uses an
+# admin key. Check the same decision and trace after each replacement, including the restore.
+revision() {
+    local latest
+    for _ in $(seq 1 150); do
+        latest=$(sed -n 's/^data: *{"revision":"\([^"]*\)"}.*/\1/p' "$work/stream" | tail -1)
+        if [ -n "$latest" ] && [ "$latest" != "$1" ]; then printf '%s' "$latest"; return; fi
+        sleep 0.1
+    done
+    return 1
+}
+features() {
+    local flags stack
+    flags=$(cli "$1" --json flags-watch fast-save --key "$key" --url "$inside" --once) || fail "flag check failed $2"
+    node -e 'process.exit(JSON.parse(process.argv[1])["fast-save"]?.value === true ? 0 : 1)' "$flags" || fail "flag not on $2"
+    stack=$(cli "$1" trace smoke save-checkpoint --traffic all --full) || fail "trace not found $2"
+    [[ $stack == *readCheckpoint*"save.js:92:11"* ]] || fail "missing frame $2"
+}
+cli a flags-write set fast-save --sites smoke --version 0 --rollout 100 >/dev/null
+: >"$work/stream"
+curl -fsSN -m 45 "$(address a)/flags/live/?token=$key" >"$work/stream" &
+watcher=$!
+first=$(revision "") || fail "no initial flag revision"
+cli a flags-write set fast-save --sites smoke --version 1 --enabled >/dev/null
+revision "$first" >/dev/null || fail "no live flag update"
+kill "$watcher" 2>/dev/null || true
+wait "$watcher" 2>/dev/null || true
+curl -fsS -m 10 -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+    --data-binary @- "$(address a)/v1/events" >/dev/null <<'JSON'
+{"event":"$exception","source":"web","release":"smoke","properties":{
+  "$exception_fingerprint":"save-checkpoint",
+  "$exception_type":"RangeError",
+  "$exception_message":"Unsupported checkpoint",
+  "$exception_stack_trace":"RangeError: Unsupported checkpoint\n    at readCheckpoint (https://cdn.example.com/assets/save.js:92:11)"
+}}
+JSON
+features a "after reporting"
+ok "a live flag edit reaches a watcher and a stack frame reaches Errors"
+
 start b
 sleep 1
 if alive b; then fail "two servers use one data folder"; fi
@@ -156,6 +195,7 @@ took=$(($(date +%s) - began))
 ready b
 sign_in b "after the change of servers"
 expect b 25 "after the change of servers"
+features b "after the change of servers"
 ok "a new server waits for the old one, which took $took s to end, and has its events"
 
 send b 17
@@ -164,6 +204,7 @@ start a
 ready a
 sign_in a "after a kill"
 expect a 42 "after a kill"
+features a "after a kill"
 ok "nothing is lost when the server is killed"
 
 copy=$(cli a backup --json | node -e 'console.log(JSON.parse(require("fs").readFileSync(0)).rows[0][0])')
@@ -180,6 +221,7 @@ start b
 ready b
 sign_in b "after the restore"
 expect b 42 "after the restore"
+features b "after the restore"
 stop b
 [ "$code" = 0 ] || fail "SIGTERM ended with $code"
 ok "a copy can be made while it runs, and put back"

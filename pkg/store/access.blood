@@ -231,6 +231,7 @@ priv fn remove_user(s: view Store, mut c: Conn, id: u32) needs { std.sys.Fs, std
     drop_mails(mut c, id)?
     drop_links(mut c, id)?
     let _ = conn_run(mut c, "DELETE FROM mail_choice WHERE user=?", [int(id.to_i64())])?
+    drop_error_watch(mut c, id)?
     let _ = conn_run(mut c, "UPDATE token SET revoked=1 WHERE user=?", [int(id.to_i64())])?
 }
 

@@ -2,85 +2,34 @@
 namespace wire
 
 priv const NEAR_FRAMES: u64 = 5
-priv const MAX_MESSAGE_BYTES: u64 = 1_000
 
-priv struct Failure {
-    kind: str = ""
-    message: str = ""
-    key: str = ""
-}
-
-/// Type, message and grouping key of a `$exception_list` in PostHog's shape. The key is made of the
-/// type and the app's own functions nearest the crash, without line numbers, so a new build does not
-/// split a group. Without a stack it is made of the message without its numbers.
-priv fn read_failure(list: str) -> Failure fails { std.json.Bad } {
-    let at = std.json.Cursor.new(list)
-    if !(at.kind()? is .Array) { return Failure {} }
-    let .Some(first) = at.next_elem()? else { return Failure {} }
-    if !(first.kind()? is .Object) { return Failure {} }
-    let out = Failure {}
+/// Keep the same fingerprint as older releases. App frames nearest the crash, no line numbers, and
+/// only the file name. If there are no app frames, take the nearest one. Without a stack, ignore
+/// numbers in the message. The normalized list is already ordered from the crash out.
+priv fn failure_key(e: core.TraceError) -> str {
     let own: Vec<str> = []
     let any = ""
-    let fields = first
-    while fields.next_field()? is .Some(f) {
-        match f.key_str()? {
-            "type" => { out.kind = text_of(f.value)? },
-            "value" => { out.message = text_of(f.value)? },
-            "stacktrace" => {
-                if !(f.value.kind()? is .Object) { continue }
-                let .Some(frames) = f.value.get_field("frames")? else { continue }
-                if !(frames.kind()? is .Array) { continue }
-                while frames.next_elem()? is .Some(frame) {
-                    let (place, is_own) = read_frame(frame)?
-                    if place.is_empty() { continue }
-                    if is_own { own.push(place.clone()) }
-                    any = place
-                }
-            },
-            _ => {},
-        }
+    for f in e.frames {
+        let path = match Url.parse(f.file) { .Some(u) => u.path, .None => f.file.clone() }
+        let last: Option<u64> = try path.rfind("/")
+        let name = match last { .Some(i) => path[i + 1..].clone(), .None => path }
+        if name.is_empty() && f.function.is_empty() { continue }
+        let place = "${without_numbers(name)} ${f.function}"
+        if any.is_empty() { any = place.clone() }
+        if f.in_app { own.push(place) }
+        if own.len() == NEAR_FRAMES { break }
     }
     if own.is_empty() && !any.is_empty() { own.push(any) }
-    finish_failure(out.kind, out.message, own)
-}
-
-/// For clients that send only a type and a message.
-priv fn plain_failure(kind: str, message: str) -> Failure { finish_failure(kind, message, []) }
-
-/// Frames go from the outermost call to the crash, as in PostHog's lists.
-priv fn finish_failure(kind: str, message: str, frames: Vec<str>) -> Failure {
     let h = std.hash.Blake3.new()
-    h.update(kind)
+    h.update(e.kind)
     h.update("\n")
-    if frames.is_empty() { h.update(without_numbers(message)) }
-    for i in frames.len() - std.num.min(frames.len(), NEAR_FRAMES)..frames.len() {
-        h.update(frames[i])
+    if own.is_empty() { h.update(without_numbers(e.message)) }
+    for i in 0..own.len() {
+        h.update(own[own.len() - 1 - i])
         h.update("\n")
     }
     let hash: [u8; 32] = h.finish()
-    Failure { kind: core.one_line(cut(kind, core.MAX_NAME_BYTES)), message: cut(message, MAX_MESSAGE_BYTES), key: std.enc.hex_str(hash[..16]) }
-}
-
-/// `file function` and whether the frame is the app's own.
-priv fn read_frame(frame: std.json.Cursor) -> (str, bool) fails { std.json.Bad } {
-    if !(frame.kind()? is .Object) { return ("", false) }
-    let file = ""
-    let function = ""
-    let own = false
-    let at = frame
-    while at.next_field()? is .Some(f) {
-        match f.key_str()? {
-            "filename" | "abs_path" => fill(mut file, text_of(f.value)?),
-            "function" => { function = text_of(f.value)? },
-            "in_app" => { own = is_true(f.value)? },
-            _ => {},
-        }
-    }
-    let path = match Url.parse(file) { .Some(u) => u.path, .None => file }
-    let last: Option<u64> = try path.rfind("/")
-    let name = match last { .Some(i) => path[i + 1..].clone(), .None => path }
-    if name.is_empty() && function.is_empty() { return ("", false) }
-    ("${without_numbers(name)} $function", own)
+    std.enc.hex_str(hash[..16])
 }
 
 /// The text with every number, id and build hash as `0`, so `item 12` and `item 93` are one message.

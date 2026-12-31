@@ -1,0 +1,177 @@
+namespace ops
+
+priv fn error_mail_on() -> MailArgs { MailArgs { errors: .Some(true) } }
+
+priv fn burst(n: u64, key: str, at: i64, count: u64 = 10) -> Vec<core.Event> {
+    [fault_event(n + i, key, "not-for-mail", at - i.to_i64()) for i in 0..count]
+}
+
+test "error alerts are independent and off by default, with no event query for uninterested readers" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        let id = make(d, s, "garage", "games", [])?
+        put(s, id, burst(1, "customer-private", NOON - 1_000))?
+        let off = Desk.new(Limits {}, "")?
+        assert code_of(try off.set_mail_choice(s, ann, error_mail_on())) == "conflict"
+        assert !mail_choice(s, ann)?.errors && s.error_readers()?.is_empty()
+        let _ = d.set_mail_choice(s, ann, MailArgs { weekly: .Some(true), alerts: .Some(true), tz: .Some("Europe/London") })?
+        let tiny = Desk.with_mail(Desk.new(Limits { memory: 1 }, "")?, d.mail_setup())
+        assert tiny.watch_errors(s)? == 0
+        let _ = d.set_mail_choice(s, ann, error_mail_on())?
+        assert (try tiny.watch_errors(s)).is_err()
+        assert off.watch_errors(s)? == 0 && s.due_mail()?.is_none()
+        let _ = d.set_mail_choice(s, ann, MailArgs { tz: .Some("Europe/London") })?
+        assert d.watch_errors(s)? == 1
+        let .Some(m) = s.due_mail()? else { assert false; return }
+        assert m.kind is .ErrorAlert && m.stop.starts_with("https://stats.example.com/unsubscribe?u=errors-")
+        assert m.text.contains("Europe/London") && m.text.contains("10 occurrences") && m.text.contains("Open Errors")
+        assert m.text.contains("/errors?from=2026-10-05T11:45:00Z&to=2026-10-05T12:00:00Z&sort=events")
+        for value in ["customer-private", "not-for-mail", "Cannot read game", "garage", "app.example"] {
+            assert !m.subject.contains(value) && !m.text.contains(value) && !m.html.contains(value)
+        }
+        assert s.may_deliver_errors(m)?
+        let code = after(m.stop, "?u=")
+        assert code_of(try stop_mails(s, code.replace("errors-", "alerts-"))) == "not_found"
+        assert stop_kind(s, code)? is .Errors && mail_choice(s, ann)?.errors
+        assert stop_mails(s, code)? is .Errors && stop_mails(s, code)? is .Errors
+        let c = mail_choice(s, ann)?
+        assert !c.errors && c.weekly && c.alerts && c.zone == "Europe/London"
+        assert s.due_mail()?.is_none() && !s.may_deliver_errors(m)? && tiny.watch_errors(s)? == 0
+        let _ = d.set_mail_choice(s, ann, error_mail_on())?
+        assert d.watch_errors(s)? == 0 && s.due_mail()?.is_none()
+    }
+}
+
+test "error alerts skip inactive issues, old or future events, staging, dev, bots, internal, CI and archived sites" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        let _ = d.set_mail_choice(s, ann, error_mail_on())?
+        let id = make(d, s, "play", "games", [])?
+        let old = make(d, s, "retired", "games", [])?
+        put(s, old, burst(10, "archive", NOON - 1_000))?
+        let _ = confirmed(d, s, act(.Archive, "retired"))?
+        for env in [core.Env.Staging, core.Env.Dev] {
+            put(s, dataset_of(s.catalog(), "play", env)?.id, burst(20, "wrong", NOON - 500))?
+        }
+        put(s, id, burst(30, "quiet", NOON - 5_000))?
+        put(s, id, burst(40, "over", NOON - 4_000))?
+        let _ = d.triage(s, admin(), core.IssuesWriteArgs { site: "play", fingerprint: "quiet", status: .Some(.Ignored) })?
+        let _ = d.triage(s, admin(), core.IssuesWriteArgs { site: "play", fingerprint: "over", status: .Some(.Resolved) })?
+        put(s, id, burst(50, "late", NOON - ERROR_WINDOW - 1))?
+        put(s, id, burst(60, "future", NOON + HOUR))?
+        put(s, id, burst(70, "real", NOON - 2_000, 9))?
+        for traffic in [core.Traffic.Bot, core.Traffic.Internal, core.Traffic.Ci] {
+            let e = fault_event(90 + traffic.code().to_u64(), "real", "noise", NOON - 500)
+            e.traffic = traffic
+            put(s, id, [e])?
+        }
+        assert s.flush(true)?
+        assert d.watch_errors(s)? == 0
+        // A real tenth event exactly at the lower boundary completes the burst.
+        put(s, id, [fault_event(100, "real", "p", NOON - ERROR_WINDOW)])?
+        assert d.watch_errors(s)? == 1
+        let mails = sent(s)?
+        assert mails.len() == 1 && mails[0].text.contains("10 occurrences") && mails[0].subject == "1 production issue across 1 site"
+    }
+}
+
+test "error alerts coalesce by current grants, cover one returning error, and recheck permissions before a retry" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        let first = make(d, s, "racer", "games", [])?
+        let second = make(d, s, "scores", "reports", [])?
+        let _ = set_member(s, ann, MemberArgs { email: "bob@example.com", password: .Some("another long password"), sites: .Some(["tag:games"]) })?
+        let bob = person(s, "bob@example.com")?
+        let _ = d.set_mail_choice(s, ann, error_mail_on())?
+        let _ = d.set_mail_choice(s, bob, error_mail_on())?
+        put(s, first, [fault_event(1, "private*", "p", NOON - HOUR)])?
+        let _ = d.triage(s, admin(), core.IssuesWriteArgs { site: "racer", fingerprint: "private*", status: .Some(.Resolved) })?
+        go_to(NOON + 60_000)
+        put(s, first, [fault_event(2, "private*", "p", NOON + 1_000)])?
+        put(s, second, burst(30, "unshared", NOON + 20_000, 12))?
+        assert d.watch_errors(s)? == 2 && d.watch_errors(s)? == 0
+        let .Some(a) = s.due_mail()? else { assert false; return }
+        assert a.to == ann.email && a.subject == "2 production issues across 2 sites" && a.text.contains("13 occurrences")
+        assert s.may_deliver_errors(a)?
+        s.end_mail(a.id)?
+        let .Some(b) = s.due_mail()? else { assert false; return }
+        assert b.to == bob.email && b.subject == "1 production issue across 1 site" && b.text.contains("1 occurrence")
+        assert s.may_deliver_errors(b)?
+        s.retry_mail(b.id, now_ms() + 30_000, "later")?
+        s.update_user("owner", bob.id, store.Member { name: "Bob", role: .Viewer, sites: [.Slug("scores")] })?
+        go_to(NOON + 100_000)
+        assert !s.may_deliver_errors(b)?
+        s.update_user("owner", bob.id, store.Member { name: "Bob", role: .Viewer, disabled: true })?
+        assert s.due_mail()?.is_none()
+        go_to(NOON + 2 * HOUR)
+        assert s.error_readers()?.len() == 1
+        s.delete_user("owner", bob.id)?
+        assert s.mail_choice(bob.id)?.is_none() && s.error_readers()?.len() == 1
+    }
+}
+
+test "error alerts commit their cooldown with the outbox and keep it across a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let mark = ""
+        {
+            let first = open_world()?
+            defer store.Store.close(move first)
+            let ann = owner_of(first)?
+            let id = make(d, first, "racer", "games", [])?
+            let _ = d.set_mail_choice(first, ann, error_mail_on())?
+            put(first, id, burst(1, "private", NOON - 1_000))?
+            assert d.watch_errors(first)? == 1
+            let .Some(m) = first.due_mail()? else { assert false; return }
+            mark = m.mark.clone()
+        }
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let id = dataset_of(s.catalog(), "racer", .Prod)?.id
+        assert d.watch_errors(s)? == 0 && s.mails(10)?.len() == 1
+        let .Some(m) = s.due_mail()? else { assert false; return }
+        assert m.mark == mark && s.may_deliver_errors(m)?
+        s.end_mail(m.id)?
+        go_to(NOON + HOUR - 1_000)
+        put(s, id, burst(11, "private", now_ms() - 1_000))?
+        assert d.watch_errors(s)? == 0
+        go_to(NOON + HOUR)
+        assert d.watch_errors(s)? == 1 && d.watch_errors(s)? == 0
+        let .Some(later) = s.due_mail()? else { assert false; return }
+        assert later.mark != m.mark && s.may_deliver_errors(later)?
+        let _ = confirmed(d, s, act(.Archive, "racer"))?
+        assert !s.may_deliver_errors(later)?
+    }
+}
+
+test "error alerts span multiple batches once and cancel the whole digest on a partial grant loss" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = mail_desk()?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let ann = owner_of(s)?
+        let _ = set_member(s, ann, MemberArgs { email: "bob@example.com", password: .Some("a long password"), sites: .Some(["tag:games"]) })?
+        let bob = person(s, "bob@example.com")?
+        let _ = d.set_mail_choice(s, bob, error_mail_on())?
+        for i in 0..21u64 {
+            let id = make(d, s, "app-$i", "games", [])?
+            put(s, id, burst(100 * i + 1, "same", NOON - 10_000))?
+        }
+        assert d.watch_errors(s)? == 1
+        let .Some(m) = s.due_mail()? else { assert false; return }
+        assert m.subject == "21 production issues across 21 sites" && m.text.contains("210 occurrences")
+        assert s.may_deliver_errors(m)?
+        // Bob can still see twenty sites in this message. It would also disclose one other.
+        let _ = d.sites_write(s, admin(), core.SitesWriteArgs { drop_tags: ["games"], ..update("app-20") })?
+        assert !s.may_deliver_errors(m)?
+    }
+}

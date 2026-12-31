@@ -1,0 +1,65 @@
+/// The web dashboard reads metadata and reviews a deletion. Uploads go through the build CLI.
+namespace server
+
+priv fn maps_place(f: web.Form, writing: bool) -> core.SourcemapsArgs fails { core.Error } {
+    for key in ["site", "env", "release", "cursor", "filter", "file", "do", "confirm"] {
+        if f.all(key).len() > 1 { fail core.Error.bad("more than one $key was supplied", "select a single map") }
+    }
+    let site = field(f, "site")
+    if (writing || !site.is_empty()) && !core.is_slug(site) {
+        fail core.Error.bad("choose one site", "select a site in Source maps")
+    }
+    let env: core.Env = match field(f, "env") {
+        "prod" => .Prod, "staging" => .Staging, "dev" => .Dev,
+        "" if !writing => .Prod,
+        _ => fail core.Error.bad("choose an environment", "select production, staging or development"),
+    }
+    let cursor = field(f, "cursor")
+    let release = field(f, if writing { "filter" } else { "release" })
+    if release.len() > 100 { fail core.Error.bad("the release is too long", "use a build label up to 100 bytes") }
+    core.SourcemapsArgs { site, env, release, cursor: if cursor.is_empty() { .None } else { .Some(cursor) } }
+}
+
+priv fn maps_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    who.need(.ConfigRead)?
+    let f = query_of(req)
+    let at = maps_place(f, false)?
+    let sites = app.desk.site_choices(app.store, who)?
+    if at.site.is_empty() && sites.len() == 1 { at.site = sites[0].0.clone() }
+    let data = if at.site.is_empty() { core.MapList {} } else { app.desk.map_list(app.store, who, at)? }
+    let page = ui.MapsPage {
+        at, sites, data, now: now_ms(), can_write: who.scopes.has(.SourcemapsWrite), can_add_site: who.scopes.has(.SitesWrite),
+        note: if field(f, "ok") == "deleted" { .Some(ui.Note { good: true, text: "Source map deleted." }) } else { .None },
+    }
+    html(req, 200, ui.source_maps_page(frame(req, user.email, "errors"), page))
+}
+
+priv fn maps_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    who.need(.SourcemapsWrite)?
+    let f = form_of(req)
+    if field(f, "do") != "delete" || f.get("map").is_some() {
+        fail core.Error.bad("this form only deletes a map", "use the CLI to upload a map from your build")
+    }
+    let at = maps_place(f, true)?
+    let token = field(f, "confirm")
+    let a = core.SourcemapsWriteArgs {
+        action: .Delete, site: at.site.clone(), env: at.env, release: field(f, "release"), file: field(f, "file"),
+        confirm: if token.is_empty() { .None } else { .Some(token) },
+    }
+    let status: u16 = 200
+    let note: Option<ui.Note> = .None
+    let change = match try { app.desk.change_map(app.store, who, a)? } {
+        .Ok(result) => result,
+        .Err(e) => {
+            if !(e.code is .NeedsConfirm) { fail e.clone() }
+            status = 409
+            note = .Some(ui.Note { text: "The map changed or your confirmation expired.", fix: "Review these details before deleting it." })
+            app.desk.change_map(app.store, who, core.SourcemapsWriteArgs { confirm: .None, ..a.clone() })?
+        }
+    }
+    if change.done { return see(ui.maps_href(at, "", true)) }
+    let page = ui.MapsPage { at, now: now_ms(), can_write: true, review: .Some(change), note }
+    html(req, status, ui.source_maps_page(frame(req, user.email, "errors"), page), true)
+}

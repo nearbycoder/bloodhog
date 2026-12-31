@@ -23,6 +23,12 @@ priv fn log_of(who: str, action: str, target: str, detail: str = "") -> Log { Lo
 /// the requests remember about sites is read again afterwards. On a full disk the reserve makes room and `body` runs
 /// once more: this is how people delete something, and nobody should have to ask twice.
 priv fn change<R>(s: view Store, log: Log, settings: bool, body: (mut Conn, mut State) -> Result<R, core.Error> from { body }) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    change_and_publish<R>(s, log, settings, { _ => () }, body)?
+}
+
+/// Publish a small change to the settings cache after a successful commit, before releasing the
+/// writer. The transaction itself prepares the data so publication cannot fail or need another read.
+priv fn change_and_publish<R>(s: view Store, log: Log, settings: bool, publish: (R) -> () from { publish }, body: (mut Conn, mut State) -> Result<R, core.Error> from { body }) -> R needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
     let w = take_writer(s)?
     defer give_writer(s, move w)
     // A failure is most often a wrong argument. Only a failed commit makes the caches wrong, and to
@@ -44,6 +50,7 @@ priv fn change<R>(s: view Store, log: Log, settings: bool, body: (mut Conn, mut 
         forget_books(mut w)
         load_held(s, mut w.conn)?
     }
+    publish(out)
     let moved = std.mem.replace<Vec<Moved>>(mut w.state.folk.moved, [])
     s.live.with { mut l => for m in moved { note_actor(mut l.crowds, m.dataset, m.aid, m.person, m.first) } }
     out

@@ -1,0 +1,88 @@
+/// Editing or deleting a flag. Confirmation names exactly the caller, request, datasets and revisions
+/// the preview included. The version check inside the transaction also closes the read/write race.
+namespace ops
+
+pub fn Desk.change_flags(d: view Desk, s: view store.Store, who: core.Access, a: core.FlagsWriteArgs) -> core.FlagChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    who.need(.FlagsWrite)?
+    if a.action is .Restore { who.need(.ConfigRead)? }
+    let edit = a.check()?
+    settled<core.FlagChange>(s) { seen => try change_flags_at(d, s, who, a, edit, seen) }?
+}
+
+priv fn change_flags_at(d: view Desk, s: view store.Store, who: core.Access, a: core.FlagsWriteArgs, edit: core.FlagEdit, seen: u64) -> core.FlagChange needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let at = pick(s, who, edit.sites, a.env)?
+    let out = core.FlagChange { notes: at.notes.clone() }
+    let ids: Vec<u32> = []
+    let versions: Vec<str> = []
+    let exact = edit.sites.len() == 1 && edit.sites[0] is .Slug(_)
+    let keys: Option<Vec<str>> = .Some([a.flag.clone()])
+    let views = false
+    let restore: Option<store.Flag> = .None
+    for set in at.datasets {
+        let old = s.flag_subset(set.id, keys)
+        let version = if old.is_empty() { 0u32 } else { old[0].version }
+        if a.version is .Some(want) && want != version {
+            fail core.Error.new(.Conflict, if want == 0 { "${a.flag} already exists on ${set.site}" } else { "${a.flag} has changed since you opened it" }, "read the flag again before saving")
+        }
+        if a.action is .Delete | .Restore && old.is_empty() { continue }
+        if a.action is .Restore {
+            let from = a.from_version ?? 0
+            if from == version { fail core.Error.bad("version $from is current", "select a previous version from history") }
+            let prior = s.flag_version(set.id, a.flag, from)?
+            if prior.id != old[0].id || from >= version { fail core.Error.new(.Conflict, "the flag changed during review", "read its history again") }
+            out.versions = [store.Flag.info(old[0].clone(), set.site), store.Flag.info(prior.clone(), set.site)]
+            restore = .Some(prior)
+        }
+        if !old.is_empty() && (edit.where.is_some() || edit.actor.is_some()) {
+            core.check_flag_groups(edit.actor ?? old[0].actor.clone(), edit.where ?? old[0].where.clone())?
+        }
+        if set.id_mode is .Views { views = true }
+        out.sites.push(set.site.clone())
+        ids.push(set.id)
+        versions.push("${set.id}:$version:${core.wire_name(set.id_mode)}")
+    }
+    if out.sites.is_empty() { fail core.Error.new(.NotFound, "no flag '${a.flag}' on these sites", "flags lists them") }
+    if views && !(a.action is .Delete) { out.notes.push("views-only sites can enable only an unconditional, 100% boolean flag") }
+    if a.review || !(a.action is .Set) || !exact || a.confirm.is_some() {
+        let tag = core.args_tag("flags_write", core.FlagsWriteArgs { confirm: .None, ..a.clone() })
+        let what = "${who.who}\n$tag\n${std.text.join(versions, ",")}"
+        let .Some(token) = a.confirm else {
+            out.token = confirm_token(d, what)
+            return out
+        }
+        check_confirm(d, token, what)?
+    }
+    match a.action {
+        .Restore => {
+            let .Some(source) = restore else { fail core.Error.new(.NotFound, "no saved version", "read the flag history") }
+            s.restore_flag(who.who, out.versions[0].version, source, seen)?
+        }
+        .Set => s.set_flag(who.who, ids, a.flag, edit, .Some(seen))?,
+        .Delete => { let _ = s.delete_flag(who.who, ids, a.flag, .Some(seen))? },
+    }
+    out.done = true
+    out
+}
+
+pub fn Desk.flags_write(d: view Desk, s: view store.Store, who: core.Access, a: core.FlagsWriteArgs) -> core.Answer needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let change = d.change_flags(s, who, a)?
+    let notes: Vec<str> = []
+    if !change.done { notes.push(confirm_note(change.token)) }
+    for n in change.notes { notes.push(n.clone()) }
+    if a.action is .Restore {
+        let name = "${a.flag} on ${change.sites[0]} in ${core.wire_name(a.env)}"
+        let from = change.versions[1].version
+        let now = change.versions[0].version
+        if !change.done {
+            let preview = version_table("preview: restore $name from version $from", change.versions, 0, "restore")
+            preview.notes = notes
+            preview.notes.push("all settings, including on or off, will replace version $now in a new revision")
+            return preview
+        }
+        return core.Answer { head: "restored $name from version $from", notes, cols: ["site", "version"], rows: [[.Text(change.sites[0].clone()), .Int(now.to_i64() + 1)]] }
+    }
+    let verb = if a.action is .Set { "set" } else if change.done { "deleted" } else { "delete" }
+    let action = if change.done { verb } else { "preview: $verb" }
+    let head = "$action ${a.flag} on ${core.plural(change.sites.len(), "site")} in ${core.wire_name(a.env)}"
+    core.Answer { head, notes, cols: ["site"], rows: [[core.Cell.Text(site.clone())] for site in change.sites] }
+}

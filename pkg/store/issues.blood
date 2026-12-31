@@ -1,0 +1,65 @@
+/// Only a manual edit needs a row. The exception and its trace stay in the event store, so a
+/// retention job or a person erasure never leaves a second copy of them behind.
+namespace store
+
+priv fn issue_key(dataset: u32, key: str) -> str { "issue:$dataset:$key" }
+
+/// A half-open range on the primary key. ':' is followed by ';' in binary order, so dataset
+/// 12 never matches 1, and a fingerprint cannot change the prefix.
+priv fn issue_range(dataset: u32) -> Vec<bsqlite.OwnedVal> { [text(issue_key(dataset, "")), text("issue:$dataset;")] }
+
+priv fn read_mark(bytes: [u8]) -> core.IssueMark fails { core.Error } {
+    std.json.decode_bytes<core.IssueMark>(bytes) catch { _ => fail damaged("issue settings") }
+}
+
+/// The engine leaves each dataset together. A detail page needs one lookup. For a list, walk
+/// the edited keys of each site once, even when a release has thousands of new errors.
+pub fn Store.issue_marks(s: view Store, mut rows: Vec<core.Issue>, memory: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    if rows.is_empty() { return }
+    let locations = std.SecureMap.new<str, u64>() catch { _ => fail core.Error.new(.Internal, "the system gives no random numbers", "check the host") }
+    let held: u64 = 0
+    read<(), core.Error>(s) { mut c =>
+        let start: u64 = 0
+        while start < rows.len() {
+            let d = rows[start].dataset
+            let end = start + 1
+            while end < rows.len() && rows[end].dataset == d { end += 1 }
+            if end == start + 1 {
+                if meta_get(mut c, issue_key(d, rows[start].fingerprint))? is .Some(raw) {
+                    held += raw.len()
+                    rows[start].mark = read_mark(raw)?
+                }
+            } else {
+                for i in start..end { locations.insert(issue_key(d, rows[i].fingerprint), i) }
+                conn_each<core.Error>(mut c, "SELECT k,v FROM meta WHERE k>=? AND k<?", issue_range(d)) { st =>
+                    if locations.get_cloned_str(as_text(cell(st, 0)?)) is .Some(i) {
+                        let raw = as_bytes(cell(st, 1)?)
+                        held += raw.len()
+                        if held > memory { fail engine.too_big(memory) }
+                        rows[i].mark = read_mark(raw)?
+                    }
+                    true
+                }?
+            }
+            if held > memory { fail engine.too_big(memory) }
+            start = end
+        }
+    }?
+}
+
+/// Validate the settings snapshot under the writer lock. Concurrent edits to the same issue
+/// compare their versions in this transaction, independently of catalog changes.
+pub fn Store.edit_issue(s: view Store, who: str, dataset: u32, seen: u64, a: core.IssuesWriteArgs) -> core.IssueMark needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    a.check()?
+    let key = issue_key(dataset, a.fingerprint)
+    let what = if a.status is .Some(v) { core.wire_name(v) } else { "edit" }
+    let log = log_of(who, "issue.$what", "${a.site}/${core.wire_name(a.env)}", a.fingerprint)
+    change<core.IssueMark>(s, log, false) { mut c, mut _ => try {
+        need_version(s, .Some(seen))?
+        need_dataset(mut c, dataset)?
+        let old = match meta_get(mut c, key)? { .Some(raw) => read_mark(raw)?, .None => core.IssueMark {} }
+        let next = old.edited(a, now_ms())?
+        meta_put(mut c, key, std.bytes.of_str(std.json.encode(next)))?
+        next
+    } }?
+}

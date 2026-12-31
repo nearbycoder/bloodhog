@@ -2,7 +2,7 @@
 /// all read these structs.
 namespace core
 
-/// The eight operations agents see.
+/// Operations available through REST, CLI and MCP.
 @derive(Copy, Eq, Show, std.Json, std.JsonSchema)
 @std.Json(rename_all: "snake_case")
 pub enum Op {
@@ -14,9 +14,14 @@ pub enum Op {
     SitesWrite
     Flags
     FlagsWrite
+    Issues
+    IssuesWrite
+    Trace
+    Sourcemaps
+    SourcemapsWrite
 }
 
-pub const OPS: [Op; 8] = [.Overview, .Query, .Events, .Schema, .Sites, .SitesWrite, .Flags, .FlagsWrite]
+pub const OPS: [Op; 13] = [.Overview, .Query, .Events, .Schema, .Sites, .SitesWrite, .Flags, .FlagsWrite, .Issues, .IssuesWrite, .Trace, .Sourcemaps, .SourcemapsWrite]
 
 pub fn Op.name(o: Op) -> str { wire_name(o) }
 
@@ -35,22 +40,29 @@ pub fn Op.about(o: Op) -> str {
         .Schema => "Event names with counts, or one event's properties, types and top values. Call before guessing a name.",
         .Sites => "List sites with ingest health, or one site's settings, goals, keys and install snippet.",
         .SitesWrite => "Create, update, archive, restore, delete or link sites, replace or block a key, or test goals before saving them.",
-        .Flags => "List feature flags, or one flag's rules and exposures.",
-        .FlagsWrite => "Create, change or delete a feature flag on one or many sites.",
+        .Flags => "List feature flags, inspect targeting and exposure counts, test a decision or compare a single flag's history.",
+        .FlagsWrite => "Create or edit feature flags. New flags start off unless enabled is true. Review and confirm a restore, deletion or multi-site change.",
+        .Sourcemaps => "List source maps for one site and environment, optionally by release. Only metadata is returned.",
+        .SourcemapsWrite => "Attach a v3 source map to a generated asset, or preview and confirm its removal. Prefer the CLI for large files.",
+        .Trace => "Open sanitized exception stacks and opt-in interaction timelines by site and fingerprint. Use full for uncut text.",
+        .Issues => "List grouped exceptions per site. Filter by release, status or priority. Use the fingerprint with trace.",
+        .IssuesWrite => "Resolve, ignore, reopen, prioritize or assign one issue. Send version from issues to guard against conflicting edits.",
     }
 }
 
-pub fn Op.writes(o: Op) -> bool { o is .SitesWrite | .FlagsWrite }
+pub fn Op.writes(o: Op) -> bool { o is .SitesWrite | .FlagsWrite | .IssuesWrite | .SourcemapsWrite }
 
 /// Any one of these lets a caller see and call the operation. The arguments can ask for more:
 /// see `Plan.scopes` and `SitesWriteArgs.scope`.
 pub fn Op.scopes(o: Op) -> Scopes {
     match o {
-        .Overview | .Query | .Schema => Scopes.of([.QueryRead]),
+        .Overview | .Query | .Schema | .Issues | .Trace => Scopes.of([.QueryRead]),
         .Events => Scopes.of([.PersonsRead]),
-        .Sites | .Flags => Scopes.of([.ConfigRead]),
+        .Sites | .Flags | .Sourcemaps => Scopes.of([.ConfigRead]),
         .SitesWrite => Scopes.of([.ConfigWrite, .SitesWrite, .KeysWrite, .LinksWrite]),
         .FlagsWrite => Scopes.of([.FlagsWrite]),
+        .SourcemapsWrite => Scopes.of([.SourcemapsWrite]),
+        .IssuesWrite => Scopes.of([.IssuesWrite]),
     }
 }
 
@@ -67,6 +79,11 @@ pub fn Op.schema(o: Op) -> std.json.Value {
         .SitesWrite => std.JsonSchema.json_schema<SitesWriteArgs>(),
         .Flags => std.JsonSchema.json_schema<FlagsArgs>(),
         .FlagsWrite => std.JsonSchema.json_schema<FlagsWriteArgs>(),
+        .Issues => std.JsonSchema.json_schema<IssuesArgs>(),
+        .Sourcemaps => std.JsonSchema.json_schema<SourcemapsArgs>(),
+        .SourcemapsWrite => std.JsonSchema.json_schema<SourcemapsWriteArgs>(),
+        .Trace => std.JsonSchema.json_schema<TraceArgs>(),
+        .IssuesWrite => std.JsonSchema.json_schema<IssuesWriteArgs>(),
     }
 }
 
@@ -272,11 +289,25 @@ pub struct FlagsArgs {
     @cli.Command(delimiter: ",")
     pub sites: Vec<str> = []
     pub env: Env = .Prod
+    /// A substring of a flag name or site id
+    pub search: str = ""
+    /// Test this synthetic JSON context without sending an exposure or looking up a person
+    pub r#test: Option<str> = .None
+    /// With test, try an off flag as if it were enabled. Never changes the flag
+    pub test_enabled: bool = false
+    /// Read only the definition, skipping the seven-day report
+    pub config_only: bool = false
+    /// One flag on one site, current settings followed by up to 20 saved versions
+    pub history: bool = false
     pub limit: u64 = 50
     pub cursor: Option<str> = .None
 }
 
 pub fn FlagsArgs.check(a: FlagsArgs) -> Vec<SiteRef> fails { Error } {
     check_limit(a.limit)?
-    parse_site_refs(a.sites)?
+    let refs = parse_site_refs(a.sites)?
+    if a.history && (refs.len() != 1 || !(refs[0] is .Slug(_)) || a.flag.is_none() || !a.search.is_empty()) {
+        fail Error.bad("history needs one flag and one site", "name a flag and a single site id, and leave search out")
+    }
+    refs
 }

@@ -1,0 +1,210 @@
+/// One form for new flags, copies and edits. Turning a flag on is always a separate choice.
+namespace ui
+
+/// Numbers and lists stay as the editor typed them if the operation refused the change.
+@derive(Eq, Show)
+pub struct FlagForm {
+    pub site: str = ""
+    pub env: core.Env = .Prod
+    pub name: str = ""
+    /// Zero means create. The store checks the version again before updating a flag.
+    pub version: u32 = 0
+    pub enabled: bool = false
+    pub rollout: str = "100"
+    pub actor: str = "person"
+    pub group: str = ""
+    pub variants: str = ""
+    pub rules: str = ""
+    pub payload: str = ""
+}
+
+pub fn FlagForm.of(x: core.FlagInfo, env: core.Env) -> FlagForm {
+    FlagForm {
+        site: x.site.clone(), env, name: x.name.clone(), version: x.version, enabled: x.enabled,
+        rollout: "${x.rollout}",
+        actor: if x.actor is .Group(_) { "group" } else { x.actor.text() },
+        group: match x.actor { .Group(g) => g.clone(), _ => "" },
+        variants: std.text.join(["${a.name}=${a.percent}" for a in x.variants], "\n"),
+        rules: std.text.join([r.text() for r in x.where], "\n"),
+        payload: x.payload.clone(),
+    }
+}
+
+pub struct FlagEditor {
+    pub form: FlagForm
+    pub sites: Vec<(str, str)> = []
+    pub copied: bool = false
+    pub note: Option<Note> = .None
+    /// Original settings and a short-lived confirmation for a change to an enabled flag.
+    pub review: Option<(FlagForm, str)> = .None
+}
+
+pub fn flag_editor_page(f: Frame, p: FlagEditor) -> Vec<u8> {
+    let d = p.form
+    let creating = d.version == 0
+    let checking = p.review.is_some()
+    let title = if p.copied { "Copy flag" } else if creating { "New flag" } else if checking { "Review ${d.name}" } else { "Edit ${d.name}" }
+    let place = if creating { "New flags start off. You can test the rules before you turn one on." } else { "${d.site} · ${env_name(d.env)} · Version ${d.version}" }
+    let back = feature_place(d.site, d.env, if creating { "" } else { d.name })
+    page(f, title) { v =>
+        v.div(class: "flags flag-editor") { v =>
+            heading(mut v, title, place) { v => go(mut v, back, "Cancel", "plain") }
+            notice(mut v, p.note)
+            if p.review is .Some((before, _)) { flag_diff(mut v, before, d) }
+            if creating && p.sites.is_empty() {
+                nothing(mut v, "You need a site before you can add a flag.")
+                go(mut v, "/features", "Back to flags", "plain")
+                return
+            }
+            act(mut v, "/features", "save", "flag-form") { v =>
+                hidden(mut v, "version", "${d.version}")
+                if p.copied { hidden(mut v, "copy", "1") }
+                if p.review is .Some((_, token)) { hidden(mut v, "confirm", token) }
+                v.div(class: "flag-stack") { v =>
+                    if creating {
+                        panel(mut v, if p.copied { "Where to put the copy" } else { "Flag" }, "flag-fields") { v =>
+                            v.div(class: "flag-pair") { v =>
+                                flag_site_field(mut v, p.sites, d.site, true)
+                                flag_env_field(mut v, d.env)
+                            }
+                            input(mut v, "flag", "Flag key", d.name, place: "new-checkout", needed: true, help: "Use this key in your code. Up to 100 letters, digits, dots, underscores and hyphens.")
+                        }
+                    } else {
+                        hidden(mut v, "flag", d.name)
+                        hidden(mut v, "site", d.site)
+                        hidden(mut v, "env", core.wire_name(d.env))
+                    }
+                    panel(mut v, "Rollout", "flag-fields") { v =>
+                        v.div(class: "flag-pair flag-actor") { v =>
+                            flag_percent(mut v, d.rollout)
+                            select(mut v, "actor", "Assign by", d.actor, [("person", "Person"), ("device", "Device"), ("group", "Group")])
+                            input(mut v, "group", "Group type", d.group, place: "company", help: "Everyone in the same group gets the same result.")
+                        }
+                        say(mut v, "p", "hint", "The same ID gets the same place in the rollout. Raising the percentage keeps earlier participants in.")
+                        flag_area(mut v, "rules", "Targeting rules", d.rules,
+                            example: "person.plan=pro|team\nprops.level>=5",
+                            help: "Optional. Put each rule on its own line. All rules must match before the rollout applies.")
+                        flag_rule_examples(mut v)
+                    }
+                }
+                v.div(class: "flag-stack") { v =>
+                    panel(mut v, "What the app receives", "flag-fields") { v =>
+                        flag_area(mut v, "variants", "Variants", d.variants,
+                            example: "control=50\nblue=50",
+                            help: "Leave blank for a true or false flag. Enter up to 20 variants, one per line. Shares must add up to 100.")
+                        flag_area(mut v, "payload", "JSON payload", d.payload,
+                            example: "{\"theme\":\"ocean\"}",
+                            help: "Optional. Up to 4,096 bytes of public data, shared by all enabled variants. Keep secrets out.")
+                    }
+                    v.div(class: "flag-save") { v =>
+                        if p.copied { say(mut v, "p", "hint", "Choose another site, environment or key. The copy cannot replace an existing flag.") }
+                        if d.enabled {
+                            say(mut v, "p", "flag-warn", if checking {
+                                "Saving changes the next evaluation. Further edits need another review."
+                            } else {
+                                "This flag is on in ${env_name(d.env)}. You can review your changes before saving."
+                            })
+                        }
+                        v.div(class: "side") { v =>
+                            let label = if creating { "Create flag" } else if checking { "Save live changes" } else if d.enabled { "Review changes" } else { "Save changes" }
+                            v.submit(label, class: "button")
+                            go(mut v, back, "Cancel", "plain")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn flag_diff(mut v: web.View<()>, old: FlagForm, next: FlagForm) {
+    let before = if old.actor == "group" { "group ${old.group}" } else { old.actor.clone() }
+    let after = if next.actor == "group" { "group ${next.group}" } else { next.actor.clone() }
+    v.section(class: "flag-warn flag-review", label: "Review live changes") { v =>
+        v.h2 { v => v.text("Changes for ${next.site} · ${env_name(next.env)}") }
+        flag_live_hint(mut v)
+        let same = true
+        for (label, was, now, empty) in [
+            ("Rollout", "${old.rollout}%", "${next.rollout}%", ""),
+            ("Assignment", before.clone(), after.clone(), ""),
+            ("Targeting", old.rules.clone(), next.rules.clone(), "No rules"),
+            ("Variants", old.variants.clone(), next.variants.clone(), "True or false"),
+            ("Payload", old.payload.clone(), next.payload.clone(), "No payload"),
+        ] {
+            if was == now { continue }
+            same = false
+            v.p { v =>
+                v.el("strong") { v => v.text(label) }
+                v.text(" from ")
+                v.code { v => v.text(if was.is_empty() { empty } else { was.replace("\n", " · ") }) }
+                v.text(" to ")
+                v.code { v => v.text(if now.is_empty() { empty } else { now.replace("\n", " · ") }) }
+            }
+        }
+        if same { v.p { v => v.text("The settings are unchanged.") } }
+    }
+}
+
+priv fn flag_percent(mut v: web.View<()>, value: str) {
+    v.div(class: "field") { v =>
+        v.label { v =>
+            v.span { v => v.text("Percentage") }
+            v.el("input") { v =>
+                v.attr("type", "number")
+                v.attr("name", "rollout")
+                v.attr("min", "0")
+                v.attr("max", "100")
+                v.attr("step", "1")
+                v.attr("required", "")
+                v.value(value)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct FlagArea {
+    example: view str
+    help: view str
+    rows: u32 = 3
+}
+
+priv fn flag_area(mut v: web.View<()>, name: str, label: str, value: str, o: FlagArea) {
+    let hint = "help-$name"
+    v.div(class: "field") { v =>
+        v.label { v =>
+            v.span { v => v.text(label) }
+            v.el("textarea") { v =>
+                v.attr("name", name)
+                v.attr("rows", "${o.rows}")
+                v.attr("autocomplete", "off")
+                v.attr("autocapitalize", "none")
+                v.attr("spellcheck", "false")
+                v.attr("placeholder", o.example)
+                v.attr("aria-describedby", hint)
+                v.text(value)
+            }
+        }
+        v.p(class: "hint", id: hint) { v => v.text(o.help) }
+    }
+}
+
+priv fn flag_rule_examples(mut v: web.View<()>) {
+    v.el("details", class: "flag-guide") { v =>
+        v.el("summary") { v => v.text("How targeting works") }
+        v.p { v => v.text("The app sends these values with the request. Bloodhog looks only at that request. Up to 20 rules can apply.") }
+        v.el("dl") { v =>
+            for (example, meaning) in [
+                ("person.plan=pro|team", "The plan is pro or team."),
+                ("props.level>=5", "The player reached level 5."),
+                ("group.company=acme", "The company ID is acme."),
+                ("group.company.size>20", "The company has more than 20 members."),
+                ("person.email!=*", "The request has no email field."),
+            ] {
+                say(mut v, "dt", "", example)
+                say(mut v, "dd", "", meaning)
+            }
+        }
+        v.p { v => v.text("Use = or != for equality, ~ or !~ for contains, >, >=, < or <= for numbers. Use =* for a value that must be present.") }
+    }
+}

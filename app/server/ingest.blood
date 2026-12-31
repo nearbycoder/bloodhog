@@ -39,19 +39,24 @@ priv fn open_door(s: view store.Store, key: str) -> Option<store.Door> {
 /// Refuses on the head alone, so that junk is neither received nor unpacked.
 priv fn wire_head(app: view App, meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { Limits, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let key = wire_request(req, 0).key()
+    let r = wire_request(req, 0)
+    let key = r.key()
     let door: Option<store.Door> = if key.is_empty() { .None } else { open_door(app.store, key) }
     if !key.is_empty() && door is .None { return .Some(client_reply(wire.unknown_key())) }
     let trusted = door is .Some(d) && d.key.kind is .Secret
-    let said: Option<u64> = try std.num.parse_u64((req.header("Content-Length") ?? "").trim())
-    // Chunks do not say how much is coming.
-    let size = said ?? if req.header("Transfer-Encoding") is .Some(_) { wire.MAX_WIRE_BYTES } else { 0 }
+    let size = receive_size(meta, req)
     // The servers of an app all share one address.
     if !trusted {
-        let wait = Limits.wait_for_ip(.Ingest, client_ip(forwarded_for(req), app.cfg.proxy_hops), now) ?? match door { .Some(d) => Limits.wait_for_key(d.key.id, size, now) ?? 0, .None => 0 }
+        let flags = r.path.starts_with("/flags") || r.path.starts_with("/decide")
+        let bucket = if flags { Bucket.FlagRead } else { Bucket.Ingest }
+        let wait = Limits.wait_for_ip(bucket, client_ip(forwarded_for(req), app.cfg.proxy_hops), now) ?? match door {
+            .Some(d) if flags => Limits.wait_for_flag_key(d.key.id, size, now) ?? 0,
+            .Some(d) => Limits.wait_for_key(d.key.id, size, now) ?? 0,
+            .None => 0,
+        }
         if wait > 0 { return .Some(client_reply(slow_down(wait))) }
     }
-    if !Limits.book(meta.conn_id.slot, if trusted { .None } else { client_ip(forwarded_for(req), app.cfg.proxy_hops) }, size, now) { return .Some(client_reply(wire.busy(5))) }
+    if !Limits.book(meta.conn_id, if trusted { .None } else { client_ip(forwarded_for(req), app.cfg.proxy_hops) }, size, now) { return .Some(client_reply(wire.busy(5))) }
     .None
 }
 
@@ -63,18 +68,28 @@ priv fn slow_down(secs: u64) -> wire.Reply {
 
 /// Answers a client path. `route` is what `wire` calls it.
 priv fn answer_wire(app: view App, meta: http.RequestMeta, req: http.Request) -> http.Response needs { Limits, std.sys.Fs, std.sys.Clock, std.sys.Random, std.Log } {
+    if meta.route_id == R_FLAG_CLIENT { return send_script(app, req, wire.FLAG_CLIENT) }
     let r = wire_request(req, arrived_at(meta))
     let .Some(route) = wire.Route.of(r.path) else { return client_reply(wire.not_supported()) }
     if route is .Tracker { return send_tracker(app, req, r.key()) }
-    client_reply(match route {
+    let result = match route {
         .Events | .Engage => take_events(app, req, r),
         .Flags => take_flag_call(app, req, r),
+        .FlagRevision => {
+            let .Some((_, revision)) = flag_stamp(app, r.key(), flag_origin(req, r)) else { return client_reply(wire.unknown_key()) }
+            wire.Reply { status: 200, body: "{\"revision\":\"$revision\"}" }
+        }
         .Replay => wire.replay_ignored(),
         .Config { key, script } => {
-            if open_door(app.store, key) is .None { wire.unknown_key() } else if script { wire.config_script(key, false) } else { wire.config_reply(false) }
+            let .Some(snap) = app.store.flag_snapshot(key, flag_origin(req, r), .Some([])) else { return client_reply(wire.unknown_key()) }
+            if script && !(snap.key.kind is .Public) { return client_reply(wire.unknown_key()) }
+            if script { wire.config_script(key, snap.available) } else { wire.config_reply(snap.available) }
         }
         .NotSupported | .Tracker => wire.not_supported(),
-    })
+    }
+    if route is .Flags && result.status == 200 { return reply(req, result.status, result.content_type, result.body) }
+    if route is .Config { .. } | .FlagRevision { return client_reply(result).with_header("Cache-Control", "no-store") }
+    client_reply(result)
 }
 
 /// How long a browser uses the counter it has. A new id mode or goal reaches every page after that.
@@ -82,17 +97,81 @@ priv const TRACKER_AGE_S: u64 = 600
 
 priv fn send_tracker(app: view App, req: http.Request, key: str) -> http.Response {
     let .Some(door) = open_door(app.store, key) else { return client_reply(wire.unknown_key()) }
-    let made = wire.tracker_reply(key, door.site, door.main.id_mode)
-    let tag = "W/\"${std.enc.hex_32(std.hash.blake3(made.body))[..32]}\""
-    let base = if req.header("If-None-Match") == .Some(tag.clone()) { http.Response.empty(304) } else { packed(req, made.status, made.body.clone()).with_content_type(made.content_type) }
+    if !(door.key.kind is .Public) { return client_reply(wire.unknown_key()) }
+    send_script(app, req, wire.tracker_reply(key, door.site, door.main.id_mode).body)
+}
+
+/// Only the public counter and the static flag client use the shared cache.
+priv fn send_script(app: view App, req: http.Request, body: str) -> http.Response {
+    let tag = "W/\"${std.enc.hex_32(std.hash.blake3(body))[..32]}\""
+    let base = if req.header("If-None-Match") == .Some(tag.clone()) { http.Response.empty(304) } else {
+        let response = if body.len() > 1_024 && accepts_gzip(req.header("Accept-Encoding") ?? "") {
+            http.Response.bytes(200, gzip_script(app.scripts, tag, body)).with_header("Content-Encoding", "gzip")
+        } else { http.Response.text(200, body.clone()) }
+        response.with_content_type("text/javascript; charset=utf-8")
+    }
     base.with_header("ETag", tag).with_header("Vary", "Accept-Encoding").with_header("Cache-Control", "public, max-age=$TRACKER_AGE_S")
 }
 
-/// No flag can be made yet, so every flag is off.
-priv fn take_flag_call(app: view App, req: http.Request, r: wire.Request) -> wire.Reply needs { std.sys.Random, std.sys.Clock } {
-    let call = r.flag_call(req.body_bytes()) catch { e => return e.reply() }
-    if open_door(app.store, call.key) is .None { return wire.unknown_key() }
-    wire.no_flags(random_id())
+/// A browser on localhost uses dev, even when the app has its public prod key. The host of
+/// bloodhog itself is irrelevant, particularly when a client calls a local proxy or tests a server.
+priv fn flag_origin(req: http.Request, r: wire.Request) -> str {
+    let address = if r.origin.is_empty() { req.header("Referer") ?? "" } else { r.origin.clone() }
+    if address.is_empty() { return "" }
+    match wire.Url.parse(address) { .Some(u) if !u.host.is_empty() => u.host, _ => "<invalid>" }
+}
+
+/// The light GET and live subscriptions use the identical policy and revision as an evaluation.
+/// No definitions are copied. Calling again also checks whether the key was revoked.
+priv fn flag_stamp(app: view App, key: str, host: str) -> Option<(u32, str)> {
+    let .Some(snap) = app.store.flag_snapshot(key, host, .Some([])) else { return .None }
+    if !(snap.key.kind is .Public) { return .None }
+    .Some((snap.set.id, snap.revision))
+}
+
+priv fn large_flag_request() -> wire.Reply { wire.refuse(413, "too_large", "send at most 64 KiB of flag context, including after decompression") }
+
+/// Only a lookup by key and dataset, even for group targeting. Nothing is written on a flag
+/// request, in particular no exposure. SDKs report which results they used as events.
+priv fn take_flag_call(app: view App, req: http.Request, r: wire.Request) -> wire.Reply needs { Limits, std.sys.Random, std.sys.Clock } {
+    let call = r.flag_call(req.body_bytes()) catch { e => return match e {
+        .TooLarge => large_flag_request(),
+        .NotJson | .EmptyBody => wire.refuse(400, "invalid_context", "send a single JSON object with the project key and optional flag context"),
+        _ => e.reply(),
+    } }
+    call.host = flag_origin(req, r)
+    let keys: Option<Vec<str>> = if call.disable_flags { .Some([]) } else { call.keys.clone() }
+    let .Some(snap) = app.store.flag_snapshot(call.key, call.host, keys) else { return wire.unknown_key() }
+    let now = std.sys.Clock.now()
+    let ip = client_ip(forwarded_for(req), app.cfg.proxy_hops)
+    if snap.key.kind is .Public {
+        if r.key().is_empty() && Limits.wait_for_flag_key(snap.key.id, call.size, now) is .Some(secs) { return slow_down(secs) }
+        Limits.charge(ip, .Some(snap.key.id), call.size, now)
+    }
+    let set = snap.set
+    let config = r.path.starts_with("/decide") || wire.query_value(r.query, "config") == .Some("true")
+    let settings: Option<bool> = if config { .Some(snap.available) } else { .None }
+    let flags: Vec<core.FlagInfo> = []
+    for f in move snap.flags { flags.push(store.Flag.info(move f, set.site)) }
+    // A server's data center says nothing about the player. Accept contextual hints from the
+    // supplied properties, but only derive browser details from the connection of a browser.
+    if !call.opt_out && !(set.id_mode is .Views) && snap.key.kind is .Public && (!call.host.is_empty() || r.user_agent.starts_with("Mozilla/")) {
+        if !call.geoip_disable && flag_uses(flags, .Country) {
+            let (country, located) = app.atlas.look(if app.cfg.country_header.is_empty() { .None } else { req.header(app.cfg.country_header) }, ip)
+            call.country = if country.is_empty() { located } else { country }
+        }
+        if flag_uses(flags, .Browser) || flag_uses(flags, .DeviceType) || flag_uses(flags, .Os) {
+            let agent = wire.Agent.parse(r.user_agent)
+            call.browser = agent.browser
+            call.os = agent.os
+            call.device_type = agent.device
+        }
+    }
+    wire.flags_reply(flags, call, set, random_id(), now_ms(), settings, snap.revision)
+}
+
+priv fn flag_uses(flags: Vec<core.FlagInfo>, field: core.Column) -> bool {
+    flags.any({ f => f.where.any({ rule => rule.field == core.Field.Column(field) }) })
 }
 
 priv fn random_id() -> std.Uuid needs { std.sys.Random, std.sys.Clock } {

@@ -114,7 +114,7 @@ test "flags change together, keep what an edit leaves out, and answer from memor
             let s = open_test()?
             defer Store.close(move s)
             let d = s.create_site("ann", "shop", no_edit())?[0].info.key.dataset
-            let edit = core.FlagsWriteArgs { action: .Set, flag: "new-cart", sites: ["shop"], rollout: .Some(20), variants: ["a=40", "b=60"], where: ["country=DE|FR", "props.text=a,b"], actor: .Some("group:team") }.check()?
+            let edit = core.FlagsWriteArgs { action: .Set, flag: "new-cart", sites: ["shop"], enabled: .Some(true), rollout: .Some(20), variants: ["a=40", "b=60"], where: ["country=DE|FR", "props.text=a,b"], actor: .Some("group:team") }.check()?
             s.set_flag("ann", [d], "new-cart", edit)?
             let f = s.flags(d)[0]
             assert f.enabled && f.rollout == 20 && f.version == 1 && f.variants == [core.Variant { name: "a", percent: 40 }, core.Variant { name: "b", percent: 60 }]

@@ -1,6 +1,6 @@
 # Install
 
-`stats.example.com` stands for your bloodhog server and `KEY` for the public key of your site. `bloodhog sites my-site` shows both in a line that is ready to copy. The public key can only send events, so it may be in a page.
+`stats.example.com` stands for your bloodhog server and `KEY` for the public key of your site. `bloodhog sites my-site` shows both in a line that is ready to copy. The public key permits event capture, SDK configuration and feature flag checks. It grants no access to reports or management operations. Only use a public key on a page.
 
 - [Any page](#any-page)
 - [Who is counted: four modes](#who-is-counted-four-modes)
@@ -8,6 +8,8 @@
 - [React, Vue, Svelte, Next and other single-page apps](#react-vue-svelte-next-and-other-single-page-apps)
 - [GitHub Pages and other static hosts](#github-pages-and-other-static-hosts)
 - [Servers, scripts and command lines](#servers-scripts-and-command-lines)
+- [Errors, stack traces and interaction replay](errors.md)
+- [Live feature flags](flags.md)
 - [PostHog SDKs](#posthog-sdks)
 - [Content security policy and own domain](#content-security-policy-and-own-domain)
 - [What it cannot see](#what-it-cannot-see)
@@ -24,7 +26,7 @@ bloodhog sites-write create my-site --domains example.com --id-mode views
 
 Put the tag anywhere in the page, best in `<head>`. It sends one `$pageview` for each view, and a new one when the address changes without a load or when the browser brings a page back from its cache.
 
-The script has no dependencies and is about 2.5 KB packed for a site that counts views, and 3.7 KB for others. If the server is down, slow or blocked, the page does not notice. That is why the tag is not a plain `<script src>`: a browser would hold back the page's `load` event until the server answers, also with `async`, and everything that waits for `load` with it. A plain one would also send your server the cookies of your whole domain, and the full address of the page if your site has an open referrer policy. For a policy without inline scripts there is [another tag](#content-security-policy-and-own-domain).
+The script has no dependencies and is about 2.5 KB packed for a site that counts views, and about 5.3 KB for others. Checking a flag loads a separate module of about 2.6 KB gzipped on first use. If the server is down, slow or blocked, the page does not notice. That is why the tag is not a plain `<script src>`: a browser would hold back the page's `load` event until the server answers, also with `async`, and everything that waits for `load` with it. A plain one would also send your server the cookies of your whole domain, and the full address of the page if your site has an open referrer policy. For a policy without inline scripts there is [another tag](#content-security-policy-and-own-domain).
 
 Pages on `localhost` and `*.local` count for the environment `dev`, also with this key, so look for your first test with `--env dev`.
 
@@ -37,7 +39,8 @@ Attributes of the tag, such as `<script data-time referrerpolicy="no-referrer">(
 | `data-time` | Also measures how long a page is in use. Only needed in `views` mode, the others always do. See below |
 | `data-manual` | Sends no view by itself. Call `bloodhog.page()` |
 | `data-hash` | What follows `#` is a page of its own, for routers such as `/#/cart` |
-| `data-release="1.4.0"` | Names the version of your app on every event |
+| `data-release="1.4.0"` | Names the build on every event. Use the same value for [source maps](errors.md#read-original-javascript-locations) |
+| `data-replay` | Enables [short interaction replays](errors.md#opt-in-to-interaction-replay) on errors when the privacy settings permit it |
 
 Time in use means: the page is visible and somebody moved, typed, scrolled or tapped in the last 60 seconds.
 
@@ -78,7 +81,22 @@ bloodhog.push(['capture', 'plan_chosen', { plan: 'pro' }])
 | `consent(true)` or `consent(false)` | What the visitor said, see below |
 | `error(error, props)` | Reports an error that your code caught. Uncaught ones are reported by themselves |
 
-In `views` mode only `capture` and `page` do something. The others are there and do nothing, so the same code runs in every mode.
+In `views` mode only `capture` and `page` do something. The other calls above do nothing.
+
+### Errors and live flags
+
+Open **Errors** to see grouped exceptions, the affected releases and the stack trace for each occurrence. [Error tracking](errors.md) explains release maps, caught errors, server events and what the optional replay stores.
+
+The full counter adds `flag(key, properties)` and `flagPayload(key, properties)` for one-time checks. Both return promises. Call `watchFlag` to receive changes automatically in a running app. Use the queue until the counter has loaded.
+
+```js
+window.bloodhog = window.bloodhog || []
+bloodhog.push(['watchFlag', 'ranked-matches', value => {
+  document.querySelector('#ranked').hidden = value !== true
+}])
+```
+
+A targeting rule uses properties you supply with the check. See [Feature flags](flags.md) for consent, testing, unsubscribe, rollout, rollback and server examples, including the [Blood client](flag-client.md). These methods are absent from the `views` counter.
 
 ## Who is counted: four modes
 
@@ -101,7 +119,11 @@ Call `consent` from your banner:
 bloodhog.push(['consent', true])
 ```
 
-A no takes the id away again and what waited to be sent. Only in `persistent` mode the no itself is kept, because the next page would otherwise make a new id. A browser with Global Privacy Control or Do Not Track stores nothing until the visitor says yes to you.
+A no takes the id away again and discards unsent events. In `persistent` mode the refusal itself survives a logout and a reload, so the next page respects it. A browser with Global Privacy Control or Do Not Track stores nothing until the visitor says yes to you.
+
+The Bloodhog counter ignores `identify` and `group` while identity storage is off, including on a `cookieless` site. In `consent` mode call them **after** `consent(true)`. If the visitor withdraws and later grants consent again, call them again. Previous calls are discarded. Never put personal data into custom event properties or error messages.
+
+In `consent` mode a grant lets open tabs detect a withdrawal. If browser storage cannot hold the full account record, the counter tries to keep just the grant. If that also fails or the record becomes unreadable, the counter stays anonymous and skips replay and targeting until it can verify consent.
 
 If a site goes from `persistent` or `consent` to `views`, ids that browsers kept from before stay there unused. Run `bloodhog.reset()` or clear `localStorage` keys that begin with `bh_` if you want them gone.
 
@@ -177,6 +199,8 @@ Places in goals begin at the host, so the project's path is part of them. Projec
 
 ## Servers, scripts and command lines
 
+For a Blood service, use [errorclient](error-client.md) to report failures with explicit stack frames, and [flagclient](flag-client.md) to watch live flags. Use separate credentials. The server ingest key starts with `bhs_` and the evaluation key starts with `bhp_`.
+
 Send to `/v1/events` with the **secret** key, which `bloodhog sites-write rotate_key my-site --key secret` makes; it first says what will happen and gives a `--confirm` to repeat it with. An old key goes on working until `sites-write block_key my-site --old-key KEY` ends it. An event sent with it is trusted, which matters for payments. Keep it out of pages and apps.
 
 ```sh
@@ -230,7 +254,9 @@ await posthog.shutdown()
 The tests run posthog-node 4 and 6 and what posthog-js 1.467 sends. The other SDKs speak the same protocols but are not tested here. Use a domain of its own as the host and not a path such as `example.com/stats`, because some SDKs drop the path.
 
 - posthog-node and other SDKs for servers ask for no country unless told to, as with PostHog. Make the client with `disableGeoip: false` and put your user's address into the property `$ip`.
-- Feature flags, session replay and surveys are not there. Flags are all off, and recordings are thrown away.
+- [Feature flags](flags.md#http-posthog-and-mcp) support PostHog decision requests. Use a Bloodhog watcher or subscribe to revisions and refresh your SDK for live changes.
+- The [live refresh hook](flags.md#use-an-existing-posthog-js-integration) adds push updates to an existing posthog-js installation.
+- [Error tracking](errors.md) understands PostHog exception lists. The optional interaction replay uses the Bloodhog counter. Full session recordings are discarded and surveys are unavailable.
 - posthog-js stores its own ids in cookies and `localStorage` whatever the mode of the site is. In `views` mode the server drops them, but the browser has them. Use the script above, or set `persistence: 'memory'`.
 - posthog-js describes the browser on every event: time zone, language, sizes, exact versions, the title of the page. In `views` mode the server keeps none of that, only the names of browser, system and kind of device.
 - posthog-js names the source of a visit's first page on every page. In `views` mode only the first page keeps it, and links to a goal are not counted.
@@ -249,7 +275,7 @@ The tag is an inline script, so it needs the page's nonce: `<script nonce="VALUE
 
 It counts the same. The one difference: while the server accepts connections but does not answer, the page's `load` event waits for it.
 
-The script adds no other script, style or frame and uses no `eval`. If a policy forbids it, it stops after the first try. It changes with the mode and goals of your site, so an `integrity` hash would break it.
+The counter uses no `eval` and adds no style or frame. If you use flags, allow `/flags.js` from the same host in `script-src` and the `/flags/` paths in `connect-src`. If a policy forbids it, it stops after the first try. It changes with the mode and goals of your site, so an `integrity` hash would break it.
 
 Ad blockers may block any analytics server. A domain below your own, such as `stats.example.com` for `example.com`, is blocked less often than a foreign one. If you pass a path on instead, such as `/s/*`, change the address in the tag and nothing else: events go next to where the script came from. That proxy has to hand on `X-Forwarded-For`, and `BLOODHOG_PROXY_HOPS` has to count it.
 

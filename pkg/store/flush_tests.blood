@@ -56,7 +56,9 @@ test "flushing and merging move events without changing one" {
                 send(s, [event(round * 1_000 + n, "click", "u${n % 7}", NOON - (n % 5).to_i64() * 20 * core.DAY_MS - n.to_i64()) for n in 0..150])?
                 want.sort()
                 assert all_rows(s)? == want
+                assert s.flush_due()
                 assert s.flush()?
+                assert !s.flush_due()
                 assert !s.flush()?
                 assert all_rows(s)? == want
             }

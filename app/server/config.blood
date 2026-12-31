@@ -103,6 +103,7 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { BadConfig } {
         secure_cookies: env_u64("BLOODHOG_SECURE_COOKIES", 1)? != 0,
         setup_token: env_text("BLOODHOG_SETUP_TOKEN"),
         ingest_workers: env_some("BLOODHOG_INGEST_WORKERS", d.ingest_workers)?,
+        bytes_in_flight: env_some("BLOODHOG_BYTES_IN_FLIGHT", d.bytes_in_flight)?,
         query_workers: env_some("BLOODHOG_QUERY_WORKERS", d.query_workers)?,
         queries: ops.Limits { queries: env_some("BLOODHOG_QUERIES", q.queries)?, memory: env_some("BLOODHOG_QUERY_MB", q.memory / 1_048_576)? * 1_048_576, ..q },
         ip_per_sec: env_some("BLOODHOG_IP_PER_SEC", d.ip_per_sec)?,
@@ -121,6 +122,7 @@ pub fn Config.from_env() -> Config needs { std.sys.Env } fails { BadConfig } {
 pub fn Config.check(c: Config) fails { BadConfig } {
     if c.data.is_empty() { fail BadConfig { name: "BLOODHOG_DATA", value: "" } }
     if !c.origin.is_empty() && !c.origin.starts_with("https://") && !c.origin.starts_with("http://") { fail BadConfig { name: "BLOODHOG_URL", value: c.origin.clone() } }
+    if c.bytes_in_flight < MIN_RECEIVE_BYTES { fail BadConfig { name: "BLOODHOG_BYTES_IN_FLIGHT", value: "${c.bytes_in_flight}", help: "set at least $MIN_RECEIVE_BYTES to fit one chunked batch and a small request" } }
     if c.ingest_workers > 128 { fail BadConfig { name: "BLOODHOG_INGEST_WORKERS", value: "${c.ingest_workers}" } }
     if c.query_workers > 32 { fail BadConfig { name: "BLOODHOG_QUERY_WORKERS", value: "${c.query_workers}" } }
     if c.proxy_hops > 10 { fail BadConfig { name: "BLOODHOG_PROXY_HOPS", value: "${c.proxy_hops}" } }

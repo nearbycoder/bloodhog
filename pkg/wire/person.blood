@@ -22,18 +22,7 @@ priv struct Actor {
     may_set: bool = true
 }
 
-/// Ids that broken clients send for everybody. A person made of one would join strangers.
-priv fn is_junk_id(id: str) -> bool {
-    let plain = id.trim()
-    if plain.len() > 1 && (plain.starts_with("\"") && plain.ends_with("\"") || plain.starts_with("'") && plain.ends_with("'")) { plain = plain[1..plain.len() - 1].trim() }
-    if plain.is_empty() || plain.len() > core.MAX_ID_BYTES { return true }
-    match std.text.ascii_lower_str(plain) {
-        "anonymous" | "anonymous-user" | "anonymous_user" | "guest" | "unknown" | "distinctid" | "distinct_id" | "id" | "user" | "user_id" | "userid" => true,
-        "not_authenticated" | "email" | "undefined" | "null" | "nil" | "none" | "nan" | "true" | "false" | "0" | "-1" | "[object object]" => true,
-        "backend" | "system" | "$$posthog_cookieless" | "00000000-0000-0000-0000-000000000000" => true,
-        _ => false,
-    }
-}
+priv fn is_junk_id(id: str) -> bool { core.is_junk_id(id) }
 
 priv fn consent_of(text: str) -> core.Consent {
     match std.text.ascii_lower_str(text) {

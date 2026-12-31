@@ -75,6 +75,7 @@ priv struct Facts {
     group_set: Vec<core.Prop> = []
 
     props: Vec<core.Prop> = []
+    crash: ErrorCapture = ErrorCapture {}
 }
 
 /// `name` is the event's name, already checked.
@@ -106,7 +107,7 @@ priv fn read_facts(event: [u8], name: str, rules: Rules, mut seen: Tally) -> Fac
             "$$unset" => { f.unset = read_names(v)? },
             "properties" => if v.kind()? is .Object { inner = .Some(v) },
             "options" => if v.kind()? is .Object { options = .Some(v) },
-            _ => {},
+            _ => if name == "$$exception" { let _ = read_detail(mut f.crash, field.key_str()?, v)? },
         }
     }
     if options is .Some(o) { read_options(o, mut f)? }
@@ -133,6 +134,8 @@ priv fn read_options(options: std.json.Cursor, mut f: Facts) fails { std.json.Ba
 
 /// Places one property. What stands beside `properties` wins over what stands in it.
 priv fn read_property(key: str, v: std.json.Cursor, rules: Rules, mut f: Facts, mut seen: Tally) fails { std.json.Bad } {
+    if f.name == "$$exception" && read_detail(mut f.crash, key, v)? { return }
+    if key == core.P_ERROR_REPLAY || key == core.P_ERROR_FLAGS { return }
     match key {
         "token" | "api_key" => fill(mut f.key, text_of(v)?),
         "distinct_id" | "$$distinct_id" => fill(mut f.distinct, id_of(v)?),
@@ -309,6 +312,7 @@ priv fn read_set(c: std.json.Cursor, rules: Rules, mut seen: Tally) -> Vec<core.
 /// What posthog-js copies from the page to the person by itself. Its `$initial_*` twins are kept,
 /// except for raw click ids and user agents.
 priv fn is_page_fact(key: str) -> bool {
+    if key == core.P_ERROR_REPLAY || key == core.P_ERROR_FLAGS { return true }
     if key.starts_with("$$initial_") {
         let rest = key[9..].clone()
         return click_kind(rest) is .Some(_) || rest == "raw_user_agent" || rest == "ip"

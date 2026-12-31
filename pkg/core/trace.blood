@@ -1,0 +1,184 @@
+/// The safe, bounded part of an exception that a report reader may see. Never expose a raw event here.
+namespace core
+
+@derive(Eq, Show, cli.Command, std.Json, std.JsonSchema)
+@std.Json(deny_unknown_fields)
+pub struct TraceArgs {
+    /// One site id
+    @cli.Command(positional: true)
+    pub site: str
+    /// Exact grouping key from the errors report
+    @cli.Command(positional: true)
+    pub fingerprint: str
+    pub env: Env = .Prod
+    pub from: str = "7d"
+    pub to: str = "now"
+    pub traffic: TrafficSet = .Normal
+    /// Optional report filters such as release=1.4 or browser=Safari
+    pub where: Vec<str> = []
+    /// Show uncut text cells. Full pages contain at most 3 occurrences. JSON always has complete cells
+    pub full: bool = false
+    /// Occurrences, newest first, from 1 to 25
+    pub limit: u64 = 10
+    pub cursor: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Traces {
+    pub items: Vec<Occurrence> = []
+    pub next: Option<str> = .None
+    pub zone: str = ""
+    pub notice: str = ""
+    /// Cursor for this page, including the first page, when preparing dashboard links.
+    pub anchor: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Occurrence {
+    pub ts: i64 = 0
+    /// Local time in the site's zone, down to seconds.
+    pub time: str = ""
+    pub release: str = ""
+    pub page: str = ""
+    pub browser: str = ""
+    pub os: str = ""
+    pub device: str = ""
+    pub country: str = ""
+    pub source: str = ""
+    /// The reported exception first, then its causes.
+    pub errors: Vec<TraceError> = []
+    /// Oldest first. No text, selectors, ids, URLs or DOM data.
+    pub replay: Vec<ReplayStep> = []
+    /// Decisions at the time of this error. Values are true, false or a variant name.
+    pub flags: Vec<(str, str)> = []
+    /// Opaque check against selecting a different sample at the same page offset.
+    pub stamp: str = ""
+}
+
+@derive(Eq, Show)
+pub struct TraceError {
+    pub kind: str = ""
+    pub message: str = ""
+    pub handled: Option<bool> = .None
+    /// Nearest the crash first.
+    pub frames: Vec<TraceFrame> = []
+    pub truncated: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TraceFrame {
+    pub file: str = ""
+    /// For a displayed basename only. "name" means the original was a bare name. A digest
+    /// identifies an eligible root-relative script without exposing its directories.
+    pub asset_id: str = ""
+    pub function: str = ""
+    /// Zero means the sender did not know.
+    pub line: u32 = 0
+    pub column: u32 = 0
+    pub in_app: bool = false
+    /// Only populated at read time from a map uploaded for this release.
+    pub original: Option<MappedPoint> = .None
+}
+
+@derive(Eq, Show)
+pub struct ReplayStep {
+    /// Milliseconds before the exception, at most 60 seconds.
+    pub ago_ms: u32
+    /// click, navigate, scroll, hidden or visible
+    pub kind: str
+    /// Percent of the viewport for clicks. For scroll, y is percent of document progress.
+    pub x: u32 = 0
+    pub y: u32 = 0
+}
+
+pub const P_ERROR_LIST: str = "$$exception_list"
+pub const P_ERROR_REPLAY: str = "$$exception_replay"
+pub const TRACE_ERRORS: u64 = 4
+pub const TRACE_FRAMES: u64 = 30
+pub const REPLAY_STEPS: u64 = 24
+pub const REPLAY_MS: u32 = 60_000
+
+/// Add the fingerprint as a typed equality. A custom fingerprint can be `*`, contain `|` or look like
+/// a filter. It must never select any other issue.
+pub fn TraceArgs.check(a: TraceArgs, now: i64) -> Plan fails { Error } {
+    if a.limit == 0 || a.limit > 25 { fail Error.bad("limit is ${a.limit}", "choose from 1 to 25 occurrences, and use cursor for more") }
+    let site = one_site(a.site)?
+    let plan = Query {
+        kind: .Trend, events: ["$$exception"], measure: "events", sites: [site], env: a.env,
+        where: a.where.clone(), from: a.from.clone(), to: a.to.clone(), traffic: a.traffic, interval: .Total,
+        limit: if a.full { std.num.min(a.limit, 3) } else { a.limit }, cursor: a.cursor.clone(),
+    }.check(now)?
+    plan.where.push(issue_filter(a.fingerprint)?)
+    plan.tag = args_tag("trace", TraceArgs { limit: 0, cursor: .None, full: false, ..a.clone() })
+    plan
+}
+
+/// A replay is an explicit exception attachment only. An opt-out is a veto even after earlier consent.
+pub fn may_replay(mode: IdMode, source: Source, privacy: Privacy) -> bool {
+    source is .Web && may_keep_context(mode, privacy)
+}
+
+priv fn may_keep_context(mode: IdMode, privacy: Privacy) -> bool {
+    if privacy.opt_out || privacy.cookieless || privacy.consent is .Denied { return false }
+    mode is .Persistent || (mode is .Consent && privacy.consent is .Granted)
+}
+
+/// Only small integer arrays in a fixed vocabulary are accepted. Reject the whole attachment if any
+/// part is wrong, including extra fields. Re-check when reading a database created by older versions.
+pub fn replay_steps(v: Value) -> Vec<ReplayStep> {
+    let .Json(text) = v else { return [] }
+    if text.len() > 1_536 { return [] }
+    (try parse_replay(text)).ok() ?? []
+}
+
+priv fn parse_replay(text: str) -> Vec<ReplayStep> fails { std.json.Bad } {
+    let at = std.json.Cursor.new(text)
+    let out: Vec<ReplayStep> = []
+    let before = REPLAY_MS
+    while at.next_elem()? is .Some(row) {
+        if out.len() == REPLAY_STEPS { return [] }
+        let step = row
+        let .Some(t) = step.next_elem()? else { return [] }
+        let .Some(k) = step.next_elem()? else { return [] }
+        let ms = t.as_u64()?
+        let kind = k.as_str()?
+        if ms > before.to_u64() { return [] }
+        before = ms.to_u32()
+        let x: u64 = 0
+        let y: u64 = 0
+        match kind {
+            "click" => {
+                let .Some(left) = step.next_elem()? else { return [] }
+                let .Some(top) = step.next_elem()? else { return [] }
+                x = left.as_u64()?
+                y = top.as_u64()?
+            },
+            "scroll" => {
+                let .Some(top) = step.next_elem()? else { return [] }
+                y = top.as_u64()?
+            },
+            "navigate" | "hidden" | "visible" => {},
+            _ => return [],
+        }
+        if x > 100 || y > 100 || x % 5 != 0 || y % 5 != 0 || step.next_elem()?.is_some() { return [] }
+        out.push(ReplayStep { ago_ms: before, kind, x: x.to_u32(), y: y.to_u32() })
+    }
+    out
+}
+
+/// Re-encode validated fields only. Do not put a visitor's original JSON bytes on disk.
+pub fn replay_json(steps: Vec<ReplayStep>) -> Value {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..steps.len() {
+        let s = steps[i]
+        if i > 0 { out.push_byte(',') }
+        out.push_str("[${s.ago_ms},")
+        std.json.push_str(mut out, s.kind)
+        if s.kind == "click" { out.push_str(",${s.x}") }
+        if s.kind == "scroll" || s.kind == "click" { out.push_str(",${s.y}") }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+    .Json(out.into_str_lossy())
+}

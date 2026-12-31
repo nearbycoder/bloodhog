@@ -1,0 +1,92 @@
+namespace store
+
+priv fn game_settings(i: u32) -> core.FlagEdit fails { core.Error } {
+    core.FlagsWriteArgs {
+        action: .Set, flag: "music", sites: ["shop"], enabled: .Some(i % 2 == 0), rollout: .Some(i),
+        variants: ["quiet=$i", "loud=${100u32 - i}"], where: ["person.plan=pro", "group.clan.level>=$i"],
+        actor: .Some(if i % 2 == 0 { "group:clan" } else { "device" }), payload: .Some("{\"gain\":$i}"),
+    }.check()?
+}
+
+test "flag history keeps 20 immutable previous definitions across restart and restores the expiring oldest in one transaction" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let keys: Vec<NewKey> = []
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            keys = s.create_site("ann", "shop", no_edit())?
+            let prod = keys[0].info.key.dataset
+            for n in 1u32..25 {
+                std.sys.Clock.Test.advance(std.time.millis(1_000))
+                s.set_flag("ann", [prod], "music", game_settings(n)?)?
+            }
+            assert ask(s, "SELECT count(*) FROM meta WHERE k LIKE 'flag:%:h:%'")? == 20
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        let prod = keys[0].info.key.dataset
+        let key = keys[0].text
+        let history = s.flag_history(prod, "music")?
+        assert history.len() == 1 + core.MAX_FLAG_HISTORY
+        for i in 0..history.len() {
+            let n = 24u32 - i.to_u32()
+            let f = history[i]
+            let expected = game_settings(n)?
+            assert f.version == n && f.updated == NOON + n.to_i64() * 1_000
+            assert expected.enabled == .Some(f.enabled) && expected.actor == .Some(f.actor.clone())
+            assert expected.variants == .Some(f.variants.clone()) && expected.where == .Some(f.where.clone())
+            assert f.rollout == n && expected.payload == .Some(f.payload.clone())
+        }
+        assert (try s.flag_version(prod, "music", 3)) is .Err(e) && e.code == .NotFound
+        assert (try s.flag_version(prod, "music", 24)) is .Err(e) && e.code == .NotFound
+        let oldest = s.flag_version(prod, "music", 4)?
+        let before = s.flag_snapshot(key, "", .None) ?? { assert false }
+        let seen = s.version()
+        std.sys.Clock.Test.advance(std.time.millis(3_000))
+        s.restore_flag("ann", 24, oldest, seen)?
+        let after = s.flag_snapshot(key, "", .None) ?? { assert false }
+        assert after.revision != before.revision && s.version() == seen + 1
+        assert after.flags[0] == Flag { version: 25, updated: now_ms(), ..oldest.clone() }
+        assert before.flags[0].version == 24
+        let then = s.flag_history(prod, "music")?
+        assert then.len() == history.len() && then[0] == after.flags[0]
+        for i in 1..then.len() { assert then[i] == history[i - 1] }
+        let log = s.audit(0, 1)?[0]
+        assert log.action == "flag.restore" && log.target == "music" && log.detail.contains("version 4 over 24")
+        assert !log.detail.contains("gain") && !log.detail.contains("plan")
+        assert (try s.restore_flag("ann", 24, oldest, s.version())) is .Err(e) && e.code == .Conflict
+        assert (try s.restore_flag("ann", 25, oldest, s.version())) is .Err(e) && e.code == .NotFound
+        assert s.flag_history(prod, "music")? == then && s.audit(0, 1)?[0] == log
+    }
+}
+
+test "flag history is isolated by exact name and dataset, aborts with failed edits, and ends on deletion" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let keys = s.create_site("ann", "shop", no_edit())?
+        let prod = keys[0].info.key.dataset
+        let dev = keys[2].info.key.dataset
+        for name in ["music", "music.2"] {
+            s.set_flag("ann", [prod, dev], name, game_settings(1)?)?
+            s.set_flag("ann", [prod, dev], name, game_settings(2)?)?
+        }
+        let versions = s.flag_history(prod, "music")?
+        assert versions.len() == 2
+        let forged = Flag { payload: "false", ..versions[1].clone() }
+        assert (try s.restore_flag("ann", 2, forged, s.version())) is .Err(e) && e.code == .Conflict
+        assert (try s.set_flag("ann", [prod, 99_999], "music", game_settings(3)?)) is .Err(e) && e.code == .NotFound
+        assert s.flag_history(prod, "music")? == versions
+        assert s.delete_flag("ann", [prod], "music")? == 1
+        assert s.flag_history(prod, "music")?.is_empty()
+        assert s.flag_history(prod, "music.2")?.len() == 2
+        assert s.flag_history(dev, "music")?.len() == 2
+        assert (try s.restore_flag("ann", 2, versions[1], s.version())) is .Err(e) && e.code == .NotFound
+        s.set_flag("ann", [prod], "music", game_settings(3)?)?
+        let again = s.flag_history(prod, "music")?
+        assert again.len() == 1 && again[0].version == 3
+        assert (try s.flag_version(prod, "music", 1)) is .Err(e) && e.code == .NotFound
+        s.delete_site("ann", "shop")?
+        assert ask(s, "SELECT count(*) FROM meta WHERE k LIKE 'flag:%'")? == 0
+    }
+}

@@ -36,7 +36,7 @@ priv fn choose_form(app: view App, req: http.Request) -> http.Response needs { s
     }
 }
 
-priv fn stop_text(k: ops.Stop) -> str { match k { .Weekly => "the weekly summary", .Alerts => "alerts about sites that stop sending events" } }
+priv fn stop_text(k: ops.Stop) -> str { match k { .Weekly => "the weekly summary", .Alerts => "alerts about sites that stop sending events", .Errors => "production error alerts" } }
 
 priv fn stop_view(app: view App, req: http.Request) -> http.Response fails { core.Error } {
     let code = query_of(req).get("u") ?? ""

@@ -1,0 +1,117 @@
+namespace server
+
+priv fn script_count(app: view App) -> u64 { app.scripts.with { mut s => s.bodies.len() } }
+
+test "script cache admits only gzip responses and returns the original public scripts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let count: u64 = 0
+        for path in ["/t.js?k=${k.public}", "/flags.js"] {
+            let get = http.TestReq.get(path).host(HOST)
+            let raw = play(app, [get.clone().header("Accept-Encoding", "br, gzip;q=0.00")])?
+            assert statuses(raw) == [200] && raw[0].header("Content-Encoding").is_none()
+            let tag = "${raw[0].header("ETag") ?? ""}"
+            assert tag.starts_with("W/\"") && script_count(app) == count
+            let packed = get.clone().header("Accept-Encoding", "gzip")
+            let same = play(app, [packed.clone().header("If-None-Match", tag)])?
+            assert statuses(same) == [304] && same[0].body.is_empty() && script_count(app) == count
+            assert same[0].header("ETag") == .Some(tag.clone()) && same[0].header("Vary") == .Some("Accept-Encoding")
+            let pair = play(app, [packed.clone(), packed, get])?
+            count += 1
+            assert statuses(pair) == [200, 200, 200] && script_count(app) == count
+            let held = app.scripts.with { mut s => match s.bodies.get_view(tag) { .Some(bytes) => bytes.cap(), .None => 0u64 } }
+            assert held >= pair[0].body.len() && held <= SCRIPT_BYTES
+            assert pair[0].body == pair[1].body && pair[2].body == raw[0].body
+            assert std.compress.gzip.decompress(pair[0].body, 65_536)? == pair[2].body
+            assert pair[0].header("Content-Encoding") == .Some("gzip") && pair[2].header("Content-Encoding").is_none()
+            for r in pair {
+                assert r.header("ETag") == .Some(tag.clone()) && r.header("Vary") == .Some("Accept-Encoding")
+                assert r.header("Cache-Control") == .Some("public, max-age=600")
+                assert r.header("Content-Type") == .Some("text/javascript; charset=utf-8")
+            }
+            // A hit needs only its ETag. A second compression of this empty input would differ.
+            assert gzip_script(app.scripts, tag, "") == pair[0].body
+        }
+        let config = http.TestReq.get("/array/${k.public}/config.js").host(HOST).header("Accept-Encoding", "gzip")
+        let answer = play(app, [config])?
+        assert statuses(answer) == [200] && body_of(answer[0]).contains(k.public)
+        assert answer[0].header("Cache-Control") == .Some("no-store") && script_count(app) == 2
+    }
+}
+
+test "script cache checks key kind, revocation and archive before every request" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let denied = play(app, [
+            http.TestReq.get("/t.js?k=${k.secret}").host(HOST).header("Accept-Encoding", "gzip"),
+            http.TestReq.get("/t.js?k=${k.public}").host(HOST).bearer(k.secret),
+            http.TestReq.get("/array/${k.secret}/config.js").host(HOST),
+            http.TestReq.get("/t.js?k=${k.token}").host(HOST),
+        ])?
+        assert statuses(denied) == [401, 401, 401, 401] && script_count(app) == 0
+        for r in denied {
+            assert !body_of(r).contains(k.secret) && !body_of(r).contains(k.token)
+            assert r.header("ETag").is_none() && r.header("Content-Encoding").is_none()
+        }
+        let id = match app.store.door(k.public) { .Some(d) => d.key.id, .None => 0 }
+        let counter = http.TestReq.get("/t.js?k=${k.public}").host(HOST).header("Accept-Encoding", "gzip")
+        let config = http.TestReq.get("/array/${k.public}/config.js").host(HOST)
+        let hot = play(app, [counter.clone()])?
+        let tag = "${hot[0].header("ETag") ?? ""}"
+        assert !tag.is_empty() && script_count(app) == 1
+        let conditional = counter.clone().header("If-None-Match", tag)
+        app.store.set_key_state("ann", id, .Retired)?
+        assert statuses(play(app, [counter.clone(), conditional.clone(), config.clone()])?) == [200, 304, 200]
+        app.store.set_key_state("ann", id, .Blocked)?
+        assert statuses(play(app, [counter.clone(), conditional.clone(), config.clone()])?) == [401, 401, 401]
+        app.store.set_key_state("ann", id, .Active)?
+        app.store.archive_sites("ann", ["shop"], true)?
+        assert statuses(play(app, [counter, conditional, config])?) == [401, 401, 401]
+        assert script_count(app) == 1
+    }
+}
+
+test "script cache keeps a bounded FIFO without duplicating a key" {
+    let s = std.sync.Mutex.into_inner(new_scripts())
+    let bytes = Vec.filled<u8>(SCRIPT_BYTES, 1)
+    remember_script(mut s, "too-big", Vec.filled<u8>(SCRIPT_BYTES + 1, 1))
+    assert s.bodies.len() == 0 && s.fifo.is_empty()
+    for n in 0..SCRIPT_SLOTS { remember_script(mut s, "script-$n", bytes) }
+    remember_script(mut s, "script-0", [9])
+    assert s.fifo.len() == SCRIPT_SLOTS && s.bodies.len() == SCRIPT_SLOTS && s.next == 0
+    assert s.bodies.lookup("script-0") == .Some(bytes.clone())
+    remember_script(mut s, "next", [42])
+    assert !s.bodies.contains("script-0") && s.bodies.contains("script-1") && s.bodies.contains("next")
+    for i in 0..SCRIPT_SLOTS { remember_script(mut s, "again-$i", bytes) }
+    assert !s.bodies.contains("next") && s.fifo.len() == SCRIPT_SLOTS && s.bodies.len() == SCRIPT_SLOTS
+    for key in s.fifo { assert s.bodies.contains(key) && key.starts_with("again-") }
+}
+
+test "script cache serves concurrent requests from one app" {
+    let cache = new_scripts()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let a = fork { gzip_script(cache, "flags", wire.FLAG_CLIENT) }
+            let b = fork { gzip_script(cache, "flags", wire.FLAG_CLIENT) }
+            let got = gzip_script(cache, "flags", wire.FLAG_CLIENT)
+            let first = a.join_ok()
+            let second = b.join_ok()
+            assert first == got && second == got
+        }
+    }
+    let s = std.sync.Mutex.into_inner(move cache)
+    assert s.fifo == ["flags"] && s.bodies.len() == 1
+}
+
+test "script cache serves an oversized script without retaining it" {
+    let cache = new_scripts()
+    let body = std.text.join([std.enc.hex_32(std.hash.blake3("goal-$i")) for i in 0..320u64], ",")
+    let gz = gzip_script(cache, "large", body)
+    let s = std.sync.Mutex.into_inner(move cache)
+    assert gz.len() > SCRIPT_BYTES && s.fifo.is_empty() && s.bodies.len() == 0
+    assert text_of(std.compress.gzip.decompress(gz, body.len())?) == body
+}

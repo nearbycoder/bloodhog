@@ -8,6 +8,7 @@ priv const R_READY: u32 = 2
 priv const R_LIGHT: u32 = 10
 priv const R_WIRE: u32 = 100
 priv const R_TRACKER: u32 = 290
+priv const R_FLAG_CLIENT: u32 = 291
 priv const R_API: u32 = 300
 priv const R_OP: u32 = 300
 priv const R_OPS: u32 = 320
@@ -39,9 +40,9 @@ priv const CLIENT_PATHS: [str; 25] = [
     "/flags/definitions", "/api/surveys", "/api/early_access_features", "/api/web_experiments", "/api/push_subscriptions", "/api/feature_flag/local_evaluation", "/i/v1/logs", "/i/v1/metrics", "/i/v1/traces", "/i/v0/ai/otel",
 ]
 priv const TRACKER_PATH: str = "/t.js"
-priv const LIGHT_PATHS: [str; 2] = ["/array/{key}/config", "/array/{key}/config.js"]
+priv const LIGHT_PATHS: [str; 3] = ["/array/{key}/config", "/array/{key}/config.js", "/flags/revision"]
 
-/// Bodies outside ingest are small.
+/// Default for management requests. A source map may be larger.
 priv const API_BODY: u64 = 1_048_576
 
 priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -49,14 +50,19 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add_with_plan(.Get, "/readyz", R_READY, .Discard)?
     let id = R_WIRE
     for path in CLIENT_PATHS {
+        // Enforce the smaller limit on the receive path too, even for chunked bodies.
+        let most = if wire.Route.of(path) is .Some(.Flags) { core.MAX_FLAG_CONTEXT } else { wire.MAX_WIRE_BYTES }
         for form in [path.clone(), "$path/"] {
-            b.add_with_plan(.Post, form, id, .Worker { max_bytes: .Some(wire.MAX_WIRE_BYTES) })?
+            b.add_with_plan(.Post, form, id, .Worker { max_bytes: .Some(most) })?
             b.add_with_plan(.Get, form, id + 1, .Worker { max_bytes: .Some(0) })?
             id += 2
         }
     }
     // A worker packs it.
+    b.add_with_plan(.Get, "/flags.js", R_FLAG_CLIENT, .Worker { max_bytes: .Some(0) })?
     b.add_with_plan(.Get, TRACKER_PATH, R_TRACKER, .Worker { max_bytes: .Some(0) })?
+    b.add_with_plan(.Get, LIVE_PATH, R_FLAG_LIVE, .Discard)?
+    b.add_with_plan(.Get, "$LIVE_PATH/", R_FLAG_LIVE + 1, .Discard)?
     id = R_LIGHT
     for path in LIGHT_PATHS {
         for form in [path.clone(), "$path/"] {
@@ -65,7 +71,11 @@ priv fn add_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         }
     }
     let api = http.BodyPlan.Worker { max_bytes: .Some(API_BODY) }
-    for i in 0..ops.SERVED.len() { b.add_with_plan(.Post, "/api/v1/${ops.SERVED[i].name()}", R_OP + i.to_u32(), api)? }
+    for i in 0..ops.SERVED.len() {
+        // Leave room for JSON string escaping. Large source content stays on the build machine.
+        let plan = if ops.SERVED[i] is .SourcemapsWrite { http.BodyPlan.Worker { max_bytes: .Some(core.SOURCE_MAP_BYTES * 2 + 4_096) } } else { api }
+        b.add_with_plan(.Post, "/api/v1/${ops.SERVED[i].name()}", R_OP + i.to_u32(), plan)?
+    }
     b.add_with_plan(.Get, "/api/v1/ops", R_OPS, api)?
     b.add_with_plan(.Get, "/api/v1/me", R_ME, api)?
     b.add_with_plan(.Post, "/api/v1/setup", R_SETUP, api)?

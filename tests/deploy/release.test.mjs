@@ -11,7 +11,7 @@ const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'bloodhog-release-'))
 after(() => fs.rmSync(folder, { recursive: true, force: true }))
 
 const env = {
-  PATH: process.env.PATH, HOME: folder, GIT_CONFIG_NOSYSTEM: '1',
+  PATH: process.env.PATH, HOME: folder, GIT_CONFIG_NOSYSTEM: '1', GITHUB_REPOSITORY: 'someone/bloodhog',
   GIT_AUTHOR_NAME: 'a', GIT_AUTHOR_EMAIL: 'a@example.com', GIT_COMMITTER_NAME: 'a', GIT_COMMITTER_EMAIL: 'a@example.com',
 }
 const image = n => `ghcr.io/someone/bloodhog@sha256:${String(n).repeat(64)}`
@@ -55,7 +55,14 @@ test('a release is one commit that names the image by digest and holds no source
     const same = fs.readFileSync(path.join(p.dir, 'deploy', f), 'utf8').split('\n').filter(l => !/source only$|^ *image:/.test(l))
     assert.deepEqual(text.split('\n').filter(l => !/^ *image:/.test(l)), same)
   }
-  for (const [, to] of p.show('production:docs/self-hosting.md').matchAll(/\]\(([^)#]+)\)/g)) assert.ok(/^https:/.test(to) || files.includes(path.posix.join('docs', to)), `a link of docs/self-hosting.md leads nowhere: ${to}`)
+  const guide = p.show('production:docs/self-hosting.md')
+  for (const [, to] of guide.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
+    assert.ok(/^https:/.test(to) || files.includes(path.posix.join('docs', to)), `a link of docs/self-hosting.md leads nowhere: ${to}`)
+  }
+  const base = `https://github.com/${env.GITHUB_REPOSITORY}/blob/${source}/`
+  for (const page of ['README.md#email', 'docs/install.md#servers-scripts-and-command-lines', 'docs/DESIGN.md#mixed-errors-and-flag-workload', 'docs/errors.md#production-error-alerts']) {
+    assert.ok(guide.includes(`](${base}${page})`), `missing versioned link to ${page}`)
+  }
   const message = execFileSync('git', ['-C', p.origin, 'log', '-1', '--format=%B', 'production'], { env, encoding: 'utf8' })
   assert.match(message, new RegExp(`^Source: ${source}$`, 'm'))
   // Coolify does not deploy a commit whose message says so, so nothing of main's message may get in.

@@ -25,6 +25,7 @@ pub struct Account {
     pub fresh_name: str = ""
     pub weekly: bool = false
     pub alerts: bool = false
+    pub errors: bool = false
     pub zone: str = "UTC"
     pub mail_on: bool = false
     /// Whether the reader could turn email on.
@@ -143,15 +144,17 @@ pub fn mcp_command(origin: str, token: str) -> str { "claude mcp add --transport
 pub fn mcp_command_env(origin: str) -> str { "claude mcp add --transport http bloodhog $origin/mcp --header 'Authorization: Bearer $${BLOODHOG_TOKEN}'" }
 
 /// Scopes a token can be made with, in the order they matter, and what each allows.
-priv const OFFERED: [(core.Scope, str); 10] = [
-    (.QueryRead, "Read reports"),
-    (.ConfigRead, "Read the settings of sites"),
+priv const OFFERED: [(core.Scope, str); 12] = [
+    (.QueryRead, "Read reports, errors and stack traces"),
+    (.ConfigRead, "Read site settings and feature flags"),
     (.AnnotationsWrite, "Add annotations"),
     (.ConfigWrite, "Change goals and settings of sites"),
     (.SitesWrite, "Add, archive and delete sites"),
     (.KeysWrite, "Replace keys"),
     (.LinksWrite, "Link sites whose people count as one"),
-    (.FlagsWrite, "Change feature flags, once there are any"),
+    (.FlagsWrite, "Change feature flags"),
+    (.IssuesWrite, "Triage and assign errors"),
+    (.SourcemapsWrite, "Upload and remove source maps"),
     (.Export, "Make a backup"),
     (.PersonsRead, "Read single events and who sent them"),
 ]
@@ -311,7 +314,7 @@ priv fn cell_at(a: core.Answer, row: u64, col: str) -> str {
 
 // ── Mails ────────────────────────────────────────────────────────────────────────────────────────────
 
-/// One choice with its form. The other one and the time zone go along unchanged, because they are kept together.
+/// Save each preference independently, including the time zone.
 priv fn mail_rows(mut v: web.View<()>, a: Account) {
     if !a.mail_on {
         v.div(class: "pad") { v =>
@@ -320,21 +323,34 @@ priv fn mail_rows(mut v: web.View<()>, a: Account) {
         }
         return
     }
-    mail_row(mut v, a, "weekly", "Weekly summary", "Every Monday morning: visitors of each site you can see, against the week before, what moved most, and where people came from.", if a.weekly { "Every Monday morning, all sites you see" } else { "Off" }, "Send me the summary", a.weekly)
-    mail_row(mut v, a, "alerts", "When a site stops", "One mail when a site that sends events steadily stops, and one when it is back. Small sites that are often quiet cause none.", if a.alerts { "On, for all sites you see" } else { "Off" }, "Tell me when a site stops", a.alerts)
-    row(mut v, a.at, Opt { id: "tz", name: "Time zone", help: "Both mails follow it." }, { v => v.text(a.zone) }) { v =>
+    mail_row(mut v, a, Opt {
+        id: "weekly", name: "Weekly summary",
+        help: "Every Monday morning, compare visitors on each site you can see with the week before and see where people came from.",
+    }, "Every Monday morning, all sites you see", "Send me the summary", a.weekly)
+    mail_row(mut v, a, Opt {
+        id: "alerts", name: "When a site stops",
+        help: "One mail when a site that sends events steadily stops, and one when it is back. Small sites that are often quiet cause none.",
+    }, "On, for all sites you see", "Tell me when a site stops", a.alerts)
+    mail_row(mut v, a, Opt {
+        id: "errors", name: "Error alerts",
+        help: "Production only. Get counts when a resolved issue returns or an active issue occurs at least 10 times in 15 minutes. We check every five minutes and send at most one email per hour.",
+    }, "On, for all sites you see", "Tell me about production errors", a.errors)
+    row(mut v, a.at, Opt { id: "tz", name: "Time zone", help: "Times in your mail follow it." }, { v => v.text(a.zone) }) { v =>
         row_form(mut v, a.at, "tz", ACCOUNT, "tz") { v => line(mut v, "Save") { v => entry(mut v, a.at, "tz", "tz", "Time zone", a.zone, Entry { quiet: true, list: "zones", needed: true, place: "Europe/London" }) } }
     }
 }
 
-priv fn mail_row(mut v: web.View<()>, a: Account, id: str, name: str, help: str, now: str, text: str, on: bool) {
-    row(mut v, a.at, Opt { id: id.clone(), name: name.clone(), help: help.clone() }, { v => v.text(now) }) { v =>
+priv fn mail_row(mut v: web.View<()>, a: Account, opt: Opt, enabled: str, text: str, on: bool) {
+    let id = opt.id
+    row(mut v, a.at, opt, { v => v.text(if on { enabled.clone() } else { "Off" }) }) { v =>
         v.div(class: "beside") { v =>
             row_form(mut v, a.at, id, ACCOUNT, id) { v =>
                 tick(mut v, "f-$id", "checkbox", "on", "yes", on, text)
                 v.div(class: "btns") { v => v.submit("Save", class: "button") }
             }
-            folded(mut v, "What it looks like", true) { v => if id == "weekly" { weekly_sample(mut v) } else { alert_sample(mut v) } }
+            folded(mut v, "What it looks like", true) { v =>
+                match id { "weekly" => weekly_sample(mut v), "errors" => error_sample(mut v), _ => alert_sample(mut v) }
+            }
         }
     }
 }
@@ -360,6 +376,14 @@ priv fn alert_sample(mut v: web.View<()>) {
         v.p { v => v.el("strong") { v => v.text("Shop has stopped sending events") } }
         say(mut v, "p", "", "The last one came on 2026-12-20 at 14:05. At this time of day it always had some.")
         say(mut v, "p", "soft", "An invented example.")
+    }
+}
+
+priv fn error_sample(mut v: web.View<()>) {
+    v.div(class: "letter") { v =>
+        v.p { v => v.el("strong") { v => v.text("2 production issues across 2 sites") } }
+        say(mut v, "p", "", "14 occurrences in 15 minutes. One issue returned after resolution. One occurred at least 10 times.")
+        say(mut v, "p", "soft", "Example only. Sign in to open Errors and inspect the traces.")
     }
 }
 

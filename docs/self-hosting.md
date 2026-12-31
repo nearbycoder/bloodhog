@@ -7,6 +7,7 @@ You need Docker with Compose 2.24 or newer, on amd64 or arm64. 1 GB of memory is
 - [Start](#start)
 - [First login](#first-login)
 - [A proxy in front](#a-proxy-in-front)
+- [Live flag updates](#live-flag-updates)
 - [Countries](#countries)
 - [Coolify](#coolify)
 - [Your own account](#your-own-account)
@@ -130,6 +131,48 @@ BLOODHOG_ALIAS=bloodhog
 
 `proxy` stands for the name that `docker network ls` shows. The network must exist. The proxy then reaches the server at `http://bloodhog:8080`, and that name stays the same when the container is replaced. Choose another alias if two installations share a network.
 
+## Live flag updates
+
+Bloodhog uses HTTP server-sent events (SSE) for live flags. The same container handles the dashboard, SDK requests, streams and storage. Keep the existing single-writer volume. Do not start a second process on the same SQLite file for reads. The server already runs report readers in a separate pool. Flag decisions come from an in-memory copy of committed settings.
+
+With Coolify or another proxy, forward `/flags/`, `/flags/live/`, `/flags/revision/`, `/decide/` and `/flags.js`, including query strings. Allow the no-trailing-slash forms. Forward `Origin` and `Host` as well as the usual forwarding headers. Avoid caching decisions and revisions. The SDK module and counter have a short public cache lifetime. The stream should deliver its first message immediately, remain open and send a heartbeat every 15 seconds. Disable buffering and response compression on that route if an intermediary collects messages before forwarding them.
+
+If needed, put this extra location next to the nginx example above. Use the same upstream and forwarded headers as the rest of your installation.
+
+```nginx
+location ~ ^/flags/live/?$ {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 65s;
+    gzip off;
+}
+```
+
+Test through the public hostname with an environment's **public** key.
+
+```sh
+curl -N "$BLOODHOG_URL/flags/live/?token=$BLOODHOG_KEY"
+```
+
+An initial `data:` line contains a revision. Change a flag in the matching environment and look for a different revision. If the first message arrives only on disconnect, check proxy buffering. A missing or revoked key cannot subscribe. The stream never carries targeting fields, flag values or payloads.
+
+The service caps open flag streams at one third of the connection limit, with an upper bound of 4,000. The counter shares one stream per active tab and releases it while hidden. The browser and server watchers fall back to small revision requests on stream failure. Keep enough file descriptors for the proxy and server at peak traffic.
+
+**Plan for a rollout.** Each watcher opens a stream and evaluates a batch. On an edit, active players check again. Heavy games can also send exposures. Keep the proxy's forwarding chain accurate so each player has their own address budget. By default one public key allows 2,000 requests per second with a burst of 10,000. One address allows 100 per second with a burst of 400. During a burst flag requests can use up to 90% of those rates and bursts, rounded up. Event delivery can use the whole budget when flags are quiet. The byte limits still apply to all traffic.
+
+An HTTP `429` includes `Retry-After` in seconds. Running watchers retry failed evaluations and use safe defaults while they have no decision. A quick series of changes can be combined. If regular rollouts are throttled, check the real client address and event volume first. Size `BLOODHOG_KEY_BURST` for simultaneous refreshes and `BLOODHOG_KEY_PER_SEC` for sustained use. Use the [mixed workload test](DESIGN.md#mixed-errors-and-flag-workload) on a machine like the deployment before raising them.
+
+### Concurrent uploads
+
+Event batches, source maps and other buffered requests share a 128 MiB body budget. Large requests leave 64 KiB for small operations. The server reserves the declared length before accepting a body. Chunked requests reserve room for both the encoded and decoded body at the route's maximum size, plus framing. A proxy or client that knows the length can send `Content-Length` to use less of the budget. Interrupted reads release their reservation on slot reuse or after the two-minute request deadline. A job already handed to a worker keeps its reservation until it finishes.
+
+If uploads often receive HTTP 503, limit concurrent source-map uploads first. With enough memory, set `BLOODHOG_BYTES_IN_FLIGHT` in bytes. Its default is `134217728` and the minimum is `42074112`, enough for one maximum-size chunked event batch and the small-request reserve. Allow additional memory for query workers, decompression and the database cache.
+
 ## Countries
 
 Each event of a visitor gets a country, worked out from the address in `X-Forwarded-For` with a table that is part of the program. No other service is asked and nothing has to be set.
@@ -137,7 +180,7 @@ Each event of a visitor gets a country, worked out from the address in `X-Forwar
 - **What is kept** are two letters on the event, such as `DE`. The address itself is used for that, for the limits and for the daily id, and is never written to the disk or the log. Copies of the database have the two letters too.
 - **How right it is.** The table agrees with other free ones for about 95 of 100 IPv4 addresses. A VPN shows the country of the VPN, or what its operator says about it. Private and reserved addresses have no country.
 - **A header of your CDN** wins if you name it, such as `BLOODHOG_COUNTRY_HEADER=CF-IPCountry`. Only name one that your CDN always sets itself, or visitors can choose their country. When it says `XX`, the table is asked. `T1`, which stands for Tor, means no country.
-- **Off:** `BLOODHOG_COUNTRY=off`. Then no address is looked up. A header still counts, and so does what a backend [names itself](https://github.com/nearbycoder/bloodhog/blob/main/docs/install.md#servers-scripts-and-command-lines). Events that are stored already keep their country.
+- **Off:** `BLOODHOG_COUNTRY=off`. Then no address is looked up. A header still counts, and so does what a backend [names itself](install.md#servers-scripts-and-command-lines). Events that are stored already keep their country.
 - **Events before this version**, or before you turned it on, stay without a country. Their address is not known any more.
 
 **A newer table** comes with a newer release. The log says at each start from which day it is: `countries come from the table of 2026-12-25`. Addresses move slowly, so a table some months old is good enough. If you build the program yourself, `node scripts/build-geo.mjs` fetches the newest one, compares its hash, refuses it when it looks wrong, and writes `pkg/geo/table.blood`. Build again after it.
@@ -171,21 +214,23 @@ The [README](../README.md#email) has the steps for Nightmail. You need `BLOODHOG
 docker compose exec bloodhog bloodhog mail test you@example.com --as you@example.com
 docker compose exec bloodhog bloodhog mail status --as you@example.com
 docker compose exec bloodhog bloodhog members set eve@example.com --invite --as you@example.com
-docker compose exec bloodhog bloodhog mail mine --weekly on --alerts on --tz Europe/London --as you@example.com
+docker compose exec bloodhog bloodhog mail mine --weekly on --alerts on --errors on --tz Europe/London --as you@example.com
 ```
 
 **Links.** An invitation works once, for 7 days, and a link for a new password once, for one hour. The sign-in page answers the same whether or not somebody has the address. One address gets at most 3 links an hour, and one client can ask 5 times at once and then once a minute. A new password ends every session of that user. API tokens go on working, so when somebody else knew the old password, revoke the tokens you do not know under **Settings**. Whoever had a password gets a mail when it was changed, also by an owner. Somebody who may not sign in cannot be invited; `bloodhog members set EMAIL --enabled --as YOU` lets them in again. When the owner has lost the password and email is off, another owner has to set a new one.
 
 **The summary** covers Monday to Sunday in the time zone the user chose, and is sent on Monday from 8:00. If the server was off then, it is sent until Wednesday, and after that not at all. It lists only sites that the user may see, and none is sent for a week in which nothing happened. The first one comes on the Monday after it was turned on.
 
-**An alert** is sent when all of this is true:
+**[Error alerts](errors.md#production-error-alerts)** are off by default. Every five minutes a shared scan checks the last 15 minutes of normal production traffic for subscribed users. It looks for regressions or ten or more occurrences of one active issue. Each person gets at most one email an hour covering sites they can see. Nightmail receives counts, a time window and an authenticated dashboard link. The site names, messages and stack traces stay out of these emails. Use `mail mine --errors off` or unsubscribe from one of these emails to stop them.
+
+**A site outage alert** is sent when all of this is true:
 
 - For two hours or more nothing happened in `prod`, and the server was running all that time. An event counts from its own time, but at most from when it arrived, so a visitor whose clock is ahead hides nothing.
 - On each of the last seven days, 20 events or more came in the same hours. The most recent hour is left out, because a day can begin a little later.
 
 So it does not ask how long a site is quiet, but whether it is quiet when it never is. A shop that sleeps at night raises no alarm at night, and a site with two visits a day never raises one. The price: such a small site can break without an alert. A busy site is noticed after 2 to 3 hours, a slower one later. Sites that stop together come in one mail, and each comes once more when events arrive again. After that a site is watched again when it was steady for seven days. A summary or an alert that cannot be worked out, because the report needs too much memory or time, is in the log with the user or site; the others get theirs.
 
-**When a mail cannot be sent** it waits in the database and is tried again after 30 seconds, then after twice that, up to an hour, and not before Nightmail allows it. It keeps its `Idempotency-Key`, so that a mail whose answer was lost is not sent twice. That includes a wrong key, a sender that is not verified and an empty balance: mend it, restart if a setting changed, and what waits is sent at its next try. An error about the mail itself, such as an address that bounced, ends it at once. A mail also ends when it is no longer useful: a link for a new password after an hour, an alert after 12 hours, a summary on Wednesday, an invitation after 7 days. When Nightmail refuses a mail for good, its link stops working at once. When a mail ran out of time, an earlier try may have arrived, so its link works until its own end. **Settings, Server** shows the mails of the last 30 days with the reason. "Handed over" means that Nightmail took it, not that it arrived.
+**When a mail cannot be sent** it waits in the database and is tried again after 30 seconds, then after twice that, up to an hour, and not before Nightmail allows it. It keeps its `Idempotency-Key`, so that a mail whose answer was lost is not sent twice. That includes a wrong key, a sender that is not verified and an empty balance: mend it, restart if a setting changed, and what waits is sent at its next try. An error about the mail itself, such as an address that bounced, ends it at once. A mail also ends when it is no longer useful: an error alert after 30 minutes, a link for a new password after an hour, a site outage alert after 12 hours, a summary on Wednesday, an invitation after 7 days. When Nightmail refuses a mail for good, its link stops working at once. When a mail ran out of time, an earlier try may have arrived, so its link works until its own end. **Settings, Server** shows the mails of the last 30 days with the reason. "Handed over" means that Nightmail took it, not that it arrived.
 
 **What is stored.** Of a link only a hash. The mail with the link in it stays in the database until it was handed over or given up, then its texts are deleted. A backup made while it waits holds it too; the link in it is good for as long as said above. The key is only in the environment of the server. It is never shown, logged or returned.
 
@@ -253,6 +298,12 @@ docker compose up -d
 ```
 
 The old server finishes what it has, for at most 5 seconds, and the new one starts when the data is free.
+
+The error tracking and live flag release uses the existing database format. Backups include issue triage, error attachments, source maps, flag settings and history. An older binary can read the database from this release but will not evaluate its live flags. During rollback, leave the site configuration unchanged and restore the new binary before relying on these features.
+
+Existing bearer tokens retain their granted scopes. Check `GET /api/v1/ops` and issue new, narrowly scoped tokens where needed. Reading the error inbox and sanitized traces needs `query:read`. Flag definitions and map listings use `config:read`. Triage needs `issues:write`, map uploads and deletion need `sourcemaps:write`, and publishing flags needs `flags:write`. The SDK and live stream use the public site key. Keep management tokens out of games.
+
+Replay is disabled unless a site adds `data-replay` to its counter tag and the privacy mode permits it. No application integration is changed automatically by the server upgrade.
 
 To go back, check out an earlier commit of `production` and run `docker compose up -d`. This does not work across a release that changed the database: an older program refuses a newer database and says so. Restore the copy from before the upgrade then.
 

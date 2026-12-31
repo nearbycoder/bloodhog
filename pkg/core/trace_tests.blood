@@ -1,0 +1,160 @@
+namespace core
+
+test "trace arguments keep the fingerprint literal and scope extra filters" {
+    let args = TraceArgs { site: "shop", fingerprint: "a|b\\*", where: ["person.plan=one"] }
+    let plan = args.check(1_798_545_600_000)?
+    assert plan.where.len() == 2 && plan.scopes().has(.PersonsRead)
+    assert plan.where[1].accepts(.Str("a|b\\*")) && !plan.where[1].accepts(.Str("a"))
+    let star = TraceArgs { site: "shop", fingerprint: "*" }.check(1_798_545_600_000)?
+    assert star.where[0].how is .Is && !star.where[0].accepts(.Str("x"))
+    for site in ["*", "tag:games", "", "shop,store"] {
+        assert (try TraceArgs { site: site.clone(), ..args.clone() }.check(1_798_545_600_000)).is_err()
+    }
+    for n in [0u64, 26, std.u64.MAX] {
+        assert (try TraceArgs { limit: n, ..args.clone() }.check(1_798_545_600_000)).is_err()
+    }
+    assert (try TraceArgs { fingerprint: "", ..args.clone() }.check(1_798_545_600_000)).is_err()
+}
+
+test "trace projection drops source lines, credentials, home directories and personal URL components" {
+    assert trace_file("https://user:password@assets.example.com/bin/entry.js?secret=private#hash") == "https://assets.example.com/bin/entry.js"
+    assert trace_file("file:///Users/ada/Private/account.js?session=f") == "account.js"
+    assert trace_file("C:\\Users\\Jo\\game\\score.js") == "score.js"
+    assert trace_file("node:internal/modules/run_main") == "node:internal/modules/run_main"
+    assert trace_file("data:application/javascript,private") == ":redacted"
+    assert trace_path("/inbox/name%40domain.example/messages?access=A#key") == "/inbox/:redacted/messages"
+    assert trace_label("TypeError: could not read 'name'\r\nraw source", 200) == "TypeError: could not read 'name'"
+    assert trace_label("offset 123 in collision geometry", 200) == "offset 123 in collision geometry"
+    assert trace_label("x === null", 200) == "x === null"
+    assert trace_path("/users/private/status") == "/users/:redacted/status"
+    for private in ["user@example.org", "Authorization: Basic private", "token = private", "API-key: private", "secret: private", "Bearer private", "https://private@shop.example/page?k=abc", "user%40private.com", "password=\"private\"", "file:///home/private/raw.js"] {
+        let shown = trace_label("Fail $private", 1_000)
+        assert shown.contains(":redacted") && !shown.contains("private")
+    }
+    assert trace_label("Cannot charge 4111 1111 1111 1111", 200) == ":redacted"
+    assert trace_label("🙂🙂🙂", 6) == "🙂"
+}
+
+test "trace raw stacks read V8, WebKit and Firefox with ports and signed URLs" {
+    let e = TraceSource { stack: "TypeError: cannot jump\n    at async Player.jump (https://cdn.example/app.mjs?sig=private:42:7)\n    at file:///home/game/runner.js:13:1\n    at node:internal/app:23:4\nboot@https://example.com:8080/start.js#profile:5:12\n@webpack:///src/index.ts:4\ngarbage" }.finish()[0]
+    assert e.kind == "TypeError" && e.message == "cannot jump"
+    assert e.frames.len() == 5
+    assert e.frames[0] == TraceFrame { file: "https://cdn.example/app.mjs", function: "Player.jump", line: 42, column: 7, in_app: true }
+    assert e.frames[1].file == "runner.js" && e.frames[1].function == ""
+    assert e.frames[2].file == "node:internal/app" && !e.frames[2].in_app
+    assert e.frames[3].file == "https://example.com:8080/start.js" && e.frames[3].line == 5 && e.frames[3].column == 12
+    assert e.frames[4].file == "webpack:///src/index.ts" && e.frames[4].line == 4 && e.frames[4].column == 0
+    let ignored = TraceSource {}
+    ignored.read("unknown", .Str("    at private (https://example.org/app.js:7:44)"))
+    assert ignored.finish()[0].frames.is_empty()
+}
+
+test "trace lists project known fields only and keep the nearest frames" {
+    let frames = std.text.join(["{\"filename\":\"https://game.example/play.js?token=secret\",\"function\":\"hop\",\"lineno\":$n,\"colno\":\"4\",\"in_app\":true,\"context_line\":\"credit_card\"}" for n in 1..41u64], ",")
+    let list = "[{\"type\":\"TypeError\",\"value\":\"stuck\",\"mechanism\":{\"handled\":false},\"stacktrace\":{\"frames\":[$frames]}},{\"type\":\"Error\",\"value\":\"root\",\"handled\":true},{\"type\":\"E3\"},{\"type\":\"E4\"},{\"type\":\"E5\"}]"
+    let s = TraceSource {}
+    s.read(P_ERROR_LIST, .Json(list))
+    let errors = s.finish()
+    assert errors.len() == TRACE_ERRORS && errors[TRACE_ERRORS - 1].truncated
+    let first = errors[0]
+    assert first.frames.len() == TRACE_FRAMES && first.truncated && first.handled == .Some(false)
+    assert first.frames[0].file == "https://game.example/play.js" && first.frames[0].column == 4 && first.frames[0].in_app
+    assert first.frames[0].line == 40 && first.frames[29].line == 11
+    assert errors[1].handled == .Some(true) && errors[1].message == "root"
+    assert errors[2].handled.is_none()
+}
+
+test "trace replay vocabulary is bounded, quantized and ordered" {
+    let valid = Value.Json("[[60000,\"navigate\"],[8152,\"scroll\",60],[8040,\"click\",45,55],[5,\"hidden\"],[0,\"visible\"]]")
+    let list = replay_steps(valid)
+    assert list.len() == 5 && replay_json(list) == valid
+    let too_many = std.text.join(["[50,\"visible\"]" for _ in 0..25], ",")
+    for v in [
+        "{}", "true", "1", "null", "[{}]", "[[]]", "[[60001,\"navigate\"]]", "[[-1,\"click\",0,5]]", "[[100,\"click\",15,102]]",
+        "[[1,\"click\",10,14]]", "[[1,\"click\",10]]", "[[1,\"click\",10,5,\"text\"]]", "[[10,\"scroll\",-1]]", "[[1,\"navigate\",\"private\"]]",
+        "[[1,\"dom\"]]", "[[1,\"click\",0,0],[2,\"scroll\",5]]", "[$too_many]",
+    ] {
+        assert replay_steps(.Json(v.clone())).is_empty()
+    }
+}
+
+test "trace odd UTF-8, numbers and malformed arrays stay bounded" (_seed: u64, mut t: std.Tape) {
+    let text = std.text.from_utf8_lossy(t.bytes(140))
+    let file = trace_file(text)
+    let label = trace_label(text, 50)
+    assert file.len() <= 387 && label.len() <= 50
+    let s = TraceSource { stack: "at $text:31:5\nfun@$text:1\nat async $text (${text}:88:9)" }
+    s.read(P_ERROR_LIST, .Json(text.clone()))
+    let list = s.finish()
+    assert !list.is_empty() && list[0].frames.len() <= TRACE_FRAMES
+    assert replay_steps(.Json(text.clone())).len() <= REPLAY_STEPS
+}
+
+test "trace preserves public bundle hashes only on script files and source map registrations" {
+    let hash = "8f4052bb6d819ef267c60cd966f8073d"
+    for name in ["game.$hash.js", "game-$hash.mjs", "${hash}.cjs", "player.${hash}.min.js"] {
+        let path = "/assets/$name"
+        let url = "https://cdn.example.com$path"
+        assert trace_file(url) == url && trace_file(path) == path && trace_file(name) == name
+        assert trace_file("https://private@cdn.example.com$path?token=private#secret") == url
+        assert trace_file("file:///Users/private/build/$name") == name
+        assert trace_file("C:\\Users\\private\\build\\$name") == name
+        assert trace_path(path) == "/assets/:redacted"
+        assert trace_file("https://cdn.example/$hash/$name") == "https://cdn.example/:redacted/$name"
+        for file in [url.clone(), path.clone(), name.clone()] {
+            SourcemapsWriteArgs { action: .Upload, site: "game", release: "1.0", file: file.clone(), map: .Some("{}") }.check()?
+        }
+    }
+    for file in [
+        "/assets/game.4111111111111111.js", "/assets/x.${hash}.png", "/assets/x.${hash}.js.map",
+        "/assets/game.${hash}.js?token=private", "/assets/sk_live_private.${hash}.js", "/assets/user@example.org.${hash}.js",
+        "https://private@cdn.example/$hash.js", "https://cdn.example.com/users/private/$hash.js",
+    ] {
+        let a = SourcemapsWriteArgs { action: .Upload, site: "game", release: "1.0", file: file.clone(), map: .Some("{}") }
+        assert (try a.check()).is_err()
+    }
+}
+
+test "trace flag outcomes reject unbounded and nested projection values" {
+    let flags = trace_flags(.Json("{\"jump\":\"blue\",\"autosave\":true,\"promo\":false}"))
+    assert flags == [("autosave", "true"), ("jump", "blue"), ("promo", "false")]
+    assert trace_flags_json(flags).text() == "{\"autosave\":true,\"jump\":\"blue\",\"promo\":false}"
+    for raw in [
+        "true", "null", "[]", "{\"ok\":1}", "{\"ok\":\"true\"}", "{\"ok\":{\"payload\":\"private\"}}",
+        "{\"ok\":\"sk_live_405abf2\"}", "{\"ok\":\"abc@example.org\"}", "{\"bad/name\":true}", "{\"a\":true,\"a\":false}",
+        "{\"constructor\":true}", "{\"ok\":\"a b\"}", "{\"ok\":\"4111111111111111\"}", "{\"ok\":true} {}",
+    ] { assert trace_flags(.Json(raw.clone())).is_empty() }
+    let many = std.text.join(["\"flag$i\":true" for i in 0..17], ",")
+    assert trace_flags(.Json("{$many}")).is_empty()
+}
+
+test "trace link stamps cover projected fields, excluding timezone and source-map additions" {
+    let frame = TraceFrame { file: "game.js", function: "hit", line: 20, column: 7, in_app: true }
+    let err = TraceError { kind: "TypeError", message: "Landing failed", frames: [frame] }
+    let o = Occurrence {
+        ts: 1000, release: "ab", page: "c", errors: [err],
+        flags: [("physics", "fast")], replay: [ReplayStep { ago_ms: 100, kind: "click", x: 5 }],
+    }
+    let t = Traces { items: [o.clone()] }
+    t.prepare_links(.Start, "checked arguments")
+    let expected = t.items[0].stamp.clone()
+    let after = Cursor.decode(.Some(t.anchor.clone()), "checked arguments")?
+    t.items[0].time = "new timezone"
+    t.items[0].errors[0].frames[0].original = .Some(MappedPoint { file: "src/game.ts", line: 10, column: 3 })
+    t.prepare_links(after, "checked arguments")
+    assert expected == t.items[0].stamp
+    let frame_change = o.clone()
+    frame_change.errors[0].frames[0].column += 1
+    let handled = o.clone()
+    handled.errors[0].handled = .Some(false)
+    let replay = o.clone()
+    replay.replay[0].x += 5
+    let cases = Traces { items: [
+        frame_change, handled, replay,
+        Occurrence { flags: [("physics", "slow")], ..o.clone() },
+        Occurrence { release: "a", page: "bc", ..o.clone() },
+        Occurrence { ts: 999, ..o.clone() },
+    ] }
+    cases.prepare_links(after, "checked arguments")
+    assert !cases.items.any({ x => x.stamp == expected })
+}

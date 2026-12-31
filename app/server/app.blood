@@ -11,6 +11,8 @@ pub struct App {
     priv mcp: Mcp
     priv gate: Gate
     priv pulse: Pulse
+    priv streams: Streams
+    priv scripts: std.sync.Mutex<Scripts>
     priv room: Room
     /// When this program was started.
     priv since: i64
@@ -29,13 +31,15 @@ pub fn App.open(cfg: Config) -> App needs { std.sys.Fs, std.sys.Clock, std.sys.R
     let mcp = Mcp.new()?
     let desk = ops.Desk.with_mail(ops.Desk.new(cfg.queries, cfg.origin)?, cfg.mail_setup())
     let s = store.Store.open(store.Options { path: cfg.db_path(), max_waiting: cfg.max_waiting }, cfg.lock_wait_ms)?
-    App { cfg: cfg.clone(), store: move s, desk: move desk, boards: ops.Boards.new(), mcp: move mcp, gate: Gate.new(cfg.parsers, cfg.ingest_workers), pulse: Pulse.new(), room: Room.new(), since: now_ms(), atlas: Atlas.open(cfg) }
+    App { cfg: cfg.clone(), store: move s, desk: move desk, boards: ops.Boards.new(), mcp: move mcp, gate: Gate.new(cfg.parsers, cfg.ingest_workers), pulse: Pulse.new(), streams: Streams.new(), scripts: new_scripts(), room: Room.new(), since: now_ms(), atlas: Atlas.open(cfg) }
 }
 
 pub fn App.close(move a: App) needs { std.sys.Fs } {
-    let App { store: s, boards, pulse, gate, .. } = move a
+    let App { store: s, boards, pulse, streams, scripts, gate, .. } = move a
+    let _ = std.sync.Mutex.into_inner(move scripts)
     boards.close()
     gate.close()
+    Streams.close(move streams)
     pulse.close()
     store.Store.close(move s)
 }

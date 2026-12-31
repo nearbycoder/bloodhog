@@ -1,0 +1,137 @@
+/// Only the first-party fake HTTP provider is used here. No real key, host or store.
+namespace errorclient
+
+priv const ORIGIN: str = "https://stats.example.org"
+priv const ACCEPTED: str = r#"{"status":1,"results":{}}"#
+priv fn key() -> str { "bhs_${"A".repeat(43)}" }
+
+test "only an origin and a correctly sized secret ingest key can make a client" {
+    for bad in ["", "bhs_invalid", "bhs_${"A".repeat(44)}", "bhp_${"A".repeat(43)}", "bhs_${"A".repeat(42)}\n", "bhs_${"A".repeat(42)}&"] {
+        assert (try Client.new(ORIGIN, bad)) is .Err(.BadKey)
+    }
+    for url in ["", "localhost", "//localhost", "https://name:password@stats.example.org", "$ORIGIN/a", "$ORIGIN/#stuff", "$ORIGIN/?x", "$ORIGIN\n",
+        "file:///tmp/test", "http://outside.example", "http://127.0.0.1.example.org", "http://localhost@remote.example"] {
+        assert (try Client.new(url, key())) is .Err(.BadOrigin)
+    }
+    for url in [ORIGIN, "$ORIGIN/", "http://127.0.0.1:8080", "http://localhost:8000", "http://[::1]:8080"] {
+        assert (try Client.new(url, key())).is_ok()
+    }
+}
+
+test "one POST contains a server exception, oldest frame first, a cause and only the explicit flag outcomes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/v1/events", 200, ACCEPTED)
+        let client = Client.new("$ORIGIN/", key())?
+        let report = Report.new("SaveError", "Cannot load \"snowman ☃\"",
+            fingerprint: "save", release: "2.1", handled: false,
+            frames: [
+                Frame { function: "resume", file: "game.blood", line: 10, column: 3 },
+                Frame { function: "read", file: "save.blood", line: 42, column: 7, in_app: false },
+            ],
+            causes: [Cause { kind: "FormatError", message: "unexpected end", stack: "    at decode (state.js:5:2)" }],
+            flags: [("layout", .Variant("compact")), ("items", .Off), ("music", .On)],
+        )?
+        client.send(report)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url == "$ORIGIN/v1/events"
+        assert sent[0].headers.get("Authorization") == .Some("Bearer ${key()}") && sent[0].headers.get("Origin").is_none()
+        assert sent[0].timeout.total_ms == 2_500 && sent[0].max_response_bytes == 4096
+        let assert .Json { data } = sent[0].body
+        assert data.contains("\"uuid\":\"${report.uuid().text()}\"") && report.uuid().version() == 7
+        assert data.contains("\"source\":\"server\"") && data.contains("\"event\":\"$$exception\"")
+        assert data.contains("\"release\":\"2.1\"") && data.contains("\"$$exception_fingerprint\":\"save\"")
+        assert data.contains("\"handled\":false") && data.contains("Cannot load \\\"snowman ☃\\\"")
+        assert data.find("resume")? < data.find("\"read\"")? && data.find("save.blood")? < data.find("FormatError")?
+        assert data.contains("\"lineno\":42,\"colno\":7,\"in_app\":false") && data.contains("at decode (state.js:5:2)")
+        assert data.contains("\"$$feature/layout\":\"compact\"") && data.contains("\"$$feature/items\":false") && data.contains("\"$$feature/music\":true")
+        for private in [key(), "replay", "distinct_id", "person_properties", "group_properties", "session_id", "payload", "email"] {
+            assert !data.contains(private)
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "a timeout sends once, and an explicit retry preserves both the id and timestamp" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let client = Client.new(ORIGIN, key())?
+        let item = Report.new("CheckpointError", "Interrupted")?
+        http.ClientStubCtrl.on_error(.Post, .Any, .Timeout { phase: .Total })
+        assert (try client.send(item)) is .Err(.TimedOut)
+        assert http.ClientStubCtrl.request_count() == 1
+        std.sys.Clock.Test.advance(std.time.millis(120_000))
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_post("/v1/events", 200, ACCEPTED)
+        client.send(item)?
+        let next = Report.new("CheckpointError", "Interrupted")?
+        assert next.uuid() != item.uuid()
+        client.send(next)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3 && sent[0].body == sent[1].body && sent[1].body != sent[2].body
+    }
+}
+
+test "a dropped event is not a success, and an unexpected result must not acknowledge another id" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let client = Client.new(ORIGIN, key())?
+        let item = Report.new("CheckpointError", "Interrupted")?
+        let id = item.uuid().text()
+        let body = "{\"results\":{\"$id\":{\"result\":\"drop\",\"details\":\"not_stored\"}},\"status\":1}"
+        http.ClientStubCtrl.on_post("/v1/events", 200, body)
+        assert (try client.send(item)) is .Err(.Dropped(.NotStored))
+        for reply in ["", "{}", "<html>", "$ACCEPTED extra", body.replace(id, "other"), body.replace("drop", "accepted"),
+            "{\"status\":1,\"results\":[],\"status\":1}", "{\"status\":1}", ACCEPTED.replace(":1", ":0"),
+            ACCEPTED.replace(":1", ":1,\"status\":1"), ACCEPTED.replace("{}", "{},\"results\":{}"), "x".repeat(4097)] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/events", 200, reply)
+            assert (try client.send(item)) is .Err(.InvalidResponse)
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "no automatic retries or redirects, no credential in a body or failure" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, http.Client.Stub(.empty()) } {
+        let client = Client.new(ORIGIN, key())?
+        let mistaken = Report.new("SaveError", "incorrect: ${key()}")?
+        assert (try client.send(mistaken)) is .Err(.BadReport)
+        assert http.ClientStubCtrl.request_count() == 0
+        let report = Report.new("SaveError", "could not save")?
+        let h = http.ClientHeaders.new()
+        h.set("Location", "https://other.example/copy")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Any, 307, h, []))
+        assert (try client.send(report)) is .Err(.Rejected(307))
+        assert http.ClientStubCtrl.request_count() == 1
+        for status in [401u16, 403u16, 429u16, 503u16] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/v1/events", status, key())
+            let assert .Err(err) = try client.send(report)
+            assert err == (if status < 429 { Error.Denied } else { Error.Rejected(status) })
+            assert !std.text.show(err).contains(key())
+        }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(.Post, .Any, .Transport { detail: key() })
+        assert (try client.send(report)) is .Err(.Unavailable)
+        assert http.ClientStubCtrl.request_count() == 6 && http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "reports reject ambiguous stacks, dirty file locations, excessive sizes and invalid flag outcomes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let f = Frame { file: "game.blood" }
+        assert (try Report.new("", "x")) is .Err(.BadReport)
+        assert (try Report.new("Error", "Details\nAuthorization: secret")) is .Err(.BadReport)
+        assert (try Report.new("Error", "x", frames: [f.clone()], stack: "at other")) is .Err(.BadReport)
+        for path in ["", "https://user:pass@example.org/file", "file?token=x", "file#hash", "line\nnext"] {
+            assert (try Report.new("Error", "x", frames: [Frame { file: path.clone() }])) is .Err(.BadFrame)
+        }
+        assert (try Report.new("Error", "x".repeat(1001))) is .Err(.TooLarge)
+        assert (try Report.new("Error", "x", frames: [f.clone() for _ in 0..31])) is .Err(.TooLarge)
+        assert (try Report.new("Error", "x", causes: [Cause { kind: "Cause" } for _ in 0..4])) is .Err(.TooLarge)
+        assert (try Report.new("Error", "x", stack: "y".repeat(32_769))) is .Err(.TooLarge)
+        assert (try Report.new("Error", "x", stack: "y".repeat(32_768), causes: [Cause { kind: "Cause", stack: "z".repeat(32_768) }])) is .Err(.TooLarge)
+        assert (try Report.new("Error", "x", flags: [("x", .On), ("x", .Off)])) is .Err(.BadFlag)
+        assert (try Report.new("Error", "x", flags: [("x", .Variant("false"))])) is .Err(.BadFlag)
+        assert (try Report.new("Error", "x", flags: [("x", .Variant("data@example.com"))])) is .Err(.BadFlag)
+        assert (try Report.new("Error", "x", flags: [("bad/key", .On)])) is .Err(.BadFlag)
+    }
+}

@@ -1,0 +1,262 @@
+/// The flag pages exercise the same operation as the API through signed-in forms.
+namespace server
+
+priv const FLAG_HERE: str = "/features?site=shop&env=prod&flag=layout"
+priv const FLAG_FIELDS: str = "site=shop&env=prod&flag=layout"
+priv const FLAG_DRAFT: str = "do=save&site=shop&env=prod&flag=layout&version=0&rollout=100&actor=person&variants=red%3D50%0D%0Ablue%3D50&rules=person.plan%3Dpro%0Aprops.level%3E%3D5&payload=%7B%22theme%22%3A%22blue%22%7D"
+
+priv fn flags_at(app: view App, env: core.Env = .Prod) -> Vec<core.FlagInfo> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { core.Error } {
+    app.desk.flag_list(app.store, owner(), core.FlagsArgs { sites: ["shop"], env, config_only: true })?.items
+}
+
+test "feature pages require a session, same-origin forms, a visible site and write access" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let viewer = join(app, "viewer@example.com", .Viewer)?
+        add_site(app, "other", [])?
+        let _ = ops.set_member(app.store, person(app, "ann@example.com")?, ops.MemberArgs { email: "writer@example.com", password: .Some("only one site"), role: .Some(.Editor), sites: .Some(["other"]) })?
+        let other = "__Host-bh_session=${app.store.login("writer@example.com", "only one site")?.token}"
+        let r = play(app, [
+            page_get("/features"),
+            page_post("/features", FLAG_DRAFT),
+            page_post("/features", FLAG_DRAFT, k.cookie, "https://elsewhere.example"),
+            page_get("/features?new=1", viewer),
+            page_post("/features", FLAG_DRAFT, viewer),
+            page_post("/features", FLAG_DRAFT, other),
+            page_post("/features", FLAG_DRAFT, k.cookie),
+            page_get(FLAG_HERE, other),
+            page_get("/features", other),
+            page_get(FLAG_HERE, viewer),
+            page_post("/features", "do=delete&$FLAG_FIELDS&version=1", viewer),
+            page_get("$FLAG_HERE&edit=1", viewer),
+        ])?
+        assert statuses(r) == [303, 303, 403, 403, 403, 404, 303, 404, 200, 200, 403, 403]
+        assert where_to(r[0]) == "/login?next=%2Ffeatures" && where_to(r[6]) == "$FLAG_HERE&ok=created"
+        assert !body_of(r[8]).contains("layout") && !body_of(r[8]).contains(k.public)
+        assert body_of(r[9]).contains("Test a request") && body_of(r[9]).contains(k.public) && !body_of(r[9]).contains(k.secret)
+        for hidden in ["Turn on", "Edit flag", "Delete flag", "Copy flag"] { assert !body_of(r[9]).contains(hidden) }
+        assert flags_at(app)?.len() == 1 && !flags_at(app)?[0].enabled
+    }
+}
+
+test "a feature preview exercises the saved rules without turning it on, counting a request or echoing HTML" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let ctx = ui.url_part("{\"distinct_id\":\"demo-1\",\"person_properties\":{\"plan\":\"pro\",\"level\":5}}")
+        let base = "do=test&$FLAG_FIELDS&version=1"
+        let evil = ui.url_part("</textarea><script>bad()</script>")
+        let r = play(app, [
+            page_post("/features", FLAG_DRAFT, k.cookie),
+            page_post("/features", "$base&test=$ctx", k.cookie),
+            page_post("/features", "$base&test=$ctx&as_enabled=1", k.cookie),
+            page_post("/features", "$base&test=%7B%7D&as_enabled=1", k.cookie),
+            page_post("/features", "$base&test=$evil", k.cookie),
+            page_get("/features?env=staging&site=shop", k.cookie),
+        ])?
+        assert statuses(r) == [303, 200, 200, 200, 400, 200]
+        assert body_of(r[1]).contains("The flag is off.")
+        assert body_of(r[2]).contains("All rules matched.") && body_of(r[2]).contains("If turned on, returns")
+        assert body_of(r[3]).contains("Supply distinct_id")
+        assert !body_of(r[4]).contains("<script>bad()") && body_of(r[4]).contains("bad()")
+        assert r[2].header("Content-Encoding").is_none() && r[2].header("Cache-Control") == .Some("no-store")
+        assert body_of(r[5]).contains("No flags here yet")
+        let x = app.desk.flag_list(app.store, owner(), core.FlagsArgs { sites: ["shop"], flag: .Some("layout") })?.items[0]
+        assert !x.enabled && x.exposures == .Some(0) && x.variants.len() == 2 && x.where.len() == 2
+    }
+}
+
+test "a flag switch or delete waits for confirmation and refuses a stale question" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let r = play(app, [
+            page_post("/features", FLAG_DRAFT, k.cookie),
+            page_post("/features", "do=review-on&$FLAG_FIELDS&version=1", k.cookie),
+            page_post("/features", "do=delete&$FLAG_FIELDS&version=1", k.cookie),
+        ])?
+        assert statuses(r) == [303, 200, 200] && !flags_at(app)?[0].enabled
+        let on = ui.url_part(value_in(body_of(r[1]), "confirm"))
+        let old = ui.url_part(value_in(body_of(r[2]), "confirm"))
+        assert !on.is_empty() && !old.is_empty() && on != old
+        let first = play(app, [
+            page_post("/features", "do=delete&$FLAG_FIELDS&version=1&confirm=$on", k.cookie),
+            page_post("/features", "do=on&$FLAG_FIELDS&version=1&confirm=$on", k.cookie),
+            page_post("/features", "do=delete&$FLAG_FIELDS&version=1&confirm=$old", k.cookie),
+            page_post("/features", "do=delete&$FLAG_FIELDS&version=2", k.cookie),
+        ])?
+        assert statuses(first) == [409, 303, 409, 200]
+        assert flags_at(app)?[0].enabled && flags_at(app)?[0].version == 2
+        let erase = "do=delete&$FLAG_FIELDS&version=2&confirm="
+        std.sys.Clock.Test.advance(std.time.millis(11 * 60_000))
+        let expired = play(app, [page_post("/features", "$erase${ui.url_part(value_in(body_of(first[3]), "confirm"))}", k.cookie)])?[0]
+        assert expired.status == 409 && body_of(expired).contains("expired") && flags_at(app)?.len() == 1
+        let fresh = ui.url_part(value_in(body_of(expired), "confirm"))
+        let done = play(app, [page_post("/features", "$erase$fresh", k.cookie), page_get(FLAG_HERE, k.cookie)])?
+        assert statuses(done) == [303, 404] && where_to(done[0]) == "/features?site=shop&env=prod&ok=deleted"
+        assert flags_at(app)?.is_empty()
+    }
+}
+
+test "a flag form preserves invalid input, protects the version and clears settings only when requested" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let start = "do=save&$FLAG_FIELDS&version=1&rollout=30&actor=group&group=company"
+        let edit = "$start&variants=&rules=&payload="
+        let before = play(app, [
+            page_post("/features", FLAG_DRAFT, k.cookie),
+            page_post("/features", FLAG_DRAFT, k.cookie),
+            page_post("/features", "$start&variants=red%3D40&rules=country%3DCH&payload=", k.cookie),
+            page_post("/features", start, k.cookie),
+            page_post("/features", "$edit&env=dev", k.cookie),
+            page_post("/features", edit.replace("env=prod", "env=wrong"), k.cookie),
+            page_post("/features", edit.replace("version=1", ""), k.cookie),
+        ])?
+        assert statuses(before) == [303, 409, 400, 400, 400, 400, 400]
+        assert body_of(before[2]).contains("red=40") && body_of(before[2]).contains("country=CH")
+        let prior = flags_at(app)?[0]
+        assert prior.version == 1 && prior.rollout == 100 && !prior.payload.is_empty()
+        let changed = play(app, [
+            page_post("/features", edit, k.cookie),
+            page_post("/features", edit.replace("rollout=30", "rollout=99"), k.cookie),
+            page_get("$FLAG_HERE&copy=1", k.cookie),
+        ])?
+        assert statuses(changed) == [303, 409, 200]
+        assert body_of(changed[2]).contains("Copy flag") && value_in(body_of(changed[2]), "version") == "0"
+        let saved = flags_at(app)?[0]
+        assert saved.version == 2 && saved.rollout == 30 && saved.actor == .Group("company")
+        assert saved.variants.is_empty() && saved.where.is_empty() && saved.payload.is_empty()
+        assert flags_at(app, .Dev)?.is_empty() && flags_at(app, .Staging)?.is_empty()
+    }
+}
+
+test "changing a live rollout requires a fresh review of the exact form" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = app.desk.change_flags(app.store, owner(), core.FlagsWriteArgs {
+            action: .Set, sites: ["shop"], flag: "layout", enabled: .Some(true), rollout: .Some(20),
+        })?
+        let edit = "do=save&$FLAG_FIELDS&version=1&actor=person&variants=&rules=&payload=&live=0"
+        let first = play(app, [
+            page_get("$FLAG_HERE&edit=1", k.cookie),
+            page_post("/features", "$edit&rollout=30", k.cookie),
+        ])?
+        assert statuses(first) == [200, 200] && body_of(first[0]).contains("Review changes")
+        assert body_of(first[1]).contains("Save live changes") && body_of(first[1]).contains("20%") && body_of(first[1]).contains("30%")
+        let token = ui.url_part(value_in(body_of(first[1]), "confirm"))
+        assert !token.is_empty() && flags_at(app)?[0].rollout == 20
+        let revised = play(app, [page_post("/features", "$edit&rollout=99&confirm=$token", k.cookie)])?[0]
+        assert revised.status == 409 && body_of(revised).contains("99%") && flags_at(app)?[0].rollout == 20
+        let next = ui.url_part(value_in(body_of(revised), "confirm"))
+        assert !next.is_empty() && next != token
+        let apply = "$edit&rollout=99&confirm=$next"
+        let saved = play(app, [page_post("/features", apply, k.cookie), page_post("/features", apply, k.cookie)])?
+        assert statuses(saved) == [303, 409]
+        let flag = flags_at(app)?[0]
+        assert flag.enabled && flag.version == 2 && flag.rollout == 99
+    }
+}
+
+priv fn change_layout(app: view App) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let _ = app.desk.change_flags(app.store, owner(), core.FlagsWriteArgs {
+        action: .Set, sites: ["shop"], flag: "layout", enabled: .Some(true), rollout: .Some(30), actor: .Some("device"),
+        clear: ["where", "variants", "payload"],
+    })?
+}
+
+test "viewers can inspect and test earlier flag versions without exposures or permission to restore" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let viewer = join(app, "viewer@example.com", .Viewer)?
+        let created = play(app, [page_post("/features", FLAG_DRAFT, k.cookie)])?[0]
+        assert created.status == 303
+        change_layout(app)?
+        let probe = "do=test-history&$FLAG_FIELDS&version=2&test="
+        let sample = ui.url_part("{\"distinct_id\":\"player-42\",\"device_id\":\"screen-1\"}")
+        let bad = ui.url_part("</textarea><script>bad()</script>")
+        let r = play(app, [
+            page_get(FLAG_HERE, viewer),
+            page_get("$FLAG_HERE&history=1", viewer),
+            page_post("/features", "$probe$sample", viewer),
+            page_post("/features", "$probe$bad", viewer),
+            page_post("/features", "do=restore&$FLAG_FIELDS&version=2&from_version=1", viewer),
+            page_get("/features?site=shop&env=staging&flag=layout&history=1", k.cookie),
+            page_get("/features?history=1", k.cookie),
+        ])?
+        assert statuses(r) == [200, 200, 200, 400, 403, 404, 400]
+        assert body_of(r[0]).contains("Version history")
+        let page = body_of(r[1])
+        assert page.contains("Version 2") && page.contains("Version 1") && !page.contains("flag-restore")
+        assert page.contains("person.plan=pro") && page.contains("theme") && page.contains("blue")
+        assert body_of(r[2]).contains("The flag is off.") && body_of(r[2]).contains("player-42")
+        assert r[2].header("Content-Encoding").is_none() && r[2].header("Cache-Control") == .Some("no-store")
+        assert !body_of(r[3]).contains("<script>bad()") && body_of(r[3]).contains("bad()")
+        let x = app.desk.flag_list(app.store, owner(), core.FlagsArgs { sites: ["shop"], flag: .Some("layout") })?.items[0]
+        assert x.enabled && x.version == 2 && x.exposures == .Some(0)
+    }
+}
+
+test "restore compares the signed versions, copies the full configuration and cannot revive deleted history" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.Log.Null } {
+        let app = open_app(test_config())?
+        defer App.close(move app)
+        let k = furnish(app)?
+        let _ = play(app, [page_post("/features", FLAG_DRAFT, k.cookie)])?
+        let first = flags_at(app)?[0]
+        change_layout(app)?
+        let base = "do=restore&$FLAG_FIELDS&version=2"
+        let offer = "$base&from_version=1"
+        let r = play(app, [
+            page_post("/features", base, k.cookie),
+            page_post("/features", "$base&from_version=2", k.cookie),
+            page_post("/features", "$offer&from_version=1", k.cookie),
+            page_post("/features", offer, k.cookie),
+        ])?
+        assert statuses(r) == [400, 400, 400, 200]
+        let review = body_of(r[3])
+        assert review.contains("Current · Version 2") && review.contains("After restore · Copy of version 1")
+        assert review.contains("Live update") && review.contains("Changed") && review.contains("30%") && review.contains("100%")
+        assert review.contains("person.plan=pro") && review.contains("theme") && review.contains("blue")
+        assert r[3].header("Content-Encoding").is_none() && r[3].header("Cache-Control") == .Some("no-store")
+        let token = ui.url_part(value_in(review, "confirm"))
+        assert !token.is_empty() && flags_at(app)?[0].version == 2
+        std.sys.Clock.Test.advance(std.time.millis(11 * 60_000))
+        let expired = play(app, [page_post("/features", "$offer&confirm=$token", k.cookie)])?[0]
+        assert expired.status == 409 && body_of(expired).contains("expired") && flags_at(app)?[0].version == 2
+        let fresh = ui.url_part(value_in(body_of(expired), "confirm"))
+        assert !fresh.is_empty() && fresh != token
+        let apply = "$offer&confirm=$fresh"
+        let erase = "do=delete&$FLAG_FIELDS&version=3"
+        let done = play(app, [
+            page_post("/features", apply, k.cookie),
+            page_post("/features", apply, k.cookie),
+            page_post("/features", erase, k.cookie),
+        ])?
+        assert statuses(done) == [303, 409, 200] && where_to(done[0]) == "$FLAG_HERE&ok=restored"
+        let now = flags_at(app)?[0]
+        assert now.version == 3 && !now.enabled && now.rollout == first.rollout && now.actor == first.actor
+        assert now.where == first.where && now.variants == first.variants && now.payload == first.payload
+        let remove = ui.url_part(value_in(body_of(done[2]), "confirm"))
+        let deleted = play(app, [
+            page_post("/features", "$erase&confirm=$remove", k.cookie),
+            page_get("$FLAG_HERE&history=1", k.cookie),
+            page_post("/features", apply, k.cookie),
+            page_post("/features", FLAG_DRAFT, k.cookie),
+            page_get("$FLAG_HERE&history=1", k.cookie),
+            page_post("/features", "do=restore&$FLAG_FIELDS&version=4&from_version=1", k.cookie),
+        ])?
+        assert statuses(deleted) == [303, 404, 404, 303, 200, 404]
+        assert body_of(deleted[4]).contains("Version 4") && body_of(deleted[4]).contains("No earlier versions yet")
+        assert !body_of(deleted[4]).contains("flag-restore") && flags_at(app)?[0].version == 4
+    }
+}

@@ -71,7 +71,7 @@ priv fn play(app: view App, reqs: [http.TestReq]) -> Vec<http.TestRes> needs { s
 
 priv fn play_with_mail(app: view App, reqs: [http.TestReq]) -> Vec<http.TestRes> needs { Courier, std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, std.sys.Random, std.Log } fails { std.os.Errno, ratelimit.Error, http.RouteConflict } {
     provide { Limits.Memory(app.cfg) } {
-        provide { Exchange.Main(app) } {
+        provide { http.SseHub.None, Exchange.Main(app) } {
             let server = http.TestServer.new(.{ max_body: wire.MAX_WIRE_BYTES })?
             let out: Vec<http.TestRes> = []
             for r in reqs {

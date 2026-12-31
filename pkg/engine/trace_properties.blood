@@ -1,0 +1,144 @@
+/// Protect exception data where it becomes a query value. A caller can filter without displaying
+/// a column and a measure can read numbers directly, so redacting only the final text is too late.
+namespace engine
+
+priv struct Diagnostic {
+    kind: core.TraceProperty
+    column: u32
+    key: str = ""
+    /// A name such as "message" or "$feature/theme" has ordinary meaning on other events.
+    conditional: bool = false
+    /// For a feature decision, the server's validated copy. Zero when the site forbids it.
+    projection: u32 = 0
+}
+
+priv fn has_exceptions(part: Part) -> bool {
+    part.names.contains(ERROR_EVENT) || part.names.contains(core.OTHER_NAME)
+}
+
+priv fn prop_column(part: Part, key: str) -> u32 {
+    let id = part.keys.find_index({ k => k == key }) ?? 0
+    if id >= (COLUMN_LIMIT - C_PROPS).to_u64() { C_PROPS } else { C_PROPS + id.to_u32() }
+}
+
+priv fn property_look(part: Part, key: str) -> Look {
+    let kind = core.trace_property(key, true)
+    let conditional = !(kind is .Plain) && core.trace_property(key, false) is .Plain
+    if !conditional && kind is .Hidden { return .Same(.Null) }
+    let column = prop_column(part, key)
+    if kind is .Plain || (conditional && !has_exceptions(part)) {
+        return if column == C_PROPS { .Extra(key.clone()) } else { .Stored(column) }
+    }
+    let flags = kind is .Flag && !(part.dataset.id_mode is .Views | .Cookieless)
+    let projection = if flags { prop_column(part, core.P_ERROR_FLAGS) } else { 0 }
+    if projection == C_PROPS && part.keys.len() <= core.MAX_PROP_KEYS { projection = 0 }
+    .Diagnostic(Diagnostic { kind, column, conditional, key: key.clone(), projection })
+}
+
+priv fn exception_row(r: Reader, part: Part, row: u64) -> bool {
+    let id = lane_id(r, C_NAME, row)
+    if id >= part.names.len() { return true }
+    if part.names[id] == core.OTHER_NAME { return lane_text(r, C_SPELLED, row) == ERROR_EVENT }
+    part.names[id] == ERROR_EVENT
+}
+
+/// Keep ordinary dictionary codes for unprotected rows, and an independent code range for
+/// sanitized values. A shared value in a mixed block must never inherit another row's consent.
+priv fn diagnostic_codes(mut r: Reader, ask: Ask, part: Part, d: Diagnostic) -> Found needs { Shelf } fails { core.Error } {
+    let l = lane_of(r, d.column)
+    let shape = r.lanes[l].shape
+    if shape is .Empty { return .One }
+    if !(shape is .Dict) {
+        // The expected diagnostic types are strings and booleans. A numeric alias on a regular
+        // event remains queryable. Use row codes here so the raw number shortcuts cannot bypass us.
+        if !d.conditional { return .One }
+        for row in r.pick {
+            let code = if exception_row(r, part, row.to_u64()) { 0 } else { row + 1 }
+            r.codes.push(code)
+        }
+        return .Coded(r.piece.rows)
+    }
+    if !d.conditional { return copy_codes(mut r, l) }
+    let loaded = false
+    let top = r.lanes[l].top
+    for index in r.pick {
+        let row = index.to_u64()
+        let code = r.lanes[l].codes[row]
+        if code != 0 && exception_row(r, part, row) {
+            if d.kind is .Hidden { code = 0 }
+            else if d.kind is .Flag {
+                // A report on ordinary conversions need not read any exception attachments.
+                if !loaded && d.projection != 0 {
+                    load(mut r, ask, part, [d.projection, C_SOURCE, C_TRUSTED, C_PRIVACY])?
+                    let f = lane_of(r, d.projection)
+                    if r.lanes[f].shape is .Dict { clear_memo(mut r, r.lanes[f].top) }
+                    loaded = true
+                }
+                if !allowed_decision(mut r, part, d, row, code) { code = 0 }
+            } else { code += top.to_u32() }
+        }
+        r.codes.push(code)
+    }
+    .Coded(if d.kind is .Flag | .Hidden { top } else { top * 2 })
+}
+
+priv fn diagnostic_member(r: Reader, column: u32, code: u64, key: str) -> core.Value {
+    let lane = r.lanes[lane_of(r, column)]
+    if column == C_PROPS { member(lane.text(code), key) } else { code_value(lane, code, is_property(column)) }
+}
+
+priv fn allowed_decision(mut r: Reader, part: Part, d: Diagnostic, row: u64, code: u32) -> bool {
+    if d.projection == 0 { return false }
+    let f = lane_of(r, d.projection)
+    if !(r.lanes[f].shape is .Dict) { return false }
+    let at = r.lanes[f].codes[row].to_u64()
+    if at == 0 { return false }
+    let privacy = core.Privacy.from_bits(lane_id(r, C_PRIVACY, row).to_u8()) ?? core.Privacy { opt_out: true }
+    let source = core.Source.from_code(lane_id(r, C_SOURCE, row).to_u8()) ?? .Other
+    if !core.may_trace_flags(part.dataset.id_mode, source, privacy, lane_id(r, C_TRUSTED, row) == 1) { return false }
+    // Memoize agreement of the two dictionary entries, never the row-specific policy above.
+    if r.memo[at] == code { return true }
+    let flags = core.trace_flags(diagnostic_member(r, d.projection, at, core.P_ERROR_FLAGS))
+    if !core.trace_decision(flags, d.key, diagnostic_member(r, d.column, code.to_u64(), d.key)) { return false }
+    r.memo[at] = code
+    true
+}
+
+priv fn diagnostic_value(r: Reader, d: Diagnostic, code: u64) -> core.Value {
+    let lane = r.lanes[lane_of(r, d.column)]
+    if !(lane.shape is .Dict) { return lane.value(code - 1, true) }
+    let offset = if d.conditional && code > lane.top { lane.top } else { 0 }
+    let v = diagnostic_member(r, d.column, code - offset, d.key)
+    if d.conditional && offset == 0 { return v }
+    core.trace_scalar(d.kind, v)
+}
+
+/// Apply the same policy to the complete events used for schema and event samples. Keep the
+/// dictionary ids aligned with the surviving properties, even for overflow objects.
+priv fn project_diagnostics(mut row: core.Row, mode: core.IdMode) {
+    let exception = row.event.name == ERROR_EVENT
+    if exception { row.event.release = core.trace_release(row.event.release) }
+    let flags: Vec<(str, str)> = []
+    if exception && core.may_trace_flags(mode, row.event.source, row.event.privacy, row.event.trusted) {
+        flags = core.trace_flags(row.event.prop(core.P_ERROR_FLAGS))
+    }
+    let keep: u64 = 0
+    for i in 0..row.event.props.len() {
+        let kind = core.trace_property(row.event.props[i].key, exception)
+        if kind is .Hidden { continue }
+        if kind is .Flag {
+            if !core.trace_decision(flags, row.event.props[i].key, row.event.props[i].value) { continue }
+        } else if !(kind is .Plain) {
+            let safe = core.trace_scalar(kind, row.event.props[i].value)
+            if safe is .Null { continue }
+            row.event.props[i].value = safe
+        }
+        if keep != i {
+            row.event.props[keep] = row.event.props[i].clone()
+            row.ids.props[keep] = row.ids.props[i]
+        }
+        keep += 1
+    }
+    row.event.props.truncate(keep)
+    row.ids.props.truncate(keep)
+}

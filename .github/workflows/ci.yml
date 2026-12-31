@@ -36,6 +36,11 @@ jobs:
           scripts/install-blood.sh "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >>"$GITHUB_PATH"
       - run: blood pkg fetch && scripts/check.sh
+      - name: Exercise standalone Blood clients and documentation examples
+        run: |
+          export BLOODHOG_BIN="$RUNNER_TEMP/bloodhog"
+          blood build app/cli --offline --frozen -o "$BLOODHOG_BIN"
+          node --test --test-timeout=180000 tests/e2e/blood-clients.mjs
 
   image:
     strategy:

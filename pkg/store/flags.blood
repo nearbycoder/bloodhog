@@ -3,6 +3,7 @@ namespace store
 
 @derive(Eq, Show)
 pub struct Flag {
+    pub id: i64
     pub dataset: u32
     pub name: str
     pub enabled: bool
@@ -14,26 +15,94 @@ pub struct Flag {
     /// Goes up with each change.
     pub version: u32
     pub updated: i64
+    pub payload: str
 }
 
-priv fn read_flags(mut c: Conn) -> Map<u32, Vec<Flag>> needs { std.sys.Fs } fails { core.Error } {
-    let out: Map<u32, Vec<Flag>> = Map.new()
-    for r in conn_rows(mut c, "SELECT dataset, name, enabled, rollout, variants, rules, actor, version, updated FROM feature ORDER BY dataset, name", [])? {
-        let f = Flag {
-            dataset: as_u32(r[0]),
-            name: as_text(r[1]),
-            enabled: as_int(r[2]) != 0,
-            rollout: as_u32(r[3]),
-            variants: read_variants(as_text(r[4]))?,
-            where: [core.Filter.parse(x)? for x in as_text(r[5]).split("\n") if !x.is_empty()],
-            actor: core.Actor.parse(as_text(r[6]))?,
-            version: as_u32(r[7]),
-            updated: as_int(r[8]),
-        }
-        let at = out.ensure(f.dataset, [])
-        out.with_value_mut(at) { mut list => list.push(f.clone()) }
+/// The stamp depends on the sorted keys and their persistent revisions. A change always increments
+/// a revision, including a recreation after deletion. Never hash or expose evaluation inputs.
+priv struct FlagShelf {
+    rows: Vec<Flag> = []
+    stamp: str = ""
+}
+
+priv fn flag_digest(rows: Vec<Flag>) -> str {
+    let hash = std.hash.Blake3.new()
+    for x in rows { hash.update("${x.name}:${x.id}:${x.version}:${x.updated}\n") }
+    let digest: [u8; 32] = hash.finish()
+    std.enc.hex_str(digest[..16])
+}
+
+priv const FLAG_SELECT: str = "SELECT dataset, name, enabled, rollout, variants, rules, actor, version, updated, id FROM feature"
+
+priv fn read_flags(mut c: Conn) -> Map<u32, FlagShelf> needs { std.sys.Fs } fails { core.Error } {
+    let out: Map<u32, FlagShelf> = Map.new()
+    for r in conn_rows(mut c, "$FLAG_SELECT ORDER BY dataset, name", [])? {
+        let f = read_flag(mut c, r)?
+        let at = out.ensure(f.dataset, FlagShelf {})
+        out.with_value_mut(at) { mut shelf => shelf.rows.push(f.clone()) }
+    }
+    for i in 0..out.len() {
+        out.with_value_mut(i) { mut shelf => shelf.stamp = flag_digest(shelf.rows) }
     }
     out
+}
+
+priv fn read_flag(mut c: Conn, r: Vec<bsqlite.OwnedVal>) -> Flag needs { std.sys.Fs } fails { core.Error } {
+    // A point lookup keeps publication indexed. An expression join on the computed key may scan all
+    // of meta once per flag in some versions of bsqlite.
+    let payload = meta_get(mut c, "flag:${as_u32(r[0])}:p:${as_text(r[1])}")? ?? []
+    Flag {
+        dataset: as_u32(r[0]),
+        name: as_text(r[1]),
+        enabled: as_int(r[2]) != 0,
+        rollout: as_u32(r[3]),
+        variants: read_variants(as_text(r[4]))?,
+        where: [core.Filter.parse(x)? for x in as_text(r[5]).split("\n") if !x.is_empty()],
+        actor: core.Actor.parse(as_text(r[6]))?,
+        version: as_u32(r[7]),
+        updated: as_int(r[8]),
+        id: as_int(r[9]),
+        payload: std.text.from_utf8_lossy(payload),
+    }
+}
+
+/// Keep the writer while preparing the new shelves. Sorting, hashing and copying rows can run
+/// alongside public reads, which keep seeing the old settings until the entire batch is ready.
+priv fn publish_flags(s: view Store, flags: Vec<Flag>) {
+    let updates: Vec<(u32, FlagShelf)> = Vec.with_capacity(flags.len())
+    for f in flags {
+        let rows = s.flags(f.dataset)
+        let found: Option<u64> = try std.slice.binary_search_by<Flag>(rows.view_of(), { x => x.name.cmp(f.name) })
+        if found is .Some(i) {
+            rows[i] = f.clone()
+        } else {
+            rows.push(f.clone())
+            rows.sort_by { a, b => a.name.cmp(b.name) }
+        }
+        updates.push((f.dataset, FlagShelf { stamp: flag_digest(rows), rows }))
+    }
+    replace_flags(s, updates)
+}
+
+priv fn unpublish_flags(s: view Store, ids: Vec<u32>, name: str) {
+    let updates: Vec<(u32, FlagShelf)> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let rows = s.flags(id)
+        rows.retain { f => f.name != name }
+        updates.push((id, FlagShelf { stamp: flag_digest(rows), rows }))
+    }
+    replace_flags(s, updates)
+}
+
+/// A batch becomes visible all at once. Flag edits need neither a catalog rebuild nor eviction of
+/// the writer's cached actors and visits. Keep the same key order as a fresh read after a restart.
+priv fn replace_flags(s: view Store, updates: Vec<(u32, FlagShelf)>) {
+    s.held.with { mut h =>
+        for (id, shelf) in updates {
+            if shelf.rows.is_empty() { let _ = h.flags.remove(id) } else { h.flags.insert(id, shelf.clone()) }
+        }
+        h.version += 1
+    }
 }
 
 priv fn read_variants(joined: str) -> Vec<core.Variant> fails { core.Error } {
@@ -47,25 +116,110 @@ priv fn read_variants(joined: str) -> Vec<core.Variant> fails { core.Error } {
     out
 }
 
-/// From memory: this answers every `/flags` request.
-pub fn Store.flags(s: view Store, dataset: u32) -> Vec<Flag> { s.held.with { mut h => h.flags.lookup(dataset) ?? [] } }
+/// From one immutable snapshot of the settings. A revision request asks for no rows, a client
+/// checking one key uses binary search. For a long list, build the set outside the settings lock.
+priv fn selected_flags(all: Vec<Flag>, keys: Option<Vec<str>>) -> Vec<Flag> {
+    let .Some(list) = keys else { return all.clone() }
+    if list.is_empty() { return [] }
+    if list.len() == 1 {
+        let found: Option<u64> = try std.slice.binary_search_by<Flag>(all.view_of(), { f => f.name.cmp(list[0]) })
+        if found is .Some(i) { return [all[i].clone()] }
+        return []
+    }
+    let names: std.Set<str> = std.Set.new()
+    for name in list { names.insert(name.clone()) }
+    [f.clone() for f in all if names.contains(f.name)]
+}
 
-/// Creates or changes a flag in all of these datasets, or in none. A new flag is on when `edit` turns it
-/// on or gives a rollout, for everybody unless a rollout says less.
-pub fn Store.set_flag(s: view Store, who: str, datasets: Vec<u32>, name: str, edit: core.FlagEdit) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    let now = now_ms()
-    change<()>(s, log_of(who, "flag.set", name, "${place_text(datasets)} ${flag_text(edit)}"), true) { mut c, mut _ => try {
+pub fn Store.flag_subset(s: view Store, dataset: u32, keys: Option<Vec<str>>) -> Vec<Flag> {
+    selected_flags(s.flags(dataset), keys)
+}
+
+/// Everything the public flag endpoints may use. The policy, revision and definitions must come
+/// from a single publication, even if another request changes the settings while we evaluate.
+pub struct FlagSnapshot {
+    pub key: core.Key
+    pub set: core.Dataset
+    pub revision: str
+    pub available: bool
+    pub flags: Vec<Flag>
+}
+
+pub fn Store.flag_snapshot(s: view Store, key: str, host: str, keys: Option<Vec<str>>) -> Option<FlagSnapshot> {
+    let hash = token_hash(key)
+    let local = core.is_local_host(host)
+    let got: Option<(core.Key, core.Dataset, FlagShelf)> = s.held.with { mut h =>
+        let .Some(door) = h.doors.get_view(hash) else { return .None }
+        if door.key.state is .Blocked || door.site.archived { return .None }
+        if !host.is_empty() && !local && !door.site.domains.is_empty() {
+            // Origin has no path, even when a site lists a path prefix on this host.
+            let bare = if host.starts_with("www.") { host[4..].clone() } else { host.clone() }
+            if !door.site.domains.any({ d => d.takes(host, d.prefix) || d.takes(bare, d.prefix) }) { return .None }
+        }
+        let set = if local && door.dev is .Some(dev) { dev.clone() } else { door.main.clone() }
+        let shelf = h.flags.lookup(set.id) ?? FlagShelf {}
+        .Some((door.key, set, shelf))
+    }
+    let .Some((k, set, shelf)) = got else { return .None }
+    // Include privacy and dataset identity even when there are no definitions. Public revision
+    // checks cost the same no matter how many other projects or rules are installed.
+    let stamp = std.hash.blake3("flags/1:${set.id}:${core.wire_name(set.id_mode)}:${shelf.stamp}")
+    let revision = std.enc.hex_str(stamp[..16])
+    .Some(FlagSnapshot { key: k, set, revision, available: !shelf.rows.is_empty(), flags: selected_flags(shelf.rows, keys) })
+}
+
+pub fn Store.has_flags(s: view Store, dataset: u32) -> bool { s.held.with { mut h => h.flags.contains(dataset) } }
+
+pub fn Flag.info(move f: Flag, site: str) -> core.FlagInfo {
+    core.FlagInfo {
+        id: f.id, site: site.clone(), name: f.name, enabled: f.enabled, rollout: f.rollout, variants: f.variants,
+        where: f.where, actor: f.actor, version: f.version, updated: f.updated, payload: f.payload,
+    }
+}
+
+pub fn Store.flags(s: view Store, dataset: u32) -> Vec<Flag> {
+    s.held.with { mut h => match h.flags.get_view(dataset) { .Some(shelf) => shelf.rows.clone(), .None => [] } }
+}
+
+/// Creates or changes a flag in all of these datasets, or in none. New flags start off unless
+/// explicitly enabled. Changing rollout alone preserves the switch on each existing definition.
+pub fn Store.set_flag(s: view Store, who: str, datasets: Vec<u32>, name: str, edit: core.FlagEdit, seen: Option<u64> = .None) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let log = log_of(who, "flag.set", name, "${place_text(datasets)} ${flag_text(edit)}")
+    write_flags(s, log, datasets, name, edit, seen, .None)?
+}
+
+priv fn write_flags(s: view Store, log: Log, datasets: Vec<u32>, name: str, edit: core.FlagEdit, seen: Option<u64>, restore: Option<RestoreFlag>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let _ = change_and_publish<Vec<Flag>>(s, log, false, { fresh => publish_flags(s, fresh) }) { mut c, mut _ => try {
+        let fresh: Vec<Flag> = []
+        need_version(s, seen)?
+        let now = now_ms()
         for d in datasets {
             need_dataset(mut c, d)?
-            let row = conn_first(mut c, "SELECT enabled, rollout, variants, rules, actor, version FROM feature WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])?
-            let old: Vec<bsqlite.OwnedVal> = row ?? [flag(edit.rollout.is_some()), int(100), text(""), text(""), text("person"), int(0)]
+            let row = conn_first(mut c, "SELECT enabled, rollout, variants, rules, actor, version, updated, id FROM feature WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])?
+            if restore is .Some(r) {
+                let .Some(live) = row else { fail core.Error.new(.NotFound, "no flag '$name'", "read the current flags") }
+                if as_u32(live[5]) != r.current || r.source.version >= r.current || as_int(live[7]) != r.source.id || prior_flag(mut c, d, name, r.source.version)? != r.source {
+                    fail core.Error.new(.Conflict, "the flag changed since the preview", "read its history again before restoring")
+                }
+            }
+            if row.is_none() && conn_int(mut c, "SELECT count(*) FROM feature WHERE dataset=?", [int(d.to_i64())])? >= core.MAX_DATASET_FLAGS.to_i64() {
+                fail core.Error.new(.TooLarge, "this environment has ${core.MAX_DATASET_FLAGS} flags", "remove a flag that is no longer used")
+            }
+            let prior = if row.is_none() { meta_int(mut c, flag_revision(d, name))? } else { 0 }
+            let old: Vec<bsqlite.OwnedVal> = row ?? [flag(false), int(100), text(""), text(""), text("person"), int(prior)]
+            if as_int(old[5]) >= std.u32.MAX.to_i64() { fail core.Error.new(.TooLarge, "too many revisions of $name", "choose a new name") }
+            if row.is_some() { archive_flag(mut c, d, name, old)? }
+            if edit.payload.is_some() || row.is_none() { flag_attachment(mut c, d, name, edit.payload ?? "")? }
             let enabled = match edit.enabled { .Some(on) => flag(on), .None => old[0].clone() }
             let rollout = match edit.rollout { .Some(n) => int(n.to_i64()), .None => old[1].clone() }
             let variants = match edit.variants { .Some(v) => text(std.text.join(["${x.name}=${x.percent}" for x in v], ",")), .None => old[2].clone() }
             let rules = match edit.where { .Some(v) => text(std.text.join([f.text() for f in v], "\n")), .None => old[3].clone() }
             let actor = match edit.actor { .Some(a) => text(a.text()), .None => old[4].clone() }
             let _ = conn_run(mut c, "INSERT INTO feature(dataset,name,enabled,rollout,variants,rules,actor,version,updated) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dataset,name) DO UPDATE SET enabled=excluded.enabled, rollout=excluded.rollout, variants=excluded.variants, rules=excluded.rules, actor=excluded.actor, version=excluded.version, updated=excluded.updated", [int(d.to_i64()), text(name), enabled, rollout, variants, rules, actor, int(as_int(old[5]) + 1), int(now)])?
+            let .Some(saved) = conn_first(mut c, "$FLAG_SELECT WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])? else { fail damaged("flag") }
+            fresh.push(read_flag(mut c, saved)?)
         }
+        fresh
     } }?
 }
 
@@ -82,15 +236,51 @@ priv fn flag_text(e: core.FlagEdit) -> str {
     if e.variants is .Some(v) { out.push("variants=${std.text.join(["${x.name}=${x.percent}" for x in v], ",")}") }
     if e.where is .Some(v) { out.push("where=${std.text.join([f.text() for f in v], " and ")}") }
     if e.actor is .Some(x) { out.push("actor=${x.text()}") }
+    if e.payload is .Some(x) { out.push("payload=${x.len()} bytes") }
     std.text.join(out, " ")
 }
 
 /// Answers how many of the datasets had the flag.
-pub fn Store.delete_flag(s: view Store, who: str, datasets: Vec<u32>, name: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
-    change<u64>(s, log_of(who, "flag.delete", name, place_text(datasets)), true) { mut c, mut _ => try {
+pub fn Store.delete_flag(s: view Store, who: str, datasets: Vec<u32>, name: str, seen: Option<u64> = .None) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let log = log_of(who, "flag.delete", name, place_text(datasets))
+    change_and_publish<u64>(s, log, false, { _ => unpublish_flags(s, datasets, name) }) { mut c, mut _ => try {
+        need_version(s, seen)?
         let n: u64 = 0
-        for d in datasets { n += conn_run(mut c, "DELETE FROM feature WHERE dataset=? AND name=?", [int(d.to_i64()), text(name)])? }
+        for d in datasets {
+            let params = [int(d.to_i64()), text(name)]
+            let prior = conn_int(mut c, "SELECT version FROM feature WHERE dataset=? AND name=?", params)?
+            if prior == 0 { continue }
+            n += conn_run(mut c, "DELETE FROM feature WHERE dataset=? AND name=?", params)?
+            flag_attachment(mut c, d, name, "")?
+            let _ = conn_run(mut c, "DELETE FROM meta WHERE k>=? AND k<?", history_range(d, name))?
+            meta_put_int(mut c, flag_revision(d, name), prior)?
+        }
         if n == 0 { fail core.Error.new(.NotFound, "no flag '$name' on these sites", "flags lists them") }
         n
     } }?
+}
+
+/// Payloads and the last version of removed flags live in the same transaction as their definitions.
+/// One indexed prefix per dataset, with h for history, p for payload and v for the revision. The version is kept
+/// after deletion so a stale update cannot replace a new flag with the same name.
+priv fn flag_range(dataset: u32) -> Vec<bsqlite.OwnedVal> { [text("flag:$dataset:"), text("flag:$dataset;")] }
+
+priv fn flag_revision(dataset: u32, name: str) -> str { "flag:$dataset:v:$name" }
+
+priv fn flag_attachment(mut c: Conn, dataset: u32, name: str, payload: str) needs { std.sys.Fs } fails { core.Error } {
+    let key = "flag:$dataset:p:$name"
+    if payload.is_empty() {
+        let _ = conn_run(mut c, "DELETE FROM meta WHERE k=?", [text(key)])?
+    } else {
+        meta_put(mut c, key, std.bytes.of_str(payload))?
+    }
+}
+
+/// The public key for a code example. Use the checked dataset id, so recreating a site with the same
+/// slug in between cannot return a key for a different site.
+pub fn Store.flag_public_key(s: view Store, dataset: u32) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    read<str, core.Error>(s) { mut c =>
+        let row = conn_first(mut c, "SELECT shown FROM ingest_key WHERE dataset=? AND kind=? AND state=? LIMIT 1", [int(dataset.to_i64()), int(kind_code(.Public)), int(state_code(.Active))])?
+        match row { .Some(r) => as_text(r[0]), .None => "" }
+    }?
 }

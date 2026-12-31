@@ -1,0 +1,72 @@
+/// One in-memory batch for a server's stable evaluation context. Only the watch owns the
+/// credentials and the network. A handler borrows a read-only set of local decisions.
+namespace flagclient
+
+priv struct Current {
+    items: Vec<Decision> = []
+    stopped: Option<Error> = .None
+}
+
+/// Borrowed for the duration of Client.with_live. Safe to share with scoped worker tasks.
+/// The index never changes. A single writer publishes an entire batch in one swap.
+pub struct Reader {
+    index: Map<str, u64>
+    current: std.sync.Mutex<Current>
+}
+
+/// No HTTP or payload copy on this path. Unknown, missing and unavailable flags are off.
+pub fn Reader.enabled(r: view Reader, key: str) -> bool {
+    if std.tasks.scope_cancelled() { return false }
+    let .Some(i) = r.index.lookup(key) else { return false }
+    r.current.with { mut s => i < s.items.len() && s.items[i].enabled() }
+}
+
+/// Get a local copy including the payload. A name outside this batch is unavailable.
+pub fn Reader.get(r: view Reader, key: str) -> Decision {
+    if !std.tasks.scope_cancelled() && r.index.lookup(key) is .Some(i) {
+        if (r.current.with { mut s => s.items.get_cloned(i) }) is .Some(item) { return item }
+    }
+    Decision { key: key.clone(), value: .Unavailable }
+}
+
+/// A terminal error stops updates. Ordinary outages instead publish .Unavailable and retry.
+pub fn Reader.error(r: view Reader) -> Option<Error> {
+    r.current.with { mut s => s.stopped }
+}
+
+priv fn release_reader(move r: Reader) {
+    let Reader { current, .. } = move r
+    let _ = std.sync.Mutex.into_inner(move current)
+}
+
+/// Both preparing the batch and dropping the old one happen outside the critical section.
+priv fn publish(r: view Reader, move next: Current) {
+    r.current.with { mut s => std.mem.swap(mut s, mut next) }
+}
+
+priv fn feed(r: view Reader, c: Client, names: [str], context: Context) needs { http.Client, std.tasks.Tasks } {
+    let done = try {
+        c.watch_many(names, context) { items =>
+            publish(r, Current { items: items.clone() })
+            true
+        }?
+    }
+    let stopped: Option<Error> = match done { .Ok(_) => .None, .Err(e) => .Some(e) }
+    publish(r, Current { stopped })
+}
+
+/// Start a single batched watch in a scoped task. The callback can run immediately with all
+/// decisions unavailable until the first response. Returning cancels and joins
+/// the watch before disposing of the cache. Permanent errors also surface on graceful exit.
+@inline
+pub fn Client.with_live<R>(c: Client, names: [str], context: Context, serve: (view Reader) -> R) -> R needs { http.Client, std.tasks.Tasks } fails { Error } {
+    let reader = Reader { index: query(c, names, context)?.positions, current: std.sync.Mutex.new(Current {}) }
+    defer release_reader(move reader)
+    let answer = scope {
+        let task = fork { feed(reader, c, names, context) }
+        defer task.cancel()
+        serve(reader)
+    }
+    if reader.error() is .Some(e) { fail e }
+    answer
+}

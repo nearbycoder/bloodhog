@@ -1,0 +1,347 @@
+/// Signed-in feature management. Public SDK lookups use /flags and never take a session cookie.
+namespace server
+
+priv struct FlagPlace {
+    site: str
+    env: core.Env
+    name: str
+    version: Option<u32> = .None
+}
+
+priv fn FlagPlace.read(f: web.Form, writing: bool) -> FlagPlace fails { core.Error } {
+    for key in ["do", "site", "env", "flag", "version", "from_version", "confirm", "history"] {
+        if f.all(key).len() > 1 { fail core.Error.bad("the form has more than one $key", "choose a single flag and environment") }
+    }
+    let env: core.Env = match field(f, "env") {
+        "prod" => .Prod,
+        "staging" => .Staging,
+        "dev" => .Dev,
+        "" if !writing => .Prod,
+        _ => fail core.Error.bad("choose an environment", "use production, staging or development"),
+    }
+    let place = FlagPlace { site: field(f, "site"), env, name: field(f, "flag") }
+    if !writing { return place }
+    place.version = number_in(f, "version", "the flag version")?
+    if place.version is .None { fail core.Error.bad("the flag version is missing", "open the flag again") }
+    place
+}
+
+priv fn FlagPlace.require_one(p: FlagPlace) fails { core.Error } {
+    if !core.is_slug(p.site) { fail core.Error.bad("choose a site", "each flag belongs to one site and environment") }
+    if !core.is_flag_name(p.name) { fail core.Error.bad("choose a valid flag key", "use letters, digits, dots, hyphens and underscores") }
+}
+
+priv fn FlagPlace.args(p: FlagPlace) -> core.FlagsArgs {
+    core.FlagsArgs { sites: [p.site.clone()], env: p.env, flag: .Some(p.name.clone()) }
+}
+
+/// Only the server's own words can be shown as a successful change.
+priv fn flag_notice(f: web.Form) -> Option<ui.Note> {
+    let text = match field(f, "ok") {
+        "created" => "Flag created. It stays off until you turn it on.",
+        "saved" => "Flag saved.",
+        "restored" => "Flag restored as a new version.",
+        "on" => "Flag turned on.",
+        "off" => "Flag turned off.",
+        "deleted" => "Flag deleted. Past exposures stay in reports.",
+        _ => return .None,
+    }
+    .Some(ui.Note { text, good: true })
+}
+
+priv fn features_view(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    let f = query_of(req)
+    let p = FlagPlace.read(f, false)?
+    if field(f, "history") == "1" { return features_history(app, req, user, p, HistoryReply {})? }
+    let fr = frame(req, user.email, "features")
+    let creating = field(f, "new") == "1"
+    let copying = field(f, "copy") == "1"
+    let editing = field(f, "edit") == "1"
+    if creating || copying || editing { who.need(.FlagsWrite)? }
+    if editing || copying {
+        p.require_one()?
+        let x = flag_one(app.desk.flag_list(app.store, who, core.FlagsArgs { config_only: true, ..p.args() })?)?
+        let form = ui.FlagForm.of(x, p.env)
+        if copying {
+            form = ui.FlagForm { version: 0, enabled: false, ..form.clone() }
+        }
+        let e = ui.FlagEditor { form, copied: copying, sites: if copying { app.desk.site_choices(app.store, who)? } else { [] } }
+        return html(req, 200, ui.flag_editor_page(fr, e))
+    }
+    if !creating && !p.name.is_empty() { return show_flag(app, req, user, p, FlagReply { note: flag_notice(f) })? }
+    let sites = app.desk.site_choices(app.store, who)?
+    if !p.site.is_empty() && !sites.any({ s => s.0 == p.site }) {
+        fail core.Error.new(.NotFound, "this site is unavailable", "choose an active site you can see")
+    }
+    if creating {
+        let form = ui.FlagForm { site: p.site.clone(), env: p.env }
+        return html(req, 200, ui.flag_editor_page(fr, ui.FlagEditor { form, sites }))
+    }
+    let q = field(f, "q")
+    let cursor = field(f, "cursor")
+    let a = core.FlagsArgs {
+        sites: if p.site.is_empty() { [] } else { [p.site.clone()] },
+        env: p.env, search: q.clone(), limit: 50, cursor: if cursor.is_empty() { .None } else { .Some(cursor.clone()) },
+    }
+    let board = ui.FlagBoard {
+        site: p.site.clone(), env: p.env, q, cursor,
+        flags: if sites.is_empty() { .None } else { .Some(app.desk.flag_list(app.store, who, a)?) },
+        sites, may_write: who.scopes.has(.FlagsWrite), may_add_site: who.scopes.has(.SitesWrite),
+        now: now_ms(), note: flag_notice(f),
+    }
+    html(req, 200, ui.flags_page(fr, board))
+}
+
+priv fn flag_one(list: core.FlagList) -> core.FlagInfo fails { core.Error } {
+    if list.items.len() != 1 { fail core.Error.new(.NotFound, "this flag is unavailable", "check the site, flag key and environment") }
+    list.items[0].clone()
+}
+
+/// Data from a preview or a refused change. Neither the test request nor a confirmation goes into the URL.
+priv struct FlagReply {
+    trial: Option<str> = .None
+    as_enabled: bool = false
+    review: str = ""
+    token: str = ""
+    note: Option<ui.Note> = .None
+    status: u16 = 200
+}
+
+/// An expensive report must never prevent an operator from switching a flag off.
+priv fn flag_with_counts(app: view App, who: core.Access, a: core.FlagsArgs) -> core.FlagList needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    match try { app.desk.flag_list(app.store, who, a)? } {
+        .Ok(list) => list,
+        .Err(e) => {
+            if !(e.code is .Busy | .Timeout | .TooExpensive) { fail e.clone() }
+            let list = app.desk.flag_list(app.store, who, core.FlagsArgs { config_only: true, ..a.clone() })?
+            list.notes.push(e.message.clone())
+            list
+        }
+    }
+}
+
+priv fn show_flag(app: view App, req: http.Request, user: store.User, p: FlagPlace, move reply: FlagReply) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    p.require_one()?
+    let who = user.access()
+    let install = app.desk.flag_install(app.store, who, p.site, p.env)?
+    let a = core.FlagsArgs { r#test: reply.trial.clone(), test_enabled: reply.as_enabled, ..p.args() }
+    let bad: Option<ui.Note> = .None
+    let list = match try { flag_with_counts(app, who, a)? } {
+        .Ok(got) => got,
+        .Err(e) => {
+            if reply.trial is .None || !(e.code is .BadArgument | .TooLarge) { fail e.clone() }
+            reply.status = e.code.status()
+            bad = .Some(ui.Note.of(e))
+            flag_with_counts(app, who, p.args())?
+        }
+    }
+    let x = flag_one(list)?
+    if p.version is .Some(version) && version != x.version {
+        reply = FlagReply { status: 409, note: .Some(ui.Note { text: "Someone changed this flag.", fix: "Check this latest version and try again." }) }
+        x.decision = .None
+    }
+    let detail = ui.FlagDetail {
+        flag: x, env: p.env, site_name: install.name, mode: install.mode, may_write: who.scopes.has(.FlagsWrite),
+        key: install.key, origin: origin_of(app, req), now: now_ms(), notes: list.notes.clone(), note: reply.note.clone(),
+        connections: if who.scopes.has(.QueryRead) { .Some(watch_count(app.streams, install.dataset)) } else { .None },
+        trial: reply.trial.clone(), trial_error: bad, as_enabled: reply.as_enabled, review: reply.review.clone(), token: reply.token.clone(),
+    }
+    html(req, reply.status, ui.flag_detail_page(frame(req, user.email, "features"), detail), !reply.token.is_empty() || reply.trial.is_some())
+}
+
+/// Version zero can only create. Posting an edit never changes the on/off switch.
+priv fn edited_flag(p: FlagPlace, f: web.Form) -> ui.FlagForm {
+    ui.FlagForm {
+        site: p.site.clone(), name: p.name.clone(), env: p.env, version: p.version ?? 0,
+        rollout: field(f, "rollout"), actor: field(f, "actor"), group: field(f, "group"),
+        variants: field(f, "variants").replace("\r\n", "\n"), rules: field(f, "rules").replace("\r\n", "\n"),
+        payload: field(f, "payload").replace("\r\n", "\n"),
+    }
+}
+
+priv fn flag_edit_args(d: ui.FlagForm) -> core.FlagsWriteArgs fails { core.Error } {
+    if !core.is_slug(d.site) { fail core.Error.bad("choose a site", "a new flag needs one site") }
+    let rollout = std.num.parse_u32(d.rollout) catch { _ => fail core.Error.bad("the percentage is missing or invalid", "enter a whole number from 0 to 100") }
+    let actor = match d.actor {
+        "group" => {
+            if d.group.is_empty() { fail core.Error.bad("the group type is missing", "enter a group type such as company") }
+            "group:${d.group}"
+        }
+        "person" | "device" => d.actor.clone(),
+        _ => fail core.Error.bad("choose how to assign the rollout", "select person, device or group"),
+    }
+    let variants = [x.trim() for x in d.variants.replace(",", "\n").split("\n") if !x.trim().is_empty()]
+    let rules = [x.trim() for x in d.rules.split("\n") if !x.trim().is_empty()]
+    let clear: Vec<str> = []
+    if variants.is_empty() { clear.push("variants") }
+    if rules.is_empty() { clear.push("where") }
+    if d.payload.is_empty() { clear.push("payload") }
+    core.FlagsWriteArgs {
+        sites: [d.site.clone()], env: d.env, flag: d.name.clone(), version: .Some(d.version), action: .Set,
+        enabled: if d.version == 0 { .Some(false) } else { .None },
+        actor: .Some(actor), rollout: .Some(rollout), variants, where: rules, clear,
+        payload: if d.payload.is_empty() { .None } else { .Some(d.payload.clone()) },
+    }
+}
+
+priv fn save_flag(app: view App, req: http.Request, user: store.User, p: FlagPlace, f: web.Form) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    // An empty field deliberately clears it. A missing one is a broken form and must not broaden a rollout.
+    for key in ["rules", "variants", "payload", "rollout", "actor"] {
+        if f.all(key).len() != 1 { fail core.Error.bad("the flag form is incomplete", "open the editor again") }
+    }
+    let form = edited_flag(p, f)
+    let prior = ui.FlagForm {}
+    if form.version > 0 {
+        p.require_one()?
+        let old = flag_one(app.desk.flag_list(app.store, who, core.FlagsArgs { config_only: true, ..p.args() })?)?
+        prior = ui.FlagForm.of(old, p.env)
+        // A stale or edited hidden field cannot bypass review when a flag is already on.
+        form.enabled = old.enabled
+    }
+    let token = field(f, "confirm")
+    let status: u16 = 200
+    let note: Option<ui.Note> = .None
+    let result = try {
+        let a = core.FlagsWriteArgs {
+            review: form.enabled, confirm: if form.enabled && !token.is_empty() { .Some(token.clone()) } else { .None },
+            ..flag_edit_args(form)?
+        }
+        match try { app.desk.change_flags(app.store, who, a)? } {
+            .Ok(change) => change,
+            .Err(e) => {
+                if !form.enabled || !(e.code is .NeedsConfirm) { fail e.clone() }
+                status = 409
+                note = .Some(ui.Note { text: "The form changed or the confirmation expired.", fix: "Review the latest values before saving." })
+                app.desk.change_flags(app.store, who, core.FlagsWriteArgs { confirm: .None, ..a.clone() })?
+            }
+        }
+    }
+    match result {
+        .Ok(change) => {
+            if !change.done {
+                let page = ui.FlagEditor { form, review: .Some((prior, change.token.clone())), note }
+                return html(req, status, ui.flag_editor_page(frame(req, user.email, "features"), page), true)
+            }
+            see(ui.feature_place(p.site, p.env, p.name, if form.version == 0 { "created" } else { "saved" }))
+        }
+        .Err(e) => {
+            if e.code.status() >= 500 || e.code is .Forbidden | .NotFound { fail e.clone() }
+            let sites = if form.version == 0 { app.desk.site_choices(app.store, who)? } else { [] }
+            let page = ui.FlagEditor { form, sites, copied: field(f, "copy") == "1", note: .Some(ui.Note.of(e)) }
+            html(req, e.code.status(), ui.flag_editor_page(frame(req, user.email, "features"), page))
+        }
+    }
+}
+
+priv fn features_form(app: view App, req: http.Request, user: store.User) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    let f = form_of(req)
+    let action = field(f, "do")
+    let p = FlagPlace.read(f, true)?
+    if action == "test-history" {
+        return features_history(app, req, user, p, HistoryReply { trial: .Some(field(f, "test")) })?
+    }
+    if action == "test" {
+        return show_flag(app, req, user, p, FlagReply { trial: .Some(field(f, "test")), as_enabled: field(f, "as_enabled") == "1" })?
+    }
+    who.need(.FlagsWrite)?
+    if action == "save" { return save_flag(app, req, user, p, f)? }
+    p.require_one()?
+    if p.version == .Some(0) { fail core.Error.bad("this action needs an existing flag", "choose a flag first") }
+    if action == "restore" { return features_restore(app, req, user, p, f)? }
+    let review = action == "review-on" || action == "review-off"
+    let what = if review { action[7..].clone() } else { action.clone() }
+    if what != "on" && what != "off" && what != "delete" { fail core.Error.bad("unknown flag action", "use the buttons on the flag page") }
+    let token = field(f, "confirm")
+    // Use the same, version-bound previews as API clients for both the switch and deletion.
+    let a = core.FlagsWriteArgs {
+        action: if what == "delete" { .Delete } else { .Set }, sites: [p.site.clone()], env: p.env, flag: p.name.clone(), version: p.version,
+        enabled: if what == "delete" { .None } else { .Some(what == "on") },
+        review: true, confirm: if !review && !token.is_empty() { .Some(token.clone()) } else { .None },
+    }
+    let status: u16 = 200
+    let note: Option<ui.Note> = .None
+    let change = match try { app.desk.change_flags(app.store, who, a)? } {
+        .Ok(done) => done,
+        .Err(e) => {
+            if e.code.status() >= 500 || e.code is .Forbidden | .NotFound { fail e.clone() }
+            if !(e.code is .NeedsConfirm) {
+                return show_flag(app, req, user, p, FlagReply { status: e.code.status(), note: .Some(ui.Note.of(e)) })?
+            }
+            status = 409
+            note = .Some(ui.Note { text: "That confirmation has expired or changed.", fix: "Review the new question first." })
+            app.desk.change_flags(app.store, who, core.FlagsWriteArgs { confirm: .None, ..a.clone() })?
+        }
+    }
+    if !change.done { return show_flag(app, req, user, p, FlagReply { review: what, token: change.token.clone(), note, status })? }
+    if what == "delete" { see(ui.feature_place(p.site, p.env, "", "deleted")) } else { see(ui.feature_place(p.site, p.env, p.name, what)) }
+}
+
+/// A history read never runs an exposure report. Both the comparison and its token come from
+/// the same operation, so changes between viewing a flag and clicking restore cannot be lost.
+priv struct HistoryReply {
+    status: u16 = 200
+    note: Option<ui.Note> = .None
+    trial: Option<str> = .None
+}
+
+priv fn features_history(app: view App, req: http.Request, user: store.User, p: FlagPlace, move reply: HistoryReply) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    p.require_one()?
+    let who = user.access()
+    let a = core.FlagsArgs { history: true, r#test: reply.trial.clone(), ..p.args() }
+    let data = match try { app.desk.flag_list(app.store, who, a)? } {
+        .Ok(result) => result,
+        .Err(e) => {
+            if reply.trial.is_none() || !(e.code is .BadArgument | .TooLarge) { fail e.clone() }
+            reply.status = e.code.status()
+            reply.note = .Some(ui.Note.of(e))
+            app.desk.flag_list(app.store, who, core.FlagsArgs { history: true, ..p.args() })?
+        }
+    }
+    if data.items.is_empty() { fail core.Error.new(.NotFound, "this flag is unavailable", "check the site, flag key and environment") }
+    if p.version is .Some(version) && version != data.items[0].version && reply.note.is_none() {
+        reply.note = .Some(ui.Note { text: "The flag changed while you were testing it.", fix: "These results use the latest version history." })
+    }
+    let board = ui.FlagHistory {
+        env: p.env, versions: data.items, may_write: who.scopes.has(.FlagsWrite),
+        notes: data.notes, note: reply.note, trial: reply.trial,
+    }
+    html(req, reply.status, ui.flag_history_page(frame(req, user.email, "features"), board), board.trial.is_some())
+}
+
+priv fn features_restore(app: view App, req: http.Request, user: store.User, p: FlagPlace, f: web.Form) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.Error } {
+    let who = user.access()
+    let from = number_in(f, "from_version", "the version to restore")? ?? 0
+    if from == 0 || from >= (p.version ?? 0) {
+        fail core.Error.bad("choose an earlier version", "review one of the previous versions in Version history")
+    }
+    let token = field(f, "confirm")
+    let a = core.FlagsWriteArgs {
+        action: .Restore, sites: [p.site.clone()], env: p.env, flag: p.name.clone(), version: p.version,
+        from_version: .Some(from), confirm: if token.is_empty() { .None } else { .Some(token) },
+    }
+    let status: u16 = 200
+    let note: Option<ui.Note> = .None
+    let change = match try { app.desk.change_flags(app.store, who, a)? } {
+        .Ok(result) => result,
+        .Err(e) => {
+            if e.code is .Conflict {
+                return features_history(app, req, user, p, HistoryReply { status: 409, note: .Some(ui.Note.of(e)) })?
+            }
+            if !(e.code is .NeedsConfirm) { fail e.clone() }
+            status = 409
+            note = .Some(ui.Note { text: "The restore request changed or its confirmation expired.", fix: "Review the comparison again." })
+            app.desk.change_flags(app.store, who, core.FlagsWriteArgs { confirm: .None, ..a.clone() })?
+        }
+    }
+    if change.done { return see(ui.feature_place(p.site, p.env, p.name, "restored")) }
+    if change.versions.len() != 2 || change.token.is_empty() {
+        fail core.Error.new(.Conflict, "the comparison is no longer available", "choose an earlier version again")
+    }
+    let board = ui.FlagHistory {
+        env: p.env, versions: change.versions, may_write: true, notes: change.notes, note, token: change.token,
+    }
+    html(req, status, ui.flag_history_page(frame(req, user.email, "features"), board), true)
+}

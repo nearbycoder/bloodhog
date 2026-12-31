@@ -1,0 +1,165 @@
+namespace store
+
+test "flag definitions, payloads and audit rows commit together and survive a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let ids: Vec<u32> = []
+        let edit = core.FlagsWriteArgs {
+            action: .Set, flag: "music", sites: ["shop"], enabled: .Some(true), rollout: .Some(85),
+            actor: .Some("device"), where: ["country=DE|FR", "props.level>3"],
+            variants: ["quiet=40", "loud=60"], payload: .Some("{\"level\": 42}"),
+        }.check()?
+        {
+            let s = open_test()?
+            defer Store.close(move s)
+            for key in s.create_site("ann", "shop", no_edit())? { ids.push(key.info.key.dataset) }
+            let seen = s.version()
+            assert !s.has_flags(ids[0])
+            // The second dataset is invalid. Neither the change to the first nor its audit row survives.
+            assert (try s.set_flag("ann", [ids[0], 9999], "music", edit)) is .Err(e) && e.code == .NotFound
+            assert !s.has_flags(ids[0]) && ask(s, "SELECT count(*) FROM feature")? == 0
+            assert ask(s, "SELECT count(*) FROM meta WHERE k LIKE 'flag:%'")? == 0
+            assert s.audit(0, 10)?.len() == 1
+            s.set_flag("ann", ids, "music", edit, .Some(seen))?
+            let log = s.audit(0, 10)?
+            assert log.len() == 2 && log[0].action == "flag.set" && log[0].target == "music"
+            assert log[0].detail.contains("payload=13 bytes") && !log[0].detail.contains("42")
+            assert (try s.delete_flag("ann", ids, "music", .Some(seen))) is .Err(e) && e.code == .Conflict
+            assert (try s.set_flag("ann", ids, "music", edit, .Some(seen))) is .Err(e) && e.code == .Conflict
+        }
+        let s = reopen_test()?
+        defer Store.close(move s)
+        for id in ids {
+            let x = s.flag_subset(id, .Some(["music"]))[0]
+            assert x.enabled && x.rollout == 85 && x.actor == .Device && x.version == 1
+            assert edit.payload == .Some(x.payload.clone()) && edit.where == .Some(x.where.clone()) && edit.variants == .Some(x.variants.clone())
+        }
+        let off = core.FlagsWriteArgs { action: .Set, flag: "music", sites: ["shop"], enabled: .Some(false) }.check()?
+        s.set_flag("ann", [ids[0]], "music", off)?
+        assert !s.flags(ids[0])[0].enabled && s.flags(ids[0])[0].payload == s.flags(ids[1])[0].payload
+        assert s.delete_flag("ann", [ids[0]], "music")? == 1
+        assert !s.has_flags(ids[0]) && s.has_flags(ids[1])
+        assert s.audit(0, 1)?[0].action == "flag.delete"
+        s.set_flag("ann", [ids[0]], "music", off)?
+        let again = s.flags(ids[0])[0]
+        assert again.payload.is_empty() && again.version == 3
+        assert s.flags(ids[1])[0].version == 1
+        s.delete_site("ann", "shop")?
+        assert ask(s, "SELECT count(*) FROM meta WHERE k LIKE 'flag:%'")? == 0
+        assert ask(s, "SELECT count(*) FROM feature")? == 0
+    }
+}
+
+test "flag subsets are sorted and never repeat or include a different dataset" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let edit = core.FlagsWriteArgs { action: .Set, flag: "music", sites: ["shop"], enabled: .Some(true) }.check()?
+        for name in ["beta", "Gamma", "menu.v2", "alpha"] { s.set_flag("ann", [1], name, edit)? }
+        s.set_flag("ann", [2], "another-site", edit)?
+        assert [f.name.clone() for f in s.flag_subset(1, .None)] == ["Gamma", "alpha", "beta", "menu.v2"]
+        assert [f.name.clone() for f in s.flag_subset(1, .Some(["menu.v2", "beta", "beta", "another-site"]))] == ["beta", "menu.v2"]
+        assert s.flag_subset(1, .Some(["another-site"])).is_empty() && s.flag_subset(1, .Some([])).is_empty()
+        for name in ["Gamma", "alpha", "beta", "menu.v2"] { assert s.flag_subset(1, .Some([name.clone()]))[0].name == name }
+    }
+}
+
+test "a flag snapshot is immutable and its revision follows the effective dataset and privacy policy" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let made = s.create_site("ann", "shop", no_edit())?
+        let token = made[0].text
+        let prod = made[0].info.key.dataset
+        let dev = made[2].info.key.dataset
+        let base = s.flag_snapshot(token, "", .None) ?? { assert false }
+        let local = s.flag_snapshot(token, "localhost", .None) ?? { assert false }
+        assert base.set.id == prod && local.set.id == dev
+        assert !base.available && base.revision != local.revision
+        let edit = core.FlagsWriteArgs { action: .Set, flag: "music", sites: ["shop"], enabled: .Some(true) }.check()?
+        let start = s.version()
+        s.set_flag("ann", [prod], "music", edit)?
+        assert s.version() == start + 1
+        let on = s.flag_snapshot(token, "", .None) ?? { assert false }
+        assert on.available && on.revision != base.revision && on.flags[0].version == 1
+        let probe = s.flag_snapshot(token, "", .Some([])) ?? { assert false }
+        assert probe.available && probe.flags.is_empty() && probe.revision == on.revision
+        s.set_flag("ann", [dev], "music", edit)?
+        assert (s.flag_snapshot(token, "", .None) ?? { assert false }).revision == on.revision
+        assert (s.flag_snapshot(token, "localhost", .None) ?? { assert false }).revision != local.revision
+        let before = s.version()
+        assert (try s.set_flag("ann", [prod, 99_999], "music", edit)).is_err()
+        assert s.version() == before && (s.flag_snapshot(token, "", .None) ?? { assert false }).revision == on.revision
+        let off = core.FlagEdit { enabled: .Some(false), ..edit.clone() }
+        s.set_flag("ann", [prod, dev], "music", off)?
+        assert s.version() == before + 1
+        let updated = s.flag_snapshot(token, "", .None) ?? { assert false }
+        assert !updated.flags[0].enabled && updated.flags[0].version == 2 && updated.revision != on.revision
+        // Neither a settings change nor a later delete mutates a request that was already in flight.
+        assert on.flags[0].enabled && on.flags[0].version == 1 && base.flags.is_empty()
+        s.update_site("ann", "shop", .Prod, core.SiteEdit { id_mode: .Some(.Views), ..no_edit() })?
+        let views = s.flag_snapshot(token, "", .None) ?? { assert false }
+        assert views.revision != updated.revision && views.set.id_mode == .Views
+        let rotated = s.rotate_key("ann", "shop", .Prod, .Public)?
+        assert (s.flag_snapshot(rotated.text, "", .None) ?? { assert false }).revision == views.revision
+        assert (s.flag_snapshot(token, "", .None) ?? { assert false }).key.state == .Retired
+        s.set_key_state("ann", made[0].info.key.id, .Blocked)?
+        assert s.flag_snapshot(token, "", .None).is_none()
+        let pre_delete = s.version()
+        assert s.delete_flag("ann", [prod, dev], "music")? == 2
+        assert s.version() == pre_delete + 1
+        assert !(s.flag_snapshot(rotated.text, "", .None) ?? { assert false }).available
+        assert on.flags[0].enabled
+    }
+}
+
+test "the flag count limit forbids a new key, leaves edits possible and rolls back other datasets" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let edit = core.FlagsWriteArgs { action: .Set, flag: "music", sites: ["shop"], enabled: .Some(true) }.check()?
+        for i in 0..core.MAX_DATASET_FLAGS { s.set_flag("ann", [1], "name$i", edit)? }
+        assert (try s.set_flag("ann", [2, 1], "another", edit)) is .Err(e) && e.code == .TooLarge
+        assert s.flags(1).len() == core.MAX_DATASET_FLAGS && s.flags(2).is_empty()
+        s.set_flag("ann", [1], "name0", edit)?
+        assert s.flags(1)[0].version == 2
+    }
+}
+
+test "flag publication keeps the ingest cache warm" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let _ = s.ingest(Batch { dataset: 1, events: mixed_batch(1) })?
+        let before = cached_now(s)?
+        assert before > 0
+        let edit = core.FlagsWriteArgs { action: .Set, flag: "music", sites: ["shop"], enabled: .Some(true) }.check()?
+        s.set_flag("ann", [1], "music", edit)?
+        assert cached_now(s)? == before
+        assert s.delete_flag("ann", [1], "music")? == 1
+        assert cached_now(s)? == before
+    }
+}
+
+test "a rollout cannot enable a new or recreated flag and leaves each existing switch alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let s = open_test()?
+        defer Store.close(move s)
+        let keys = s.create_site("ann", "shop", no_edit())?
+        let prod = keys[0].info.key.dataset
+        let dev = keys[2].info.key.dataset
+        let full = core.FlagsWriteArgs { action: .Set, flag: "music", sites: ["shop"], rollout: .Some(100) }.check()?
+        let on = core.FlagEdit { enabled: .Some(true), rollout: .Some(5), ..full.clone() }
+        s.set_flag("ann", [dev], "music", on)?
+        s.set_flag("ann", [prod, dev], "music", full)?
+        assert !s.flags(prod)[0].enabled && s.flags(prod)[0].rollout == 100
+        assert s.flags(dev)[0].enabled && s.flags(dev)[0].rollout == 100
+        let partial = core.FlagEdit { rollout: .Some(20), ..full.clone() }
+        s.set_flag("ann", [prod, dev], "music", partial)?
+        assert !s.flags(prod)[0].enabled && s.flags(prod)[0].rollout == 20
+        assert s.flags(dev)[0].enabled && s.flags(dev)[0].rollout == 20
+        assert s.delete_flag("ann", [dev], "music")? == 1
+        s.set_flag("ann", [dev], "music", full)?
+        let again = s.flags(dev)[0]
+        assert !again.enabled && again.rollout == 100 && again.version == 4
+    }
+}

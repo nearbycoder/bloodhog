@@ -19,6 +19,7 @@ priv fn account_view(app: view App, req: http.Request, user: store.User, move at
         fresh_name: fresh_name.clone(),
         weekly: c.weekly,
         alerts: c.alerts,
+        errors: c.errors,
         zone: c.zone,
         mail_on: app.desk.mail_setup().is_on(),
         owner: who.scopes.has(.MembersWrite),
@@ -93,6 +94,7 @@ priv fn account_change(app: view App, req: http.Request, user: store.User, f: we
         }
         "weekly" => { let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { weekly: .Some(on) })? }
         "alerts" => { let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { alerts: .Some(on) })? }
+        "errors" => { let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { errors: .Some(on) })? }
         "tz" => {
             let _ = app.desk.set_mail_choice(app.store, user, ops.MailArgs { tz: .Some(field(f, "tz")) })?
             return back_to(to, "zone", "tz")

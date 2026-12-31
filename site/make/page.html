@@ -5,7 +5,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://app.bloodhog.com; connect-src https://app.bloodhog.com; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bloodhog: open source analytics for all your sites</title>
-<meta name="description" content="Open source product analytics that you run yourself. Visitors, sources, funnels, revenue and errors of every site you have, in one container, for people and AI agents. MIT.">
+<meta name="description" content="Open source product analytics that you run yourself. Visitors, funnels, revenue, error tracking and live feature flags across your sites, in one container, for people and AI agents. MIT.">
 <link rel="canonical" href="https://bloodhog.com/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://bloodhog.com/">
@@ -145,7 +145,7 @@ docker compose up -d</code></pre><button type="button" class="copy" hidden>Copy<
       <article class="report" data-fig="funnel"><h3>Where do they stop?</h3><p>Name the steps in order. Here one drop is one visitor, and the faded ones went no further.</p><div class="fig">{{funnel}}<p class="fine">Harbor Shop, 28 days. 169 still have time to finish, and the report says so.</p></div></article>
       <article class="report" data-fig="kept"><h3>Do they come back?</h3><p>Each row is the people who first came in one week. A week that is not over stays empty instead of showing a low number.</p><div class="fig">{{kept}}<p class="fine">Fieldnotes, share that came back in the weeks after.</p></div></article>
       <article class="report" data-fig="money"><h3>What did they pay?</h3><p>Send a purchase with its amount. Orders are counted once, refunds come off, and currencies are never added together.</p><div class="fig"><p class="sum"><b>11,957 EUR</b> 131 orders, 97 buyers</p>{{money}}<p class="fine">Harbor Shop, 28 days. One drop is 20 EUR.</p></div></article>
-      <article class="report" data-fig="errors"><h3>What broke?</h3><p>Errors that have one cause become one line, with the people and the sites it hit.</p><div class="fig cause-fig">{{errors}}</div></article>
+      <article class="report" data-fig="errors"><h3>What broke?</h3><p>Group crashes by cause, see who was affected and follow the stack trace back to the original line.</p><div class="fig cause-fig">{{errors}}</div></article>
     </div>
   </div>
 </section>
@@ -205,6 +205,16 @@ docker compose logs bloodhog | grep 'setup token'</code></pre><button type="butt
     </dl>
     <div class="pair">
       <div>
+        <h3>Find the crash.</h3>
+        <p>Open a grouped error to see its stack trace, source map and the flags that were active. With replay enabled, step through clicks and scrolls from the last minute. <a href="https://github.com/nearbycoder/bloodhog/blob/main/docs/errors.md">Set up error tracking</a></p>
+      </div>
+      <div>
+        <h3>Roll out a feature.</h3>
+        <p>Test a rule, pick a percentage and turn it on. Live feature flags update connected browsers and servers. If a problem shows up, restore an earlier version. <a href="https://github.com/nearbycoder/bloodhog/blob/main/docs/flags.md">Use live flags</a></p>
+      </div>
+    </div>
+    <div class="pair">
+      <div>
         <h3>Already on PostHog? Keep your code.</h3>
         <p>bloodhog speaks the protocol of its SDKs. Change the key and the host. Tested with posthog-js and posthog-node.</p>
         <div class="code"><pre tabindex="0" aria-label="How to point posthog-js at bloodhog"><code>posthog.init('KEY', {
@@ -214,7 +224,7 @@ docker compose logs bloodhog | grep 'setup token'</code></pre><button type="butt
       </div>
       <div>
         <h3>Written in Blood. Of course.</h3>
-        <p>The server, its pages and the small parts that run in the browser are written in <a href="https://blood.so">Blood</a>. The counter for your sites is 2.5 to 3.7 KB of JavaScript.</p>
+        <p>The server, dashboard and command line are written in <a href="https://blood.so">Blood</a>. The JavaScript counter is about 2.5 to 5.3 KB gzipped. The live flag client loads on first use.</p>
         <p>Open source under the MIT licence: read it, change it, run it for as many sites as you like.</p>
       </div>
     </div>
@@ -226,12 +236,11 @@ docker compose logs bloodhog | grep 'setup token'</code></pre><button type="butt
   <div class="stage">
     <h2>What it does not do.</h2>
     <ul>
-      <li><b>Feature flags</b><span>None. SDKs that ask get no flags.</span></li>
-      <li><b>Session replay</b><span>None. Recordings are thrown away.</span></li>
+      <li><b>Full session recording</b><span>Replay keeps up to 24 interactions before an error, with no screen, text or video recording.</span></li>
       <li><b>Surveys and heatmaps</b><span>None.</span></li>
       <li><b>SQL</b><span>None. Reports, breakdowns and filters instead.</span></li>
       <li><b>OAuth for MCP</b><span>A token only, so clients that insist on OAuth cannot connect.</span></li>
-      <li><b>More than one server</b><span>One server, one copy. We expect it to be fine to about 25 million events and have not measured that.</span></li>
+      <li><b>More than one server</b><span>One server, one copy. A local test counted 25 million synthetic events with 1,000 live flag connections. Capacity depends on your hardware and data.</span></li>
     </ul>
     <p class="age">It is also young. It passes its tests, but has not run for long on real servers, and its own pages were tested in Chrome only. Expect changes, and keep backups.</p>
   </div>

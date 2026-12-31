@@ -1,0 +1,134 @@
+namespace wire
+
+test "trace capture accepts native JS stacks and SDK lists and keeps the existing grouping" {
+    let raw = "{\"event\":\"$$exception\",\"type\":\"TypeError\",\"message\":\"cannot shoot\",\"handled\":false,\"stack\":\"TypeError: cannot shoot\\n  at play (https://play.game/assets/a.js?sig=private:100:4)\\n  at start (https://play.game/assets/start.js:9:3)\",\"properties\":{\"public\":\"custom\"}}"
+    let e = only(raw, .Persistent)?
+    assert e.prop(core.P_ERROR_TYPE).text() == "TypeError" && e.prop(core.P_ERROR_MESSAGE).text() == "cannot shoot"
+    let stack = e.prop(core.P_ERROR_LIST)
+    assert !stack.text().contains("sig=") && stack.text().contains("\"lineno\":100")
+    assert e.prop("stack") is .Null && e.prop("public") == .Str("custom")
+    let f = core.TraceSource {}
+    f.read(core.P_ERROR_LIST, stack)
+    let first = f.finish()[0]
+    assert first.frames.len() == 2 && first.frames[0].function == "play" && first.frames[1].function == "start"
+    assert first.frames[0].line == 100 && first.frames[0].column == 4 && first.handled == .Some(false)
+    let sdk = "{\"event\":\"$$exception\",\"properties\":{\"$$exception_list\":[{\"type\":\"TypeError\",\"value\":\"another message\",\"stacktrace\":{\"frames\":[{\"filename\":\"start.js\",\"function\":\"start\",\"in_app\":true},{\"filename\":\"a.js\",\"function\":\"play\",\"in_app\":true}]}}]}}"
+    assert only(sdk, .Persistent)?.prop(core.P_ERROR_KEY) == e.prop(core.P_ERROR_KEY)
+    let fields = "{\"event\":\"$$exception\",\"properties\":{\"$$exception_type\":\"Oops\",\"$$exception_message\":\"fallback\",\"$$exception_stack_trace_raw\":\"jump@https://play.game/b.js:10:1\"}}"
+    let b = only(fields, .Persistent)?
+    assert b.prop(core.P_ERROR_TYPE) == .Str("Oops") && b.prop(core.P_ERROR_MESSAGE) == .Str("fallback")
+    assert b.prop(core.P_ERROR_LIST).text().contains("jump") && b.prop("$$exception_stack_trace_raw") is .Null
+    assert only("{\"event\":\"other\",\"properties\":{\"stack\":\"ordinary value\"}}", .Persistent)?.prop("stack") == .Str("ordinary value")
+}
+
+test "trace capture removes exception context before storage, including all duplicate field copies" {
+    let list = "[{\"type\":\"Error\",\"value\":\"Cannot find private@example.org\",\"mechanism\":{\"handled\":false,\"headers\":{\"Authorization\":\"private\"}},\"stacktrace\":{\"frames\":[{\"abs_path\":\"file:///Users/private/work/game.js\",\"function\":\"jump\",\"lineno\":12,\"pre_context\":[\"private\"],\"context_line\":\"private\",\"post_context\":[\"private\"],\"vars\":{\"field\":\"private\"}}]}},{\"type\":\"Cause\",\"value\":\"token=private\"}]"
+    let raw = "{\"event\":\"$$exception\",\"properties\":{\"$$exception_message\":\"private\",\"$$exception_list\":$list,\"$$exception_list\":$list,\"$$exception_type\":\"fallback\",\"$$exception_fingerprint\":\"a|b\"}}"
+    let e = only(raw, .Persistent)?
+    assert !e.props.any({ p => p.value.text().contains("private") })
+    assert e.prop(core.P_ERROR_KEY) == .Str("a|b")
+    assert e.prop(core.P_ERROR_LIST).text().contains("game.js")
+    assert e.prop(core.P_ERROR_LIST).text().contains("Cause")
+    assert e.prop(core.P_ERROR_TYPE) == .Str("Error")
+    let node = events_of("posthog-node-6", .Persistent)?
+    let crash = named(node, "$$exception")?
+    let stack = crash.prop(core.P_ERROR_LIST).text()
+    assert stack.contains("send.mjs") && stack.contains("\"lineno\":10") && stack.contains("\"colno\":27")
+    assert !stack.contains("context") && !stack.contains("user_812") && !stack.contains("pk_shop_prod")
+}
+
+test "trace capture keeps literal ids and release hashes while masking sensitive grouping keys" {
+    let commit = "b2982f011d57122d5f98d54715e5ac6d822fc7f8"
+    let raw = "{\"event\":\"$$exception\",\"release\":\"$commit\",\"type\":\"TypeError\",\"message\":\"impact\",\"stacktrace\":{\"frames\":[{\"filename\":\"logic.js\",\"lineno\":8}]},\"properties\":{\"$$exception_fingerprint\":\"custom\",\"message\":\"this copy loses\"}}"
+    let e = only(raw, .Persistent)?
+    assert e.release == commit && e.prop(core.P_ERROR_MESSAGE) == .Str("impact")
+    assert e.prop(core.P_ERROR_LIST).text().contains("logic.js")
+    for id in ["*", "error|other", "v2.3.5-beta.1", commit.clone()] {
+        assert only(raw.replace("custom", id), .Persistent)?.prop(core.P_ERROR_KEY) == .Str(id.clone())
+    }
+    let previous = ""
+    for id in ["private@example.org", "4111 1111 1111 1111", "token=private"] {
+        let batch = read(raw.replace("custom", id), .Persistent)?
+        let printed = batch.accepted[0].event.prop(core.P_ERROR_KEY).text()
+        assert batch.warnings.count(.SecretRemoved) == 1
+        assert printed.len() == 32 && printed != previous && !printed.contains("private")
+        assert only(raw.replace("custom", id), .Persistent)?.prop(core.P_ERROR_KEY).text() == printed
+        previous = printed
+    }
+}
+
+test "trace capture bounds large frame lists, including events already at the property limit" {
+    let frames = std.text.join(["{\"filename\":\"https://game.example/main.js\",\"lineno\":$n,\"in_app\":true}" for n in 1..150u64], ",")
+    let many = std.text.join(["\"p$i\":$i" for i in 0..400], ",")
+    let raw = "{\"event\":\"$$exception\",\"source\":\"web\",\"distinct_id\":\"a1\",\"device_id\":\"a1\",\"properties\":{$many,\"$$lib\":\"web\",\"$$lib_version\":\"1\",\"$$browser_version\":1,\"$$os_version\":\"ver\",\"$$engaged_ms\":15,\"$$exception_list\":[{\"type\":\"E\",\"stacktrace\":{\"frames\":[$frames]}}],\"$$exception_replay\":[[120,\"navigate\"]]}}"
+    let b = read(raw, .Persistent)?
+    let e = b.accepted[0].event
+    assert e.props.len() <= core.MAX_PROPS && e.prop(core.P_ERROR_KEY).text().len() == 32
+    assert b.warnings.count(.TextCut) == 1
+    let f = core.TraceSource {}
+    f.read(core.P_ERROR_LIST, e.prop(core.P_ERROR_LIST))
+    let error = f.finish()[0]
+    assert error.truncated && error.frames.len() == 30 && error.frames[0].line == 149
+    assert e.prop(core.P_ERROR_REPLAY).text() == "[[120,\"navigate\"]]"
+}
+
+test "trace capture rejects replay outside consenting web errors and drops malformed attachments only" {
+    let base = "{\"event\":\"$$exception\",\"source\":\"web\",\"distinct_id\":\"player\",\"device_id\":\"device\",\"properties\":{\"$$exception_type\":\"TypeError\",\"$$exception_replay\":[[500,\"click\",30,80]]}}"
+    let yes = base.replace("\"source\"", "\"consent\":true,\"source\"")
+    let no = base.replace("\"source\"", "\"consent\":false,\"source\"")
+    for m in [core.IdMode.Persistent, .Consent, .Views, .Cookieless] {
+        let opt_out = Request { opt_out: true, ..post("/i") }
+        assert read_as(opt_out, yes, target(m))?.accepted[0].event.prop(core.P_ERROR_REPLAY) is .Null
+        assert only(no, m)?.prop(core.P_ERROR_REPLAY) is .Null
+        assert (only(base, m)?.prop(core.P_ERROR_REPLAY) is .Json(_)) == (m is .Persistent)
+        assert (only(yes, m)?.prop(core.P_ERROR_REPLAY) is .Json(_)) == (m is .Persistent | .Consent)
+        assert only(yes.replace("\"web\"", "\"server\""), m)?.prop(core.P_ERROR_REPLAY) is .Null
+        assert only(yes.replace("\"source\"", "\"options\":{\"cookieless_mode\":true},\"source\""), m)?.prop(core.P_ERROR_REPLAY) is .Null
+        assert only(yes.replace("\"$$exception\"", "\"clicked\""), m)?.prop(core.P_ERROR_REPLAY) is .Null
+        assert only(yes.replace("30,80", "30,80,\"text\""), m)?.prop(core.P_ERROR_REPLAY) is .Null
+    }
+}
+
+test "trace capture protects its own flags column and stores only typed outcomes for filters" {
+    let fake = "\"$$exception_flags\":{\"forged\":true}"
+    let base = "{\"event\":\"$$exception\",\"source\":\"web\",\"distinct_id\":\"d1\",\"device_id\":\"d1\",$fake,\"properties\":{$fake}}"
+    assert only(base, .Persistent)?.prop(core.P_ERROR_FLAGS) is .Null
+    let valid = "\"$$feature/jump\":\"blue\",\"$$feature/autosave\":true,\"$$feature/promo\":false"
+    let invalid = "\"$$feature/password\":\"private\",\"$$feature/payload\":{\"data\":\"private\"},\"$$feature/who\":\"private@example.org\",\"$$feature/hidden\":\"sk_live_private\",\"$$feature/bad/key\":true,\"$$feature/huge\":23,\"$$feature/constructor\":true"
+    let mixed = base.replace("\"properties\":{", "\"properties\":{$valid,$invalid,")
+    let e = only(mixed, .Persistent)?
+    assert e.prop(core.P_ERROR_FLAGS).text() == "{\"autosave\":true,\"jump\":\"blue\",\"promo\":false}"
+    assert e.prop("$$feature/autosave") == .Bool(true) && e.prop("$$feature/promo") == .Bool(false)
+    assert e.prop("$$feature/jump") == .Str("blue")
+    assert e.props.filter({ p => p.key.starts_with("$$feature/") }).len() == 3
+    assert !e.props.any({ p => p.value.text().contains("private") || p.value.text().contains("forged") })
+    let many = std.text.join(["\"$$feature/f$i\":true" for i in 0..50], ",")
+    let fill = std.text.join(["\"p$i\":$i" for i in 0..250], ",")
+    let filled = only(base.replace("\"properties\":{", "\"properties\":{$fill,$many,"), .Persistent)?
+    assert filled.props.len() <= core.MAX_PROPS && filled.prop(core.P_ERROR_KEY).text().len() == 32
+    assert core.trace_flags(filled.prop(core.P_ERROR_FLAGS)).len() == core.TRACE_FLAGS
+    assert filled.props.filter({ p => p.key.starts_with("$$feature/") }).len() == core.TRACE_FLAGS
+    let normal = only(mixed.replace("\"$$exception\"", "\"play\""), .Persistent)?
+    assert normal.prop(core.P_ERROR_FLAGS) is .Null && normal.prop("$$feature/jump") == .Str("blue")
+}
+
+test "trace capture gates flags by privacy settings and server trust" {
+    let base = "{\"event\":\"$$exception\",\"source\":\"web\",\"distinct_id\":\"d1\",\"device_id\":\"d1\",\"properties\":{\"$$feature/on\":true}}"
+    let yes = base.replace("\"source\"", "\"consent\":true,\"source\"")
+    let no = base.replace("\"source\"", "\"consent\":false,\"source\"")
+    for mode in [core.IdMode.Persistent, .Consent, .Cookieless, .Views] {
+        let e = only(base, mode)?
+        let opted = only(yes, mode)?
+        assert (e.prop(core.P_ERROR_FLAGS) is .Json(_)) == (mode is .Persistent)
+        assert (e.prop("$$feature/on") is .Bool(true)) == (mode is .Persistent)
+        assert (opted.prop(core.P_ERROR_FLAGS) is .Json(_)) == (mode is .Persistent | .Consent)
+        assert (opted.prop("$$feature/on") is .Bool(true)) == (mode is .Persistent | .Consent)
+        assert only(no, mode)?.prop("$$feature/on") is .Null
+        let gpc = read_as(Request { opt_out: true, ..post("/i") }, yes, target(mode))?.accepted[0].event
+        assert gpc.prop(core.P_ERROR_FLAGS) is .Null && gpc.prop("$$feature/on") is .Null
+        let server = yes.replace("\"web\"", "\"server\"")
+        assert only(server, mode)?.prop(core.P_ERROR_FLAGS) is .Null
+        let backend = read_as(post("/i"), server, Target { trusted: true, ..target(mode) })?.accepted[0].event
+        assert (backend.prop(core.P_ERROR_FLAGS) is .Json(_)) == (mode is .Persistent | .Consent)
+    }
+}

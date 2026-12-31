@@ -12,6 +12,7 @@ services:
     environment:
       BLOODHOG_PORT: "8080"
       BLOODHOG_DATA: /data
+      BLOODHOG_BYTES_IN_FLIGHT: "${BLOODHOG_BYTES_IN_FLIGHT:-134217728}"
       # The address people and apps use, such as https://stats.example.com
       BLOODHOG_URL: ${BLOODHOG_URL:?}
       # For email, both or none: a key of https://nightmail.dev, and a sender such as bloodhog <hello@example.com>

@@ -1,0 +1,210 @@
+namespace ops
+
+/// Simulate a database from before the trace viewer. In particular, full source lines used to be in
+/// the SDK lists. No report reader should see them when a pre-upgrade event is selected.
+priv fn trace_event(n: u64, ts: i64, fingerprint: str = "a|b") -> core.Event {
+    let e = event(n, "$$exception", "private-identity", ts)
+    let frames = std.text.join(["{\"filename\":\"https://private@shop.example/game.js?session=private\",\"function\":\"call$i\",\"lineno\":$i,\"colno\":3,\"in_app\":true,\"context_line\":\"private code\"}" for i in 1..13u64], ",")
+    let list = "[{\"type\":\"GameError\",\"value\":\"turn $n private@example.com\",\"mechanism\":{\"handled\":true},\"stacktrace\":{\"frames\":[$frames]}},{\"type\":\"CollisionError\",\"value\":\"root\"}]"
+    e.path = "/play?token=private"
+    e.os = "Linux"
+    e.browser = "Firefox"
+    e.device_type = "desktop"
+    e.country = "DE"
+    e.release = "build-$n"
+    e.props = [
+        core.Prop { key: core.P_ERROR_KEY, value: .Str(fingerprint.clone()) },
+        core.Prop { key: core.P_ERROR_TYPE, value: .Str("GameError") },
+        core.Prop { key: core.P_ERROR_MESSAGE, value: .Str("turn $n private@example.com") },
+        core.Prop { key: core.P_ERROR_LIST, value: .Json(list) },
+        core.Prop { key: core.P_ERROR_REPLAY, value: .Json("[[500,\"click\",25,75],[60,\"scroll\",45]]") },
+        core.Prop { key: core.P_ERROR_FLAGS, value: .Json("{\"roll\":true,\"skin\":\"blue\"}") },
+        core.Prop { key: "$$feature/skin", value: .Str("blue") },
+        core.Prop { key: "$$feature/roll", value: .Bool(true) },
+        core.Prop { key: "customer", value: .Str("private customer") },
+    ]
+    e
+}
+
+test "trace gives the same projection in memory and on disk, with no raw user or context" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "game", "apps", [])?
+        let st = dataset_of(s.catalog(), "game", .Staging)?.id
+        let other = make(d, s, "other", "apps", [])?
+        let fake = trace_event(2, NOON - 100)
+        fake.name = "other_event"
+        let bot = trace_event(3, NOON - 100)
+        bot.traffic = .Bot
+        put(s, x, [trace_event(1, NOON - 1_000), fake, bot, trace_event(4, NOON - 500, "a")])?
+        put(s, other, [trace_event(5, NOON - 100)])?
+        put(s, st, [trace_event(6, NOON - 100)])?
+        let who = agent([.Slug("game")])
+        let a = core.TraceArgs { site: "game", fingerprint: "a|b" }
+        let expect = d.traces(s, who, a)?
+        assert expect.items.len() == 1 && expect.items[0].ts == NOON - 1_000 && expect.next.is_none()
+        let x1 = expect.items[0]
+        assert x1.page == "app.example/play" && x1.release == "build-1" && x1.device == "desktop" && x1.browser == "Firefox" && x1.os == "Linux"
+        assert x1.country == "DE" && x1.source == "web" && x1.time == "2026-10-05 11:59:59"
+        assert x1.errors.len() == 2 && x1.errors[0].handled == .Some(true) && x1.errors[1].kind == "CollisionError"
+        assert x1.errors[0].frames[0].function == "call12" && x1.errors[0].frames[11].function == "call1"
+        assert x1.replay.len() == 2 && x1.replay[0].x == 25 && x1.replay[1].y == 45
+        assert x1.flags == [("roll", "true"), ("skin", "blue")]
+        let compact = d.trace(s, who, a)?
+        let full = d.trace(s, who, core.TraceArgs { full: true, ..a.clone() })?
+        assert compact.public && full.public && full.whole && !compact.whole
+        assert cell(full, x1.time, "flags") == "{\"roll\":true,\"skin\":\"blue\"}"
+        assert d.traces(s, who, core.TraceArgs { where: ["props.$$feature/skin=blue", "props.$$feature/roll=true"], ..a.clone() })? == expect
+        assert d.traces(s, who, core.TraceArgs { where: ["props.$$feature/roll=false"], ..a.clone() })?.items.is_empty()
+        assert d.issues(s, who, core.IssuesArgs { sites: ["game"], where: ["props.$$feature/skin=green"] })?.rows.is_empty()
+        assert !d.issues(s, who, core.IssuesArgs { sites: ["game"], where: ["props.$$feature/skin=blue"] })?.rows.is_empty()
+        assert compact.to_text().contains("full=true") && !compact.to_text().contains("Caused by")
+        assert compact.to_json().contains("Caused by CollisionError") && full.to_text().contains("Caused by CollisionError")
+        assert !full.to_text().contains("private") && !compact.to_json().contains("private")
+        assert d.traces(s, who, core.TraceArgs { traffic: .All, ..a.clone() })?.items.len() == 2
+        assert d.traces(s, who, core.TraceArgs { where: ["release=build-2"], ..a.clone() })?.items.is_empty()
+        assert d.traces(s, who, core.TraceArgs { env: .Staging, ..a.clone() })?.items[0].release == "build-6"
+        assert d.traces(s, who, core.TraceArgs { env: .Dev, ..a.clone() })?.items.is_empty()
+        assert code_of(try d.traces(s, who, core.TraceArgs { site: "other", ..a.clone() })) == "not_found"
+        assert code_of(try d.traces(s, who, core.TraceArgs { where: ["user=private-identity"], ..a.clone() })) == "forbidden"
+        assert code_of(try d.traces(s, who, core.TraceArgs { where: ["person.plan=pro"], ..a.clone() })) == "forbidden"
+        assert code_of(try d.traces(s, core.Access { scopes: core.Scopes.of([.ConfigRead]), ..admin() }, a)) == "forbidden"
+        assert s.flush(true)?
+        assert d.traces(s, who, a)? == expect
+        let _ = s.erase_person("owner", x, "private-identity")?
+        assert d.traces(s, who, a)?.items.is_empty()
+    }
+}
+
+test "trace pagination keeps identical errors of one millisecond across a flush and merge" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "game", "apps", [])?
+        for i in 0..10u64 {
+            let same = trace_event(1, NOON - 100)
+            same.uuid = number(100 + i)
+            put(s, x, [trace_event(10 + i, NOON - 1_000 - i.to_i64()), same])?
+            if i < 9 { let _ = s.flush(true)? }
+        }
+        let a = core.TraceArgs { site: "game", fingerprint: "a|b", full: true }
+        let all = d.traces(s, admin(), core.TraceArgs { full: false, limit: 25, ..a.clone() })?
+        assert all.items.len() == 20
+        let page = d.traces(s, admin(), a)?
+        assert page.items.len() == 3 && page.next.is_some()
+        let rows = page.items.clone()
+        let _ = s.flush(true)?
+        assert s.merge()? > 0
+        assert code_of(try d.traces(s, admin(), core.TraceArgs { fingerprint: "other", cursor: page.next.clone(), ..a.clone() })) == "bad_cursor"
+        while page.next is .Some(next) {
+            let ask = core.TraceArgs { limit: 4, full: false, cursor: .Some(next.clone()), ..a.clone() }
+            page = d.traces(s, admin(), ask)?
+            assert !page.items.is_empty() && rows.len() < 20
+            for x in page.items { rows.push(x.clone()) }
+        }
+        assert rows == all.items
+    }
+}
+
+test "trace rechecks opt-out, consent and views-only for legacy attachments" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let a = make(d, s, "ask", "apps", [], .Consent)?
+        let b = make(d, s, "views", "apps", [], .Views)?
+        let gpc = trace_event(2, NOON - 20)
+        gpc.privacy = core.Privacy { consent: .Granted, opt_out: true }
+        let yes = trace_event(3, NOON - 10)
+        yes.privacy = core.Privacy { consent: .Granted }
+        put(s, a, [trace_event(1, NOON - 30), gpc, yes.clone()])?
+        yes.id_kind = .None
+        yes.distinct_id = ""
+        put(s, b, [yes])?
+        let list = d.traces(s, admin(), core.TraceArgs { site: "ask", fingerprint: "a|b" })?
+        assert list.items.len() == 3 && list.items[0].replay.len() == 2
+        assert list.items[1].replay.is_empty() && list.items[2].replay.is_empty()
+        assert list.items[0].flags.len() == 2 && list.items[1].flags.is_empty() && list.items[2].flags.is_empty()
+        assert d.traces(s, admin(), core.TraceArgs { site: "views", fingerprint: "a|b" })?.items[0].replay.is_empty()
+        assert !d.trace(s, admin(), core.TraceArgs { site: "views", fingerprint: "a|b" })?.cols.contains("flags")
+    }
+}
+
+test "trace finds a stack in the property overflow column" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "game", "apps", [])?
+        for i in 0..10u64 {
+            let fill = event(i, "many", "u", NOON - 1_000)
+            fill.props = [core.Prop { key: "p${i * 100 + k}", value: .Int(1) } for k in 0..100u64]
+            put(s, x, [fill])?
+        }
+        put(s, x, [trace_event(100, NOON - 2)])?
+        let _ = s.flush(true)?
+        let a = d.traces(s, agent([.All]), core.TraceArgs { site: "game", fingerprint: "a|b", where: ["props.$$feature/skin=blue"] })?
+        assert a.items.len() == 1 && a.items[0].errors[0].frames[0].function == "call12"
+        assert a.items[0].replay.len() == 2
+        assert a.items[0].flags == [("roll", "true"), ("skin", "blue")]
+    }
+}
+
+test "trace flags reject malformed legacy projections and recheck backend trust" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "game", "apps", [])?
+        let bad = trace_event(1, NOON - 300)
+        for prop in mut bad.props {
+            if prop.key == core.P_ERROR_FLAGS { prop.value = .Json("{\"danger\":{\"payload\":\"private\"}}") }
+        }
+        let untrusted = trace_event(2, NOON - 200)
+        untrusted.source = .Server
+        let server = trace_event(3, NOON - 100)
+        server.source = .Server
+        server.trusted = true
+        put(s, x, [bad, untrusted, server])?
+        let scope = core.TraceArgs { site: "game", fingerprint: "a|b" }
+        let all = d.traces(s, admin(), scope)?
+        assert all.items.len() == 3
+        assert all.items[0].flags.len() == 2 && all.items[0].replay.is_empty()
+        assert all.items[1].flags.is_empty() && all.items[2].flags.is_empty()
+        assert s.flush(true)?
+        assert d.traces(s, admin(), scope)? == all
+    }
+}
+
+test "trace links anchor the page through new arrivals and detect erasure or same-time replacement" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let d = Desk.new(Limits {}, "")?
+        let s = open_world()?
+        defer store.Store.close(move s)
+        let x = make(d, s, "game", "apps", [])?
+        let chosen = trace_event(2, NOON - 200)
+        chosen.distinct_id = "remove-this-person"
+        put(s, x, [trace_event(1, NOON - 300), chosen, trace_event(3, NOON - 100)])?
+        let a = core.TraceArgs { site: "game", fingerprint: "a|b", where: ["props.$$feature/skin=blue"] }
+        let ordinary = d.traces(s, admin(), a)?
+        assert ordinary.anchor.is_empty() && ordinary.items[1].stamp.is_empty()
+        let first = d.traces(s, admin(), a, true)?
+        assert first.items[1].release == "build-2" && first.items[1].stamp.len() == 24
+        assert first.anchor.starts_with("e${NOON - 100}-0.")
+        let pin = core.TraceArgs { cursor: .Some(first.anchor.clone()), ..a.clone() }
+        assert s.flush(true)?
+        put(s, x, [trace_event(4, NOON - 50)])?
+        assert d.traces(s, admin(), a, true)?.items[0].release == "build-4"
+        assert d.traces(s, admin(), pin, true)? == first
+        assert code_of(try d.traces(s, admin(), core.TraceArgs { where: [], ..pin.clone() }, true)) == "bad_cursor"
+        let _ = s.erase_person("owner", x, "remove-this-person")?
+        let after = d.traces(s, admin(), pin, true)?
+        assert after.items[1].release == "build-1" && after.items[1].stamp != first.items[1].stamp
+        put(s, x, [trace_event(5, NOON - 200)])?
+        let replaced = d.traces(s, admin(), pin, true)?
+        assert replaced.items[1].ts == first.items[1].ts && replaced.items[1].stamp != first.items[1].stamp
+    }
+}

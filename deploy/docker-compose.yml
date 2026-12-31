@@ -26,6 +26,7 @@ services:
     environment:
       BLOODHOG_PORT: "8080"
       BLOODHOG_DATA: /data
+      BLOODHOG_BYTES_IN_FLIGHT: "${BLOODHOG_BYTES_IN_FLIGHT:-134217728}"
     volumes:
       - data:/data
     networks:
