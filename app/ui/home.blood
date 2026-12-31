@@ -144,7 +144,7 @@ pub fn home_page(f: Frame, p: HomePage) -> Vec<u8> {
     }
 }
 
-priv fn home_head(mut v: web.View<web.Empty>, f: Frame, p: HomePage) {
+priv fn home_head(mut v: web.View<()>, f: Frame, p: HomePage) {
     let s = p.scene
     let before = if s.board.of_range(.Views, true) is .Some(n) && n > 0.0 { ", against ${days_once(s.board.before_dates)}" } else { "" }
     v.div(class: "head home-head") { v =>
@@ -165,7 +165,7 @@ priv fn days_once(dates: str) -> str {
 }
 
 /// Every tag with the number of its sites. A menu, because there can be many.
-priv fn label_menu(mut v: web.View<web.Empty>, p: HomePage) {
+priv fn label_menu(mut v: web.View<()>, p: HomePage) {
     let l = p.scene.lens
     v.el("details", class: "pop labels") { v =>
         v.el("summary", class: if l.tag.is_empty() { "" } else { "on" }) { v => v.text(if l.tag.is_empty() { "All sites" } else { l.tag }) }
@@ -189,7 +189,7 @@ priv fn label_menu(mut v: web.View<web.Empty>, p: HomePage) {
 }
 
 /// Nothing has ever arrived: what counts now is that something does.
-priv fn silent_sites(mut v: web.View<web.Empty>, p: HomePage) {
+priv fn silent_sites(mut v: web.View<()>, p: HomePage) {
     let all = p.scene.board.sites
     v.div(class: "none big") { v =>
         v.h2 { v => v.text("No events yet") }
@@ -201,7 +201,7 @@ priv fn silent_sites(mut v: web.View<web.Empty>, p: HomePage) {
 }
 
 /// Fewer sites than all have a goal, and whoever counts views only is in no sum of visitors.
-priv fn home_notes(mut v: web.View<web.Empty>, p: HomePage) {
+priv fn home_notes(mut v: web.View<()>, p: HomePage) {
     let all = [n.clone() for n in p.scene.board.notes if !is_told(n)]
     if p.table is .Some(.Ok(a)) { for n in a.notes { if !is_told(n) && !all.contains(n) { all.push(n.replace("@convert", "the goal @convert")) } } }
     all.push("somebody who used two sites counts on both: visitors are counted for each site and added up")

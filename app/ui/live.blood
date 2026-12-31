@@ -85,7 +85,7 @@ priv fn event_sum(t: Option<core.Trend>) -> u64 {
 priv const RAW_COLUMNS: [str; 5] = ["time", "event", "page", "country", "browser"]
 
 /// The newest events one by one, with the columns that fit.
-priv fn raw_events(mut v: web.View<web.Empty>, a: core.Answer) {
+priv fn raw_events(mut v: web.View<()>, a: core.Answer) {
     if a.rows.is_empty() { return }
     let cols = [i for i in 0..a.cols.len() if RAW_COLUMNS.any({ c => c == a.cols[i] })]
     v.h3 { v => v.text("Newest events") }

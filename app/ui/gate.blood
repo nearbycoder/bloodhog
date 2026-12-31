@@ -16,7 +16,7 @@ pub struct Gate {
 
 /// The frame of every page before the sign-in: the form on one side, the hog on the other. The hog shuts its eyes while
 /// a password is typed.
-priv fn gate(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec<u8> {
+priv fn gate(f: Frame, title: str, body: (mut web.View<()>) -> ()) -> Vec<u8> {
     document(f, title) { v =>
         v.div(class: "door") { v =>
             v.header { v =>
@@ -25,7 +25,7 @@ priv fn gate(f: Frame, title: str, body: (mut web.View<web.Empty>) -> ()) -> Vec
                     v.span { v => v.text("bloodhog") }
                 }
             }
-            v.main_el(id: "main") { v => v.div(class: "gate") { v => body(mut v) } }
+            v.main(id: "main") { v => v.div(class: "gate") { v => body(mut v) } }
             markup(mut v, "hog", HOG)
         }
     }

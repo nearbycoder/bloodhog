@@ -80,7 +80,7 @@ pub fn people_page(f: Frame, r: Rail, p: People) -> Vec<u8> {
     }
 }
 
-priv fn role_choice(mut v: web.View<web.Empty>, p: People, id: str, now: str) {
+priv fn role_choice(mut v: web.View<()>, p: People, id: str, now: str) {
     let chosen = p.at.value(id, "role", now)
     v.el("fieldset", class: "picks-one") { v =>
         v.el("legend", class: "lab") { v => v.text("Role") }
@@ -88,7 +88,7 @@ priv fn role_choice(mut v: web.View<web.Empty>, p: People, id: str, now: str) {
     }
 }
 
-priv fn new_person(mut v: web.View<web.Empty>, p: People) {
+priv fn new_person(mut v: web.View<()>, p: People) {
     row_form(mut v, p.at, "add", PEOPLE, "add") { v =>
         entry(mut v, p.at, "add", "email", "Email address", "", Entry { kind: "email", needed: true })
         role_choice(mut v, p, "add", "viewer")
@@ -112,7 +112,7 @@ priv fn person_state(x: PersonLine, zone: str) -> (str, str) {
     match i.until { .Some(at) => ("off", "Invited until ${day_text(at, zone)}"), .None => ("look", "Invitation ran out") }
 }
 
-priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
+priv fn person(mut v: web.View<()>, p: People, x: PersonLine) {
     let id = person_id(x.email)
     let (role, _) = role_said(x.role)
     row(mut v, p.at, Opt { id: id.clone(), name: if x.name.is_empty() { x.email.clone() } else { x.name.clone() }, under: if x.name.is_empty() { "" } else { x.email.clone() }, verb: "Open", class: "cols", full: true }, { v =>
@@ -150,7 +150,7 @@ priv fn person(mut v: web.View<web.Empty>, p: People, x: PersonLine) {
 }
 
 /// Where the invitation stands, and what can be done about it.
-priv fn invited(mut v: web.View<web.Empty>, p: People, x: PersonLine, i: Invited) {
+priv fn invited(mut v: web.View<()>, p: People, x: PersonLine, i: Invited) {
     let id = person_id(x.email)
     v.div(class: "quest") { v =>
         let until = match i.until { .Some(at) => "Its link works once, until ${moment_text(at, p.zone)}.", .None => "" }

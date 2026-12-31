@@ -107,7 +107,7 @@ pub fn seek_page(f: Frame, r: Rail, q: str, sites: Vec<core.Site>, settings: Vec
     }
 }
 
-priv fn hit_line(mut v: web.View<web.Empty>, to: str, name: str, more: str) {
+priv fn hit_line(mut v: web.View<()>, to: str, name: str, more: str) {
     v.li { v =>
         v.link(to) { v =>
             v.text(name)

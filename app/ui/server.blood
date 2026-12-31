@@ -135,15 +135,15 @@ pub fn server_page(f: Frame, r: Rail, p: ServerPage) -> Vec<u8> {
     }
 }
 
-priv fn fact_row(mut v: web.View<web.Empty>, id: str, name: str, x: Fact) { fixed(mut v, id, name) { v => fact(mut v, x) } }
+priv fn fact_row(mut v: web.View<()>, id: str, name: str, x: Fact) { fixed(mut v, id, name) { v => fact(mut v, x) } }
 
-priv fn fact(mut v: web.View<web.Empty>, x: Fact) {
+priv fn fact(mut v: web.View<()>, x: Fact) {
     dot(mut v, x.dot)
     v.text(x.text)
     if !x.more.is_empty() { more_said(mut v, x.more) }
 }
 
-priv fn backup_row(mut v: web.View<web.Empty>, p: ServerPage) {
+priv fn backup_row(mut v: web.View<()>, p: ServerPage) {
     let s = p.state
     let kept = if s.keep == 0 { "No copies are made by themselves." } else { "Once a day. The newest ${s.keep} are kept, and each is checked before it counts." }
     row(mut v, p.at, Opt { id: "backups", name: "Backups", help: kept, verb: "Open" }, { v => fact(mut v, s.backups()) }) { v =>
@@ -199,7 +199,7 @@ pub fn ServerState.copied(s: ServerState) -> u64 {
 priv fn thousandths(n: u64, all: u64) -> u64 { if n == 0 { 0 } else { std.num.max(n * 1_000 / all, 4) } }
 
 /// The database and its copies beside what is free. What else is on the disk is not known.
-priv fn disk_bar(mut v: web.View<web.Empty>, used: u64, copies: u64, free: u64) {
+priv fn disk_bar(mut v: web.View<()>, used: u64, copies: u64, free: u64) {
     let all = std.num.max(used + copies + free, 1)
     let (a, b) = (thousandths(used, all), thousandths(copies, all))
     v.div(class: "disk") { v =>
@@ -217,7 +217,7 @@ priv fn disk_bar(mut v: web.View<web.Empty>, used: u64, copies: u64, free: u64) 
     }
 }
 
-priv fn mail_on(mut v: web.View<web.Empty>, p: ServerPage) {
+priv fn mail_on(mut v: web.View<()>, p: ServerPage) {
     let s = p.state
     fact_row(mut v, "mail-state", "State", Fact { dot: s.email().dot, text: "On", more: if s.email().dot == "look" { s.email().more } else { "" } })
     fixed(mut v, "mail-from", "Sender") { v =>
@@ -233,7 +233,7 @@ priv fn mail_on(mut v: web.View<web.Empty>, p: ServerPage) {
     row(mut v, p.at, Opt { id: "mails", name: "Mails of 30 days", help: "“Handed over” means that the mail service took it. Whether it arrived, only the service knows.", verb: "Show", full: true }, { v => if count == 0 { v.text("None yet") } else { v.text("$count written"); if lost > 0 { say(mut v, "span", "warn", "$lost could not be sent") } } }) { v => mail_table(mut v, s.mails, p.zone) }
 }
 
-priv fn mail_table(mut v: web.View<web.Empty>, a: core.Answer, zone: str) {
+priv fn mail_table(mut v: web.View<()>, a: core.Answer, zone: str) {
     if a.rows.is_empty() {
         v.p { v => v.text("Nothing was written yet.") }
         return
@@ -252,7 +252,7 @@ priv fn mail_table(mut v: web.View<web.Empty>, a: core.Answer, zone: str) {
     }
 }
 
-priv fn mail_off(mut v: web.View<web.Empty>, s: ServerState) {
+priv fn mail_off(mut v: web.View<()>, s: ServerState) {
     v.div(class: "pad") { v =>
         v.p { v =>
             dot(mut v, "off")
@@ -291,7 +291,7 @@ priv fn mail_off(mut v: web.View<web.Empty>, s: ServerState) {
     }
 }
 
-priv fn mail_step(mut v: web.View<web.Empty>, what: str, more: str) {
+priv fn mail_step(mut v: web.View<()>, what: str, more: str) {
     v.li { v =>
         v.el("strong") { v => v.text(what) }
         say(mut v, "p", "soft", more)

@@ -80,7 +80,7 @@ test "a condition without its prefix is shown as it should be" {
 /// The rule of a goal without its name, as it is written.
 pub fn goal_rule(g: core.Goal) -> str { g.text()[g.name.len() + 1..].clone() }
 
-priv fn goal_said(mut v: web.View<web.Empty>, g: core.Goal) {
+priv fn goal_said(mut v: web.View<()>, g: core.Goal) {
     match goal_words(g) {
         .Some(words) => for (named, text) in words { if named { say(mut v, "code", "", text) } else { v.text(text) } },
         .None => say(mut v, "code", "", goal_rule(g)),

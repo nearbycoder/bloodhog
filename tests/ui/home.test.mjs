@@ -154,6 +154,31 @@ test('typing finds sites by name, domain and tag, also those that are not shown 
   clean(page)
 })
 
+test('the list shows the sites of the last letters typed, also when an older answer comes later', async () => {
+  await page.go(`${worlds.crowd.url}/?from=7d`)
+  // The first answer is late, and arrives although nobody waits for it any more.
+  await page.run(`{ const real = window.fetch; window.asked = []; window.fetch = async (url, o = {}) => {
+    const q = new URL(url.url ?? url, location.href).searchParams.get('q'), late = asked.length === 0
+    asked.push(q)
+    const reply = await real(url.url ?? url, { ...o, signal: undefined })
+    if (late) { await new Promise(r => setTimeout(r, 700)); window.lateCame = true }
+    return reply
+  } }`)
+  await page.click('.every input[name=q]')
+  await page.type('zzz')
+  await page.until('asked.length === 1')
+  await page.run('document.activeElement.select()')
+  await page.type('lichen')
+  await page.until(`document.querySelectorAll('.found .tile').length > 5`)
+  await page.until('window.lateCame')
+  await wait(200)
+  assert.deepEqual(await page.run('asked'), ['zzz', 'lichen'])
+  const found = await names(page, '.found .tile')
+  assert.ok(found.length > 5 && found.every(n => n.startsWith('Lichen')), found.join())
+  assert.equal(await page.run(`document.querySelector('.finder').classList.contains('busy')`), false)
+  clean(page)
+})
+
 test('the table has what the charts leave out, and its headings order it', async () => {
   await page.go(`${worlds.crowd.url}/?view=table`)
   assert.equal(await page.run(`document.querySelectorAll('.sites tbody tr').length`), 30)

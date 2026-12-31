@@ -5,7 +5,7 @@ namespace ui
 priv const TICKED: u64 = 30
 
 /// `now` is `*`, or ids and `tag:NAME` with spaces between them. `known` holds the same words and what each is called.
-priv fn reach(mut v: web.View<web.Empty>, at: At, id: str, now: str, known: Vec<(str, str)>) {
+priv fn reach(mut v: web.View<()>, at: At, id: str, now: str, known: Vec<(str, str)>) {
     let set = [x.clone() for x in now.split(" ") if !x.is_empty() && x != "*"]
     let chosen = at.value(id, "reach", if set.is_empty() { "all" } else { "some" })
     let wrong = at.failed(id) && at.field == "sites"
@@ -42,4 +42,4 @@ priv fn reach(mut v: web.View<web.Empty>, at: At, id: str, now: str, known: Vec<
 }
 
 /// Words for the field where ids are typed.
-priv fn reach_words(mut v: web.View<web.Empty>, known: Vec<(str, str)>) { if known.len() > TICKED { suggestions(mut v, "scopes", [k.0.clone() for k in known]) } }
+priv fn reach_words(mut v: web.View<()>, known: Vec<(str, str)>) { if known.len() > TICKED { suggestions(mut v, "scopes", [k.0.clone() for k in known]) } }

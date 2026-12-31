@@ -117,7 +117,7 @@ priv fn ManyState.many(s: ManyState) -> charts.Many {
     }
 }
 
-pub fn many_part() -> web.Part<ManyState, ManyMsg, ManyProps> { web.Part.from("many", many_init, many_draw, many_on) }
+pub fn many_part() -> web.App<ManyState, ManyMsg, ManyProps> { web.App.from("many", many_init, many_draw, many_on) }
 
 priv fn many_init(move p: ManyProps) -> ManyState {
     let values: Vec<Vec<Option<f64>>> = [read_values(l.values) for l in p.tracks]
@@ -151,7 +151,7 @@ priv fn bands_of(p: charts.Many) -> u64 { (p.size.px() / 8.0).ceil().to_u64() }
 /// The line at step `band` of the height, when one is within 12 pixels.
 priv fn line_at(p: charts.Many, at: u64, band: u64) -> Option<charts.Nearest> { p.nearest(at, (band.to_f64() + 0.5) / bands_of(p).to_f64(), 12.0 / p.size.px()) }
 
-priv fn many_key(k: web.KeyEv) -> Option<ManyMsg> {
+priv fn many_key(k: web.KeyEvent) -> Option<ManyMsg> {
     match plot_key(k) {
         .Some(.Step(by)) => .Some(.Step(by)),
         .Some(.Drop) => .Some(.Drop),
@@ -165,7 +165,7 @@ priv fn many_draw(s: ManyState, mut v: web.View<ManyMsg>) {
     let size = match p.size { .Low => "low", .Mid => "mid", .Tall => "tall" }
     let class = if s.p.main { "chart many main $size" } else { "chart many $size" }
     v.div(class: class) { v =>
-        if !v.core.is_route() { v.memo(1, 1) { v => markup(mut v, "plot", p.draw()) } }
+        v.memo(1, 1) { v => v.div(class: "plot") { v => v.html(web.Html.trusted(p.draw())) } }
         let label = "Values of ${p.title}"
         v.div(class: "over", role: "slider", tab: .Yes, label: label) { v =>
             let at = s.at ?? p.last_full()
@@ -185,12 +185,13 @@ priv fn many_draw(s: ManyState, mut v: web.View<ManyMsg>) {
                 }
             }
         }
-        if s.at is .Some(at) && !v.core.is_route() {
+        if s.at is .Some(at) {
             let near = match s.band { .Some(b) => line_at(p, at, b), .None => Option<charts.Nearest>.None }
             let mark = match near { .Some(.Ghost(g)) => p.crowd[g].mark, .Some(.Track(t)) => p.tracks[t].mark, .None => Option<u64>.None }
             let x = (charts.x_of(at, n) / 2.0 + 0.5).to_u64()
-            markup(mut v, "cursor", p.cursor(at, near))
-            markup(mut v, if x > 25 { "tip left x$x" } else { "tip x$x" }, p.tip(at, near))
+            v.div(class: "cursor") { v => v.html(web.Html.trusted(p.cursor(at, near))) }
+            let class = if x > 25 { "tip left x$x" } else { "tip x$x" }
+            v.div(class: class) { v => v.html(web.Html.trusted(p.tip(at, near))) }
             // The style sheet looks for this and brings the line out.
             if mark is .Some(_) {
                 let lit = "${charts.mark_class(mark)} on"

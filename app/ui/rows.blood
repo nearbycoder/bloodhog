@@ -54,21 +54,17 @@ priv const DOWN: str = "<svg viewBox=\"0 0 12 12\"><path d=\"M2.5 4.5L6 8l3.5-3.
 priv const GLASS: str = "<svg viewBox=\"0 0 16 16\"><circle cx=\"7\" cy=\"7\" r=\"4.6\"/><path d=\"M10.6 10.6L14 14\"/></svg>"
 
 /// A small picture beside a text that says the same.
-priv fn icon(mut v: web.View<web.Empty>, svg: str, class: str = "ic") {
-    let had = v.core.open_el("span", web.Attrs { class })
-    v.core.push_raw_html(svg.replace("<svg ", "<svg aria-hidden=\"true\" "))
-    v.core.close_el(had)
+priv fn icon(mut v: web.View<()>, svg: str, class: str = "ic") {
+    v.span(class: class) { v => v.html(web.Html.trusted(svg.replace("<svg ", "<svg aria-hidden=\"true\" "))) }
 }
 
 /// A drawing that says something of its own.
-priv fn drawing(mut v: web.View<web.Empty>, svg: str, class: str) {
-    let had = v.core.open_el("span", web.Attrs { class })
-    v.core.push_raw_html(svg)
-    v.core.close_el(had)
+priv fn drawing(mut v: web.View<()>, svg: str, class: str) {
+    v.span(class: class) { v => v.html(web.Html.trusted(svg)) }
 }
 
 /// The words a dot stands for are beside it: `good`, `look`, `bad` or `none`.
-priv fn dot(mut v: web.View<web.Empty>, kind: str) {
+priv fn dot(mut v: web.View<()>, kind: str) {
     let class = "dot $kind"
     v.span(class: class) { _ => }
 }
@@ -91,7 +87,7 @@ priv struct Opt {
 }
 
 /// A setting that can be changed. `value` is what is set now.
-priv fn row(mut v: web.View<web.Empty>, at: At, r: Opt, value: (mut web.View<web.Empty>) -> (), form: (mut web.View<web.Empty>) -> ()) {
+priv fn row(mut v: web.View<()>, at: At, r: Opt, value: (mut web.View<()>) -> (), form: (mut web.View<()>) -> ()) {
     // The form for somebody's password is a part of their row.
     let open = at.open == r.id || at.open == "${r.id}-password"
     let saved = at.done == r.id && !open
@@ -120,7 +116,7 @@ priv fn row(mut v: web.View<web.Empty>, at: At, r: Opt, value: (mut web.View<web
 }
 
 /// A setting that cannot be changed here, or not by this reader.
-priv fn fixed(mut v: web.View<web.Empty>, id: str, name: str, value: (mut web.View<web.Empty>) -> ()) {
+priv fn fixed(mut v: web.View<()>, id: str, name: str, value: (mut web.View<()>) -> ()) {
     v.div(class: "opt fix", id: id) { v =>
         say(mut v, "span", "l", name)
         v.span(class: "v") { v => value(mut v) }
@@ -128,17 +124,17 @@ priv fn fixed(mut v: web.View<web.Empty>, id: str, name: str, value: (mut web.Vi
 }
 
 /// Changeable for who may, plain text for everybody else.
-priv fn row_if(mut v: web.View<web.Empty>, may: bool, at: At, r: Opt, value: (mut web.View<web.Empty>) -> (), form: (mut web.View<web.Empty>) -> ()) {
+priv fn row_if(mut v: web.View<()>, may: bool, at: At, r: Opt, value: (mut web.View<()>) -> (), form: (mut web.View<()>) -> ()) {
     if may { row(mut v, at, r, value, form) } else { fixed(mut v, r.id, r.name, value) }
 }
 
 /// More about a value, after it.
-priv fn more_said(mut v: web.View<web.Empty>, text: str) {
+priv fn more_said(mut v: web.View<()>, text: str) {
     v.text(" ")
     say(mut v, "span", "soft too", text)
 }
 
-priv fn saved_text(mut v: web.View<web.Empty>, text: str) {
+priv fn saved_text(mut v: web.View<()>, text: str) {
     v.span(class: "saved", role: "status") { v =>
         icon(mut v, TICK)
         v.text(text)
@@ -146,7 +142,7 @@ priv fn saved_text(mut v: web.View<web.Empty>, text: str) {
 }
 
 /// Rows that belong together, under a heading.
-priv fn sec(mut v: web.View<web.Empty>, id: str, title: str, about: str, body: (mut web.View<web.Empty>) -> ()) {
+priv fn sec(mut v: web.View<()>, id: str, title: str, about: str, body: (mut web.View<()>) -> ()) {
     v.section(class: "sec", id: id, label: title) { v =>
         v.header { v =>
             v.h2 { v => v.text(title) }
@@ -158,7 +154,7 @@ priv fn sec(mut v: web.View<web.Empty>, id: str, title: str, about: str, body: (
 
 /// The form of a row. Its message stands on top when it is about no field in particular. The page that answers comes back to
 /// the row, unless `to` names another place.
-priv fn row_form(mut v: web.View<web.Empty>, at: At, id: str, to: str, what: str, body: (mut web.View<web.Empty>) -> ()) {
+priv fn row_form(mut v: web.View<()>, at: At, id: str, to: str, what: str, body: (mut web.View<()>) -> ()) {
     act(mut v, if to.contains("#") { to.clone() } else { "$to#$id" }, what, "stack") { v =>
         hidden(mut v, "row", id)
         if at.failed(id) && at.field.is_empty() { if at.note is .Some(n) { problem(mut v, n, "e-$id") } }
@@ -166,7 +162,7 @@ priv fn row_form(mut v: web.View<web.Empty>, at: At, id: str, to: str, what: str
     }
 }
 
-priv fn problem(mut v: web.View<web.Empty>, n: Note, id: str) {
+priv fn problem(mut v: web.View<()>, n: Note, id: str) {
     v.p(class: "err", id: id, role: "alert") { v =>
         icon(mut v, ALERT)
         v.span { v =>
@@ -196,7 +192,7 @@ priv struct Entry {
 }
 
 /// A field of the row `id`. It keeps what was typed when the form comes back, except a password.
-priv fn entry(mut v: web.View<web.Empty>, at: At, id: str, name: str, label: str, set: str, o: Entry = Entry {}) {
+priv fn entry(mut v: web.View<()>, at: At, id: str, name: str, label: str, set: str, o: Entry = Entry {}) {
     let here = "f-$id-$name"
     let help_id = "$here-h"
     let wrong = at.failed(id) && at.field == name
@@ -239,17 +235,17 @@ priv fn entry(mut v: web.View<web.Empty>, at: At, id: str, name: str, label: str
 }
 
 /// Fields and their button in one line, as far as there is room.
-priv fn line(mut v: web.View<web.Empty>, button: str, body: (mut web.View<web.Empty>) -> ()) {
+priv fn line(mut v: web.View<()>, button: str, body: (mut web.View<()>) -> ()) {
     v.div(class: "fl") { v =>
         body(mut v)
         v.submit(button, class: "button")
     }
 }
 
-priv fn aside(mut v: web.View<web.Empty>, text: str) { v.p(class: "hlp") { v => v.text(text) } }
+priv fn aside(mut v: web.View<()>, text: str) { v.p(class: "hlp") { v => v.text(text) } }
 
 /// A box or a choice with its text, and more about it in grey.
-priv fn tick(mut v: web.View<web.Empty>, id: str, kind: str, name: str, value: str, on: bool, text: str, more: str = "", code: str = "") {
+priv fn tick(mut v: web.View<()>, id: str, kind: str, name: str, value: str, on: bool, text: str, more: str = "", code: str = "") {
     v.div(class: "tick") { v =>
         v.el("input", id: id) { v =>
             v.attr("type", kind)
@@ -268,7 +264,7 @@ priv fn tick(mut v: web.View<web.Empty>, id: str, kind: str, name: str, value: s
 
 /// A question before something that cannot be undone, or that others notice. `red` when data goes, and `asked` when it is
 /// the answer to a form and not there from the start.
-priv fn quest(mut v: web.View<web.Empty>, red: bool, title: str, points: Vec<str>, asked: bool, body: (mut web.View<web.Empty>) -> ()) {
+priv fn quest(mut v: web.View<()>, red: bool, title: str, points: Vec<str>, asked: bool, body: (mut web.View<()>) -> ()) {
     v.div(class: if red { "quest red" } else { "quest" }, role: "group", label: title) { v =>
         v.p(class: "qt") { v =>
             if asked { answer_here(mut v) }
@@ -281,19 +277,19 @@ priv fn quest(mut v: web.View<web.Empty>, red: bool, title: str, points: Vec<str
 }
 
 /// Marks what the reader waits for: the answer to the form that led here. The script puts the keyboard on it.
-priv fn answer_here(mut v: web.View<web.Empty>) {
+priv fn answer_here(mut v: web.View<()>) {
     v.attr("data-answer", "")
     v.attr("tabindex", "-1")
 }
 
 /// The same place on every page that `id` is asked for on, so that a form can lead to it before it is known what comes.
-priv fn spot(mut v: web.View<web.Empty>, id: str) { v.div(class: "spot", id: id) { _ => } }
+priv fn spot(mut v: web.View<()>, id: str) { v.div(class: "spot", id: id) { _ => } }
 
 /// The way out of a question: the same page without it. Only a fragment would lead nowhere, because the browser is there already.
-priv fn cancel(mut v: web.View<web.Empty>, to: str, row: str) { v.link("$to?open=$row#$row", class: "textual") { v => v.text("Cancel") } }
+priv fn cancel(mut v: web.View<()>, to: str, row: str) { v.link("$to?open=$row#$row", class: "textual") { v => v.text("Cancel") } }
 
 /// Something folded inside a row or a page, with its own summary.
-priv fn folded(mut v: web.View<web.Empty>, title: str, open: bool, body: (mut web.View<web.Empty>) -> ()) {
+priv fn folded(mut v: web.View<()>, title: str, open: bool, body: (mut web.View<()>) -> ()) {
     v.el("details", class: "fold") { v =>
         if open { v.attr("open", "") }
         v.el("summary") { v => v.text(title) }
@@ -301,4 +297,4 @@ priv fn folded(mut v: web.View<web.Empty>, title: str, open: bool, body: (mut we
     }
 }
 
-priv fn suggestions(mut v: web.View<web.Empty>, id: str, all: Vec<str>) { v.el("datalist", id: id) { v => for x in all { v.el("option") { v => v.attr("value", x) } } } }
+priv fn suggestions(mut v: web.View<()>, id: str, all: Vec<str>) { v.el("datalist", id: id) { v => for x in all { v.el("option") { v => v.attr("value", x) } } } }

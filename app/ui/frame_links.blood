@@ -43,9 +43,9 @@ pub fn Frame.find(f: Frame) -> FindProps {
 }
 
 /// A field that adds a site to the chart of the page, for the page that compares them.
-priv fn add_box(mut v: web.View<web.Empty>, f: Frame, label: str = "Add a site to compare") {
+priv fn add_box(mut v: web.View<()>, f: Frame, label: str = "Add a site to compare") {
     let src = f.module()
-    v.island(find_part().with(FindProps { name: "add", adds: true, label: label.clone(), ..f.find() }), src: src, class: "add-box")
+    v.mount(find_part().with(FindProps { name: "add", adds: true, label: label.clone(), ..f.find() }), src: src, class: "add-box")
 }
 
 /// Where `/go` leads for site `slug`: to the site, or with `put` to the page at `at` with the site on its chart. `s` are

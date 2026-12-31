@@ -168,6 +168,6 @@ pub fn Lens.ranges(l: Lens, path: str) -> Vec<Choice> {
 }
 
 /// What a form of the page has to send along, so that the rest stays as it is. `but` names what its fields hold.
-priv fn keep_lens(mut v: web.View<web.Empty>, l: Lens, but: str) {
+priv fn keep_lens(mut v: web.View<()>, l: Lens, but: str) {
     for (name, value) in l.pairs() { if !but.split(" ").contains(name) { hidden(mut v, name, value) } }
 }

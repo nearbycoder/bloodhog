@@ -29,7 +29,7 @@ priv fn cell_of(a: core.Answer, row: u64, col: str) -> core.Cell {
     a.rows[row][at].clone()
 }
 
-priv fn site_table(mut v: web.View<web.Empty>, p: HomePage, hits: Vec<u64>) {
+priv fn site_table(mut v: web.View<()>, p: HomePage, hits: Vec<u64>) {
     let .Some(got) = p.table else { return }
     let a = match got {
         .Ok(a) => a.clone(),
@@ -63,7 +63,7 @@ priv fn site_table(mut v: web.View<web.Empty>, p: HomePage, hits: Vec<u64>) {
     if hits.len() > rows.len() { v.p(class: "hint") { v => v.text("${core.plural(hits.len() - rows.len(), "site")} more: a table has ${core.MAX_LIMIT} at most. A tag or a search shows the others.") } }
 }
 
-priv fn sort_column(mut v: web.View<web.Empty>, l: Lens, text: str, sort: str, class: str) {
+priv fn sort_column(mut v: web.View<()>, l: Lens, text: str, sort: str, class: str) {
     v.el("th", class: class) { v =>
         v.attr("scope", "col")
         if sort.is_empty() {
@@ -76,7 +76,7 @@ priv fn sort_column(mut v: web.View<web.Empty>, l: Lens, text: str, sort: str, c
     }
 }
 
-priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, a: core.Answer, row: u64, i: u64, cols: Vec<u64>, people_scene: Scene, view_scene: Scene) {
+priv fn site_row(mut v: web.View<()>, p: HomePage, a: core.Answer, row: u64, i: u64, cols: Vec<u64>, people_scene: Scene, view_scene: Scene) {
     let s = p.scene
     let x = s.board.sites[i]
     let people = cell_of(a, row, "visitors").number() ?? 0.0
@@ -112,7 +112,7 @@ priv fn site_row(mut v: web.View<web.Empty>, p: HomePage, a: core.Answer, row: u
     }
 }
 
-priv fn number_cell(mut v: web.View<web.Empty>, name: str, c: core.Cell) {
+priv fn number_cell(mut v: web.View<()>, name: str, c: core.Cell) {
     let class = "c-$name"
     if name == "revenue" {
         v.el("td", class: class) { v => for m in amounts(c) { say(mut v, "div", "", m) } }

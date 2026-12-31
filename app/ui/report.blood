@@ -131,7 +131,7 @@ pub fn report_page(f: Frame, p: ReportPage) -> Vec<u8> {
                 kinds.push(Choice { text: text.clone(), href: Wish { kind, events: if kind is .Trend { [] } else { p.wish.events.clone() }, ..p.wish.clone() }.href(), on: kind == p.wish.kind })
             }
             let src = f.module()
-            v.island(busy_part().with(BusyProps { label: "Kind of report", choices: kinds }), src: src)
+            v.mount(busy_part().with(BusyProps { label: "Kind of report", choices: kinds }), src: src)
             v.p(class: "hint") { v => v.text(match p.wish.kind {
                 .Funnel => "How many people go through several steps in order.",
                 .Retention => "How many people come back after they started.",
@@ -145,7 +145,7 @@ pub fn report_page(f: Frame, p: ReportPage) -> Vec<u8> {
     }
 }
 
-priv fn builder_form(mut v: web.View<web.Empty>, p: ReportPage) {
+priv fn builder_form(mut v: web.View<()>, p: ReportPage) {
     let w = p.wish
     ask(mut v, "/reports", "panel ask") { v =>
         if !(w.kind is .Trend) { hidden(mut v, "kind", core.wire_name(w.kind)) }
@@ -195,7 +195,7 @@ priv fn builder_form(mut v: web.View<web.Empty>, p: ReportPage) {
     }
 }
 
-priv fn result(mut v: web.View<web.Empty>, f: Frame, p: ReportPage) {
+priv fn result(mut v: web.View<()>, f: Frame, p: ReportPage) {
     let title = question(p.wish)
     panel(mut v, title, "") { v =>
         match p.result {
@@ -239,7 +239,7 @@ priv fn question(w: Wish) -> str {
     }
 }
 
-priv fn trend_result(mut v: web.View<web.Empty>, f: Frame, p: ReportPage, r: core.Report, t: core.Trend) {
+priv fn trend_result(mut v: web.View<()>, f: Frame, p: ReportPage, r: core.Report, t: core.Trend) {
     // One line without a split, or the largest values, as many as can be told apart.
     let shown = [s.clone() for s in t.series if !(s.key is .Other)]
     shown.truncate(charts.MAX_LINES)
@@ -297,7 +297,7 @@ priv fn value_text(c: core.Cell) -> str {
     match c { .Int(n) => if n < 0 { "$n" } else { charts.grouped(n.to_u64()) }, _ => c.text() }
 }
 
-priv fn funnel_result(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel) {
+priv fn funnel_result(mut v: web.View<()>, p: ReportPage, x: core.Funnel) {
     if x.groups.is_empty() || !x.groups.any({ g => g.steps.any({ s => s.actors > 0 }) }) {
         nothing(mut v, "Nobody did the first step in this range.", "Check the name of the event, or try a longer range.")
         return
@@ -310,7 +310,7 @@ priv fn funnel_result(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel)
     if x.open > 0 { v.ul(class: "notes") { v => say(mut v, "li", "", "${charts.grouped(x.open)} who did not finish still ${if x.open == 1 { "has" } else { "have" }} time to, so the end of the funnel can grow.") } }
 }
 
-priv fn funnel_groups(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel) {
+priv fn funnel_groups(mut v: web.View<()>, p: ReportPage, x: core.Funnel) {
     v.div(class: "scroll") { v =>
         v.el("table", class: "nums") { v =>
             v.el("thead") { v =>
@@ -337,7 +337,7 @@ priv fn funnel_groups(mut v: web.View<web.Empty>, p: ReportPage, x: core.Funnel)
     }
 }
 
-priv fn retention_result(mut v: web.View<web.Empty>, x: core.Retention) {
+priv fn retention_result(mut v: web.View<()>, x: core.Retention) {
     let unit = match x.interval { .Week => "Week", .Month => "Month", _ => "Day" }
     // Periods that are over for nobody yet have nothing to show.
     let known: u64 = 0

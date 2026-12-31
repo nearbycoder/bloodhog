@@ -56,7 +56,7 @@ priv fn sites_said(sites: str) -> str {
     std.text.join([if x.starts_with("tag:") { "Tag ${x[4..]}" } else { x.clone() } for x in all], ", ")
 }
 
-priv fn about_you(mut v: web.View<web.Empty>, a: Account) {
+priv fn about_you(mut v: web.View<()>, a: Account) {
     row(mut v, a.at, Opt { id: "name", name: "Name", help: "Owners see it in the list of people. Empty takes it away." }, { v => or_none(mut v, a.name, "Not set") }) { v =>
         row_form(mut v, a.at, "name", ACCOUNT, "name") { v => line(mut v, "Save") { v => entry(mut v, a.at, "name", "name", "Name", a.name, Entry { quiet: true, fill: "name" }) } }
     }
@@ -87,7 +87,7 @@ priv fn about_you(mut v: web.View<web.Empty>, a: Account) {
 }
 
 /// This browser and the newest others. More of them are rarely looked at.
-priv fn sign_in_rows(mut v: web.View<web.Empty>, a: Account) {
+priv fn sign_in_rows(mut v: web.View<()>, a: Account) {
     let here = [x.clone() for x in a.sign_ins if x.here]
     let others = [x.clone() for x in a.sign_ins if !x.here]
     let shown = if others.len() > NEWEST + 1 { NEWEST } else { others.len() }
@@ -112,7 +112,7 @@ priv fn sign_in_rows(mut v: web.View<web.Empty>, a: Account) {
 
 priv const NEWEST: u64 = 3
 
-priv fn sign_in_list(mut v: web.View<web.Empty>, a: Account, list: Vec<SignIn>) {
+priv fn sign_in_list(mut v: web.View<()>, a: Account, list: Vec<SignIn>) {
     for x in list {
         let id = "sign-in-${x.id}"
         v.div(class: "opt fix act", id: id) { v =>
@@ -173,7 +173,7 @@ pub fn token_scopes(purpose: str, ticked: Vec<str>, mine: core.Scopes) -> Vec<st
     [OFFERED[i].0.name() for i in 0..OFFERED.len() if wanted.has(OFFERED[i].0) && mine.has(OFFERED[i].0)]
 }
 
-priv fn token_rows(mut v: web.View<web.Empty>, a: Account) {
+priv fn token_rows(mut v: web.View<()>, a: Account) {
     let t = a.tokens
     let live = [i for i in 0..t.rows.len() if cell_at(t, i, "revoked").is_empty()]
     let own = [i for i in live if cell_at(t, i, "user") == a.email]
@@ -192,7 +192,7 @@ priv fn token_rows(mut v: web.View<web.Empty>, a: Account) {
     }
 }
 
-priv fn token_form(mut v: web.View<web.Empty>, a: Account) {
+priv fn token_form(mut v: web.View<()>, a: Account) {
     let at = a.at
     if a.fresh.is_empty() { spot(mut v, "fresh") }
     row_form(mut v, at, "token", "$ACCOUNT#fresh", "token") { v =>
@@ -249,7 +249,7 @@ test "times of the operations are read in the zone of the reader" {
     assert time_said("never", "UTC", true) == "never" && time_said("", "UTC", true) == ""
 }
 
-priv fn token_row(mut v: web.View<web.Empty>, a: Account, i: u64) {
+priv fn token_row(mut v: web.View<()>, a: Account, i: u64) {
     let t = a.tokens
     let id = "token-${cell_at(t, i, "id")}"
     let owner = cell_at(t, i, "user")
@@ -280,7 +280,7 @@ priv fn token_row(mut v: web.View<web.Empty>, a: Account, i: u64) {
     }
 }
 
-priv fn fresh_token(mut v: web.View<web.Empty>, a: Account) {
+priv fn fresh_token(mut v: web.View<()>, a: Account) {
     v.section(class: "once new-token", id: "fresh", role: "status", label: "The new token") { v =>
         v.h2 { v =>
             answer_here(mut v)
@@ -312,7 +312,7 @@ priv fn cell_at(a: core.Answer, row: u64, col: str) -> str {
 // ── Mails ────────────────────────────────────────────────────────────────────────────────────────────
 
 /// One choice with its form. The other one and the time zone go along unchanged, because they are kept together.
-priv fn mail_rows(mut v: web.View<web.Empty>, a: Account) {
+priv fn mail_rows(mut v: web.View<()>, a: Account) {
     if !a.mail_on {
         v.div(class: "pad") { v =>
             v.p { v => v.el("strong") { v => v.text("Email is off on this server, so no mail goes out.") } }
@@ -327,7 +327,7 @@ priv fn mail_rows(mut v: web.View<web.Empty>, a: Account) {
     }
 }
 
-priv fn mail_row(mut v: web.View<web.Empty>, a: Account, id: str, name: str, help: str, now: str, text: str, on: bool) {
+priv fn mail_row(mut v: web.View<()>, a: Account, id: str, name: str, help: str, now: str, text: str, on: bool) {
     row(mut v, a.at, Opt { id: id.clone(), name: name.clone(), help: help.clone() }, { v => v.text(now) }) { v =>
         v.div(class: "beside") { v =>
             row_form(mut v, a.at, id, ACCOUNT, id) { v =>
@@ -339,7 +339,7 @@ priv fn mail_row(mut v: web.View<web.Empty>, a: Account, id: str, name: str, hel
     }
 }
 
-priv fn weekly_sample(mut v: web.View<web.Empty>) {
+priv fn weekly_sample(mut v: web.View<()>) {
     v.div(class: "letter") { v =>
         v.p { v => v.el("strong") { v => v.text("Your sites, 14 to 20 December") } }
         v.ul { v =>
@@ -355,7 +355,7 @@ priv fn weekly_sample(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn alert_sample(mut v: web.View<web.Empty>) {
+priv fn alert_sample(mut v: web.View<()>) {
     v.div(class: "letter") { v =>
         v.p { v => v.el("strong") { v => v.text("Shop has stopped sending events") } }
         say(mut v, "p", "", "The last one came on 2026-12-20 at 14:05. At this time of day it always had some.")

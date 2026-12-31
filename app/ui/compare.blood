@@ -57,7 +57,7 @@ pub fn Scene.notes_shown(s: Scene) -> Vec<str> {
     out
 }
 
-priv fn other_dates(mut v: web.View<web.Empty>, s: Scene) {
+priv fn other_dates(mut v: web.View<()>, s: Scene) {
     let l = s.lens
     let own = !is_usual_range(l.look())
     v.el("details", class: "pop") { v =>
@@ -71,7 +71,7 @@ priv fn other_dates(mut v: web.View<web.Empty>, s: Scene) {
     }
 }
 
-priv fn compared(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+priv fn compared(mut v: web.View<()>, f: Frame, s: Scene) {
     v.div(class: "pick-bar") { v =>
         add_box(mut v, f, "Type a site to compare")
         bunch_row(mut v, s)
@@ -109,7 +109,7 @@ pub fn Scene.absent(s: Scene, i: u64, m: core.Metric) -> str {
 }
 
 /// A picked site: its colour, its name, the number of the page, and a way to take it off.
-priv fn cards(mut v: web.View<web.Empty>, s: Scene) {
+priv fn cards(mut v: web.View<()>, s: Scene) {
     v.ul(class: "picks cards") { v =>
         for i in s.picked() {
             let x = s.board.sites[i]
@@ -131,7 +131,7 @@ priv fn cards(mut v: web.View<web.Empty>, s: Scene) {
     }
 }
 
-priv fn off_link(mut v: web.View<web.Empty>, s: Scene, i: u64) {
+priv fn off_link(mut v: web.View<()>, s: Scene, i: u64) {
     let x = s.board.sites[i].site
     let label = "Take ${x.name} off the chart"
     v.link(s.with(s.picks.drop(x.slug)), class: "off", label: label) { v => markup(mut v, "cross-in", charts.CROSS) }
@@ -147,7 +147,7 @@ pub fn Scene.for_compare(move s: Scene) -> Scene {
     s
 }
 
-priv fn plot_head(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+priv fn plot_head(mut v: web.View<()>, f: Frame, s: Scene) {
     let growing = s.lens.view == GROWTH
     v.div(class: "chart-head") { v =>
         v.div { v =>
@@ -174,7 +174,7 @@ priv fn plot_head(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
 pub fn Scene.seen_as(s: Scene, view: str) -> str { Lens { view: view.clone(), ..s.lens.clone() }.href(s.path) }
 
 /// Names of the picked sites that have no such number, with the reason.
-priv fn without_number(mut v: web.View<web.Empty>, s: Scene) {
+priv fn without_number(mut v: web.View<()>, s: Scene) {
     let none = [i for i in s.picked() if s.board.sites[i].of_range(s.metric) is .None]
     let blind = [i for i in none if s.absent(i, s.metric) == "counts views only"]
     let aimless = [i for i in none if s.absent(i, s.metric) == "no goal"]
@@ -210,7 +210,7 @@ pub fn Scene.only_busy(s: Scene, m: charts.Many) -> charts.Many {
 }
 
 /// Where the plot would be when no picked site has the number: why, and what there is instead.
-priv fn nobody_has_it(mut v: web.View<web.Empty>, s: Scene) {
+priv fn nobody_has_it(mut v: web.View<()>, s: Scene) {
     let picked = s.picked()
     let blind = picked.all({ i => s.board.sites[i].counts_views })
     let who = if picked.len() == 1 { "This site" } else { "These sites" }
@@ -219,7 +219,7 @@ priv fn nobody_has_it(mut v: web.View<web.Empty>, s: Scene) {
     v.div(class: "controls") { v => if blind { go(mut v, s.show(.Views), "Show views", "small") } else { go(mut v, s.show(.Visitors), "Show visitors", "small") } }
 }
 
-priv fn same_scale(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+priv fn same_scale(mut v: web.View<()>, f: Frame, s: Scene) {
     many_chart(mut v, f, s.only_known(s.site_lines(.Tall)), "Nothing in this time. Choose a longer one above.", ManyOptions { main: true, strips: .Some(s.only_busy(s.day_strips())) })
     without_number(mut v, s)
 }
@@ -231,7 +231,7 @@ pub fn Scene.can_grow(s: Scene) -> bool {
     (s.board.interval is .Day && most > 8) || (s.board.interval is .Week && most > 2)
 }
 
-priv fn growth(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+priv fn growth(mut v: web.View<()>, f: Frame, s: Scene) {
     if !s.can_grow() {
         nothing(mut v, "This time is too short to show growth.", "It takes more than a week.")
         ways_out(mut v, s, true)
@@ -258,7 +258,7 @@ priv fn from_first_week(mut m: charts.Many, s: Scene) {
     }
 }
 
-priv fn ways_out(mut v: web.View<web.Empty>, s: Scene, longer: bool) {
+priv fn ways_out(mut v: web.View<()>, s: Scene, longer: bool) {
     v.div(class: "controls") { v =>
         if longer { go(mut v, Lens { from: USUAL_RANGE, to: "now", ..s.lens.clone() }.href(s.path), "Show 28 days", "small") }
         go(mut v, s.seen_as(""), "Same scale", "small")
@@ -266,7 +266,7 @@ priv fn ways_out(mut v: web.View<web.Empty>, s: Scene, longer: bool) {
 }
 
 /// A plot for each site, so that a small one can be seen beside a large one.
-priv fn side_by_side(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
+priv fn side_by_side(mut v: web.View<()>, f: Frame, s: Scene) {
     let all = s.only_known(s.site_lines(.Low))
     let shown = s.with_number()
     let plain = s.plot(.Low)
@@ -285,7 +285,7 @@ priv fn side_by_side(mut v: web.View<web.Empty>, f: Frame, s: Scene) {
                 v.h3(class: key) { v => v.text(x.site.name) }
                 if m.is_empty() { nothing(mut v, "Nothing in this time.") } else {
                     let src = f.module()
-                    v.island(many_part().with(ManyProps.of(m)), src: src)
+                    v.mount(many_part().with(ManyProps.of(m)), src: src)
                 }
             }
         }

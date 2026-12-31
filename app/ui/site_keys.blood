@@ -19,7 +19,7 @@ priv fn day_text(ms: i64, zone: str) -> str {
 /// Where a new secret key is shown. Until there is one, the form that makes it stands for the place.
 priv const NEW_SECRET: str = "new-secret"
 
-priv fn key_rows(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn key_rows(mut v: web.View<()>, s: SiteRows) {
     sec(mut v, "keys", "Keys", "A public key is in the code of your site and can only send events. A secret key is for your servers, and what it sends is trusted.") { v =>
         if !s.secret.is_empty() {
             v.div(class: "pad once", id: NEW_SECRET, role: "status") { v =>
@@ -39,14 +39,14 @@ priv fn key_rows(mut v: web.View<web.Empty>, s: SiteRows) {
     }
 }
 
-priv fn key_name(mut v: web.View<web.Empty>, k: KeyLine) {
+priv fn key_name(mut v: web.View<()>, k: KeyLine) {
     v.span(class: "l") { v =>
         v.text("${env_name(k.env)} ")
         say(mut v, "span", "soft", core.wire_name(k.kind))
     }
 }
 
-priv fn key_row(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
+priv fn key_row(mut v: web.View<()>, s: SiteRows, k: KeyLine) {
     let id = key_id(k.env, k.kind)
     let public = k.kind is .Public
     let made = s.at.done == id
@@ -102,7 +102,7 @@ priv fn key_row(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
 pub fn old_key_id(id: u32) -> str { "old-key-$id" }
 
 /// A key that was replaced goes on working until somebody blocks it, which cannot be undone.
-priv fn old_key(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
+priv fn old_key(mut v: web.View<()>, s: SiteRows, k: KeyLine) {
     let blocked = k.state is .Blocked
     let id = old_key_id(k.id)
     let just = s.at.done == id
@@ -148,7 +148,7 @@ priv fn old_key(mut v: web.View<web.Empty>, s: SiteRows, k: KeyLine) {
 }
 
 /// For an environment and a kind that has none. The others are replaced where they are.
-priv fn new_key(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn new_key(mut v: web.View<()>, s: SiteRows) {
     let lacking: Vec<(str, str)> = []
     for env in [core.Env.Prod, .Staging, .Dev] {
         for kind in [core.KeyKind.Public, .Secret] {
@@ -175,7 +175,7 @@ priv fn curl_text(origin: str, key: str) -> str {
     "curl $origin/i \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"api_key\":\"$key\",\"event\":\"job_finished\",\"distinct_id\":\"user-1\"}'"
 }
 
-priv fn install(mut v: web.View<web.Empty>, s: SiteRows) {
+priv fn install(mut v: web.View<()>, s: SiteRows) {
     sec(mut v, "install", "Install", "") { v =>
         let key = match s.keys.find({ k => k.env is .Prod && k.kind is .Public && k.state is .Active }) { .Some(k) => k.text.clone(), .None => "" }
         if key.is_empty() {
@@ -195,7 +195,7 @@ priv fn install(mut v: web.View<web.Empty>, s: SiteRows) {
         // The first event shows up by itself. The page then says so, also when it was open all the time.
         v.div(class: "arrival") { v =>
             let src = s.module
-            v.island(live_part().with(LiveProps { url: "/ui/wait/${s.site.slug}", every_s: 4, html: arrival_html(s.arrival) }), src: src)
+            v.mount(live_part().with(LiveProps { url: "/ui/wait/${s.site.slug}", every_s: 4, html: arrival_html(s.arrival) }), src: src)
             if s.arrival.seen.is_empty() { v.el("noscript") { v => go(mut v, "${s.to()}?open=tag${if s.first { "&first=1" } else { "" }}#install", "Check again", "button quiet low") } }
         }
         row(mut v, s.at, Opt { id: "tag", name: "Any website", help: "Put this before </head> on every page. It counts views, also when a single-page app changes the page.", verb: "Show", full: true }, { v => v.text("A script before </head> on every page") }) { v =>

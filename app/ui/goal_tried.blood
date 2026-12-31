@@ -42,7 +42,7 @@ pub fn GoalTried.links(t: GoalTried) -> bool { t.parts.any({ p => p.link }) }
 /// The rule of one part, as it is written.
 priv fn part_rule(m: core.Match) -> str { goal_rule(core.Goal { name: "x", any: [m.clone()] }) }
 
-priv fn goal_tried(mut v: web.View<web.Empty>, id: str, t: GoalTried, now: i64) {
+priv fn goal_tried(mut v: web.View<()>, id: str, t: GoalTried, now: i64) {
     let class = if t.events > 0 { "tried" } else { "tried none-yet" }
     v.div(class: class, role: "status") { v =>
         answer_here(mut v)
@@ -58,7 +58,7 @@ priv fn goal_tried(mut v: web.View<web.Empty>, id: str, t: GoalTried, now: i64) 
     }
 }
 
-priv fn tried_table(mut v: web.View<web.Empty>, t: GoalTried) {
+priv fn tried_table(mut v: web.View<()>, t: GoalTried) {
     v.ul(class: "counts") { v =>
         for p in t.parts {
             v.li { v =>
@@ -70,7 +70,7 @@ priv fn tried_table(mut v: web.View<web.Empty>, t: GoalTried) {
 }
 
 /// What there is to say about one part: that nothing came, that its condition leaves something out, or that it is a link.
-priv fn tried_part(mut v: web.View<web.Empty>, t: GoalTried, p: TriedPart, days: str, now: i64) {
+priv fn tried_part(mut v: web.View<()>, t: GoalTried, p: TriedPart, days: str, now: i64) {
     let name = p.rule.event
     if p.link {
         if p.events == 0 { v.p { v => v.text("Clicks on links to "); say(mut v, "code", "", name); v.text(" count from the moment you save, so there is no past to look at.") } }
@@ -114,7 +114,7 @@ priv fn tried_part(mut v: web.View<web.Empty>, t: GoalTried, p: TriedPart, days:
 }
 
 /// Where the condition names values, each one says whether it counts.
-priv fn tried_values(mut v: web.View<web.Empty>, p: TriedPart) {
+priv fn tried_values(mut v: web.View<()>, p: TriedPart) {
     let f = p.rule.where[0]
     let named = p.rule.where.len() == 1 && (f.how is .Is || f.how is .Not)
     let about = "${match f.field { .Prop(name) => name.clone(), _ => f.field.text().replace("_", " ") }}"
@@ -132,7 +132,7 @@ priv fn tried_values(mut v: web.View<web.Empty>, p: TriedPart) {
     }
 }
 
-priv fn codes_in(mut v: web.View<web.Empty>, names: Vec<str>, last: str) {
+priv fn codes_in(mut v: web.View<()>, names: Vec<str>, last: str) {
     for i in 0..names.len() {
         if i > 0 { v.text(if i + 1 == names.len() { last } else { ", " }) }
         say(mut v, "code", "", names[i])
@@ -140,7 +140,7 @@ priv fn codes_in(mut v: web.View<web.Empty>, names: Vec<str>, last: str) {
 }
 
 /// A field for an address, in the form of the goal itself, and what a click on it would do.
-priv fn try_link(mut v: web.View<web.Empty>, id: str, t: GoalTried) {
+priv fn try_link(mut v: web.View<()>, id: str, t: GoalTried) {
     let here = "f-$id-link"
     v.div(class: "fl") { v =>
         v.div(class: "fld") { v =>
@@ -178,7 +178,7 @@ priv fn try_link(mut v: web.View<web.Empty>, id: str, t: GoalTried) {
 }
 
 /// A button that says which of several things its form does. `free` lets it go while a needed field is empty.
-priv fn press(mut v: web.View<web.Empty>, text: str, class: str, name: str, value: str, free: bool = false) {
+priv fn press(mut v: web.View<()>, text: str, class: str, name: str, value: str, free: bool = false) {
     v.el("button", class: class) { v =>
         v.attr("type", "submit")
         v.attr("name", name)
