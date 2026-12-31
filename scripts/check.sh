@@ -15,4 +15,5 @@ node scripts/build-ui.mjs --check
 
 blood check --frozen
 blood lint
-blood test --frozen "$@"
+# The longest test takes 14 s on a fast computer, and 30 s, the usual limit, was too little on a slow one.
+BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-120000}" blood test --frozen "$@"
