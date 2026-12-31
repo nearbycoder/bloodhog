@@ -4,7 +4,7 @@
 # It keeps nothing, so there is no volume and nothing to back up. There is nothing to set either.
 services:
   site:
-    image: ghcr.io/nearbycoder/bloodhog@sha256:91e68a6a1086c13f3889ed8a09ca5daf4de572bf56f9f343c5519baae20f7528
+    image: ghcr.io/nearbycoder/bloodhog@sha256:8b5e46fdb631b11f24ad52761423312a28cfa7f3c3d193bf973927c4f9f2f0d9
     restart: unless-stopped
     # Longer than the 5 seconds the server gives open requests.
     stop_grace_period: 15s
